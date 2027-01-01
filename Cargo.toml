@@ -372,10 +372,10 @@ opt-level = 3
 [profile.test.package.commonware-cryptography-ml-kem]
 opt-level = 3
 
-[profile.test.package.commonware-cryptography-sha2]
+[profile.test.package.commonware-cryptography-quasi]
 opt-level = 3
 
-[profile.test.package.commonware-cryptography-quasi]
+[profile.test.package.commonware-cryptography-sha2]
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-slh-dsa]

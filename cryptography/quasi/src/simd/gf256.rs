@@ -433,6 +433,8 @@ mod tests {
             assert_eq!(mul(a, 1), a);
             assert_eq!(mul(a, 0), 0);
         }
+
+        // Pin a known AES field product.
         assert_eq!(mul(0x57, 0x83), 0xc1);
 
         // Combining both nibble tables must reproduce every product.
@@ -465,7 +467,7 @@ mod tests {
                 });
                 assert_eq!(
                     result, expected,
-                    "SIMD batch encoding must match scalar reference for symbols={symbols}, domain={domain}"
+                    "SIMD batch encoding must match scalar (symbols={symbols}, domain={domain})"
                 );
             }
         }
@@ -490,7 +492,7 @@ mod tests {
                 });
                 assert_eq!(
                     result, expected,
-                    "SIMD participant encoding must match scalar reference for symbols={symbols}, coord={coord}"
+                    "SIMD coordinate encoding must match scalar (symbols={symbols}, coord={coord})"
                 );
             }
         }

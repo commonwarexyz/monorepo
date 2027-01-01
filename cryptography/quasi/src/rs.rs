@@ -256,8 +256,11 @@ mod tests {
     fn min_symbols_and_soundness_bounds() {
         let nz32 = |v: u32| NonZeroU32::new(v).unwrap();
         let nz = |v: usize| NonZeroUsize::new(v).unwrap();
+
+        // Reject symbol counts larger than the 32-byte digest.
         assert!(!is_sound(nz32(100), nz(33)));
 
+        // Verify that min_symbols is sound, minimal and monotonic across 1..=1000.
         for n in 1u32..=1000 {
             let n_nz = nz32(n);
             let c_min = min_honest_coordinates(n_nz);
@@ -295,7 +298,7 @@ mod tests {
 
     /// Checks that both encoders agree and that enough distinct coordinates determine the digest.
     #[rstest]
-    // Minimum 4-validator committee with 16 symbols per signer.
+    // Smallest committee with f = 1 and 16 symbols per signer.
     #[case::n4_d16(4, 16)]
     // Small 10-validator committee with 8 symbols per signer.
     #[case::n10_d8(10, 8)]
@@ -307,12 +310,11 @@ mod tests {
     #[case::n100_d1(100, 1)]
     // Committee past the 256-point field domain with coordinate wrap-around.
     #[case::n260_d1(260, 1)]
-    #[test]
     fn encode_agreement_and_mds_recovery(#[case] n: u32, #[case] symbols: usize) {
+        // Sample a deterministic digest and encode it into a codeword.
         let mut rng = TestRng::new(777);
         let mut digest = [0u8; DIGEST_LEN];
         rng.fill_bytes(&mut digest);
-
         let n_nz = NonZeroU32::new(n).unwrap();
         let d_nz = NonZeroUsize::new(symbols).unwrap();
         assert!(is_sound(n_nz, d_nz));

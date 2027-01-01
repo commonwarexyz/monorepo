@@ -63,7 +63,7 @@ const CONSENSUS_DOMAINS: Domains = Domains {
     },
 };
 
-/// QOTS symbol width and chain layout profile.
+/// QOTS symbol count and chain layout profile.
 ///
 /// Sealed to [Q1], [Q2], [Q3], [Q4], [Q6], [Q8] and [Q16].
 pub trait Parameters:
@@ -87,7 +87,6 @@ pub trait Parameters:
         + Copy
         + Debug
         + Default
-        + Eq
         + Hash
         + Ord
         + Send
@@ -126,7 +125,6 @@ pub trait Variant: QuorumVariant + private::SealedVariant {
         + Copy
         + Debug
         + Default
-        + Eq
         + Hash
         + Ord
         + Send
@@ -146,7 +144,7 @@ pub trait Variant: QuorumVariant + private::SealedVariant {
     }
 }
 
-/// Returns the tip position of `chain` for symbol width `d >= 1`.
+/// Returns the tip position of `chain` for symbol count `d >= 1`.
 #[inline(always)]
 const fn chain_max_pos(d: usize, chain: usize) -> u32 {
     match d {
@@ -227,6 +225,7 @@ macro_rules! define_profile {
         };
 
         impl private::SealedParams for $name {}
+
         impl Parameters for $name {
             const N: usize = 16;
             const D: usize = $d;
@@ -349,7 +348,7 @@ impl<H: HashFamily, P: Parameters> QuorumVariant for Quasi<H, P> {
     fn supports_committee(participants: NonZeroU32, _slots: NonZeroUsize) -> bool {
         rs::is_sound(
             participants,
-            const { NonZeroUsize::new(P::D).expect("symbol width must be at least one") },
+            const { NonZeroUsize::new(P::D).expect("symbol count must be non-zero") },
         )
     }
 }
@@ -400,7 +399,7 @@ impl<H: HashFamily, P: Parameters> engine_private::Engine for Quasi<H, P> {
         participant: u32,
     ) -> [u8; DIGEST_LEN] {
         let mut symbols = [0u8; DIGEST_LEN];
-        let d = const { NonZeroUsize::new(P::D).expect("symbol width must be at least one") };
+        let d = const { NonZeroUsize::new(P::D).expect("symbol count must be non-zero") };
         rs::encode_participant(digest, participants, participant, d, &mut symbols[..P::D]);
         symbols
     }
@@ -410,7 +409,7 @@ impl<H: HashFamily, P: Parameters> engine_private::Engine for Quasi<H, P> {
         digest: &[u8; DIGEST_LEN],
         participants: NonZeroU32,
     ) -> Self::PreparedSubject {
-        let d = const { NonZeroUsize::new(P::D).expect("symbol width must be at least one") };
+        let d = const { NonZeroUsize::new(P::D).expect("symbol count must be non-zero") };
         rs::Codeword::encode(digest, participants, d)
     }
 
@@ -613,9 +612,11 @@ pub struct PreparedKey<V: Variant> {
     /// Per-epoch randomizer label bound to this key.
     #[zeroize(skip)]
     label: Label,
+
     /// One-time key counter bound to this key.
     #[zeroize(skip)]
     counter: u64,
+
     /// Public key derived from the chain tips.
     #[zeroize(skip)]
     public_key: PublicKey<V>,
@@ -633,6 +634,7 @@ impl<V: Variant> PreparedKey<V> {
         counter: u64,
         table: Option<&mut [u32]>,
     ) -> PublicKey<V> {
+        // Derive the per-key tweak and secret chain starts.
         let n = V::N;
         let l = V::L;
         let key = derive_key_tweak::<V::Hasher>(&label, counter);
@@ -652,6 +654,7 @@ impl<V: Variant> PreparedKey<V> {
         starts.zeroize();
         chains::run::<V::Hash>(&mut jobs[..l], n, table.map(|t| (t, l)));
 
+        // Commit the finished chain tips to the one-time public key.
         let mut tips = [[0u8; MAX_N]; MAX_L];
         for i in 0..l {
             tips[i] = jobs[i].val;
@@ -745,11 +748,11 @@ impl<V: Variant> PreparedKey<V> {
         counter: u64,
         symbols: &V::Symbols,
     ) -> Signature<V> {
+        // Encode the target symbols into chain positions and derive the secret starts.
         let n = V::N;
         let l = V::L;
         let mut positions = [0u16; MAX_L];
         encode_positions(V::D, symbols.as_ref(), &mut positions[..l]);
-
         let key = derive_key_tweak::<V::Hasher>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
         derive_chain_starts::<V>(seed, &label, counter, &mut starts);
@@ -798,6 +801,7 @@ impl<V: Variant> PreparedKey<V> {
 
     /// Consumes this one-time key and signs `symbols` from the precomputed table.
     pub fn sign(self, symbols: &V::Symbols) -> Signature<V> {
+        // Map the target symbols to one signing position per chain.
         let n = V::N;
         let l = V::L;
         let words = n / 4;
@@ -842,6 +846,7 @@ pub fn recover_public_key<V: Variant>(
     symbols: &V::Symbols,
     signature: &Signature<V>,
 ) -> PublicKey<V> {
+    // Map the target symbols to the chain positions revealed by the signature.
     let n = V::N;
     let l = V::L;
     let mut positions = [0u16; MAX_L];
@@ -864,6 +869,7 @@ pub fn recover_public_key<V: Variant>(
     }
     chains::run::<V::Hash>(&mut jobs[..l], n, None);
 
+    // Commit the recovered chain tips to a candidate public key.
     let mut tips = [[0u8; MAX_N]; MAX_L];
     for i in 0..l {
         tips[i] = jobs[i].val;
@@ -977,14 +983,13 @@ mod tests {
     #[case::sha3_q2(PhantomData::<QuasiSha3Q2>, 48usize)]
     // SHA3-256 with 8 symbols per signer (160-byte signature).
     #[case::sha3_q8(PhantomData::<QuasiSha3Q8>, 160usize)]
-    #[test]
     fn sign_verify_stateless_and_batch_equivalence<V: Variant>(
         #[case] _variant: PhantomData<V>,
         #[case] expected_sig_size: usize,
     ) {
+        // Check encoded widths and sample deterministic key material.
         assert_eq!(PublicKey::<V>::SIZE, 16);
         assert_eq!(Signature::<V>::SIZE, expected_sig_size);
-
         let mut rng = TestRng::new(4242);
         let mut seed = [0u8; SEED_LEN];
         let mut label = [0u8; LABEL_LEN];
@@ -1033,7 +1038,7 @@ mod tests {
             let bad_sig = Signature::<V>::decode(Copying(bad_sig_bytes.as_slice())).unwrap();
             assert!(!pk_only.verify(label, counter, syms, &bad_sig));
 
-            // Raising the first symbol or lowering the last must fail.
+            // Wrapping single-byte changes on the first or last symbol must fail.
             let mut flipped = *syms;
             flipped.as_mut()[0] = flipped.as_ref()[0].wrapping_add(1);
             assert!(!pk_only.verify(label, counter, &flipped, &sig_table));
@@ -1088,6 +1093,7 @@ mod tests {
             let mut pos_a = [0u16; MAX_L];
             let mut pos_b = [0u16; MAX_L];
 
+            // Check boundary vectors and random symbol vectors across every profile.
             for trial in 0..64 {
                 match trial {
                     0 => base.fill(0),
@@ -1119,6 +1125,8 @@ mod tests {
                 if rand_other != base {
                     candidates.push(rand_other);
                 }
+
+                // Every distinct neighbor or random vector must move at least one chain backward.
                 for other in candidates {
                     if other == base {
                         continue;

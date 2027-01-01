@@ -40,10 +40,10 @@
 //!
 //! With `std`, signers cache the active subtree, keep the last replaced subtree for delayed
 //! slots, and precompute leaves for the next one. Without `std`, non-zero-height subtrees are
-//! rebuilt on demand. Use one durable partition per signing tree.
-//! Persist signed votes before releasing them and retransmit the original bytes on retry. After a
-//! restart, call `SlotSigner::mark_spent` only for previously spent slots that the protocol can
-//! still request (and for the excluded partner of any `sign_exclusive` vote) before signing again.
+//! rebuilt on demand. Use one durable partition per signing tree. Persist signed votes before
+//! releasing them and retransmit the original bytes on retry. After a restart, call
+//! `SlotSigner::mark_spent` only for previously spent slots that the protocol can still request
+//! (and for the excluded partner of any `sign_exclusive` vote) before signing again.
 //!
 //! # Light Clients
 //!
@@ -528,7 +528,10 @@ impl<V: QuorumVariant, E: EpochConfig> VoteSignature<V, E> {
     ///
     /// Panics if `slot >= E::SLOTS`.
     pub fn new(slot: u32, signature: V::Signature, path: E::Path<V::PublicKey>) -> Self {
-        assert!(Widen::widen(slot) < E::SLOTS, "slot out of range");
+        assert!(
+            Widen::widen(slot) < E::SLOTS,
+            "slot must be less than E::SLOTS"
+        );
         Self {
             slot,
             signature,
@@ -1043,6 +1046,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
             entries.push((att.signer, vote));
         }
 
+        // Require at least a quorum of distinct valid votes.
         let quorum_u32 = F::quorum(self.committee_size);
         let quorum: usize = Widen::widen(quorum_u32);
         if entries.len() < quorum {
@@ -1100,6 +1104,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
         S: Subject<Namespace = N>,
         I: IntoIterator<Item = (S, &'a Certificate<V, E>)>,
     {
+        // Filter structurally invalid certificates and prepare each unique statement once.
         let (prepared_subjects, staged) = prepare_batch_subjects::<V, E, N, _, _>(
             &self.namespace,
             self.committee_size,
@@ -1123,6 +1128,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> Gener
             })
             .collect();
 
+        // Verify all pooled votes in one batch, then reconstruct per-certificate verdicts.
         let valid = map_vote_batches::<V, _, _>(&items, verify_votes_chunk, strategy);
         spans
             .into_iter()
@@ -1223,10 +1229,10 @@ fn prepare_batch_subjects<
     Vec<<V::Engine as Engine>::PreparedSubject>,
     Vec<Option<(usize, T)>>,
 ) {
+    // Deduplicate statement digests while preserving each entry's input index.
     let mut digest_index: BTreeMap<[u8; DIGEST_LEN], usize> = BTreeMap::new();
     let mut unique_digests: Vec<[u8; DIGEST_LEN]> = Vec::new();
     let mut staged = Vec::new();
-
     for entry in entries {
         let Some((subject, payload)) = entry else {
             staged.push(None);
@@ -1245,6 +1251,7 @@ fn prepare_batch_subjects<
         staged.push(Some((idx, payload)));
     }
 
+    // Prepare each unique statement once through the configured strategy.
     let prepared = strategy.map_collect_vec(&unique_digests, |digest| {
         V::Engine::prepare_subject(digest, participants)
     });
@@ -1495,12 +1502,15 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> EpochSuperTree<P, V
         roots: &[Option<EpochRoots<V, E>>],
         strategy: &impl Strategy,
     ) -> Option<Self> {
+        // Validate slice alignment and committee soundness before allocating the super-tree.
         assert_eq!(
             participants.len(),
             roots.len(),
             "roots length must match participant count"
         );
-        let _ = check_committee_size::<V, E>(participants.len())?;
+        check_committee_size::<V, E>(participants.len())?;
+
+        // Build the chunk-major commitment over all ordered identities and optional roots.
         let identities: Vec<P> = participants.iter().cloned().collect();
         let registrations: Vec<_> = roots
             .iter()
@@ -1592,6 +1602,7 @@ type LightVoteCheckItem<'a, P, V, E> = (
 fn recover_chunk_leaves<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig>(
     chunk: &[LightVoteCheckItem<'_, P, V, E>],
 ) -> Vec<Option<(u32, u32, V::Digest)>> {
+    // Recover one-time keys in input order across the whole chunk.
     let mut rec_inputs = Vec::with_capacity(chunk.len());
     for &(_, signer_proof, payload, vote) in chunk {
         rec_inputs.push((
@@ -1603,6 +1614,7 @@ fn recover_chunk_leaves<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig>(
     }
     let recovered = V::Engine::recover_keys_batch(&rec_inputs);
 
+    // Fold each recovered key up to its subtree root and hash its chunk leaf.
     chunk
         .iter()
         .zip(recovered)
@@ -1722,6 +1734,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
         S: Subject<Namespace = N>,
         I: IntoIterator<Item = (S, &'a Certificate<V, E>, &'a CertificateProof<P, V, E>)>,
     {
+        // Filter structurally invalid entries and prepare each unique statement once.
         let (prepared_subjects, staged) = prepare_batch_subjects::<V, E, N, _, _>(
             &self.namespace,
             self.commitment.participants,
@@ -1747,6 +1760,7 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace>
             })
             .collect();
 
+        // Recover leaves in one batch and verify each certificate against its own proof.
         let recovered = map_vote_batches::<V, _, _>(&items, recover_chunk_leaves, strategy);
         spans
             .into_iter()
@@ -1903,7 +1917,12 @@ macro_rules! impl_certificate_quasi {
             for QuorumVerifier<P, V, E>
         {
             fn certificate_codec_config_unbounded() -> usize {
-                $crate::consensus::Generic::<P, V, E, $namespace>::certificate_codec_config_unbounded()
+                $crate::consensus::Generic::<
+                    P,
+                    V,
+                    E,
+                    $namespace,
+                >::certificate_codec_config_unbounded()
             }
         }
 
@@ -1996,7 +2015,8 @@ macro_rules! impl_certificate_quasi {
                 &self,
                 _rng: &mut R,
                 subject: Self::Subject<'_, D>,
-                attestation: &$crate::consensus::__private::commonware_cryptography::certificate::Attestation<Self>,
+                attestation: &$crate::consensus::__private::
+                    commonware_cryptography::certificate::Attestation<Self>,
                 _strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
             ) -> bool
             where
@@ -2012,12 +2032,14 @@ macro_rules! impl_certificate_quasi {
                 subject: Self::Subject<'_, D>,
                 attestations: I,
                 strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
-            ) -> $crate::consensus::__private::commonware_cryptography::certificate::Verification<Self>
+            ) -> $crate::consensus::__private::
+                commonware_cryptography::certificate::Verification<Self>
             where
                 R: $crate::consensus::__private::rand_core::CryptoRng,
                 D: $crate::consensus::__private::commonware_cryptography::Digest,
                 I: ::core::iter::IntoIterator<
-                    Item = $crate::consensus::__private::commonware_cryptography::certificate::Attestation<Self>,
+                    Item = $crate::consensus::__private::
+                        commonware_cryptography::certificate::Attestation<Self>,
                 >,
             {
                 self.generic
@@ -2033,26 +2055,30 @@ macro_rules! impl_certificate_quasi {
                 strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
             ) -> ::core::result::Result<
                 Self::Certificate,
-                $crate::consensus::__private::commonware_cryptography::certificate::Verification<Self>,
+                $crate::consensus::__private::
+                    commonware_cryptography::certificate::Verification<Self>,
             >
             where
                 R: $crate::consensus::__private::rand_core::CryptoRng,
                 D: $crate::consensus::__private::commonware_cryptography::Digest,
                 I: ::core::iter::IntoIterator<
-                    Item = $crate::consensus::__private::commonware_cryptography::certificate::Attestation<Self>,
+                    Item = $crate::consensus::__private::
+                        commonware_cryptography::certificate::Attestation<Self>,
                 >,
                 I::IntoIter: ::core::iter::ExactSizeIterator,
                 J: ::core::iter::IntoIterator<
-                    Item = &'a $crate::consensus::__private::commonware_cryptography::certificate::Attestation<Self>,
+                    Item = &'a $crate::consensus::__private::
+                        commonware_cryptography::certificate::Attestation<Self>,
                 >,
             {
-                $crate::consensus::__private::commonware_cryptography::certificate::verify_then_assemble::<
-                    Self,
-                    _,
-                    D,
-                    _,
-                    _,
-                >(self, rng, subject, pending, verified, strategy)
+                $crate::consensus::__private::
+                    commonware_cryptography::certificate::verify_then_assemble::<
+                        Self,
+                        _,
+                        D,
+                        _,
+                        _,
+                    >(self, rng, subject, pending, verified, strategy)
             }
 
             fn assemble<I>(
@@ -2065,7 +2091,8 @@ macro_rules! impl_certificate_quasi {
             >
             where
                 I: ::core::iter::Iterator<
-                    Item = $crate::consensus::__private::commonware_cryptography::certificate::Attestation<Self>,
+                    Item = $crate::consensus::__private::
+                        commonware_cryptography::certificate::Attestation<Self>,
                 >,
             {
                 self.generic.assemble::<Self, $faults, _>(attestations)
@@ -2077,6 +2104,45 @@ macro_rules! impl_certificate_quasi {
 
             fn is_batchable() -> bool {
                 $crate::consensus::Generic::<P, V, E, $namespace>::is_batchable()
+            }
+
+            fn is_shrinkable<
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
+            >(
+                &self,
+                _subject: Self::Subject<'_, D>,
+                _certificate: &Self::Certificate,
+            ) -> bool {
+                false
+            }
+
+            fn shrink<'a, R, D, I, J>(
+                &self,
+                _rng: &mut R,
+                _subject: Self::Subject<'_, D>,
+                certificate: Self::Certificate,
+                _pending: I,
+                _verified: J,
+                _strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
+            ) -> (
+                Self::Certificate,
+                $crate::consensus::__private::Vec<
+                    $crate::consensus::__private::commonware_utils::Participant,
+                >,
+            )
+            where
+                R: $crate::consensus::__private::rand_core::CryptoRng,
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
+                I: ::core::iter::IntoIterator<
+                    Item = $crate::consensus::__private::
+                        commonware_cryptography::certificate::Attestation<Self>,
+                >,
+                J: ::core::iter::IntoIterator<
+                    Item = &'a $crate::consensus::__private::
+                        commonware_cryptography::certificate::Attestation<Self>,
+                >,
+            {
+                (certificate, $crate::consensus::__private::Vec::new())
             }
         }
 
@@ -2131,7 +2197,8 @@ macro_rules! impl_certificate_quasi {
             /// Verifies a `Certificate` against a separately held `CertificateProof`.
             pub fn verify_proof<D: $crate::consensus::__private::commonware_cryptography::Digest>(
                 &self,
-                subject: <Self as $crate::consensus::__private::commonware_cryptography::certificate::Verifier>::Subject<'_, D>,
+                subject: <Self as $crate::consensus::__private::
+                    commonware_cryptography::certificate::Verifier>::Subject<'_, D>,
                 certificate: &$crate::consensus::Certificate<V, E>,
                 proof: &$crate::consensus::CertificateProof<P, V, E>,
                 strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
@@ -2150,7 +2217,8 @@ macro_rules! impl_certificate_quasi {
                 D: $crate::consensus::__private::commonware_cryptography::Digest,
                 I: ::core::iter::IntoIterator<
                     Item = (
-                        <Self as $crate::consensus::__private::commonware_cryptography::certificate::Verifier>::Subject<'a, D>,
+                        <Self as $crate::consensus::__private::
+                            commonware_cryptography::certificate::Verifier>::Subject<'a, D>,
                         &'a $crate::consensus::Certificate<V, E>,
                         &'a $crate::consensus::CertificateProof<P, V, E>,
                     ),
@@ -2169,7 +2237,12 @@ macro_rules! impl_certificate_quasi {
             for LightVerifier<P, V, E>
         {
             fn certificate_codec_config_unbounded() -> usize {
-                $crate::consensus::LightClientVerifier::<P, V, E, $namespace>::certificate_codec_config_unbounded()
+                $crate::consensus::LightClientVerifier::<
+                    P,
+                    V,
+                    E,
+                    $namespace,
+                >::certificate_codec_config_unbounded()
             }
         }
 
@@ -2224,9 +2297,12 @@ macro_rules! impl_certificate_quasi {
             }
 
             fn max_certificate_size(participants: u32) -> usize {
-                $crate::consensus::LightClientVerifier::<P, V, E, $namespace>::max_light_certificate_size(
-                    participants,
-                )
+                $crate::consensus::LightClientVerifier::<
+                    P,
+                    V,
+                    E,
+                    $namespace,
+                >::max_light_certificate_size(participants)
             }
 
             fn certificate_codec_config(&self) -> usize {
@@ -2324,6 +2400,7 @@ mod tests {
         seed_base: u64,
         strategy: &impl Strategy,
     ) -> TestCommittee<V, E> {
+        // Sample deterministic identities and secret material for each validator.
         let mut rng = TestRng::new(seed_base);
         let mut keys = Vec::with_capacity(n);
         for _ in 0..n {
@@ -2339,6 +2416,7 @@ mod tests {
         // Sort by identity so tree `i` belongs to participant `i`.
         keys.sort_by(|a, b| a.0.cmp(&b.0));
 
+        // Build each tree and pair identities with their registered roots.
         let trees: Vec<EpochTree<V, E>> = keys
             .iter()
             .map(|(_, seed, label)| {
@@ -2366,6 +2444,7 @@ mod tests {
         active_roots: usize,
         seed_base: u64,
     ) {
+        // Build the committee and check scheme flags.
         let mut rng = TestRng::new(seed_base);
         let strategy = Sequential;
         let (participants, trees) = build_committee::<V, E>(n, active_roots, seed_base, &strategy);
@@ -2374,7 +2453,6 @@ mod tests {
             tag: b"finalize",
             digest: Sha256Digest::from([0x42; 32]),
         };
-
         let quorum: usize = Widen::widen(N3f1::quorum(NonZeroU32::new(n as u32).unwrap()));
         assert!(!QuorumVerifier::<EdPublicKey, V, E>::is_attributable());
         assert!(QuorumVerifier::<EdPublicKey, V, E>::is_batchable());
@@ -2526,9 +2604,9 @@ mod tests {
     /// Covers each hash family, both tree layouts and committees from 4 validators to past the
     /// 256-point domain.
     #[rstest]
-    // Minimum 4-validator committee with slot-major Q16.
+    // Smallest committee with f = 1 and slot-major Q16.
     #[case::b3_q16_slot_major(PhantomData::<(QuasiBlake3Q16, SlotMajor64)>, 4, 4, 100)]
-    // Minimum 4-validator committee with subtree Q16.
+    // Smallest committee with f = 1 and subtree Q16.
     #[case::b3_q16_subtree(PhantomData::<(QuasiBlake3Q16, Subtree16x4)>, 4, 2, 101)]
     // Small 10-validator committee with Q8.
     #[case::b3_q8(PhantomData::<(QuasiBlake3Q8, SlotMajor64)>, 10, 4, 102)]
@@ -2546,7 +2624,6 @@ mod tests {
     #[case::sha256_q1(PhantomData::<(QuasiSha256Q1, SlotMajor64)>, 94, 2, 108)]
     // 94-validator committee with SHA3-256 Q1.
     #[case::sha3_q1(PhantomData::<(QuasiSha3Q1, SlotMajor64)>, 94, 2, 109)]
-    #[test]
     fn committee_roundtrips<V: QuorumVariant, E: EpochConfig>(
         #[case] _types: PhantomData<(V, E)>,
         #[case] n: usize,
@@ -2560,12 +2637,12 @@ mod tests {
     /// a valid certificate.
     #[test]
     fn adversarial_single_share_collision_fails_at_quorum() {
+        // Build a 100-validator committee and open its verifier.
         let strategy = Sequential;
         let n = 100usize;
         let f: usize = Widen::widen(N3f1::max_faults(NonZeroU32::new(n as u32).unwrap()));
         let quorum: usize = Widen::widen(N3f1::quorum(NonZeroU32::new(n as u32).unwrap()));
         let honest = quorum - f;
-
         let (participants, trees) =
             build_committee::<QuasiBlake3Q1, SlotMajor64>(n, 2, 200, &strategy);
         let ns = b"adversarial-quasi";
@@ -2653,7 +2730,6 @@ mod tests {
         // Neither the full nor the light verifier may accept the forgery.
         assert!(!verifier.verify_certificate(&mut rng, m2, &forged_cert, &strategy));
         assert!(!verifier.verify_certificate(&mut rng, m1, &forged_cert, &strategy));
-
         let super_tree = verifier.epoch_super_tree(&strategy).unwrap();
         let lc_proof = super_tree.prove(&forged_cert).unwrap();
         let lc = LightClientVerifier::<EdPublicKey, QuasiBlake3Q1, SlotMajor64, TestNs>::new(
@@ -2667,6 +2743,7 @@ mod tests {
     /// Checks that signing one slot of an exclusive pair spends both, in either order.
     #[test]
     fn slot_signer_exclusive_pair_prevents_finalize_nullify_mix() {
+        // Open one slot signer over 64 slots.
         let strategy = Sequential;
         let (participants, trees) =
             build_committee::<QuasiBlake3Q16, SlotMajor64>(4, 64, 300, &strategy);
@@ -2677,20 +2754,18 @@ mod tests {
             trees.into_iter().next().unwrap(),
         )
         .unwrap();
-
         let subj = TestSubject {
             tag: b"finalize",
             digest: Sha256Digest::from([0x77; 32]),
         };
 
-        // Signing slot 4 must also spend slot 5.
+        // Signing slot 4 must also spend slot 5 and reject every reuse of either slot.
         let sig = signer
             .sign_exclusive(4, 5, subj)
             .expect("slots 4 and 5 must be unspent");
         assert_eq!(sig.slot, 4);
         assert!(signer.is_spent(4));
         assert!(signer.is_spent(5));
-
         assert!(signer.sign_exclusive(5, 4, subj).is_none());
         assert!(signer.sign(5, subj).is_none());
         assert!(signer.sign(4, subj).is_none());
@@ -2706,6 +2781,7 @@ mod tests {
     /// Pins encoded sizes for 67 of 100 validators over 4,096 slots and rejects tampered proofs.
     #[test]
     fn slot_major_sizes() {
+        // Sign slot 0 with a quorum of 67 validators and build both full and light certificates.
         let strategy = Sequential;
         let n = 100usize;
         let quorum = 67usize;
@@ -2716,7 +2792,6 @@ mod tests {
             tag: b"finalize",
             digest: Sha256Digest::from([0xaa; 32]),
         };
-
         let atts: Vec<Attestation<QuorumVerifier<EdPublicKey, QuasiBlake3Q1, SlotMajor4096>>> =
             trees
                 .into_iter()
@@ -2802,15 +2877,16 @@ mod tests {
     /// Checks that votes from different slots cannot assemble, verify or prove as one certificate.
     #[test]
     fn mixed_slots_rejected() {
+        type TestVerifier = QuorumVerifier<EdPublicKey, QuasiBlake3Q16, SlotMajor64>;
+
+        // Open three signers and a verifier over four validators.
         let strategy = Sequential;
         let ns = b"det-slot-enforce";
         let (p, trees) = build_committee::<QuasiBlake3Q16, SlotMajor64>(4, 64, 810, &strategy);
-
         let mut iter = trees.into_iter();
         let t0 = iter.next().unwrap();
         let t1 = iter.next().unwrap();
         let t2 = iter.next().unwrap();
-
         let subject = TestSubject {
             tag: b"finalize",
             digest: Sha256Digest::from([0x55; 32]),
@@ -2824,12 +2900,10 @@ mod tests {
         let mut s2 =
             SlotSigner::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::new(ns, &p, t2)
                 .unwrap();
-
-        let verifier =
-            QuorumVerifier::<EdPublicKey, QuasiBlake3Q16, SlotMajor64>::new(ns, p.clone()).unwrap();
+        let verifier = TestVerifier::new(ns, p.clone()).unwrap();
 
         // Assembly must fail with valid votes split across slots 0 and 1.
-        let mixed_atts: Vec<Attestation<QuorumVerifier<EdPublicKey, QuasiBlake3Q16, SlotMajor64>>> = vec![
+        let mixed_atts: Vec<Attestation<TestVerifier>> = vec![
             Attestation {
                 signer: s0.index(),
                 signature: s0.sign(0, subject).unwrap().into(),
@@ -2948,6 +3022,7 @@ mod tests {
         bad_roots.roots[1] =
             <QuasiBlake3Q16 as QuorumVariant>::PublicKey::decode(Copying(raw.as_slice())).unwrap();
 
+        // Replace validator 0's registration with the corrupted roots and restore its signer.
         let id0 = p.keys()[0].clone();
         let mut pairs: Vec<_> = p
             .keys()
@@ -2979,6 +3054,7 @@ mod tests {
     /// Checks that a proof for a full power-of-two committee holds only the upper chunk-tree path.
     #[test]
     fn full_power_of_two_committee_emits_zero_participant_siblings() {
+        // Sign slot 0 with all four validators and build the light proof.
         let strategy = Sequential;
         let ns = b"full-pow2";
         let (p, trees) = build_committee::<QuasiBlake3Q16, SlotMajor64>(4, 64, 830, &strategy);
@@ -3023,6 +3099,7 @@ mod tests {
     /// bounds.
     #[test]
     fn max_size_bounds_monotonic_and_exact() {
+        // The combined light-certificate bound must grow monotonically to u32::MAX.
         let small = LightClientVerifier::<
             EdPublicKey,
             QuasiBlake3Q16,
@@ -3070,7 +3147,7 @@ mod tests {
             digest: Sha256Digest::from([0x33; 32]),
         };
 
-        // Build a 4-validator committee where validator 3 is unregistered.
+        // Build a fully registered 4-validator committee.
         let (full_map, trees) =
             build_committee::<QuasiBlake3Q16, SlotMajor64>(4, 4, 706, &strategy);
         let ids: Vec<EdPublicKey> = full_map.keys().iter().cloned().collect();
@@ -3094,6 +3171,7 @@ mod tests {
                 .expect("encoded EpochRegistration must decode");
         assert_eq!(decoded_reg, reg);
 
+        // Leave validator 3 unregistered and open signers against the matching registrations.
         let partial_map = Map::try_from([
             (ids[0].clone(), Some(roots[0].clone())),
             (ids[1].clone(), Some(roots[1].clone())),
@@ -3104,7 +3182,6 @@ mod tests {
         let verifier =
             QuorumVerifier::<EdPublicKey, QuasiBlake3Q16, SlotMajor64>::new(ns, partial_map)
                 .unwrap();
-
         let mut tree_iter = trees.into_iter();
         let mut s0 = verifier.slot_signer(tree_iter.next().unwrap()).unwrap();
         let mut s1 = verifier.slot_signer(tree_iter.next().unwrap()).unwrap();
@@ -3116,6 +3193,7 @@ mod tests {
         )
         .unwrap();
 
+        // Sign valid, wrong-subject, and unregistered votes.
         let valid0 = s0.sign(0, subject).unwrap();
         let valid1 = s1.sign(0, subject).unwrap();
         let other_subject = TestSubject {
@@ -3291,6 +3369,7 @@ mod tests {
         assert!(!partial_verifier.has_roots(Participant::new(2)));
         assert!(!partial_verifier.has_roots(Participant::new(3)));
 
+        // Open signers for registered validators and confirm validator 2 cannot sign.
         let mut tree_iter = trees.into_iter();
         let t0 = tree_iter.next().unwrap();
         let t1 = tree_iter.next().unwrap();
@@ -3402,9 +3481,9 @@ mod tests {
     fn certificate_rejects_empty_and_count_mismatch() {
         type Cert = Certificate<QuasiBlake3Q16, SlotMajor64>;
 
+        // Direct construction must panic on zero signers or a signature-count mismatch.
         let empty_signers = Signers::new(4, []).unwrap();
         assert!(catch_unwind(|| Cert::new(empty_signers.clone(), Vec::new())).is_err());
-
         let one_signer = Signers::new(4, [Participant::new(0)]).unwrap();
         assert!(catch_unwind(|| Cert::new(one_signer, Vec::new())).is_err());
 
@@ -3435,9 +3514,14 @@ mod tests {
 #[allow(dead_code)]
 mod macro_hygiene {
     use crate::{QuorumVariant as Variant, consensus::EpochConfig as Layout};
+    use bytes::Bytes;
     use commonware_cryptography::{
-        PublicKey as IdentityKey, certificate::Verifier as CertVerifier,
+        Digest as CryptoDigest, PublicKey as IdentityKey,
+        certificate::{
+            Namespace as CertNamespace, Subject as CertSubject, Verifier as CertVerifier,
+        },
     };
+    use std::vec::Vec as StdVec;
 
     // Shadow prelude names with unit structs and use a namespace without Debug. An unqualified
     // name or an implicit `N: Debug` bound in the macro then fails to compile.
@@ -3453,30 +3537,28 @@ mod macro_hygiene {
     struct ExactSizeIterator;
 
     #[derive(Clone)]
-    pub struct CloneOnlyNs(std::vec::Vec<u8>);
+    pub struct CloneOnlyNs(StdVec<u8>);
 
-    impl commonware_cryptography::certificate::Namespace for CloneOnlyNs {
+    impl CertNamespace for CloneOnlyNs {
         fn derive(namespace: &[u8]) -> Self {
             Self(namespace.to_vec())
         }
     }
 
     #[derive(Clone, Copy, Debug)]
-    pub struct HygieneSubject<'a, D: commonware_cryptography::Digest> {
+    pub struct HygieneSubject<'a, D: CryptoDigest> {
         digest: &'a D,
     }
 
-    impl<'a, D: commonware_cryptography::Digest> commonware_cryptography::certificate::Subject
-        for HygieneSubject<'a, D>
-    {
+    impl<'a, D: CryptoDigest> CertSubject for HygieneSubject<'a, D> {
         type Namespace = CloneOnlyNs;
 
         fn namespace<'b>(&self, derived: &'b Self::Namespace) -> &'b [u8] {
             &derived.0
         }
 
-        fn message(&self) -> bytes::Bytes {
-            bytes::Bytes::copy_from_slice(self.digest.as_ref())
+        fn message(&self) -> Bytes {
+            Bytes::copy_from_slice(self.digest.as_ref())
         }
     }
 
