@@ -1144,6 +1144,155 @@ fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
     );
 }
 
+#[test]
+fn standalone_prover_and_batched_light_verification() {
+    let mut rng = test_rng();
+    let mut participants = Vec::new();
+    let mut trees = Vec::new();
+    let mut keys = Vec::new();
+    for i in 0u64..4 {
+        let id = ed25519::PrivateKey::from_seed(100 + i).public_key();
+        let fb = ed25519::PrivateKey::from_seed(200 + i);
+        let tree = EpochTree::<WotsCBlake3W16, Layout>::build([i as u8; 32], [i as u8; 16]);
+        let roots = tree.roots();
+        participants.push((
+            id,
+            Registration {
+                wots: Some(roots),
+                fallback: fb.public_key(),
+            },
+        ));
+        trees.push(tree);
+        keys.push(fb);
+    }
+    let registrations = Map::try_from(participants).unwrap();
+
+    // Build a prover from public registrations alone (no private signing key type K needed).
+    let prover = Prover::new(registrations.clone(), &Sequential).unwrap();
+    let cloned_prover = prover.clone();
+    assert_eq!(prover.checkpoint(), cloned_prover.checkpoint());
+    assert_eq!(
+        prover.checkpoint().1,
+        roster_commitment::<WotsCBlake3W16>(prover.roster())
+    );
+
+    let verifier =
+        TestScheme::verifier(NS, EPOCH, Policy::Assigned, registrations.clone()).unwrap();
+    assert_eq!(verifier.epoch(), EPOCH);
+    assert_eq!(verifier.policy(), Policy::Assigned);
+    assert_eq!(
+        verifier.prover(&Sequential).unwrap().checkpoint(),
+        prover.checkpoint()
+    );
+
+    let light = Light::new(NS, EPOCH, Policy::Assigned, prover.checkpoint());
+    assert_eq!(light.epoch(), EPOCH);
+    assert_eq!(light.policy(), Policy::Assigned);
+    assert_eq!(light.checkpoint(), prover.checkpoint());
+
+    // Build pure WOTS+C (view 1), pure fallback (view 9), and hybrid (view 2) certificates.
+    let signers: Vec<_> = trees
+        .into_iter()
+        .zip(keys)
+        .map(|(tree, key)| {
+            TestScheme::signer(
+                NS,
+                EPOCH,
+                Policy::Assigned,
+                registrations.clone(),
+                Some(tree),
+                key,
+            )
+            .unwrap()
+        })
+        .collect();
+    let pure_wots_sub = timeout(1);
+    let pure_wots_votes: Vec<_> = signers[..3]
+        .iter()
+        .map(|s| s.sign_after(pure_wots_sub, 0).unwrap())
+        .collect();
+    let pure_wots_cert = verifier
+        .assemble(non_empty![@pure_wots_votes.into_iter()], &Sequential)
+        .unwrap();
+    assert!(pure_wots_cert.wots().is_some() && pure_wots_cert.fallback().is_none());
+    let pure_wots_light = prover.prove(pure_wots_cert).unwrap();
+
+    let pure_fb_sub = timeout(9);
+    let pure_fb_votes: Vec<_> = signers[..3]
+        .iter()
+        .map(|s| s.sign_after(pure_fb_sub, 0).unwrap())
+        .collect();
+    let pure_fb_cert = verifier
+        .assemble(non_empty![@pure_fb_votes.into_iter()], &Sequential)
+        .unwrap();
+    assert!(pure_fb_cert.wots().is_none() && pure_fb_cert.fallback().is_some());
+    let pure_fb_light = prover.prove(pure_fb_cert).unwrap();
+
+    let no_wots_signer = TestScheme::signer(
+        NS,
+        EPOCH,
+        Policy::Assigned,
+        registrations.clone(),
+        None,
+        ed25519::PrivateKey::from_seed(202),
+    )
+    .unwrap();
+    let hybrid_sub = timeout(2);
+    let hybrid_votes = [
+        signers[0].sign_after(hybrid_sub, 0).unwrap(),
+        signers[1].sign_after(hybrid_sub, 0).unwrap(),
+        no_wots_signer.sign_after(hybrid_sub, 0).unwrap(),
+    ];
+    let hybrid_cert = verifier
+        .assemble(non_empty![@hybrid_votes.into_iter()], &Sequential)
+        .unwrap();
+    assert!(hybrid_cert.wots().is_some() && hybrid_cert.fallback().is_some());
+    let hybrid_light = prover.prove(hybrid_cert).unwrap();
+
+    // Batch-verify valid and mismatched light certificates in one call.
+    let verdicts = light.verify_certificates(
+        &mut rng,
+        &[
+            (pure_wots_sub, &pure_wots_light),
+            (pure_fb_sub, &pure_fb_light),
+            (hybrid_sub, &hybrid_light),
+            (timeout(3), &pure_wots_light),
+            (timeout(10), &pure_fb_light),
+        ],
+        &Sequential,
+    );
+    assert_eq!(verdicts, [true, true, true, false, false]);
+
+    // Check unbundled batch proof verification on the underlying WOTS+C LightVerifier.
+    let (wots_ns, _) =
+        namespaces::<WotsCBlake3W16, Layout>(NS, EPOCH, Policy::Assigned, &prover.checkpoint().1);
+    let bare_light = wots_c::LightVerifier::<ed25519::PublicKey, WotsCBlake3W16, Layout>::new(
+        &wots_ns,
+        prover.checkpoint().0,
+    );
+    let wots_part = pure_wots_light.wots().unwrap();
+    let rebuilt_vote = consensus::VoteSignature::new(
+        wots_part.certificate.signatures()[0].slot,
+        wots_part.certificate.signatures()[0].signature.clone(),
+        wots_part.certificate.signatures()[0].path.clone(),
+    );
+    assert_eq!(rebuilt_vote, wots_part.certificate.signatures()[0]);
+    let rebuilt_proof = consensus::CertificateProof::new(
+        wots_part.proof.signers.clone(),
+        wots_part.proof.validator_proof.clone(),
+    );
+    assert_eq!(
+        bare_light.verify_proofs(
+            [
+                (pure_wots_sub, &wots_part.certificate, &rebuilt_proof),
+                (timeout(3), &wots_part.certificate, &rebuilt_proof),
+            ],
+            &Sequential,
+        ),
+        [true, false]
+    );
+}
+
 #[cfg(feature = "arbitrary")]
 mod conformance {
     use super::*;

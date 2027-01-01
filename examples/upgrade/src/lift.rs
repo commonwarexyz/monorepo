@@ -104,17 +104,8 @@ where
                 let proposal = finalization.proposal;
                 let certificate = (self.wrap)(finalization.certificate);
                 if let Certificate::WotsC(proof) = &certificate {
-                    let (votes, fallback) = match proof {
-                        commonware_consensus::simplex::scheme::wots_c::fallback::Certificate::Wots(part) => {
-                            (part.signatures().len(), false)
-                        }
-                        commonware_consensus::simplex::scheme::wots_c::fallback::Certificate::Fallback(_) => {
-                            (0, true)
-                        }
-                        commonware_consensus::simplex::scheme::wots_c::fallback::Certificate::Hybrid(part, _) => {
-                            (part.signatures().len(), true)
-                        }
-                    };
+                    let votes = proof.wots().map_or(0, |part| part.signatures().len());
+                    let fallback = proof.fallback().is_some();
                     debug!(
                         epoch = %proposal.round.epoch(),
                         view = %proposal.round.view(),

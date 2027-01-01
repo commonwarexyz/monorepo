@@ -876,6 +876,23 @@ pub struct VoteSignature<V: Variant, E: EpochConfig> {
     _epoch: PhantomData<E>,
 }
 
+impl<V: Variant, E: EpochConfig> VoteSignature<V, E> {
+    /// Constructs a vote signature for `slot` in `0..E::SLOTS`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot >= E::SLOTS`.
+    pub fn new(slot: u32, signature: Signature<V>, path: E::Path<PublicKey<V>>) -> Self {
+        assert!(Widen::widen(slot) < E::SLOTS, "slot out of range");
+        Self {
+            slot,
+            signature,
+            path,
+            _epoch: PhantomData,
+        }
+    }
+}
+
 impl<V: Variant, E: EpochConfig> Write for VoteSignature<V, E> {
     fn write(&self, buf: &mut impl BufMut) {
         self.slot.write(buf);
@@ -2426,6 +2443,14 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EncodeSize for Certificat
 }
 
 impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> CertificateProof<P, V, E> {
+    /// Constructs a proof from per-signer openings and shared validator multiproof siblings.
+    pub const fn new(signers: Vec<SignerProof<P, V, E>>, validator_proof: Vec<V::Digest>) -> Self {
+        Self {
+            signers,
+            validator_proof,
+        }
+    }
+
     fn read_cfg_inner(
         buf: &mut impl Buf,
         max_participants: usize,
@@ -3329,6 +3354,27 @@ macro_rules! impl_certificate_wots_c {
             ) -> bool {
                 self.generic
                     .verify_certificate::<$faults>(subject, certificate, proof, strategy)
+            }
+
+            /// Batch-verifies unmodified [Certificate]($crate::consensus::Certificate)s paired
+            /// with borrowed [CertificateProof]($crate::consensus::CertificateProof)s.
+            pub fn verify_proofs<'a, D, I>(
+                &self,
+                certificates: I,
+                strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
+            ) -> $crate::consensus::__private::Vec<bool>
+            where
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
+                I: ::core::iter::IntoIterator<
+                    Item = (
+                        <Self as $crate::consensus::__private::commonware_cryptography::certificate::Verifier>::Subject<'a, D>,
+                        &'a $crate::consensus::Certificate<V, E>,
+                        &'a $crate::consensus::CertificateProof<P, V, E>,
+                    ),
+                >,
+            {
+                self.generic
+                    .verify_certificates::<$faults, _, _>(certificates, strategy)
             }
         }
 

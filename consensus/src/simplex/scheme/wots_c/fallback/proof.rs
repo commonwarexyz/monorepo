@@ -103,8 +103,24 @@ pub enum Certificate<W, F> {
 }
 
 impl<W, F> Certificate<W, F> {
+    /// Returns the WOTS+C part if present.
+    pub const fn wots(&self) -> Option<&W> {
+        match self {
+            Self::Wots(w) | Self::Hybrid(w, _) => Some(w),
+            Self::Fallback(_) => None,
+        }
+    }
+
+    /// Returns the fallback part if present.
+    pub const fn fallback(&self) -> Option<&F> {
+        match self {
+            Self::Fallback(f) | Self::Hybrid(_, f) => Some(f),
+            Self::Wots(_) => None,
+        }
+    }
+
     /// Splits this certificate into its optional WOTS+C and fallback parts.
-    pub(super) const fn parts(&self) -> (Option<&W>, Option<&F>) {
+    pub const fn parts(&self) -> (Option<&W>, Option<&F>) {
         match self {
             Self::Wots(w) => (Some(w), None),
             Self::Fallback(f) => (None, Some(f)),
@@ -113,7 +129,7 @@ impl<W, F> Certificate<W, F> {
     }
 
     /// Consumes this certificate into its optional WOTS+C and fallback parts.
-    pub(super) fn into_parts(self) -> (Option<W>, Option<F>) {
+    pub fn into_parts(self) -> (Option<W>, Option<F>) {
         match self {
             Self::Wots(w) => (Some(w), None),
             Self::Fallback(f) => (None, Some(f)),
@@ -126,7 +142,7 @@ impl<W, F> Certificate<W, F> {
     /// # Panics
     ///
     /// Panics if both parts are `None`.
-    pub(super) fn from_parts(wots: Option<W>, fallback: Option<F>) -> Self {
+    pub fn from_parts(wots: Option<W>, fallback: Option<F>) -> Self {
         match (wots, fallback) {
             (Some(w), None) => Self::Wots(w),
             (None, Some(f)) => Self::Fallback(f),
