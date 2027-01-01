@@ -3894,8 +3894,7 @@ mod tests {
                 roots_list[0].roots[0].clone(),
                 roots_list[1].roots[1].clone(),
             ],
-        )
-        .unwrap();
+        );
         let pairs: Vec<_> = ids
             .iter()
             .enumerate()
@@ -3979,8 +3978,15 @@ mod tests {
 
         let identity = ed25519::PrivateKey::random(TestRng::new(9)).public_key();
         let label = [7; LABEL_LEN];
-        assert!(Opening::<V>::new(identity.clone(), label, vec![zero_pk()]).is_none());
-        let opening = Opening::<V>::new(identity, label, vec![zero_pk(), zero_pk()]).unwrap();
+        assert!(
+            std::panic::catch_unwind(|| Opening::<V>::new(
+                identity.clone(),
+                label,
+                vec![zero_pk()]
+            ))
+            .is_err()
+        );
+        let opening = Opening::<V>::new(identity, label, vec![zero_pk(), zero_pk()]);
         assert_eq!(
             Opening::<V>::SIZE,
             ed25519::PublicKey::SIZE + LABEL_LEN + 2 * node_bytes
@@ -4159,6 +4165,10 @@ mod tests {
         let proof = super_tree.prove(&cert).unwrap();
         let light_cert = super_tree.prove_certificate(cert.clone()).unwrap();
         assert!(light.verify_proof(subject, &cert, &proof, &Sequential));
+        assert_eq!(
+            light.verify_proofs([(subject, &cert, &proof)], &Sequential),
+            [true]
+        );
         assert!(light.verify_certificate(&mut rng, subject, &light_cert, &Sequential));
 
         // Flipping the final byte of a roots-path node or a committee sibling must fail.
@@ -4184,6 +4194,10 @@ mod tests {
         let aligned_proof = aligned_tree.prove(&cert).unwrap();
         let aligned_cert = aligned_tree.prove_certificate(cert.clone()).unwrap();
         assert!(aligned_light.verify_proof(subject, &cert, &aligned_proof, &Sequential));
+        assert_eq!(
+            aligned_light.verify_proofs([(subject, &cert, &aligned_proof)], &Sequential),
+            [true]
+        );
         assert!(aligned_light.verify_certificate(&mut rng, subject, &aligned_cert, &Sequential));
 
         for idx in [0usize, aligned_cert.proof.siblings.len() - 1] {
@@ -5202,9 +5216,9 @@ mod tests {
 
         // A certificate must have signers and one signature for each.
         let empty_signers = Signers::new(4, []).unwrap();
-        assert!(Cert::new(empty_signers.clone(), Vec::new()).is_none());
+        assert!(std::panic::catch_unwind(|| Cert::new(empty_signers.clone(), Vec::new())).is_err());
         let one_signer = Signers::new(4, [Participant::new(0)]).unwrap();
-        assert!(Cert::new(one_signer, Vec::new()).is_none());
+        assert!(std::panic::catch_unwind(|| Cert::new(one_signer, Vec::new())).is_err());
         assert!(Cert::decode_cfg(empty_signers.encode(), &4).is_err());
 
         // The chunk-major tree must reject root counts that are not a power of two and roots of the
