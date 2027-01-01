@@ -4,13 +4,13 @@
 //! the shared `Keccak-f[1600]` permutation. Armv9 overlaps two vector lanes with a scalar state.
 
 use super::params::{IV_SIZE, MAX_LAMBDA_BYTES, N_MASK, N_MASK_BYTES};
-use commonware_cryptography::hash::find_counter;
+use commonware_cryptography::{hash::find_counter, secret::WipeOnDrop};
 use commonware_cryptography_keccak::{
-    self as keccak, SHAKE128, SHAKE256, Shake, WORDS as KECCAK_WORDS,
+    self as keccak, SHAKE128, SHAKE256, Sponge, WORDS as KECCAK_WORDS,
 };
 use commonware_simd::{ArmV9, Operation, Simd, dispatch};
 pub(crate) use h1::shake_h1_batch;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, optimization_barrier};
 
 /// Maximum number of independent states in the permutation buffer.
 const STREAMS: usize = 8;
@@ -67,24 +67,60 @@ impl<S: Simd> Operation<S> for H5ProverPairs {
     }
 }
 
-/// Permutes the first `count` independent Keccak states in `states`.
-struct PermuteStreams<'a>(&'a mut [[u64; STREAMS]; KECCAK_WORDS], usize);
+/// Vectors with a word of several states in each. The prover wipes them.
+struct StateVectors<S: Simd> {
+    simd: S,
+    words: [S::U64; KECCAK_WORDS],
+}
 
-impl<S: Simd> Operation<S> for PermuteStreams<'_> {
+impl<S: Simd> StateVectors<S> {
+    #[inline(always)]
+    fn blank(simd: S) -> Self {
+        Self {
+            simd,
+            words: [simd.u64_splat(0); KECCAK_WORDS],
+        }
+    }
+}
+
+impl<S: Simd> Zeroize for StateVectors<S> {
+    #[inline(always)]
+    fn zeroize(&mut self) {
+        self.words = [self.simd.u64_splat(0); KECCAK_WORDS];
+        optimization_barrier(&self.words);
+    }
+}
+
+/// Permutes the first `count` independent Keccak states in `states`.
+///
+/// The kernels work in `vectors`, and an Armv9 kernel keeps one state in `scalar`.
+struct PermuteStreams<'a, S: Simd> {
+    states: &'a mut [[u64; STREAMS]; KECCAK_WORDS],
+    vectors: &'a mut StateVectors<S>,
+    scalar: &'a mut [u64; KECCAK_WORDS],
+    count: usize,
+}
+
+impl<S: Simd> Operation<S> for PermuteStreams<'_, S> {
     type Output = ();
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        let Self(states, count) = self;
+        let Self {
+            states,
+            vectors,
+            count,
+            ..
+        } = self;
+        let a = &mut vectors.words;
         const { assert!(STREAMS.is_multiple_of(S::U64_LANES)) };
         for first in (0..count).step_by(S::U64_LANES) {
-            let mut a = [simd.u64_splat(0); KECCAK_WORDS];
             for (aw, row) in a.iter_mut().zip(states.iter()) {
                 *aw = simd.u64_load(&row[first..]);
             }
-            keccak::permute_many(simd, &mut a);
-            for (aw, row) in a.into_iter().zip(states.iter_mut()) {
-                simd.u64_store(aw, &mut row[first..]);
+            keccak::permute_many(simd, a);
+            for (aw, row) in a.iter().zip(states.iter_mut()) {
+                simd.u64_store(*aw, &mut row[first..]);
             }
         }
     }
@@ -94,45 +130,47 @@ impl<S: Simd> Operation<S> for PermuteStreams<'_> {
     where
         S: ArmV9,
     {
-        let Self(states, count) = self;
+        let Self {
+            states,
+            vectors,
+            scalar: s,
+            count,
+        } = self;
+        let a = &mut vectors.words;
 
         // Process triples as a vector pair and one independent scalar state.
         let mut first = 0usize;
         while first + 3 <= count {
-            let mut a = [simd.u64_splat(0); KECCAK_WORDS];
-            let mut s = [0u64; KECCAK_WORDS];
             for ((aw, sw), row) in a.iter_mut().zip(s.iter_mut()).zip(states.iter()) {
                 *aw = simd.u64_load(&row[first..]);
                 *sw = row[first + 2];
             }
-            keccak::permute_hybrid(simd, &mut a, &mut s);
-            for ((aw, sw), row) in a.into_iter().zip(s).zip(states.iter_mut()) {
-                simd.u64_store(aw, &mut row[first..]);
-                row[first + 2] = sw;
+            keccak::permute_hybrid(simd, a, s);
+            for ((aw, sw), row) in a.iter().zip(s.iter()).zip(states.iter_mut()) {
+                simd.u64_store(*aw, &mut row[first..]);
+                row[first + 2] = *sw;
             }
             first += 3;
         }
 
         // A remainder of two fills a vector. A single state uses the scalar permutation.
         if first + 2 <= count {
-            let mut a = [simd.u64_splat(0); KECCAK_WORDS];
             for (aw, row) in a.iter_mut().zip(states.iter()) {
                 *aw = simd.u64_load(&row[first..]);
             }
-            keccak::permute_many(simd, &mut a);
-            for (aw, row) in a.into_iter().zip(states.iter_mut()) {
-                simd.u64_store(aw, &mut row[first..]);
+            keccak::permute_many(simd, a);
+            for (aw, row) in a.iter().zip(states.iter_mut()) {
+                simd.u64_store(*aw, &mut row[first..]);
             }
             first += 2;
         }
         if first < count {
-            let mut s = [0u64; KECCAK_WORDS];
             for (sw, row) in s.iter_mut().zip(states.iter()) {
                 *sw = row[first];
             }
-            keccak::permute(&mut s);
-            for (sw, row) in s.into_iter().zip(states.iter_mut()) {
-                row[first] = sw;
+            keccak::permute(s);
+            for (sw, row) in s.iter().zip(states.iter_mut()) {
+                row[first] = *sw;
             }
         }
     }
@@ -164,18 +202,21 @@ pub(crate) fn check_trailing_zero_bits(buf: &[u8], start: usize, lb: usize) -> b
     res == 0
 }
 
+/// A SHAKE computation at the rate of a parameter set.
+///
+/// It has no destructor, because a verifier uses it too. An owner that hashes a secret wipes it.
 pub(crate) enum ShakeCtx {
-    S128(Shake<SHAKE128>),
-    S256(Shake<SHAKE256>),
+    S128(Sponge<SHAKE128>),
+    S256(Sponge<SHAKE256>),
 }
 
 impl ShakeCtx {
     #[inline]
     pub(crate) const fn new(lambda: usize) -> Self {
         if lambda == 128 {
-            Self::S128(Shake::new())
+            Self::S128(Sponge::new())
         } else {
-            Self::S256(Shake::new())
+            Self::S256(Sponge::new())
         }
     }
 
@@ -187,30 +228,30 @@ impl ShakeCtx {
         }
     }
 
+    /// Ends the input with a domain and fills the outputs in turn.
     #[inline]
-    pub(crate) fn finalize_domain(mut self, domain_sep: u8, out: &mut [u8]) {
+    fn finalize<const N: usize>(&mut self, domain_sep: u8, outs: [&mut [u8]; N]) {
         self.update(&[domain_sep]);
         match self {
-            Self::S128(h) => h.finish().read(out),
-            Self::S256(h) => h.finish().read(out),
+            Self::S128(h) => {
+                let mut reader = h.finish();
+                outs.into_iter().for_each(|out| reader.read(out));
+            }
+            Self::S256(h) => {
+                let mut reader = h.finish();
+                outs.into_iter().for_each(|out| reader.read(out));
+            }
         }
     }
 
     #[inline]
-    pub(crate) fn finalize_h3(mut self, root_key: &mut [u8], iv_pre: &mut [u8; IV_SIZE]) {
-        self.update(&[3u8]);
-        match self {
-            Self::S128(h) => {
-                let mut reader = h.finish();
-                reader.read(root_key);
-                reader.read(iv_pre);
-            }
-            Self::S256(h) => {
-                let mut reader = h.finish();
-                reader.read(root_key);
-                reader.read(iv_pre);
-            }
-        }
+    pub(crate) fn finalize_domain(&mut self, domain_sep: u8, out: &mut [u8]) {
+        self.finalize(domain_sep, [out]);
+    }
+
+    #[inline]
+    pub(crate) fn finalize_h3(&mut self, root_key: &mut [u8], iv_pre: &mut [u8; IV_SIZE]) {
+        self.finalize(DOMAIN_H3, [root_key, iv_pre]);
     }
 }
 
@@ -232,15 +273,18 @@ pub(crate) const DOMAIN_H2_2: u8 = 10;
 /// Domain for the opening challenge and its grinding counter.
 pub(crate) const DOMAIN_H2_3: u8 = 11;
 
+/// Domain for deriving the root seed and the input of the IV.
+const DOMAIN_H3: u8 = 3;
+
 /// Domain for deriving the seed expansion IV.
 pub(crate) const DOMAIN_H4: u8 = 4;
 
 /// Domain for the mask bits of a multiplication gate.
 pub(crate) const DOMAIN_H5: u8 = 5;
 
+/// Derives the IV with a new `ctx`.
 #[inline]
-pub(crate) fn h4(iv_pre: &[u8; IV_SIZE], mu: &[u8], lambda: usize) -> [u8; IV_SIZE] {
-    let mut ctx = ShakeCtx::new(lambda);
+pub(crate) fn h4(ctx: &mut ShakeCtx, iv_pre: &[u8; IV_SIZE], mu: &[u8]) -> [u8; IV_SIZE] {
     ctx.update(iv_pre);
     ctx.update(mu);
     let mut iv = [0u8; IV_SIZE];
@@ -616,8 +660,31 @@ fn load_h5_lane(
     states[(rate - 1) >> 3][lane] ^= 0x80u64 << (((rate - 1) & 7) * 8);
 }
 
+/// Working values of [h5_batch_prover].
+#[cfg_attr(test, derive(PartialEq))]
+pub(crate) struct H5Scratch {
+    states: [[u64; STREAMS]; KECCAK_WORDS],
+    scalar: [u64; KECCAK_WORDS],
+    l1: [u8; MAX_LAMBDA_BYTES],
+    vt: [u8; N_MASK_BYTES],
+    h1: [u8; N_MASK_BYTES],
+}
+
+impl H5Scratch {
+    pub(crate) const fn blank() -> Self {
+        Self {
+            states: [[0; STREAMS]; KECCAK_WORDS],
+            scalar: [0; KECCAK_WORDS],
+            l1: [0; MAX_LAMBDA_BYTES],
+            vt: [0; N_MASK_BYTES],
+            h1: [0; N_MASK_BYTES],
+        }
+    }
+}
+
 /// Evaluates `H5(iv, e, l0[e])` and `H5(iv, e, l0[e] ^ u)` for `e in 0..n_mult` in SIMD batches.
 pub(crate) fn h5_batch_prover(
+    scratch: &mut H5Scratch,
     iv: &[u8; IV_SIZE],
     l0: &[[u8; MAX_LAMBDA_BYTES]],
     u: &[u8],
@@ -626,6 +693,7 @@ pub(crate) fn h5_batch_prover(
     lambda: usize,
 ) {
     struct H5ProverOp<'a> {
+        scratch: &'a mut H5Scratch,
         iv: &'a [u8; IV_SIZE],
         l0: &'a [[u8; MAX_LAMBDA_BYTES]],
         u: &'a [u8],
@@ -644,10 +712,15 @@ pub(crate) fn h5_batch_prover(
             let iv0 = u64::from_le_bytes(self.iv[0..8].try_into().unwrap());
             let iv1 = u64::from_le_bytes(self.iv[8..16].try_into().unwrap());
             let max_pairs = simd.execute(H5ProverPairs);
-            let mut states = [[0u64; STREAMS]; KECCAK_WORDS];
-            let mut l1 = [0u8; MAX_LAMBDA_BYTES];
-            let mut vt = [0u8; N_MASK_BYTES];
-            let mut h1 = [0u8; N_MASK_BYTES];
+            let H5Scratch {
+                states,
+                scalar,
+                l1,
+                vt,
+                h1,
+            } = self.scratch;
+            let mut vectors = StateVectors::blank(simd);
+            let mut vectors = WipeOnDrop::new(&mut vectors);
 
             let mut e = 0usize;
 
@@ -658,7 +731,7 @@ pub(crate) fn h5_batch_prover(
                 for p in 0..pairs {
                     let idx = e + p;
                     load_h5_lane(
-                        &mut states,
+                        states,
                         2 * p,
                         [iv0, iv1],
                         idx as u32,
@@ -670,7 +743,7 @@ pub(crate) fn h5_batch_prover(
                         l1[j] = self.l0[idx][j] ^ self.u[j];
                     }
                     load_h5_lane(
-                        &mut states,
+                        states,
                         2 * p + 1,
                         [iv0, iv1],
                         idx as u32,
@@ -681,31 +754,31 @@ pub(crate) fn h5_batch_prover(
                 }
 
                 // The first result supplies the mask. The XOR of the pair supplies its correction.
-                simd.execute(PermuteStreams(&mut states, 2 * pairs));
+                simd.execute(PermuteStreams {
+                    states,
+                    vectors: &mut vectors,
+                    scalar,
+                    count: 2 * pairs,
+                });
                 for p in 0..pairs {
                     let idx = e + p;
-                    extract_lane_bytes(&states, 2 * p, &mut vt);
-                    extract_lane_bytes(&states, 2 * p + 1, &mut h1);
-                    mask_h5_tail(&mut vt);
-                    mask_h5_tail(&mut h1);
+                    extract_lane_bytes(states, 2 * p, vt);
+                    extract_lane_bytes(states, 2 * p + 1, h1);
+                    mask_h5_tail(vt);
+                    mask_h5_tail(h1);
                     let off = idx * N_MASK_BYTES;
-                    self.v_tilde[off..off + N_MASK_BYTES].copy_from_slice(&vt);
+                    self.v_tilde[off..off + N_MASK_BYTES].copy_from_slice(vt);
                     for j in 0..N_MASK_BYTES {
                         self.c_mult_diff[off + j] = vt[j] ^ h1[j];
                     }
                 }
                 e += pairs;
             }
-            for w in &mut states {
-                w.zeroize();
-            }
-            l1.zeroize();
-            vt.zeroize();
-            h1.zeroize();
         }
     }
 
     dispatch(H5ProverOp {
+        scratch,
         iv,
         l0,
         u,
@@ -744,6 +817,8 @@ pub(crate) fn h5_batch_verifier(
             let iv1 = u64::from_le_bytes(self.iv[8..16].try_into().unwrap());
             let batch = simd.execute(BatchStreams);
             let mut states = [[0u64; STREAMS]; KECCAK_WORDS];
+            let mut vectors = StateVectors::blank(simd);
+            let mut scalar = [0u64; KECCAK_WORDS];
             let mut h_e = [0u8; N_MASK_BYTES];
 
             let mut e = 0usize;
@@ -764,7 +839,12 @@ pub(crate) fn h5_batch_verifier(
                 }
 
                 // Apply the correction for each gate under its challenge mask.
-                simd.execute(PermuteStreams(&mut states, count));
+                simd.execute(PermuteStreams {
+                    states: &mut states,
+                    vectors: &mut vectors,
+                    scalar: &mut scalar,
+                    count,
+                });
                 for lane in 0..count {
                     let idx = e + lane;
                     extract_lane_bytes(&states, lane, &mut h_e);
@@ -871,7 +951,12 @@ impl GrindCtx {
                         for (lane, slot) in counters.iter_mut().enumerate() {
                             *slot ^= u64::from(first + lane as u32);
                         }
-                        simd.execute(PermuteStreams(&mut states, count));
+                        simd.execute(PermuteStreams {
+                            states: &mut states,
+                            vectors: &mut StateVectors::blank(simd),
+                            scalar: &mut [0; KECCAK_WORDS],
+                            count,
+                        });
                         Some(states)
                     },
                     #[inline(always)]
@@ -893,6 +978,23 @@ impl GrindCtx {
             zero_start_bit,
             open,
         })
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for ShakeCtx {
+    /// Compares the outputs of both states. It panics if one of them is finished.
+    fn eq(&self, other: &Self) -> bool {
+        let digest = |ctx: &Self| {
+            let mut ctx = match ctx {
+                Self::S128(h) => Self::S128(h.clone()),
+                Self::S256(h) => Self::S256(h.clone()),
+            };
+            let mut digest = [0u8; 32];
+            ctx.finalize_domain(DOMAIN_H1, &mut digest);
+            digest
+        };
+        digest(self) == digest(other)
     }
 }
 
@@ -942,7 +1044,12 @@ mod tests {
                 impl<S: Simd> Operation<S> for Wrap {
                     type Output = [[u64; STREAMS]; KECCAK_WORDS];
                     fn portable(mut self, simd: S) -> Self::Output {
-                        simd.execute(PermuteStreams(&mut self.0, self.1));
+                        simd.execute(PermuteStreams {
+                            states: &mut self.0,
+                            vectors: &mut StateVectors::blank(simd),
+                            scalar: &mut [0; KECCAK_WORDS],
+                            count: self.1,
+                        });
                         for row in &mut self.0 {
                             row[self.1..].fill(0);
                         }

@@ -1,20 +1,21 @@
 use crate::faest::{
-    self,
+    self, Buffer, SignScratch,
     params::{
         FAEST_128F, FAEST_128S, FAEST_192F, FAEST_192S, FAEST_256F, FAEST_256S, FAEST_EM_128F,
         FAEST_EM_128S, FAEST_EM_192F, FAEST_EM_192S, FAEST_EM_256F, FAEST_EM_256S, Params,
     },
 };
-use alloc::{sync::Arc, vec};
+use alloc::sync::Arc;
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
-    FixedSize, Read, ReadExt, Write, util::at_least,
+    Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, EncodeSize as _,
+    Error as CodecError, FixedSize, Read, ReadExt, Write, util::at_least,
+    varint::MAX_U32_VARINT_SIZE,
 };
 use commonware_cryptography::Secret;
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
-use commonware_utils::{Array, Span, sequence::FixedBytes, union_unique};
+use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{
     fmt::{Debug, Display},
     hash::Hash,
@@ -189,25 +190,23 @@ impl<V: Variant> PrivateKey<V> {
         let params = &V::PARAMS;
         debug_assert!(faest::validate_sk(raw_sk, params));
 
-        // Expand the witness directly into storage that is wiped on drop.
+        // Expand the witness where it stays.
         let mut pk_buf = [0u8; MAX_PK_BYTES];
-        let mut wit_buf = Zeroizing::new([0u8; MAX_WITNESS_BYTES]);
-        faest::expand_sk(
-            raw_sk,
-            &mut pk_buf[..params.pk_size],
-            &mut wit_buf[..params.ell_bytes()],
-            params,
-        );
-        debug_assert_eq!(
-            &wit_buf[..params.lambda_bytes()],
-            &raw_sk[params.owf_input_size..params.sk_size]
-        );
+        let mut witness = Secret::new([0u8; MAX_WITNESS_BYTES]);
+        witness.expose_mut(|witness| {
+            faest::expand_sk(
+                raw_sk,
+                &mut pk_buf[..params.pk_size],
+                &mut witness[..params.ell_bytes()],
+                params,
+            );
+        });
         let public_key = PublicKey::decode(Copying(&pk_buf[..params.pk_size]))
             .expect("derived public key must match variant public key size");
 
         Self {
             keys: Arc::new(Keys {
-                witness: Secret::new(*wit_buf),
+                witness,
                 public_key,
             }),
         }
@@ -216,31 +215,49 @@ impl<V: Variant> PrivateKey<V> {
 
 impl<V: Variant> commonware_cryptography::PrivateKey for PrivateKey<V> {}
 
+/// Calls `f` with the parts of [union_unique](commonware_utils::union_unique).
+///
+/// A hash takes the parts one by one, so nothing makes a copy of the message.
+///
+/// # Panics
+///
+/// Panics if `namespace` is longer than `u32::MAX` bytes.
+fn with_parts<R>(namespace: &[u8], message: &[u8], f: impl FnOnce(&[&[u8]]) -> R) -> R {
+    let mut length = [0; MAX_U32_VARINT_SIZE];
+    namespace.len().write(&mut &mut length[..]);
+    let length = &length[..namespace.len().encode_size()];
+    f(&[length, namespace, message])
+}
+
 impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
     type Signature = Signature<V>;
     type PublicKey = PublicKey<V>;
 
     fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
         let params = &V::PARAMS;
-        let message = union_unique(namespace, msg);
         let pk_raw = self.keys.public_key.as_ref();
         let owf_in = &pk_raw[..params.owf_input_size];
         let owf_out = &pk_raw[params.owf_input_size..params.pk_size];
-        let mut sig = vec![0u8; params.sig_size];
-        self.keys.witness.expose(|wit| {
-            faest::sign_with_randomness(
-                &mut sig,
-                &message,
-                &wit[..params.lambda_bytes()],
-                owf_in,
-                owf_out,
-                &wit[..params.ell_bytes()],
-                V::DETERMINISTIC_RHO,
-                params,
-            );
+
+        // The buffer wipes what an interrupted signature leaves.
+        let mut sig = Buffer::new(params.sig_size);
+        with_parts(namespace, msg, |message| {
+            self.keys.witness.expose(|wit| {
+                faest::sign_with_randomness(
+                    &mut SignScratch::blank(),
+                    &mut sig,
+                    message,
+                    &wit[..params.lambda_bytes()],
+                    owf_in,
+                    owf_out,
+                    &wit[..params.ell_bytes()],
+                    V::DETERMINISTIC_RHO,
+                    params,
+                );
+            });
         });
         Signature {
-            raw: Bytes::from(sig),
+            raw: Bytes::from(sig.publish()),
             _variant: PhantomData,
         }
     }
@@ -354,13 +371,15 @@ impl<V: Variant> commonware_cryptography::Verifier for PublicKey<V> {
     fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Self::Signature) -> bool {
         let params = &V::PARAMS;
         let raw = self.raw.as_ref();
-        faest::verify(
-            &union_unique(namespace, msg),
-            sig.as_ref(),
-            &raw[..params.owf_input_size],
-            &raw[params.owf_input_size..params.pk_size],
-            params,
-        )
+        with_parts(namespace, msg, |message| {
+            faest::verify(
+                message,
+                sig.as_ref(),
+                &raw[..params.owf_input_size],
+                &raw[params.owf_input_size..params.pk_size],
+                params,
+            )
+        })
     }
 }
 
@@ -568,7 +587,7 @@ mod tests {
     use commonware_codec::{DecodeExt, Encode};
     use commonware_cryptography::{Signer as _, Verifier as _};
     use commonware_formatting::from_hex;
-    use commonware_utils::test_rng;
+    use commonware_utils::{test_rng, union_unique};
     use rstest::rstest;
     use std::{format, vec::Vec};
 
@@ -612,8 +631,9 @@ mod tests {
         // Use the supplied randomness to make every signature byte comparable.
         let mut sig = vec![0u8; params.sig_size];
         faest::sign_with_randomness(
+            &mut SignScratch::blank(),
             &mut sig,
-            &msg,
+            &[&msg],
             &sk[params.owf_input_size..params.sk_size],
             &pk[..params.owf_input_size],
             &pk[params.owf_input_size..],
@@ -628,7 +648,7 @@ mod tests {
 
         // Verify the unmodified signature before changing one input at a time.
         assert!(faest::verify(
-            &msg,
+            &[&msg],
             &sig,
             &pk[..params.owf_input_size],
             &pk[params.owf_input_size..],
@@ -639,7 +659,7 @@ mod tests {
         let mut bad_msg = msg.clone();
         bad_msg[0] ^= 0x01;
         assert!(!faest::verify(
-            &bad_msg,
+            &[&bad_msg],
             &sig,
             &pk[..params.owf_input_size],
             &pk[params.owf_input_size..],
@@ -650,7 +670,7 @@ mod tests {
         let mut bad_sig = sig.clone();
         bad_sig[0] ^= 0x01;
         assert!(!faest::verify(
-            &msg,
+            &[&msg],
             &bad_sig,
             &pk[..params.owf_input_size],
             &pk[params.owf_input_size..],
@@ -661,7 +681,7 @@ mod tests {
         let mut bad_pk = pk;
         bad_pk[params.owf_input_size] ^= 0x01;
         assert!(!faest::verify(
-            &msg,
+            &[&msg],
             &sig,
             &bad_pk[..params.owf_input_size],
             &bad_pk[params.owf_input_size..],
@@ -844,6 +864,16 @@ mod tests {
         );
     }
 
+    /// The hash of the parts must equal the hash of the message that [union_unique] makes.
+    #[test]
+    fn parts_equal_union_unique() {
+        for length in [0, 1, 127, 128, 300] {
+            let namespace = vec![0xab; length];
+            let joined = with_parts(&namespace, b"message", |parts| parts.concat());
+            assert_eq!(joined, union_unique(&namespace, b"message"));
+        }
+    }
+
     /// Reject malformed lengths, modified transcript fields and noncanonical padding.
     #[test]
     fn adversarial_signature_rejections() {
@@ -859,7 +889,7 @@ mod tests {
 
         // Wrong signature lengths must fail cleanly without panicking.
         assert!(!faest::verify(
-            &msg,
+            &[&msg],
             &sig[..sig.len() - 1],
             owf_in,
             owf_out,
@@ -867,14 +897,14 @@ mod tests {
         ));
         let mut oversized = sig.to_vec();
         oversized.push(0);
-        assert!(!faest::verify(&msg, &oversized, owf_in, owf_out, params));
+        assert!(!faest::verify(&[&msg], &oversized, owf_in, owf_out, params));
 
         // A nonzero grinding bit invalidates the third challenge.
         let lb = params.lambda_bytes();
         let chall_3_start = params.sig_size - 4 - 16 - lb;
         let mut bad_grind = sig.to_vec();
         bad_grind[chall_3_start + lb - 1] |= 0x80;
-        assert!(!faest::verify(&msg, &bad_grind, owf_in, owf_out, params));
+        assert!(!faest::verify(&[&msg], &bad_grind, owf_in, owf_out, params));
 
         // Changing a byte in any section must invalidate the signature, including the opening and
         // counter.
@@ -899,7 +929,7 @@ mod tests {
             let mut mutated = sig.to_vec();
             mutated[pos] ^= 0x01;
             assert!(
-                !faest::verify(&msg, &mutated, owf_in, owf_out, params),
+                !faest::verify(&[&msg], &mutated, owf_in, owf_out, params),
                 "mutated byte at offset {pos} must not verify"
             );
         }
@@ -915,7 +945,7 @@ mod tests {
                 let mut padded = s.to_vec();
                 padded[decom_end - 1] = 1;
                 let framed = union_unique(b"pad", &trial_msg);
-                assert!(!faest::verify(&framed, &padded, owf_in, owf_out, params));
+                assert!(!faest::verify(&[&framed], &padded, owf_in, owf_out, params));
                 tested_padding = true;
                 break;
             }

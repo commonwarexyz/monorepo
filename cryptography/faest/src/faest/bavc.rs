@@ -4,27 +4,25 @@
 //! carry-less multiplication as the field operations.
 
 use super::{
-    fields::{get_bit, leaf_hash_128_with, leaf_hash_192_with, leaf_hash_256_with},
+    buffer::Buffer,
+    fields::{LeafWords, get_bit, leaf_hash_128_with, leaf_hash_192_with, leaf_hash_256_with},
     params::{IV_SIZE, MAX_LAMBDA_BYTES, Params},
     prg_batch,
     ro::{DOMAIN_H0, DOMAIN_H1, ShakeCtx, shake_h1_batch},
 };
 use alloc::{vec, vec::Vec};
 use commonware_simd::{Operation, Simd, dispatch};
-use zeroize::Zeroize;
 
+/// A seed tree with the commitments to its leaves. An opening publishes part of it.
 pub(crate) struct Bavc {
-    pub h: Vec<u8>,
-    pub k: Vec<u8>,
-    pub com: Vec<u8>,
-    pub sd: Vec<u8>,
-}
-
-impl Drop for Bavc {
-    fn drop(&mut self) {
-        self.k.zeroize();
-        self.sd.zeroize();
-    }
+    /// Digest of the commitments, which the signature binds.
+    pub h: [u8; MAX_LAMBDA_BYTES * 2],
+    /// Seeds of all nodes in heap order.
+    pub k: Buffer<u8>,
+    /// Commitments to the leaves in tree order.
+    pub com: Buffer<u8>,
+    /// Seeds that the leaves expand to, in tree order.
+    pub sd: Buffer<u8>,
 }
 
 pub(crate) struct BavcRec {
@@ -57,10 +55,10 @@ fn compute_uhash(uhash: &mut [u8], iv: &[u8; IV_SIZE], lambda: usize) {
 
 /// Expands all parents at a level in one AES-CTR batch. Each parent supplies the keys for its two
 /// children.
-fn generate_seeds(root_seed: &[u8], iv: &[u8; IV_SIZE], params: &Params) -> Vec<u8> {
+fn generate_seeds(root_seed: &[u8], iv: &[u8; IV_SIZE], params: &Params) -> Buffer<u8> {
     let lb = params.lambda_bytes();
     let total_nodes = 2 * params.l - 1;
-    let mut nodes = vec![0u8; total_nodes * lb];
+    let mut nodes = Buffer::new(total_nodes * lb);
     nodes[..lb].copy_from_slice(&root_seed[..lb]);
 
     // Heap indices give each parent a distinct tweak and its children consecutive output slots.
@@ -90,6 +88,7 @@ fn generate_seeds(root_seed: &[u8], iv: &[u8; IV_SIZE], params: &Params) -> Vec<
 
 /// Computes `count` FAEST (non-EM) leaf hashes and seed extractions inside one SIMD dispatch.
 fn leaf_hash_batch(
+    words: &mut LeafWords,
     sd_out: &mut [u8],
     com_out: &mut [u8],
     prg_buf: &[u8],
@@ -98,6 +97,7 @@ fn leaf_hash_batch(
     lambda: usize,
 ) {
     struct LeafHashBatch<'a> {
+        words: &'a mut LeafWords,
         sd_out: &'a mut [u8],
         com_out: &'a mut [u8],
         prg_buf: &'a [u8],
@@ -118,9 +118,9 @@ fn leaf_hash_batch(
                 let buf = &self.prg_buf[j * prg_stride..(j + 1) * prg_stride];
                 let com = &mut self.com_out[j * com_size..(j + 1) * com_size];
                 match self.lambda {
-                    128 => leaf_hash_128_with(com, self.uhash, buf, simd),
-                    192 => leaf_hash_192_with(com, self.uhash, buf, simd),
-                    256 => leaf_hash_256_with(com, self.uhash, buf, simd),
+                    128 => leaf_hash_128_with(com, self.uhash, buf, self.words, simd),
+                    192 => leaf_hash_192_with(com, self.uhash, buf, self.words, simd),
+                    256 => leaf_hash_256_with(com, self.uhash, buf, self.words, simd),
                     _ => unreachable!(),
                 }
                 self.sd_out[j * lb..(j + 1) * lb].copy_from_slice(&buf[..lb]);
@@ -129,6 +129,7 @@ fn leaf_hash_batch(
     }
 
     dispatch(LeafHashBatch {
+        words,
         sd_out,
         com_out,
         prg_buf,
@@ -139,14 +140,19 @@ fn leaf_hash_batch(
 }
 
 /// Commits to all `L` leaves of the BAVC tree.
-pub(crate) fn bavc_commit(root_key: &[u8], iv: &[u8; IV_SIZE], params: &Params) -> Bavc {
+pub(crate) fn bavc_commit(
+    words: &mut LeafWords,
+    root_key: &[u8],
+    iv: &[u8; IV_SIZE],
+    params: &Params,
+) -> Bavc {
     let lambda = params.lambda;
     let lb = params.lambda_bytes();
     let com_size = params.com_size();
     let nodes = generate_seeds(root_key, iv, params);
 
-    let mut com = vec![0u8; params.l * com_size];
-    let mut sd = vec![0u8; params.l * lb];
+    let mut com = Buffer::new(params.l * com_size);
+    let mut sd = Buffer::new(params.l * lb);
     let mut h1_com_ctx = ShakeCtx::new(lambda);
 
     // Even-Mansour uses leaf seeds directly. The AES variants derive both seeds and commitments
@@ -177,10 +183,10 @@ pub(crate) fn bavc_commit(root_key: &[u8], iv: &[u8; IV_SIZE], params: &Params) 
         }
     } else {
         let max_n = params.max_node_index(0);
-        let mut leaf_keys = vec![0u8; max_n * lb];
+        let mut leaf_keys = Buffer::new(max_n * lb);
         let mut uhash = [0u8; MAX_LAMBDA_BYTES * 3];
         compute_uhash(&mut uhash[..3 * lb], iv, lambda);
-        let mut prg_buf = vec![0u8; max_n * 4 * lb];
+        let mut prg_buf = Buffer::new(max_n * 4 * lb);
 
         let mut offset = 0usize;
         for i in 0..params.tau {
@@ -204,6 +210,7 @@ pub(crate) fn bavc_commit(root_key: &[u8], iv: &[u8; IV_SIZE], params: &Params) 
             let sd_slice = &mut sd[offset * lb..(offset + n_i) * lb];
             let com_slice = &mut com[offset * com_size..(offset + n_i) * com_size];
             leaf_hash_batch(
+                words,
                 sd_slice,
                 com_slice,
                 &prg_buf[..n_i * 4 * lb],
@@ -213,8 +220,6 @@ pub(crate) fn bavc_commit(root_key: &[u8], iv: &[u8; IV_SIZE], params: &Params) 
             );
             offset += n_i;
         }
-        prg_buf.zeroize();
-        leaf_keys.zeroize();
     }
 
     // Group equal-depth trees so the inputs to each batch of H1 have the same length.
@@ -242,8 +247,8 @@ pub(crate) fn bavc_commit(root_key: &[u8], iv: &[u8; IV_SIZE], params: &Params) 
         h1_com_ctx.update(&hi[..2 * lb]);
     }
 
-    let mut h = vec![0u8; 2 * lb];
-    h1_com_ctx.finalize_domain(DOMAIN_H1, &mut h);
+    let mut h = [0u8; MAX_LAMBDA_BYTES * 2];
+    h1_com_ctx.finalize_domain(DOMAIN_H1, &mut h[..2 * lb]);
     Bavc {
         h,
         k: nodes,
@@ -254,23 +259,31 @@ pub(crate) fn bavc_commit(root_key: &[u8], iv: &[u8; IV_SIZE], params: &Params) 
 
 /// Opens all but one leaf per tree. Returns `false` if the opening needs more than `t_open` sibling
 /// seeds.
-pub(crate) fn bavc_open(decom_i: &mut [u8], vc: &Bavc, i_delta: &[u16], params: &Params) -> bool {
+///
+/// `s` has a bit for each node. A signer that tries several openings uses it again.
+pub(crate) fn bavc_open(
+    decom_i: &mut [u8],
+    vc: &Bavc,
+    i_delta: &[u16],
+    s: &mut [u8],
+    params: &Params,
+) -> bool {
     let l = params.l;
     let lb = params.lambda_bytes();
     let tau = params.tau;
     let com_size = params.com_size();
 
     // Count each node on a hidden path once. Paths can share ancestors.
-    let mut s = vec![0u8; (2 * l - 1).div_ceil(8)];
+    s.fill(0);
     let mut nh = 0usize;
 
     for (i, &delta_i) in i_delta.iter().enumerate().take(tau) {
         let mut alpha = pos_in_tree(i, usize::from(delta_i), params);
-        set_bit(&mut s, alpha, 1);
+        set_bit(s, alpha, 1);
         nh += 1;
-        while alpha > 0 && get_bit(&s, (alpha - 1) / 2) == 0 {
+        while alpha > 0 && get_bit(s, (alpha - 1) / 2) == 0 {
             alpha = (alpha - 1) / 2;
-            set_bit(&mut s, alpha, 1);
+            set_bit(s, alpha, 1);
             nh += 1;
         }
     }
@@ -292,8 +305,8 @@ pub(crate) fn bavc_open(decom_i: &mut [u8], vc: &Bavc, i_delta: &[u16], params: 
     }
 
     for i in (0..(l - 1)).rev() {
-        let b_left = get_bit(&s, 2 * i + 1);
-        let b_right = get_bit(&s, 2 * i + 2);
+        let b_left = get_bit(s, 2 * i + 1);
+        let b_right = get_bit(s, 2 * i + 2);
         if (b_left ^ b_right) == 1 {
             let alpha = 2 * i + 1 + usize::from(b_left);
             decom_i[pos..pos + lb].copy_from_slice(&vc.k[alpha * lb..(alpha + 1) * lb]);
@@ -460,6 +473,7 @@ pub(crate) fn bavc_reconstruct(
         let mut uhash = [0u8; MAX_LAMBDA_BYTES * 3];
         compute_uhash(&mut uhash[..3 * lb], iv, lambda);
         let mut prg_buf = vec![0u8; max_n * 4 * lb];
+        let mut words = LeafWords::blank();
 
         let mut leaf_off = 0usize;
         let mut com_off = 0usize;
@@ -481,6 +495,7 @@ pub(crate) fn bavc_reconstruct(
                 lambda,
             );
             leaf_hash_batch(
+                &mut words,
                 leaf_slice,
                 &mut dst[..revealed * com_size],
                 &prg_buf[..revealed * 4 * lb],

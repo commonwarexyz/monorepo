@@ -46,6 +46,19 @@
 //! can produce a different challenge or seed tree layout for the same message. If a change alters
 //! signature output, rotate the key or change the `rho` tag before signing again.
 //!
+//! # Zeroization
+//!
+//! Clones of a private key share one allocation, and the last clone to drop zeroizes it.
+//!
+//! Key generation and signing zeroize the buffers that hold the OWF key, the witness, the seed
+//! tree, the VOLE masks, hash states and the values of the prover, on every way out. A message can
+//! be secret, so signing makes no copy of it and also zeroizes its hash. Everything that a verifier
+//! computes is public, so this crate does not clear it.
+//!
+//! Field elements that are passed by value, vectors that a kernel works on, temporaries that the
+//! compiler spills on the stack and values left in registers are not cleared. The AES and Keccak
+//! kernels also keep values of their own that this crate cannot clear.
+//!
 //! # Example
 //! ```rust
 //! # #[cfg(not(any(
