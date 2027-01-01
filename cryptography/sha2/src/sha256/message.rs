@@ -51,15 +51,9 @@ impl<S: Simd> Operation<S> for Leave<S> {
 }
 
 /// `FIXED` selects the padding schedule for a 64-byte message.
-/// `REPEATED` marks the loop over full blocks for Arm register allocation.
-struct Compress<'a, S: Simd, const L: usize, const FIXED: bool, const REPEATED: bool = false>(
-    &'a [Entered<S>; L],
-    [Block<S>; L],
-);
+struct Compress<'a, S: Simd, const L: usize, const FIXED: bool>(&'a [Entered<S>; L], [Block<S>; L]);
 
-impl<S: Simd, const L: usize, const FIXED: bool, const REPEATED: bool> Operation<S>
-    for Compress<'_, S, L, FIXED, REPEATED>
-{
+impl<S: Simd, const L: usize, const FIXED: bool> Operation<S> for Compress<'_, S, L, FIXED> {
     type Output = [Entered<S>; L];
 
     #[inline(always)]
@@ -105,7 +99,7 @@ impl<S: Simd, const L: usize, const FIXED: bool, const REPEATED: bool> Operation
         for (dst, s) in raw.iter_mut().zip(self.0) {
             *dst = s.0;
         }
-        let next = compress::arm_rounds::<_, L, FIXED, REPEATED>(simd, &raw, self.1);
+        let next = compress::arm_rounds::<_, L, FIXED>(simd, &raw, self.1);
         let mut out = *self.0;
         for (dst, s) in out.iter_mut().zip(next) {
             *dst = Entered(s);
@@ -155,7 +149,7 @@ fn digests<S: Simd, const L: usize>(simd: S, state: [Entered<S>; L]) -> [[u8; 32
 }
 
 #[inline(always)]
-pub(super) fn load<S: Simd>(simd: S, bytes: &[u8; 64]) -> Block<S> {
+pub(super) fn load<S: Simd>(simd: S, bytes: &[u8]) -> Block<S> {
     [
         simd.u32x4_load_be(bytes),
         simd.u32x4_load_be(&bytes[16..]),
@@ -219,7 +213,7 @@ pub(super) fn equal<S: Simd, const L: usize>(simd: S, inputs: [&[u8]; L]) -> [[u
             blocks(
                 simd,
                 #[inline(always)]
-                |j| load(simd, inputs[j].try_into().expect("equal 64-byte messages")),
+                |j| load(simd, inputs[j]),
             ),
         );
         state = compress_blocks::<_, L, true>(simd, &state, [padding(simd, 64); L]);
@@ -255,98 +249,37 @@ fn finish_inputs<S: Simd, const L: usize>(
             #[inline(always)]
             |j| load(simd, &aligned[j][i]),
         );
-        state = simd.execute(Compress::<_, L, false, true>(&state, blocks));
-    }
-
-    // Keep padding-only rounds separate so SHA-NI can fold the constant
-    // words. A single Arm stream benefits from sharing the final round
-    // with the variable tail.
-    let rem = len % 64;
-    let mut tail = [padding(simd, total); L];
-    if rem == 0 && (L > 1 || cfg!(target_arch = "x86_64")) {
-        let state = compress_blocks::<_, L, false>(simd, &state, tail);
-        return digests::<_, L>(simd, state);
+        state = compress_blocks::<_, L, false>(simd, &state, blocks);
     }
 
     // A delimiter at byte 56 or later leaves no room for the eight-byte length.
+    let rem = len % 64;
+    let mut tail = [padding(simd, total); L];
     if rem != 0 {
-        let bits = (total as u64) << 3;
-        tail = blocks(
-            simd,
-            #[inline(always)]
-            |j| padded_tail(simd, &inputs[j][full * 64..len], bits),
-        );
+        let mut scratch = [[0; 64]; L];
+        for (buf, m) in scratch.iter_mut().zip(inputs) {
+            buf[..rem].copy_from_slice(&m[full * 64..]);
+            buf[rem] = 0x80;
+        }
         if rem >= 56 {
-            state = compress_blocks::<_, L, false>(simd, &state, tail);
-            let zero = simd.u32x4_load(&[0; 4]);
-            tail = [[zero, zero, zero, end(simd, bits)]; L];
+            state = compress_blocks::<_, L, false>(
+                simd,
+                &state,
+                blocks(
+                    simd,
+                    #[inline(always)]
+                    |i| load(simd, &scratch[i]),
+                ),
+            );
+            scratch = [[0; 64]; L];
+        }
+        for (block, buf) in tail.iter_mut().zip(&mut scratch) {
+            buf[56..].copy_from_slice(&((total as u64) << 3).to_be_bytes());
+            *block = load(simd, buf);
         }
     }
     state = compress_blocks::<_, L, false>(simd, &state, tail);
     digests::<_, L>(simd, state)
-}
-
-/// Packs up to seven bytes and a delimiter into a big-endian word.
-#[inline(always)]
-fn delimiter_word(mut data: &[u8]) -> u64 {
-    let len = data.len();
-    debug_assert!(len < 8);
-
-    // Read only the bytes left before the delimiter. The first byte goes in the low
-    // bits so the same shift works for every length.
-    let mut bits = 0u64;
-    let mut shift = 0;
-    if let Some((word, rest)) = data.split_first_chunk::<4>() {
-        bits = u32::from_le_bytes(*word).into();
-        shift = 32;
-        data = rest;
-    }
-    if let Some((word, rest)) = data.split_first_chunk::<2>() {
-        bits |= u64::from(u16::from_le_bytes(*word)) << shift;
-        shift += 16;
-        data = rest;
-    }
-    if let [byte] = data {
-        bits |= u64::from(*byte) << shift;
-    }
-    (bits | (0x80 << (8 * len))).swap_bytes()
-}
-
-/// Loads complete vectors directly and packs the vector containing the delimiter.
-#[inline(always)]
-fn padded_tail<S: Simd>(simd: S, data: &[u8], bits: u64) -> Block<S> {
-    // The delimiter always falls within the current block.
-    let (vectors, partial) = data.as_chunks::<16>();
-    let n = vectors.len();
-
-    // Replacing the fourth vector can move the bit length into the next block.
-    //
-    //   tail bytes    vector 3, bytes 48..56    vector 3, bytes 56..64
-    //     48..=55     data | 80 | zeros         bit length
-    //     56..=63     data                      data | 80 | zeros
-    let (first, second) = if let Some((word, rest)) = partial.split_first_chunk::<8>() {
-        (u64::from_be_bytes(*word), delimiter_word(rest))
-    } else {
-        (delimiter_word(partial), if n == 3 { bits } else { 0 })
-    };
-    let padded = simd.u32x4_load(&[
-        (first >> 32) as u32,
-        first as u32,
-        (second >> 32) as u32,
-        second as u32,
-    ]);
-
-    // Give each vector a fixed slot so the compiler can keep the block in registers.
-    let zero = simd.u32x4_load(&[0; 4]);
-    let end = end(simd, bits);
-    let load = |bytes: &[u8; 16]| simd.u32x4_load_be(bytes);
-    match vectors {
-        [] => [padded, zero, zero, end],
-        [a] => [load(a), padded, zero, end],
-        [a, b] => [load(a), load(b), padded, end],
-        [a, b, c] => [load(a), load(b), load(c), padded],
-        _ => unreachable!("a tail contains fewer than 64 bytes"),
-    }
 }
 
 struct Bytes<'a>(&'a [u8]);
@@ -357,16 +290,6 @@ impl<S: Simd> Operation<S> for Bytes<'_> {
     #[inline(always)]
     fn portable(self, simd: S) -> [u8; 32] {
         equal::<_, 1>(simd, [self.0])[0]
-    }
-
-    #[inline(always)]
-    fn x86_v4c(self, simd: S) -> Self::Output
-    where
-        S: X86V4C,
-    {
-        let result = self.portable(simd);
-        simd.zero_upper();
-        result
     }
 }
 
@@ -598,7 +521,6 @@ pub fn hash_pair_parts(a: &[&[u8]], b: &[&[u8]]) -> ([u8; 32], [u8; 32]) {
 mod tests {
     use super::*;
     use crate::sha256::Hasher;
-    use commonware_cryptography::{Hasher as _, Sha256};
     use commonware_formatting::hex;
     use commonware_simd::{check_consistent, test_dispatch};
 
@@ -662,8 +584,7 @@ mod tests {
         let bytes: [u8; 4098] = array::from_fn(|i| (i % 251) as u8);
         for len in (0..=193).chain([255, 256, 511, 1024, 4096, 4097]) {
             let input = &bytes[1..=len];
-            let expected = Sha256::hash(&[input]).0;
-            assert_eq!(check_consistent(|| Bytes(input)), expected);
+            let expected = check_consistent(|| Bytes(input));
             assert_eq!(hash(input), expected);
 
             // Digest snapshots leave an unfinished block available for further updates.

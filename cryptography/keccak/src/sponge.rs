@@ -65,7 +65,7 @@ impl<S: Simd> Operation<S> for Permute<'_> {
         S: Neon,
     {
         // Reuse the 136-byte absorb kernel for padding and squeezing at every rate.
-        super::permutation::arm_blocks::<S, SHAKE256>(simd, self.0, &[], None);
+        super::permutation::arm_blocks::<S, SHAKE256>(simd, self.0, &[]);
     }
 }
 
@@ -191,11 +191,11 @@ impl<const RATE: usize> Shake<RATE> {
         add_few_bytes(&mut self.state, RATE - 1, &[0x80]);
     }
 
-    /// Pads the state in place and writes the digest from the first output block.
     /// SHA-3 reserves twice the digest length as capacity (FIPS 202, Section 6.1).
+    /// The digest fits in the first output block.
     #[inline(always)]
     pub(super) fn digest<const N: usize>(
-        &mut self,
+        mut self,
         suffix: u8,
         out: &mut [u8; N],
         permute: impl FnOnce(&mut [u64; WORDS]),
@@ -289,7 +289,7 @@ impl<S: Simd, const RATE: usize> Operation<S> for AbsorbBlocks<'_, RATE> {
     where
         S: Neon,
     {
-        super::permutation::arm_blocks(simd, self.state, self.blocks, None);
+        super::permutation::arm_blocks(simd, self.state, self.blocks);
     }
 }
 
@@ -386,36 +386,6 @@ impl<S: Simd> Operation<S> for Sha3<'_, 32> {
     fn portable(self, simd: S) {
         self.hash::<S, 136>(simd);
     }
-
-    #[inline(always)]
-    fn neon(self, simd: S)
-    where
-        S: Neon,
-    {
-        // Only a complete slice can supply every block in one pass.
-        let [input] = self.parts else {
-            return self.portable(simd);
-        };
-        let (blocks, tail) = input.as_chunks::<SHAKE256>();
-        if blocks.is_empty() {
-            return self.portable(simd);
-        }
-
-        // The suffix can share the last byte with the final padding bit.
-        let mut last = [0; SHAKE256];
-        last[..tail.len()].copy_from_slice(tail);
-        last[tail.len()] = SHA3_SUFFIX;
-        last[SHAKE256 - 1] |= 0x80;
-
-        // Keep the lanes rotated until the padded block has been absorbed.
-        let mut state = Shake::<SHAKE256>::new();
-        super::permutation::arm_blocks(simd, &mut state.state, blocks, Some(&last));
-
-        // Clear the padded block in one pass and keep the stores observable.
-        last.fill(0);
-        zeroize::optimization_barrier(&last);
-        copy_bytes(&state.state, 0, self.output);
-    }
 }
 
 impl<S: Simd> Operation<S> for Sha3<'_, 64> {
@@ -429,9 +399,6 @@ impl<S: Simd> Operation<S> for Sha3<'_, 64> {
 
 /// Computes SHA3-256 over the concatenation of `parts`.
 pub fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
-    if let [input] = parts {
-        return crate::hash(input);
-    }
     let mut output = [0; 32];
     dispatch(Sha3 {
         parts,

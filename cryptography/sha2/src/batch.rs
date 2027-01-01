@@ -6,10 +6,6 @@ pub(crate) fn for_each_group<const LANES: usize, T>(
     mut run: impl FnMut(&[&[u8]], &mut [T]),
 ) {
     assert_eq!(inputs.len(), out.len(), "each message requires one digest");
-    if let [input] = inputs {
-        run(&[input.as_ref()], out);
-        return;
-    }
     for (chunk, dst) in inputs.chunks(LANES).zip(out.chunks_mut(LANES)) {
         // Keep each borrow until compression so the length check covers the bytes hashed.
         let mut messages: [&[u8]; LANES] = [&[]; LANES];
