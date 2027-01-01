@@ -4107,8 +4107,7 @@ mod tests {
                 roots_list[0].roots[0].clone(),
                 roots_list[1].roots[1].clone(),
             ],
-        )
-        .unwrap();
+        );
         let pairs: Vec<_> = ids
             .iter()
             .enumerate()
@@ -4193,9 +4192,16 @@ mod tests {
         // Four registered roots require two V::N-byte siblings.
         let identity = ed25519::PrivateKey::random(TestRng::new(9)).public_key();
         let label = [7; LABEL_LEN];
-        assert!(Opening::<V>::new(identity.clone(), label, vec![PublicKey::zero()]).is_none());
+        assert!(
+            std::panic::catch_unwind(|| Opening::<V>::new(
+                identity.clone(),
+                label,
+                vec![PublicKey::zero()]
+            ))
+            .is_err()
+        );
         let opening =
-            Opening::<V>::new(identity, label, vec![PublicKey::zero(), PublicKey::zero()]).unwrap();
+            Opening::<V>::new(identity, label, vec![PublicKey::zero(), PublicKey::zero()]);
         assert_eq!(
             Opening::<V>::SIZE,
             ed25519::PublicKey::SIZE + LABEL_LEN + 2 * node_bytes
@@ -4316,6 +4322,10 @@ mod tests {
         let proof = super_tree.prove(&cert).unwrap();
         let light_cert = super_tree.prove_certificate(cert.clone()).unwrap();
         assert!(light.verify_proof(subject, &cert, &proof, &Sequential));
+        assert_eq!(
+            light.verify_proofs([(subject, &cert, &proof)], &Sequential),
+            [true]
+        );
         assert!(light.verify_certificate(&mut rng, subject, &light_cert, &Sequential));
 
         // Flip the final byte of a signer's upper sibling to exercise the full V::N width.
@@ -4843,9 +4853,9 @@ mod tests {
 
         // A certificate must have signers and one signature for each.
         let empty_signers = Signers::new(4, []).unwrap();
-        assert!(Cert::new(empty_signers.clone(), Vec::new()).is_none());
+        assert!(std::panic::catch_unwind(|| Cert::new(empty_signers.clone(), Vec::new())).is_err());
         let one_signer = Signers::new(4, [Participant::new(0)]).unwrap();
-        assert!(Cert::new(one_signer, Vec::new()).is_none());
+        assert!(std::panic::catch_unwind(|| Cert::new(one_signer, Vec::new())).is_err());
         assert!(Cert::decode_cfg(empty_signers.encode(), &4).is_err());
 
         // Assembly must reject an out-of-range slot in a decoded vote.
