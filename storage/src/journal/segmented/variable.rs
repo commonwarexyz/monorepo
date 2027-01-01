@@ -449,6 +449,11 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
 /// trailing item to the end of the item before it. A complete item that fails to decode is not
 /// repaired. Replay returns its error and the recovery cannot finish.
 ///
+/// This relies on the [crash guarantees of `Blob`](commonware_runtime::Blob#durability).
+/// A torn append preserves the synced bytes and their checksum. Each section syncs independently,
+/// so a tear can occur even in a section followed by a durable one. If storage silently changes
+/// synced bytes, recovery can mistake the damage for a torn append and discard synced items.
+///
 /// Because any blob could have trailing bytes, [Journal::init] returns a [Recovery] that replays
 /// and repairs every section from its start, and the journal is available only once that replay
 /// completes.
@@ -1259,24 +1264,79 @@ mod tests {
         });
     }
 
+    fn small_page_config(partition: &str) -> Config<()> {
+        Config {
+            partition: partition.into(),
+            compression: None,
+            codec_config: (),
+            page_cache: CacheRef::new(NZU16!(64), NZUsize!(4)),
+            write_buffer: NZUsize!(256),
+            replay_buffer: NZUsize!(1024),
+        }
+    }
+
+    /// A torn rewrite can reach an earlier section even when a later section is durable.
+    #[test]
+    fn replay_keeps_synced_items_across_a_torn_rewrite() {
+        let cfg = || small_page_config("torn-rewrite");
+        let ((), checkpoint) =
+            deterministic::Runner::default().start_and_recover(|context| async move {
+                // Sync a partial page and a record in a later section.
+                let mut journal = init_journal::<_, u64>(context.child("write"), cfg())
+                    .await
+                    .unwrap();
+                for value in 0..15 {
+                    (journal, _, _) = journal.append(1, &value).await.unwrap();
+                }
+                (journal, _, _) = journal.append(2, &99).await.unwrap();
+                journal = journal.sync_all().await.unwrap();
+
+                // Tear the write that extends the third page and starts two more.
+                for value in 15..30 {
+                    (journal, _, _) = journal.append(1, &value).await.unwrap();
+                }
+                context
+                    .storage()
+                    .set_write_faults(Some(deterministic::WriteConfig {
+                        failure_rate: probability!(1.0),
+                        retention_rate: probability!(0.5),
+                        mode: deterministic::PartialWriteMode::Subset,
+                    }));
+                assert!(matches!(
+                    journal.sync(1).await,
+                    Err(Error::Runtime(RError::Io(_)))
+                ));
+            });
+
+        // Replay must return the acknowledged records themselves, in section order.
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            context.storage().set_write_faults(None);
+            let mut replay = Journal::<_, u64>::init(context, cfg(), ReadOptions::default())
+                .await
+                .unwrap();
+            let mut items = Vec::new();
+            while let Some(item) = replay.next().await {
+                let (section, _, _, value) = item.unwrap();
+                items.push((section, value));
+            }
+            replay.finish().unwrap();
+            assert_eq!(
+                items,
+                (0..15).map(|i| (1, i)).chain([(2, 99)]).collect::<Vec<_>>()
+            );
+        });
+    }
+
     /// Writes sections whose section 1 has a torn interior page and returns their configuration.
     async fn torn_interior_page_config(
         context: &deterministic::Context,
         partition: &str,
         later_section: bool,
     ) -> Config<()> {
-        const LOGICAL_PAGE_SIZE: u64 = 64;
         const FIRST_SECTION: u64 = 0;
         const TORN_SECTION: u64 = 1;
 
-        let cfg = Config {
-            partition: partition.into(),
-            compression: None,
-            codec_config: (),
-            page_cache: CacheRef::new(NZU16!(LOGICAL_PAGE_SIZE as u16), NZUsize!(4)),
-            write_buffer: NZUsize!(256),
-            replay_buffer: NZUsize!(1024),
-        };
+        let cfg = small_page_config(partition);
         let mut journal = init_journal::<_, u64>(context.child("first"), cfg.clone())
             .await
             .unwrap();
@@ -1297,7 +1357,7 @@ mod tests {
             &cfg.partition,
             &TORN_SECTION.to_be_bytes(),
             1,
-            LOGICAL_PAGE_SIZE,
+            u64::from(cfg.page_cache.page_size().get()),
         )
         .await;
         cfg
