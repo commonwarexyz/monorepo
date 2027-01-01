@@ -24,6 +24,7 @@ mod tests {
     use super::Error;
     use crate::{archive, freezer, journal, merkle, metadata, mmr, ordinal, qmdb};
     use commonware_codec::Error as CodecError;
+    use commonware_cryptography::sha256::Digest;
     use commonware_runtime::Error as RuntimeError;
 
     #[test]
@@ -61,5 +62,36 @@ mod tests {
         let codec = || CodecError::Wrapped("record", Box::new(RuntimeError::Closed));
         assert!(!archive::Error::from(journal::Error::Codec(codec())).is_closed_or_aborted());
         assert!(!freezer::Error::Codec(codec()).is_closed_or_aborted());
+    }
+
+    #[test]
+    fn sync_interruption_follows_the_database_or_source() {
+        type ServeError = qmdb::sync::ServeError<mmr::Family>;
+        type SyncError = qmdb::sync::Error<mmr::Family, ServeError, Digest>;
+
+        // Either side of a local sync can lose its storage worker.
+        for error in [
+            RuntimeError::Closed,
+            RuntimeError::Aborted,
+            RuntimeError::WriteFailed,
+        ] {
+            let interrupted = error.is_closed_or_aborted();
+            let database = || qmdb::Error::Runtime(error.clone());
+            assert_eq!(
+                SyncError::Database(database()).is_closed_or_aborted(),
+                interrupted
+            );
+            let source = ServeError::Database(database());
+            assert_eq!(
+                SyncError::Source(source).is_closed_or_aborted(),
+                interrupted
+            );
+        }
+
+        // Missing inputs and broken coordination are sync failures.
+        assert!(!SyncError::Source(ServeError::MissingSource).is_closed_or_aborted());
+        assert!(
+            !SyncError::Engine(qmdb::sync::EngineError::FinishChannelClosed).is_closed_or_aborted()
+        );
     }
 }
