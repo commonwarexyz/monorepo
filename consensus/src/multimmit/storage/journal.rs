@@ -278,7 +278,7 @@ where
         let replay = Journal::init(
             context,
             Self::storage_config(&config),
-            ReadOptions::default(),
+            ReadOptions::DONT_CACHE,
         )
         .await?;
         Ok(SuffixReplay {

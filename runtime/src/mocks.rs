@@ -679,6 +679,8 @@ pub struct RecordingSnapshot {
     pub removes: Vec<(String, Option<Vec<u8>>)>,
     /// Partitions in which a blob was opened with [crate::BlobMode::Buffered].
     pub buffered: BTreeSet<String>,
+    /// Partitions of the blobs that served a read without [ReadOptions::DONT_CACHE].
+    pub cached_reads: BTreeSet<String>,
 }
 
 /// Shared observations produced by recording storage wrappers.
@@ -700,14 +702,17 @@ impl Recordings {
         *self.state.lock() = RecordingSnapshot::default();
     }
 
-    fn read(&self, options: ReadOptions) {
-        self.state.lock().reads.push(options);
-    }
-
-    fn batch(&self, ranges: usize, options: ReadOptions) {
+    fn read(&self, partition: &str, ranges: usize, options: ReadOptions) {
         let mut state = self.state.lock();
         state.reads.extend(std::iter::repeat_n(options, ranges));
-        state.batches.push(ranges);
+        if !options.contains(ReadOptions::DONT_CACHE) {
+            state.cached_reads.insert(partition.into());
+        }
+    }
+
+    fn batch(&self, partition: &str, ranges: usize, options: ReadOptions) {
+        self.read(partition, ranges, options);
+        self.state.lock().batches.push(ranges);
     }
 
     fn write(&self, options: WriteOptions) {
@@ -781,6 +786,7 @@ impl<E: crate::Storage> crate::Storage for RecordingContext<E> {
         Ok((
             RecordingBlob {
                 inner,
+                partition: partition.into(),
                 recordings: self.recordings.clone(),
             },
             len,
@@ -804,6 +810,7 @@ impl<E: crate::Storage> crate::Storage for RecordingContext<E> {
 #[cfg(any(test, feature = "test-utils"))]
 pub struct RecordingBlob<B> {
     pub(crate) inner: B,
+    partition: String,
     recordings: Recordings,
 }
 
@@ -816,7 +823,7 @@ impl<B: Blob> Blob for RecordingBlob<B> {
         bufs: impl Into<IoBufsMut> + Send,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
-        self.recordings.read(options);
+        self.recordings.read(&self.partition, 1, options);
         self.inner.read_at_buf(offset, len, bufs, options).await
     }
 
@@ -826,7 +833,7 @@ impl<B: Blob> Blob for RecordingBlob<B> {
         len: usize,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
-        self.recordings.read(options);
+        self.recordings.read(&self.partition, 1, options);
         self.inner.read_at(offset, len, options).await
     }
 
@@ -835,7 +842,8 @@ impl<B: Blob> Blob for RecordingBlob<B> {
         ranges: &[(u64, usize)],
         options: ReadOptions,
     ) -> impl futures::Stream<Item = Result<(usize, IoBufsMut), Error>> + Send {
-        self.recordings.batch(ranges.len(), options);
+        self.recordings
+            .batch(&self.partition, ranges.len(), options);
         self.inner.read_many(ranges, options)
     }
 
@@ -2180,6 +2188,7 @@ mod tests {
                     writes: vec![WriteOptions::DONT_CACHE],
                     removes: Vec::new(),
                     buffered: BTreeSet::from(["recording".into()]),
+                    cached_reads: BTreeSet::from(["recording".into()]),
                 }
             );
             recordings.clear();
@@ -2357,6 +2366,7 @@ mod tests {
                 writes: Vec::new(),
                 removes: Vec::new(),
                 buffered: BTreeSet::new(),
+                cached_reads: BTreeSet::new(),
             }
         );
     }
