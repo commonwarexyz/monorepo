@@ -8158,6 +8158,75 @@ mod tests {
                 assert!(shrunk_n.verify(&mut context, &verifier, &Sequential));
             }
 
+            // Finalizations shrink both from tracker-recovered votes under an equivocating leader
+            // (view 4) and inline from already-verified local votes with no pending votes (view 5).
+            for (view, inline_verified) in [(4u64, false), (5u64, true)] {
+                let round_id = Round::new(epoch, View::new(view));
+                let prop = Proposal::new(
+                    round_id,
+                    View::zero(),
+                    Sha256::hash(&[b"fin_real", &view.to_le_bytes()]),
+                );
+                let bad_prop = Proposal::new(
+                    round_id,
+                    View::zero(),
+                    Sha256::hash(&[b"fin_equiv", &view.to_le_bytes()]),
+                );
+                let mut round = super::Round::new(
+                    round_id,
+                    Arc::new(verifier.clone()),
+                    RecordingBlocker(Arc::new(Mutex::new(Vec::new()))),
+                    NoopReporter(PhantomData),
+                    false,
+                );
+                let w2 = Finalize::sign(&schemes[2], prop.clone()).unwrap();
+                if inline_verified {
+                    // A locally constructed finalize enters the verified buffer directly, leaving
+                    // pending empty so shrink_certificate runs inline.
+                    round.accept_vote(Vote::Finalize(w2), true);
+                } else {
+                    // Leader 4 equivocates so the verifier filters validator 2's network finalize,
+                    // leaving it only in the vote tracker.
+                    round.set_leader(Participant::new(4));
+                    let equiv_lead = Notarize::sign(&schemes[4], bad_prop).unwrap();
+                    assert!(round.add_network(participants[4].clone(), Vote::Notarize(equiv_lead)));
+                    assert!(round.add_network(participants[2].clone(), Vote::Finalize(w2)));
+                }
+
+                // Validator 2's finalize replaces fallback signer 4 in the inbound finalization.
+                let w0 = Finalize::sign(&schemes[0], prop.clone()).unwrap();
+                let w1 = Finalize::sign(&schemes[1], prop.clone()).unwrap();
+                let w3 = Finalize::sign(&schemes[3], prop.clone()).unwrap();
+                let f4 = Finalize::sign(&schemes[4], prop.clone()).unwrap();
+                let inbound = Certificate::Finalization(
+                    Finalization::from_finalizes(
+                        &verifier,
+                        non_empty![&w0, &w1, &w3, &f4],
+                        &Sequential,
+                    )
+                    .unwrap(),
+                );
+                let (shrunk, invalid) = round
+                    .shrink_certificate(&mut context, &Sequential, inbound)
+                    .await;
+                assert!(invalid.is_empty());
+                let Certificate::Finalization(shrunk_f) = shrunk else {
+                    panic!("certificate must be a finalization");
+                };
+                assert_eq!(
+                    shrunk_f
+                        .certificate
+                        .wots
+                        .as_ref()
+                        .unwrap()
+                        .signatures()
+                        .len(),
+                    4
+                );
+                assert!(shrunk_f.certificate.fallback.is_none());
+                assert!(shrunk_f.verify(&mut context, &verifier, &Sequential));
+            }
+
             // Run the actor with 7 validators (quorum = 5), where 0 through 3 have WOTS+C and 4
             // through 6 are fallback-only.
             let Fixture {

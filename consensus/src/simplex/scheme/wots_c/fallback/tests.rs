@@ -866,7 +866,13 @@ fn assembly_prefers_wots_and_skips_fallback(#[case] policy: Policy) {
     // vote. The valid ones must then assemble.
     let bad_w2 = schemes[2].sign_after(timeout(2), 0).unwrap();
     let err = verifier
-        .optimistic_assemble(&mut rng, subject, [w0, w1, bad_w2, f3], [], &Sequential)
+        .optimistic_assemble(
+            &mut rng,
+            subject,
+            [w0.clone(), w1, bad_w2, f3.clone()],
+            [],
+            &Sequential,
+        )
         .unwrap_err();
     assert_eq!(err.invalid, [Participant::new(2)]);
     assert_eq!(err.verified.len(), 3);
@@ -876,6 +882,30 @@ fn assembly_prefers_wots_and_skips_fallback(#[case] policy: Policy) {
     assert_eq!(recovered.wots.as_ref().unwrap().signatures().len(), 2);
     assert_eq!(recovered.fallback.as_ref().unwrap().signatures().len(), 1);
     assert!(verifier.verify_certificate(&mut rng, subject, &recovered, &Sequential));
+
+    // When all pending votes are fallback and one is invalid, optimistic assembly must report
+    // the invalid fallback signer and keep the valid ones.
+    let f0 = fallback_attestation(&schemes[0], subject);
+    let f1 = fallback_attestation(&schemes[1], subject);
+    let bad_f2 = fallback_attestation(&schemes[2], timeout(2));
+    let fb_err = verifier
+        .optimistic_assemble(&mut rng, subject, [f0, f1, bad_f2], [], &Sequential)
+        .unwrap_err();
+    assert_eq!(fb_err.invalid, [Participant::new(2)]);
+    assert_eq!(fb_err.verified.len(), 2);
+
+    // An out-of-epoch subject must mark every pending signer invalid.
+    let wrong_epoch = Subject::<Hash>::Nullify {
+        round: Round::new(EPOCH.next(), View::new(1)),
+    };
+    let wrong_err = verifier
+        .optimistic_assemble(&mut rng, wrong_epoch, [w0, f3], [], &Sequential)
+        .unwrap_err();
+    assert!(wrong_err.verified.is_empty());
+    assert_eq!(
+        wrong_err.invalid,
+        [Participant::new(0), Participant::new(3)]
+    );
 }
 
 /// Shrinking replaces fallback signatures with WOTS+C ones, drops surplus signers and reports
@@ -1003,6 +1033,16 @@ fn shrink_prefers_wots_and_reports_invalid(#[case] policy: Policy) {
     );
     assert_eq!(invalid, [Participant::new(3)]);
     assert_eq!(unchanged, mixed);
+
+    // Out-of-epoch subjects are never shrinkable and leave the certificate untouched.
+    let wrong_epoch = Subject::<Hash>::Nullify {
+        round: Round::new(EPOCH.next(), View::new(1)),
+    };
+    assert!(!verifier.is_shrinkable(wrong_epoch, &mixed));
+    let (untouched, invalid) =
+        verifier.shrink(&mut rng, wrong_epoch, mixed.clone(), [], [], &Sequential);
+    assert!(invalid.is_empty());
+    assert_eq!(untouched, mixed);
 
     // Assembly must reject a decoded WOTS+C vote whose slot is out of range.
     let w0_valid = schemes[0].sign_after(timeout(3), 0).unwrap();
