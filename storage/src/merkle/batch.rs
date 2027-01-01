@@ -930,9 +930,14 @@ impl<F: Family, D: Digest> Replacements<F, D> {
         self.0.is_empty()
     }
 
+    /// The replaced nodes at `height`, ascending by position.
+    fn level(&self, height: u32) -> &[(Position<F>, D)] {
+        self.0.get(height as usize).map_or(&[], Vec::as_slice)
+    }
+
     /// The digest that replaces the node at `pos`, which is at `height`.
     fn get(&self, height: u32, pos: &Position<F>) -> Option<&D> {
-        let level = self.0.get(height as usize)?;
+        let level = self.level(height);
         let i = level.binary_search_by_key(pos, |&(p, _)| p).ok()?;
         Some(&level[i].1)
     }
@@ -954,16 +959,88 @@ fn level_len<F: Family>(leaves: u64, h: u32) -> u64 {
         .map_or(0, |last| (last >> h) + 1)
 }
 
+/// A record and its overwrites at one height that are still ahead of an ascending scan.
+struct RecordCursor<'a, F: Family, D: Digest> {
+    data: &'a BatchData<F, D>,
+    remaining: &'a [(Position<F>, D)],
+}
+
+impl<F: Family, D: Digest> RecordCursor<'_, F, D> {
+    /// The digest that replaces the node at `pos`, which must not be below an earlier `pos`.
+    ///
+    /// Doubles its stride until it passes `pos`, so the cost depends on how many overwrites it
+    /// skips and not on how many remain.
+    fn overwrite(&mut self, pos: Position<F>) -> Option<D> {
+        let mut stride = 1;
+        while self
+            .remaining
+            .get(stride - 1)
+            .is_some_and(|&(p, _)| p < pos)
+        {
+            self.remaining = &self.remaining[stride..];
+            stride *= 2;
+        }
+        let end = stride.min(self.remaining.len());
+        let skipped = self.remaining[..end].partition_point(|&(p, _)| p < pos);
+        self.remaining = &self.remaining[skipped..];
+        self.remaining
+            .first()
+            .filter(|&&(p, _)| p == pos)
+            .map(|&(_, d)| d)
+    }
+}
+
+/// Reads a batch's nodes at one height in ascending order.
+///
+/// Every record keeps its overwrites at a height in the same order, so each search of a record
+/// continues from where the previous one ended.
+struct AscendingReader<'a, F: Family, D: Digest> {
+    base: &'a Mem<F, D>,
+    /// The batch's own record, then its retained ancestors from newest to oldest.
+    records: Vec<RecordCursor<'a, F, D>>,
+}
+
+impl<'a, F: Family, D: Digest> AscendingReader<'a, F, D> {
+    fn new<S: Strategy>(
+        batch: &'a MerkleizedBatch<F, D, S>,
+        base: &'a Mem<F, D>,
+        height: u32,
+    ) -> Self {
+        let records = core::iter::once(&batch.data)
+            .chain(batch.ancestors.iter().rev())
+            .map(|data| RecordCursor {
+                data,
+                remaining: data.overwrites.level(height),
+            })
+            .collect();
+        Self { base, records }
+    }
+
+    /// The node at `pos`, which must be above every position already read.
+    fn read(&mut self, pos: Position<F>) -> D {
+        for record in &mut self.records {
+            let parent_size = record.data.parent_size;
+            if pos >= parent_size {
+                return record.data.appended[(*pos - *parent_size) as usize];
+            }
+            if let Some(digest) = record.overwrite(pos) {
+                return digest;
+            }
+        }
+        self.base.get_node(pos).expect("missing sibling")
+    }
+}
+
 /// Compute a consecutive range of the dirty parents. Both lists are ordered,
 /// so after one search each changed child is next in the worker's slice.
-/// Other children come from the retained ancestors or the base.
+/// Other children come from `read`, which is called in ascending order.
 fn hash_sorted_range<F: Family, D: Digest>(
     height: u32,
     children: &[u64],
     previous: &[(Position<F>, D)],
     parents: &[u64],
     out: &mut [(Position<F>, D)],
-    read: &impl Fn(Position<F>) -> D,
+    mut read: impl FnMut(Position<F>) -> D,
     hasher: &impl Hasher<F, Digest = D>,
 ) {
     let mut at = children.partition_point(|&n| n < 2 * parents[0]);
@@ -1136,11 +1213,6 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
                 && (existing == changes.len() || leaf(changes.last().unwrap().0) == new - 1)
         );
         let size = F::location_to_position(Location::new(new));
-        let read = |p| {
-            self.get_node(p)
-                .or_else(|| base.get_node(p))
-                .expect("missing sibling or peak")
-        };
         let mut children: Vec<_> = changes.iter().map(|&(i, _)| leaf(i)).collect();
         let mut parents = Vec::with_capacity(children.len());
         let leaves: Vec<_> = changes
@@ -1172,7 +1244,9 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
             let mut level = vec![(Position::new(0), D::EMPTY); parents.len()];
             if !parents.is_empty() {
                 run_chunks(&self.strategy, unit, &parents, &mut level, |ids, out| {
-                    hash_sorted_range(h, &children, previous, ids, out, &read, hasher)
+                    let mut siblings = AscendingReader::new(self, base, h - 1);
+                    let read = |pos| siblings.read(pos);
+                    hash_sorted_range(h, &children, previous, ids, out, read, hasher)
                 });
             }
             core::mem::swap(&mut children, &mut parents);
@@ -1200,7 +1274,12 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
             if p >= parent_size {
                 appended[(*p - *parent_size) as usize]
             } else {
-                overwrites.get(h, &p).copied().unwrap_or_else(|| read(p))
+                overwrites
+                    .get(h, &p)
+                    .copied()
+                    .or_else(|| self.get_node(p))
+                    .or_else(|| base.get_node(p))
+                    .expect("missing peak")
             }
         }));
         Arc::new(Self {
