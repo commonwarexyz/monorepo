@@ -4,20 +4,16 @@ use super::partial::{load_below_8, store_below_8};
 use crate::{Operation, Simd, emulated::EmulatedScalar};
 use core::arch::wasm32::*;
 
-/// Native WebAssembly SIMD128 execution token for 128-bit vectors.
+/// Native [`Simd`] token for `wasm32` builds with `simd128` enabled.
 ///
-/// Implements [`Simd`] with 128-bit `v128` vectors. [`Simd::execute`] runs
-/// [`Operation::wasm`] with 16 byte lanes, eight `u16` lanes, four `u32` lanes,
-/// or two `u64` lanes.
-///
-/// Exists only on `wasm32` builds that enable `simd128`, where
-/// [`dispatch`](crate::dispatch()) always selects it.
+/// [`dispatch`](crate::dispatch()) always selects this token on those builds.
+/// [`Simd::execute`] runs [`Operation::wasm`] with 16 byte lanes, eight `u16` lanes,
+/// four `u32` lanes, or two `u64` lanes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeWasmSimd128(());
 
 impl NativeWasmSimd128 {
-    /// Returns a token. The type exists only in builds that enable `simd128`, so
-    /// construction needs no feature check.
+    /// Returns a token without a runtime feature check.
     #[inline]
     pub const fn new() -> Self {
         Self(())
@@ -26,16 +22,16 @@ impl NativeWasmSimd128 {
 
 const _: () = crate::core::assert_lane_relation::<NativeWasmSimd128>();
 
-/// Reverses bytes within each 32-bit lane to convert between little-endian and big-endian words.
 #[inline(always)]
 fn byte_swap_u32x4(value: v128) -> v128 {
     u8x16_shuffle::<3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12>(value, value)
 }
 
-/// Expands 32-bit word indices `w` (each `< 8`) into byte indices `4w..4w+4`.
+/// Expands each word index into four byte indices for a swizzle.
 ///
-/// Multiplying by `0x0404_0404` replicates `4w` (at most 28) into every byte without carry,
-/// and adding `0x0302_0100` adds the lane byte offsets (at most 31) without carry.
+/// ```text
+/// w < 8 -> [4w, 4w, 4w, 4w] + [0, 1, 2, 3]   (at most 31, so no carries)
+/// ```
 #[inline(always)]
 fn word_bytes(words: v128) -> v128 {
     u32x4_add(
@@ -44,7 +40,6 @@ fn word_bytes(words: v128) -> v128 {
     )
 }
 
-/// One shuffle rotates both lanes by a whole number of bytes.
 #[inline(always)]
 fn rotate_left_u64x2(value: v128, n: u32) -> v128 {
     match n {
@@ -107,7 +102,7 @@ impl Simd for NativeWasmSimd128 {
     fn u32x4_shuffle<const MASK: i32>(self, value: v128) -> v128 {
         assert!((0..256).contains(&MASK));
 
-        // LLVM folds a constant swizzle mask into a single i8x16.shuffle instruction.
+        // Each two-bit selector names a word. Expand it to four consecutive byte indices.
         let w = |lane: i32| ((MASK >> (2 * lane)) & 3) as u32 * 0x0404_0404 + 0x0302_0100;
         u8x16_swizzle(value, u32x4(w(0), w(1), w(2), w(3)))
     }
@@ -120,8 +115,7 @@ impl Simd for NativeWasmSimd128 {
     #[inline]
     fn u32x4_load_be2(self, input: &[u8]) -> v128 {
         assert!(input.len() >= 8);
-        // SAFETY: The slice has at least 8 readable bytes, and v128_load64_zero accepts
-        // unaligned memory.
+        // SAFETY: v128_load64_zero allows unaligned reads and the slice has at least 8 bytes.
         let bytes = unsafe { v128_load64_zero(input.as_ptr().cast()) };
         byte_swap_u32x4(bytes)
     }
@@ -230,16 +224,14 @@ impl Simd for NativeWasmSimd128 {
     #[inline]
     fn u8_load(self, input: &[u8]) -> v128 {
         assert!(input.len() >= 16);
-        // SAFETY: The slice has at least 16 readable bytes, and v128_load accepts unaligned
-        // memory.
+        // SAFETY: v128_load allows unaligned reads and the slice has at least 16 bytes.
         unsafe { v128_load(input.as_ptr().cast()) }
     }
 
     #[inline]
     fn u8_store(self, value: v128, output: &mut [u8]) {
         assert!(output.len() >= 16);
-        // SAFETY: The slice has at least 16 writable bytes, and v128_store accepts unaligned
-        // memory.
+        // SAFETY: v128_store allows unaligned writes and the slice has at least 16 bytes.
         unsafe { v128_store(output.as_mut_ptr().cast(), value) };
     }
 
@@ -260,7 +252,6 @@ impl Simd for NativeWasmSimd128 {
             return self.u8_load(full);
         }
 
-        // Little-endian packing preserves the input byte order across both lanes.
         let (low, high) = match input.split_first_chunk::<8>() {
             Some((low, high)) => (u64::from_le_bytes(*low), load_below_8(high)),
             None => (load_below_8(input), 0),
@@ -406,16 +397,14 @@ impl Simd for NativeWasmSimd128 {
     #[inline]
     fn u16_load(self, input: &[u16]) -> v128 {
         assert!(input.len() >= 8);
-        // SAFETY: The slice has at least 16 readable bytes, and v128_load accepts unaligned
-        // memory.
+        // SAFETY: v128_load allows unaligned reads and the slice has at least 16 bytes.
         unsafe { v128_load(input.as_ptr().cast()) }
     }
 
     #[inline]
     fn u16_store(self, value: v128, output: &mut [u16]) {
         assert!(output.len() >= 8);
-        // SAFETY: The slice has at least 16 writable bytes, and v128_store accepts unaligned
-        // memory.
+        // SAFETY: v128_store allows unaligned writes and the slice has at least 16 bytes.
         unsafe { v128_store(output.as_mut_ptr().cast(), value) };
     }
 
@@ -441,8 +430,7 @@ impl Simd for NativeWasmSimd128 {
 
     #[inline]
     fn u16_mul_high(self, a: v128, b: v128) -> v128 {
-        // Compute full unsigned 32-bit products for both halves, then gather the odd 16-bit lanes
-        // (the high half of each little-endian 32-bit product).
+        // The high half of each 32-bit product occupies the odd u16 lane.
         let low = u32x4_extmul_low_u16x8(a, b);
         let high = u32x4_extmul_high_u16x8(a, b);
         u16x8_shuffle::<1, 3, 5, 7, 9, 11, 13, 15>(low, high)
@@ -450,7 +438,6 @@ impl Simd for NativeWasmSimd128 {
 
     #[inline]
     fn u16_mul_add_pairs(self, a: v128, b: v128) -> v128 {
-        // i32x4.dot_i16x8_s multiplies signed 16-bit lanes and sums adjacent pairs modulo 2^32.
         i32x4_dot_i16x8(a, b)
     }
 
@@ -484,28 +471,25 @@ impl Simd for NativeWasmSimd128 {
     #[inline]
     fn u32_load(self, input: &[u32]) -> v128 {
         assert!(input.len() >= 4);
-        // SAFETY: The slice has at least 16 readable bytes, and v128_load accepts unaligned
-        // memory.
+        // SAFETY: v128_load allows unaligned reads and the slice has at least 16 bytes.
         unsafe { v128_load(input.as_ptr().cast()) }
     }
 
     #[inline]
     fn u32_store(self, value: v128, output: &mut [u32]) {
         assert!(output.len() >= 4);
-        // SAFETY: The slice has at least 16 writable bytes, and v128_store accepts unaligned
-        // memory.
+        // SAFETY: v128_store allows unaligned writes and the slice has at least 16 bytes.
         unsafe { v128_store(output.as_mut_ptr().cast(), value) };
     }
 
     #[inline]
     fn u32_load_le(self, input: &[u8]) -> v128 {
-        // WebAssembly memory is little-endian, so a byte load yields little-endian words.
+        // Wasm loads and stores words in little-endian order.
         self.u8_load(input)
     }
 
     #[inline]
     fn u32_store_le(self, value: v128, output: &mut [u8]) {
-        // WebAssembly memory is little-endian, so a byte store writes little-endian words.
         self.u8_store(value, output);
     }
 
@@ -608,9 +592,11 @@ impl Simd for NativeWasmSimd128 {
 
     #[inline]
     fn u32_permute2(self, a: v128, b: v128, indices: v128) -> v128 {
-        // Masking reduces each word index w modulo 8. For w < 4, bytes_a is in 0..16 so swizzle(a)
-        // selects a[w] while bytes_b wraps to 240..256 so swizzle(b) yields 0. For w >= 4, bytes_a
-        // is in 16..32 so swizzle(a) yields 0 while bytes_b is in 0..16 and selects b[w - 4].
+        // Subtracting 16 wraps within each byte. Each swizzle zeroes indices >= 16.
+        //
+        // index & 7   bytes_a   bytes_b    source
+        // 0..4        0..16     240..256   a
+        // 4..8        16..32    0..16      b
         let words = v128_and(indices, u32x4_splat(7));
         let bytes_a = word_bytes(words);
         let bytes_b = u8x16_sub(bytes_a, u8x16_splat(16));
@@ -620,16 +606,14 @@ impl Simd for NativeWasmSimd128 {
     #[inline]
     fn u64_load(self, input: &[u64]) -> v128 {
         assert!(input.len() >= 2);
-        // SAFETY: The slice has at least 16 readable bytes, and v128_load accepts unaligned
-        // memory.
+        // SAFETY: v128_load allows unaligned reads and the slice has at least 16 bytes.
         unsafe { v128_load(input.as_ptr().cast()) }
     }
 
     #[inline]
     fn u64_store(self, value: v128, output: &mut [u64]) {
         assert!(output.len() >= 2);
-        // SAFETY: The slice has at least 16 writable bytes, and v128_store accepts unaligned
-        // memory.
+        // SAFETY: v128_store allows unaligned writes and the slice has at least 16 bytes.
         unsafe { v128_store(output.as_mut_ptr().cast(), value) };
     }
 

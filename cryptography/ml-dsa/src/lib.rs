@@ -18,10 +18,7 @@
 //! `BETA`. RustCrypto supplies the `ml-dsa` backend. Default builds also include the `ALPHA` native
 //! variants. Use `native::MlDsa65` to select the native implementation of ML-DSA-65.
 //!
-//! The native implementation delegates backend selection to [commonware-simd](commonware_simd).
-//! With `commonware-simd/std`, x86-64 and AArch64 detect CPU features at runtime. Other builds use
-//! compile-time target features such as `simd128` on `wasm32`. The fallback is scalar arithmetic.
-//! All backends produce the same keys and signatures for the same inputs.
+//! [commonware-simd](commonware_simd) selects the SIMD or scalar backend for native variants.
 //!
 //! Each type is generic over a [Variant], which selects the parameter set and its implementation.
 //! Sizes are in bytes:

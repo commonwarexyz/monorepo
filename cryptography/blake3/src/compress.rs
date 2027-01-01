@@ -798,8 +798,8 @@ pub(crate) fn compress_xof_u32x4_arm_v9<S: ArmV9>(
     simd.u32x4_store_le(simd.u32x4_xor(r3, cv1), &mut out[48..64]);
 }
 
-/// Hashes one chunk of up to 1024 bytes. Arm and Wasm use scalar rotations for
-/// the serial chain of blocks.
+/// Hashes one chunk of up to 1024 bytes. The portable path uses rows of four words.
+/// The Arm and Wasm overrides use scalar arithmetic for the serial chain of blocks.
 pub(crate) struct HashSingleChunkOp<'a> {
     pub key: &'a [u32; 8],
     pub input: &'a [u8],

@@ -46,9 +46,8 @@ macro_rules! dispatch {
     ($($native:ident),* $(,)?) => {
         /// Executes an operation using the best available backend.
         ///
-        /// The operation must support scalar emulation and every native candidate for this
-        /// target with the same output type. Normalize backend-specific registers inside the
-        /// operation before dispatching.
+        /// The operation must support scalar emulation and every native candidate for this target.
+        /// Convert backend-specific registers to a common output type inside the operation.
         ///
         /// Dispatch tries the backends from left to right.
         ///
@@ -56,14 +55,13 @@ macro_rules! dispatch {
         /// x86-64              x86v4c -> x86-64-v3 -> scalar
         /// AArch64             Armv9  -> NEON      -> scalar
         /// wasm32 (+simd128)   SIMD128
-        /// other                                      scalar
+        /// other               scalar
         /// ```
         ///
         /// The x86-64-v3 backend runs [`Operation::portable`] with 256-bit vectors.
         /// It requires AVX2, SSE4.2, and PCLMULQDQ.
         ///
-        /// On `wasm32`, enabling `simd128` at compile time selects the SIMD128 backend.
-        /// It runs [`Operation::wasm`] with 128-bit vectors.
+        /// On `wasm32`, `simd128` selects [`Operation::wasm`] at compile time, even with `std`.
         ///
         /// With `std`, x86-64 and AArch64 check CPU features at runtime. Otherwise they
         /// use the features enabled at compile time. Child operations that use the same

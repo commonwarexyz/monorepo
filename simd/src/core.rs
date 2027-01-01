@@ -686,11 +686,10 @@ pub trait Simd: Copy + Send + Sync + 'static {
 
     /// Executes an operation using this backend's algorithm path.
     ///
-    /// Scalar and x86-64-v3 backends invoke [`Operation::portable`], x86v4c backends
-    /// invoke [`Operation::x86_v4c`], Armv9 backends invoke [`Operation::arm_v9`], NEON
-    /// backends invoke [`Operation::neon`], and Wasm SIMD128 backends invoke [`Operation::wasm`].
-    /// Native implementations establish the required target-feature scope. Emulated
-    /// implementations require no corresponding hardware features.
+    /// Scalar and x86-64-v3 call [`Operation::portable`]. The other entry points are
+    /// [`Operation::x86_v4c`], [`Operation::arm_v9`], [`Operation::neon`], and [`Operation::wasm`].
+    ///
+    /// Native backends establish the required target-feature scope. Emulators run on any host.
     ///
     /// Enter a whole SIMD kernel with `simd.execute(#[inline(always)] |simd: S| ...)`.
     /// A kernel is a substantial SIMD computation that keeps intermediates in registers.

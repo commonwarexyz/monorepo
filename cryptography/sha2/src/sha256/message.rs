@@ -292,7 +292,7 @@ impl<S: Simd> Operation<S> for Bytes<'_> {
         equal::<_, 1>(simd, [self.0])[0]
     }
 
-    // Keep the chaining words in the scalar layout used by the Wasm compressor.
+    // Avoid packing the chaining words into vectors between calls to compress_scalar.
     #[inline(always)]
     fn wasm(self, _: S) -> Self::Output {
         EmulatedScalar.execute(self)

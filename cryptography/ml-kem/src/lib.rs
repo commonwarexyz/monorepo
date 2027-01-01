@@ -45,9 +45,7 @@
 //! `native::MlKem768` to select the native implementation of ML-KEM-768. The crate root exposes
 //! the `BETA` aws-lc variants on x86_64 and AArch64 with `std`.
 //!
-//! The native implementation delegates backend selection to [commonware-simd](commonware_simd).
-//! With `commonware-simd/std`, x86-64 and AArch64 detect CPU features at runtime. Other builds use
-//! compile-time target features such as `simd128` on `wasm32`. The fallback is scalar arithmetic.
+//! [commonware-simd](commonware_simd) selects the SIMD or scalar backend for native variants.
 //!
 //! # Randomness
 //!

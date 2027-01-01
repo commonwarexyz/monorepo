@@ -276,7 +276,7 @@ impl<S: Simd> Operation<S> for PermuteGroup<'_> {
     #[inline(always)]
     fn wasm(self, simd: S) {
         let [a, b] = self.0 else {
-            unreachable!("Wasm handles a lone message before grouping");
+            unreachable!("a Wasm permutation group must contain two states");
         };
         permute_pair(simd, a, b);
     }
@@ -330,7 +330,7 @@ impl<S: Simd, M: AsRef<[u8]>> Operation<S> for Many<'_, M> {
         self.run::<S, LANES>(simd, S::U64_LANES);
     }
 
-    // Initialize and wipe only the two states that fit in a Wasm vector.
+    // Size the array for a pair to avoid initializing and wiping unused states.
     #[inline(always)]
     fn wasm(self, simd: S) {
         self.run::<S, 2>(simd, 2);
@@ -409,8 +409,7 @@ fn gather_word<S: Simd>(
     simd.u64_load(row)
 }
 
-// Keep the two-state permutation separate from the caller's sponge buffers so
-// the round loop can use Wasm locals for every word.
+/// Permutes two states on a backend with exactly two `u64` lanes.
 #[inline(never)]
 fn permute_pair<S: Simd>(simd: S, a: &mut Shake<RATE>, b: &mut Shake<RATE>) {
     let mut pair = core::array::from_fn(|i| simd.u64_load(&[a.state[i], b.state[i]]));

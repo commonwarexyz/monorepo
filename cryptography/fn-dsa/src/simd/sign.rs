@@ -644,7 +644,7 @@ impl<S: Simd, P: PRNG> Operation<S> for SignOp<'_, P> {
         )
     }
 
-    // Sampling is scalar. Vectorizing reconstruction alone adds packing overhead.
+    // Scalar reconstruction avoids splitting even and odd products across Wasm vectors.
     #[inline(always)]
     fn wasm(self, _: S) -> Self::Output {
         EmulatedScalar.execute(self)

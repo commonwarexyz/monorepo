@@ -422,7 +422,7 @@ fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
     a[0] = words.xor(a[0], words.constant(constant));
 }
 
-// A pair of rounds keeps the canonical state in Wasm locals across iterations.
+/// Runs all 24 rounds in pairs when the state needs no entry or exit rotations.
 #[inline(always)]
 fn round_pairs<W: Words>(words: W, state: &mut [W::Word; WORDS]) {
     let mut a = *state;
@@ -573,7 +573,6 @@ fn arm_round<S: Neon>(simd: S, a: &mut [u64; WORDS], constant: u64) {
 /// Permutes one state in place.
 #[inline]
 pub fn permute(state: &mut [u64; WORDS]) {
-    // The scalar permutation has no backend token. Wasm uses the canonical layout.
     if cfg!(target_arch = "wasm32") {
         round_pairs(Registers, state);
     } else {

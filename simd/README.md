@@ -65,10 +65,10 @@ alone selects the scalar backend. If the CPU also supports PCLMULQDQ, pass
 `-C target-feature=+avx2,+pclmulqdq` to select the 256-bit backend.
 Rust enables SSE4.2 with AVX2.
 
-On `wasm32`, `-C target-feature=+simd128` selects **WebAssembly SIMD128**.
-This backend runs `Operation::wasm` with 128-bit `v128` vectors. Engines
-without SIMD support cannot load a module containing SIMD instructions.
-Build with `-C target-feature=-simd128` to select scalar emulation for them.
+On `wasm32`, `-C target-feature=+simd128` selects **WebAssembly SIMD128**
+with or without `std`. Engines without SIMD support cannot load modules
+that use SIMD instructions. Build a scalar module for them with
+`-C target-feature=-simd128`.
 
 ## Usage
 
@@ -236,10 +236,9 @@ x86v4c, NEON, and Armv9, `ClMul` works on 128-bit blocks. It multiplies one
 
 ### Operations
 
-An `Operation` can define equivalent algorithms for different backends.
-Implement `portable` using the common instructions. Override `x86_v4c`, `neon`,
-or `arm_v9` to use extra instructions, or `wasm` to choose a different algorithm
-for WebAssembly SIMD128 using the common instructions.
+Implement `Operation::portable` using the common `Simd` instructions.
+The `x86_v4c`, `neon`, and `arm_v9` overrides expose extra instructions.
+Use `wasm` to specialize the algorithm for SIMD128 using only `Simd`.
 
 `arm_v9` defaults to `neon`. All other overrides default to `portable`.
 Scalar emulation and x86-64-v3 run `portable` directly. Each path must produce
@@ -265,16 +264,12 @@ fn kernel<S: Simd>(simd: S, a: S::U64, b: S::U64) -> S::U64 {
 The operation returned by `add::<S>` above remains tied to `S`, even when
 different backends share a register representation.
 
-`dispatch` selects a backend for the outermost operation. On x86-64 it tries
-x86v4c, then x86-64-v3. On AArch64 it tries Armv9, then NEON. If no native
-backend is available, it falls back to scalar emulation.
+`dispatch` selects a backend for the outermost operation. On x86-64 with
+SSE2 it tries x86v4c, then x86-64-v3. On AArch64 with NEON it tries Armv9,
+then NEON. If no native backend is available, it falls back to scalar emulation.
 
-To build these backends, the target must enable SSE2 on x86-64 or NEON on
-AArch64. With `std` (the default), `dispatch` checks CPU features at runtime.
-Without `std`, it uses only features enabled at compile time.
-
-On `wasm32`, `dispatch` chooses between SIMD128 and scalar emulation at
-compile time, with or without `std`.
+With `std` (the default), x86-64 and AArch64 detect CPU features at runtime.
+All other builds use the target features enabled at compile time.
 
 Dispatch requires one operation that implements every candidate backend with a
 common output type. Use a struct for this adapter, and return ordinary Rust
@@ -325,9 +320,9 @@ only implement `FnOnce` are not supported.
 ### Composing Specialized Operations
 
 When only one step differs by backend, put it in a child `Operation<S>` and
-call it through `simd.execute`. The parent can implement just `portable`.
-It keeps the concrete token `S`, so the child can still select `x86_v4c`,
-`neon`, `arm_v9`, or `wasm` without a separate `Kernel` or `Backend` trait.
+call it through `simd.execute`. The parent's `portable` method keeps the
+concrete token `S`, so the child can use its own override without a separate
+`Kernel` or `Backend` trait.
 
 ```rust
 use commonware_simd::{Operation, Simd, X86V4C, dispatch};
@@ -373,14 +368,11 @@ assert_eq!(dispatch(Combine(1, 2, 4)), 7);
 
 Two cases sit outside plain stateless child operations:
 
-- **Compile-time widths.** The result of `simd.execute` cannot size a stack
-  array such as `[State<S>; L]`. When only `L` varies, pass it from the outer
-  operation's backend override to a shared `fn run<S: Simd, const L: usize>(...)`.
-  For example, `wasm` can supply two states and `arm_v9` can add a third
-  scalar state. For a loop over a fixed buffer, a child operation can return
-  the width as a `usize` that the compiler can fold into a constant. Test
-  the enclosing operation with `check_consistent` because its result must
-  agree across widths.
+- **Compile-time widths.** A child operation can return a loop bound that
+  the compiler can fold into a constant. It cannot supply the array length
+  in `[State<S>; L]`. Pass `L` as a `const` argument from the backend override
+  to a shared implementation. Use `check_consistent` on the enclosing
+  operation because its result must agree across widths.
 - **Profile-specific live register state.** If profiles keep different lane
   orders in the same `Simd` register type (such as SHA-NI's permuted chaining
   words in `[S::U32x4; 2]`), wrap that type in a private newtype and convert at

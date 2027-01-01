@@ -1,11 +1,9 @@
 //! Array-backed execution tokens that run every instruction profile on any host.
 //!
-//! These tokens select their corresponding operation paths without using native SIMD
-//! instructions. Vectors preserve lane order and wrapping arithmetic at each profile's
-//! width. That width is 64 bits for [`EmulatedScalar`], 128 bits for [`EmulatedNeon`],
-//! [`EmulatedArmV9`], and [`EmulatedWasmSimd128`], 256 bits for [`EmulatedX86V3`], and
-//! 512 bits for [`EmulatedX86V4C`].
-//! [`EmulatedScalar`] and [`EmulatedX86V3`] execute the portable path.
+//! Each token preserves its backend's operation path, lane order and wrapping arithmetic.
+//! [`EmulatedScalar`] (64 bits) and [`EmulatedX86V3`] (256 bits) run the portable path.
+//! [`EmulatedNeon`], [`EmulatedArmV9`] and [`EmulatedWasmSimd128`] use 128-bit vectors.
+//! [`EmulatedX86V4C`] uses 512-bit vectors.
 //!
 //! # Examples
 //!

@@ -279,7 +279,7 @@ fn execute_child<S: Simd, O: Operation<S>>(simd: S, child: O) -> O::Output {
     simd.execute(child)
 }
 
-// On targets without runtime-detected backends the body is a constant.
+// The x86-64 and AArch64 feature checks require a non-const function.
 #[allow(clippy::missing_const_for_fn)]
 fn expected_backend() -> (Path, usize) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -326,7 +326,7 @@ impl Plan {
     /// Runs the selected check on the dispatched backend.
     ///
     /// Instruction checks compare the selected native backend with its emulator. The
-    /// portable path skips them without consuming input. Separate checks cover
+    /// portable path skips them without consuming input. A separate check covers
     /// x86-64-v3 whenever it is available, even if dispatch selects x86v4c.
     pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
         match self {

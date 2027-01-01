@@ -5336,7 +5336,7 @@ impl Hash2ChunksOp<'_> {
         )
     }
 
-    // Arm and Wasm hash two chunks individually. Share one copy of the scalar rounds.
+    // Share one copy of the scalar rounds across both Arm profiles and Wasm.
     #[inline(never)]
     fn hash_two_chunks_scalar(self) -> [u8; 32] {
         let (a, b) = self.input.split_at(1024);
@@ -9011,7 +9011,6 @@ impl<S: Simd> Operation<S> for HashManyShortOp<'_> {
 
     #[inline(always)]
     fn wasm(self, simd: S) {
-        // Every zero-length prefix has the same digest.
         if self.len == 0 {
             self.outputs
                 .fill(simd.execute(HashSingleChunkRootOp { input: &[] }));
@@ -9662,7 +9661,7 @@ impl<S: Simd> Operation<S> for FillXofBlocksOp<'_> {
 
     #[inline(always)]
     fn wasm(self, simd: S) {
-        // A short output can fill a scalar pair but leave a Wasm vector short.
+        // The scalar backend can process a pair even when there are fewer than four blocks.
         if self.out.len() < S::U32_LANES * crate::BLOCK_LEN {
             EmulatedScalar.execute(self);
         } else {
@@ -10011,7 +10010,7 @@ impl<S: Simd> Operation<S> for HashChainsOp<'_> {
 
     #[inline(always)]
     fn wasm(self, simd: S) {
-        // Two chains fill the scalar backend. Three fit in one padded Wasm vector.
+        // Two chains fill both scalar lanes. Process a lone chain without padding a vector.
         if self.vals.len() == EmulatedScalar::U32_LANES {
             EmulatedScalar.execute(self);
         } else {
@@ -10391,7 +10390,7 @@ mod tests {
                 }
             }
 
-            // Hash the full blocks before the first short message and leave the suffix untouched.
+            // Unwritten outputs must stay zero.
             let run = &RunMany64(&msgs);
             let mut expected = vec![[0; 32]; count];
             for i in 0..mismatch_at.unwrap_or(count) {

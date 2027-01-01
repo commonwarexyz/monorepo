@@ -405,8 +405,7 @@ impl Grind<'_> {
         }
         let offsets = simd.u32_load(&LANE_OFFSETS);
 
-        // For 16-byte nodes, two four-lane groups produce 32 digests from eight blocks.
-        // AVX-512 handles these nodes in Blake3GrindOp::x86_v4c_16.
+        // For 16-byte nodes, two four-lane groups produce 32 candidate digests from eight blocks.
         if SLOTS == 4 && PREFIX == 3 && S::U32_LANES == 4 {
             return self.blake3_x2::<S, PREFIX>(simd, key, prefix, offsets);
         }
@@ -914,7 +913,7 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
 
     #[inline(always)]
     fn portable(mut self, simd: S) {
-        // Interleave two independent groups on four- and sixteen-lane backends.
+        // Interleave two full groups of independent chains.
         let lanes = S::U32_LANES;
         let mut rest = self.jobs;
         let mut base = 0;
@@ -3363,7 +3362,7 @@ impl<S: ArmV9, const WORDS: usize> GearKernel for Sha3ArmV9Gear<S, WORDS> {
     }
 }
 
-/// Refill SHA3-256 lanes as chains finish.
+/// Refills SHA3-256 lanes as chains finish.
 struct Sha3GearOp<'a> {
     jobs: &'a mut [ChainJob],
     active: &'a mut [usize],
@@ -3399,8 +3398,7 @@ impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
             return self.portable(simd);
         }
 
-        // Process 16-byte nodes in pairs while both lanes have enough work.
-        // Finish any remaining chains on the scalar backend.
+        // The scalar pass handles a lone chain or a short queue skipped by the two-lane pass.
         let mut gear = Sha3PortableGear::<S, 2>::new(simd);
         let left = run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 2);
         if left > 0 {
@@ -4133,7 +4131,7 @@ mod tests {
                 assert_eq!(&got_emul[..n], &cur[..n]);
             }
 
-            // Check all table rows with and without a trailing unpaired chain.
+            // Equal chain lengths fill every row. An odd stride leaves one unpaired column.
             for stride in [11, 12] {
                 let mut tbl_jobs = make_jobs(stride, n, true);
                 for j in &mut tbl_jobs {
