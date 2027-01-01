@@ -1,8 +1,8 @@
 use super::{
-    Layout, PartitionDirs, Pending, Unlinked, create_header, direct::Access, hold::Hold,
+    Layout, PartitionDirs, Pending, Unlinked, create_header, direct, hold::Hold,
     open_partition_dir, resolve_header, sync_dir, sync_open_dir,
 };
-use crate::{BlobVersion, Error, Removal};
+use crate::{BlobMode, BlobVersion, Error, Removal};
 use commonware_formatting::hex;
 use commonware_utils::{
     channel::oneshot,
@@ -50,17 +50,16 @@ impl Config {
 ///
 /// # Direct I/O
 ///
-/// On Linux, a blob's descriptor starts out using `O_DIRECT`, which moves whole
-/// [crate::BLOB_PAGE_SIZE] pages without the OS page cache. It keeps doing so while every read
-/// passes [crate::ReadOptions::DONT_CACHE] and every write passes
-/// [crate::WriteOptions::DONT_CACHE] and covers whole pages of the file. A header that leaves the
-/// data unaligned to pages ([Layout::V0]) rules out such writes. A read may cover any range, and
-/// [crate::Blob::read_at] returns it as a view of the pages that hold it, so a caller that retains
-/// the bytes retains the whole allocation.
+/// On Linux, a blob opened with [crate::BlobMode::Direct] uses `O_DIRECT` for its data, which
+/// moves whole [crate::BLOB_PAGE_SIZE] pages without the OS page cache. It does so for every
+/// operation until the blob is reopened. A read may cover any range, and [crate::Blob::read_at]
+/// returns it as a view of the pages that hold it, so a caller that retains the bytes retains the
+/// whole allocation.
 ///
-/// The first read or write that asks for anything else switches the blob to buffered I/O until it
-/// is reopened. From then on `DONT_CACHE` passes the `RWF_DONTCACHE` hint. A blob is buffered from
-/// the start if its filesystem or device rejects direct I/O.
+/// Such a blob is buffered instead if its header leaves the data unaligned to pages
+/// ([Layout::V0]) or its filesystem or device rejects direct I/O. Its reads and writes then pass
+/// the `RWF_DONTCACHE` hint, as those of a [crate::BlobMode::Buffered] blob do when their options
+/// ask for `DONT_CACHE`.
 ///
 /// # Directory operations
 ///
@@ -441,11 +440,12 @@ impl Storage {
 impl crate::Storage for Storage {
     type Blob = blob::Blob;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
+        mode: BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
         super::validate_names(partition, Some(name))?;
 
@@ -528,12 +528,16 @@ impl crate::Storage for Storage {
                     logical_size = file.metadata()?.len() - data_offset;
                 }
 
-                // The header needs no alignment, so only the blob's data uses direct I/O.
-                let access = Access::negotiate(&file)
-                    .map_err(|e| Error::BlobOpenFailed(partition.clone(), hex(&name), e.into()))?;
+                // The header needs no alignment, so only the blob's data uses direct I/O. Data
+                // that does not start on a block boundary cannot.
+                let direct = mode == BlobMode::Direct
+                    && data_offset.is_multiple_of(direct::BLOCK as u64)
+                    && direct::enable(&file).map_err(|e| {
+                        Error::BlobOpenFailed(partition.clone(), hex(&name), e.into())
+                    })?;
 
                 // Construct the blob while still holding the partition's turn.
-                let blob = Self::Blob::new(file, access, data_offset, hold, generation);
+                let blob = Self::Blob::new(file, mode, direct, data_offset, hold, generation);
                 Ok((blob, logical_size, blob_version, wait, owed))
             })
             .await?;

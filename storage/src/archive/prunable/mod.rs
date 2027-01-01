@@ -2973,7 +2973,7 @@ mod tests {
             assert_eq!(archive.ranges().collect::<Vec<_>>(), [(0, 255)]);
             let snapshot = recordings.snapshot();
             assert!(!snapshot.batches.is_empty());
-            assert!(!snapshot.os_cached.contains(&config().key_partition));
+            assert!(!snapshot.cached_reads.contains(&config().key_partition));
         });
     }
 

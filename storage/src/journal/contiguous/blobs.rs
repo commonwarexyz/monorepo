@@ -7,6 +7,7 @@ use crate::{
         Error,
         durability::sync_handle,
         frame::{FrameReader, Limited, decode_item, decode_length_prefix},
+        open_paged,
     },
 };
 use bytes::Bytes;
@@ -67,13 +68,14 @@ impl<E: Context> Partition<E> {
     /// Open the given blob as a [`Writer`], creating it if it does not exist.
     pub(super) async fn open(&self, blob: u64) -> Result<Writer<E::Blob>, Error> {
         let name = blob.to_be_bytes();
-        let (blob, size) = self.context.open(&self.name, &name).await?;
+        let (blob, size) = open_paged(&self.context, &self.name, &name, &self.page_cache).await?;
         Ok(Writer::new(blob, size, self.write_buffer.get(), self.page_cache.clone()).await?)
     }
 
     /// Open a blob under exclusive initialization ownership.
     pub(super) async fn open_recovery(&self, index: u64) -> Result<PagedRecovery<E::Blob>, Error> {
-        let (blob, size) = self.context.open(&self.name, &index.to_be_bytes()).await?;
+        let name = index.to_be_bytes();
+        let (blob, size) = open_paged(&self.context, &self.name, &name, &self.page_cache).await?;
         Ok(
             PagedRecovery::open(blob, size, self.write_buffer.get(), self.page_cache.clone())
                 .await?,

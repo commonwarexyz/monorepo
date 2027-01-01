@@ -24,7 +24,7 @@ use super::manager::{
     Config as ManagerConfig, LiveFactory, Manager, RecoveryFactory, SectionSyncs,
     section_from_name, stored_names,
 };
-use crate::journal::{Error, decode_sync};
+use crate::journal::{Error, decode_sync, open_paged};
 use commonware_codec::{CodecFixed, CodecFixedShared, Copying, DecodeExt as _, ReadExt as _};
 use commonware_runtime::{
     Blob, Error as RError, Handle, IoBufs, Metrics, ReadOptions, Storage,
@@ -157,7 +157,7 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
             // A published marker covers only pages that a completed index/value sync or the
             // runtime's startup durability guarantee made durable. Validate the terminal index
             // page that binds the two journals.
-            let (blob, _) = context.open(&cfg.partition, name).await?;
+            let (blob, _) = open_paged(&context, &cfg.partition, name, &cfg.page_cache).await?;
             let entry = Self::boundary(&blob, page_size, section, required).await?;
             floors.insert(section, required);
             boundaries.insert(section, Some(entry));
@@ -201,7 +201,8 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
         for (&candidate, name) in stored.range(..=section) {
             // Earlier sections end at their retained terminal page. The checkpoint supplies the
             // current section's exact logical boundary, which may precede an uncommitted suffix.
-            let (blob, physical_size) = context.open(&cfg.partition, name).await?;
+            let (blob, physical_size) =
+                open_paged(&context, &cfg.partition, name, &cfg.page_cache).await?;
             let entry = if candidate == section {
                 if size == 0 {
                     None

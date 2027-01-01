@@ -28,7 +28,7 @@ use std::{
 
 cfg_if::cfg_if! {
     if #[cfg(any(test, feature = "test-utils"))] {
-        use crate::{BLOB_PAGE_SIZE, utils::reschedule};
+        use crate::utils::reschedule;
         use futures::poll;
         use std::{
             collections::BTreeSet,
@@ -111,17 +111,18 @@ impl Storage {
 impl crate::Storage for Storage {
     type Blob = crate::storage::memory::open::Blob<crate::storage::memory::Blob>;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
         let opened = self.opens.open(
             partition,
             name,
             || {},
-            self.inner.open_versioned(partition, name, versions),
+            self.inner.open_with_mode(partition, name, versions, mode),
         )?;
         Ok(opened.finish())
     }
@@ -676,10 +677,10 @@ pub struct RecordingSnapshot {
     pub writes: Vec<WriteOptions>,
     /// Successful removals as `(partition, name)` pairs, in completion order.
     pub removes: Vec<(String, Option<Vec<u8>>)>,
-    /// Partitions of the blobs that served a read or write needing the OS page cache: one that
-    /// does not request `DONT_CACHE`, or a write that does not cover whole pages of
-    /// [BLOB_PAGE_SIZE] bytes.
-    pub os_cached: BTreeSet<String>,
+    /// Partitions in which a blob was opened with [crate::BlobMode::Buffered].
+    pub buffered: BTreeSet<String>,
+    /// Partitions of the blobs that served a read without [ReadOptions::DONT_CACHE].
+    pub cached_reads: BTreeSet<String>,
 }
 
 /// Shared observations produced by recording storage wrappers.
@@ -701,30 +702,26 @@ impl Recordings {
         *self.state.lock() = RecordingSnapshot::default();
     }
 
-    fn read(&self, partition: &str, options: ReadOptions) {
+    fn read(&self, partition: &str, ranges: usize, options: ReadOptions) {
         let mut state = self.state.lock();
-        state.reads.push(options);
+        state.reads.extend(std::iter::repeat_n(options, ranges));
         if !options.contains(ReadOptions::DONT_CACHE) {
-            state.os_cached.insert(partition.into());
+            state.cached_reads.insert(partition.into());
         }
     }
 
     fn batch(&self, partition: &str, ranges: usize, options: ReadOptions) {
-        let mut state = self.state.lock();
-        state.reads.extend(std::iter::repeat_n(options, ranges));
-        state.batches.push(ranges);
-        if !options.contains(ReadOptions::DONT_CACHE) {
-            state.os_cached.insert(partition.into());
-        }
+        self.read(partition, ranges, options);
+        self.state.lock().batches.push(ranges);
     }
 
-    fn write(&self, partition: &str, offset: u64, len: usize, options: WriteOptions) {
-        let whole_pages = offset.is_multiple_of(BLOB_PAGE_SIZE.into())
-            && len.is_multiple_of(BLOB_PAGE_SIZE as usize);
-        let mut state = self.state.lock();
-        state.writes.push(options);
-        if !whole_pages || !options.contains(WriteOptions::DONT_CACHE) {
-            state.os_cached.insert(partition.into());
+    fn write(&self, options: WriteOptions) {
+        self.state.lock().writes.push(options);
+    }
+
+    fn open(&self, partition: &str, mode: crate::BlobMode) {
+        if mode == crate::BlobMode::Buffered {
+            self.state.lock().buffered.insert(partition.into());
         }
     }
 
@@ -774,13 +771,18 @@ forward_spawner!(RecordingContext, recordings);
 impl<E: crate::Storage> crate::Storage for RecordingContext<E> {
     type Blob = RecordingBlob<E::Blob>;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        let (inner, len, version) = self.inner.open_versioned(partition, name, versions).await?;
+        let (inner, len, version) = self
+            .inner
+            .open_with_mode(partition, name, versions, mode)
+            .await?;
+        self.recordings.open(partition, mode);
         Ok((
             RecordingBlob {
                 inner,
@@ -821,7 +823,7 @@ impl<B: Blob> Blob for RecordingBlob<B> {
         bufs: impl Into<IoBufsMut> + Send,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
-        self.recordings.read(&self.partition, options);
+        self.recordings.read(&self.partition, 1, options);
         self.inner.read_at_buf(offset, len, bufs, options).await
     }
 
@@ -831,7 +833,7 @@ impl<B: Blob> Blob for RecordingBlob<B> {
         len: usize,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
-        self.recordings.read(&self.partition, options);
+        self.recordings.read(&self.partition, 1, options);
         self.inner.read_at(offset, len, options).await
     }
 
@@ -851,9 +853,7 @@ impl<B: Blob> Blob for RecordingBlob<B> {
         bufs: impl Into<IoBufs> + Send,
         options: WriteOptions,
     ) -> Result<(), Error> {
-        let bufs = bufs.into();
-        self.recordings
-            .write(&self.partition, offset, bufs.len(), options);
+        self.recordings.write(options);
         self.inner.write_at(offset, bufs, options).await
     }
 
@@ -1022,14 +1022,17 @@ forward_spawner!(DelayedOpenContext, pending);
 impl<E: crate::Storage> crate::Storage for DelayedOpenContext<E> {
     type Blob = E::Blob;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
         self.pending.wait().await?;
-        self.inner.open_versioned(partition, name, versions).await
+        self.inner
+            .open_with_mode(partition, name, versions, mode)
+            .await
     }
 
     forward_remove_and_scan!();
@@ -1049,13 +1052,17 @@ forward_spawner!(DelayedReadContext, pending);
 impl<E: crate::Storage> crate::Storage for DelayedReadContext<E> {
     type Blob = DelayedReadBlob<E::Blob>;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        let (inner, len, version) = self.inner.open_versioned(partition, name, versions).await?;
+        let (inner, len, version) = self
+            .inner
+            .open_with_mode(partition, name, versions, mode)
+            .await?;
         Ok((
             DelayedReadBlob {
                 inner,
@@ -1159,13 +1166,17 @@ forward_spawner!(DelayedSyncContext, pending);
 impl<E: crate::Storage> crate::Storage for DelayedSyncContext<E> {
     type Blob = DelayedSyncBlob<E::Blob>;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        let (inner, len, version) = self.inner.open_versioned(partition, name, versions).await?;
+        let (inner, len, version) = self
+            .inner
+            .open_with_mode(partition, name, versions, mode)
+            .await?;
         Ok((
             DelayedSyncBlob {
                 inner: Arc::new(inner),
@@ -1281,13 +1292,16 @@ forward_spawner!(DeferredRemoveContext, removes);
 impl<E: crate::Storage> crate::Storage for DeferredRemoveContext<E> {
     type Blob = E::Blob;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        self.inner.open_versioned(partition, name, versions).await
+        self.inner
+            .open_with_mode(partition, name, versions, mode)
+            .await
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
@@ -1633,13 +1647,17 @@ forward_context!(WriteFaultContext, faults);
 impl<E: crate::Storage> crate::Storage for WriteFaultContext<E> {
     type Blob = WriteFaultBlob<E::Blob>;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        let (inner, len, version) = self.inner.open_versioned(partition, name, versions).await?;
+        let (inner, len, version) = self
+            .inner
+            .open_with_mode(partition, name, versions, mode)
+            .await?;
         Ok((
             WriteFaultBlob {
                 inner,
@@ -1725,13 +1743,17 @@ forward_context!(SyncFaultContext, fail_partition);
 impl<E: crate::Storage> crate::Storage for SyncFaultContext<E> {
     type Blob = SyncFaultBlob<E::Blob>;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        let (inner, len, version) = self.inner.open_versioned(partition, name, versions).await?;
+        let (inner, len, version) = self
+            .inner
+            .open_with_mode(partition, name, versions, mode)
+            .await?;
         Ok((
             SyncFaultBlob {
                 inner,
@@ -1929,11 +1951,12 @@ impl<E: Spawner> Spawner for MutationFaultContext<E> {
 impl<E: crate::Storage> crate::Storage for MutationFaultContext<E> {
     type Blob = MutationFaultBlob<E::Blob>;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
         crate::storage::validate_names(partition, Some(name))?;
         // Opening a blob that is not stored creates it. Creation is a mutation.
@@ -1945,7 +1968,10 @@ impl<E: crate::Storage> crate::Storage for MutationFaultContext<E> {
         if !stored {
             self.faults.check().await?;
         }
-        let (inner, len, version) = self.inner.open_versioned(partition, name, versions).await?;
+        let (inner, len, version) = self
+            .inner
+            .open_with_mode(partition, name, versions, mode)
+            .await?;
         Ok((
             MutationFaultBlob {
                 inner,
@@ -2161,7 +2187,8 @@ mod tests {
                     batches: Vec::new(),
                     writes: vec![WriteOptions::DONT_CACHE],
                     removes: Vec::new(),
-                    os_cached: BTreeSet::from(["recording".into()]),
+                    buffered: BTreeSet::from(["recording".into()]),
+                    cached_reads: BTreeSet::from(["recording".into()]),
                 }
             );
             recordings.clear();
@@ -2338,7 +2365,8 @@ mod tests {
                 batches: Vec::new(),
                 writes: Vec::new(),
                 removes: Vec::new(),
-                os_cached: BTreeSet::new(),
+                buffered: BTreeSet::new(),
+                cached_reads: BTreeSet::new(),
             }
         );
     }

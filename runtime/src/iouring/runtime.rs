@@ -1310,15 +1310,16 @@ impl TryCryptoRng for Context {}
 impl crate::Storage for Context {
     type Blob = <MeteredStorage<Storage> as crate::Storage>::Blob;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
         self.shared
             .storage
-            .open_versioned(partition, name, versions)
+            .open_with_mode(partition, name, versions, mode)
             .await
     }
 

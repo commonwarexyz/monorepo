@@ -329,6 +329,7 @@ pub(crate) mod tests {
         test_read_at_buf_insufficient_capacity(&storage).await;
         test_read_at_buf_larger_capacity(&storage).await;
         test_read_options(&storage).await;
+        test_blob_modes(&storage).await;
         test_remove_many(&storage).await;
         test_remove_many_invalid_partition(&storage).await;
     }
@@ -1687,6 +1688,103 @@ pub(crate) mod tests {
             result,
             Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput
         )
+    }
+
+    /// A direct blob accepts only writes that cover whole pages and rejects any other before
+    /// changing the blob. Reads and resizes cover any range in either mode, whatever their options,
+    /// and a blob may be reopened in the other mode.
+    async fn test_blob_modes<S>(storage: &S)
+    where
+        S: Storage,
+    {
+        const PARTITION: &str = "blob_modes";
+        const PAGE: usize = crate::BLOB_PAGE_SIZE as usize;
+        let open = async |mode| {
+            let versions = crate::DEFAULT_BLOB_VERSION..=crate::DEFAULT_BLOB_VERSION;
+            let (blob, len, _) = storage
+                .open_with_mode(PARTITION, b"blob", versions, mode)
+                .await
+                .unwrap();
+            (blob, len)
+        };
+        let check = async |blob: &S::Blob, expected: &[u8]| {
+            for options in [ReadOptions::default(), ReadOptions::DONT_CACHE] {
+                let ranges = [
+                    (0, expected.len()),
+                    (1, expected.len() - 1),
+                    (expected.len() - 1, 1),
+                ];
+                for (offset, len) in ranges {
+                    let read = blob.read_at(offset as u64, len, options).await.unwrap();
+                    assert_eq!(read.coalesce().as_ref(), &expected[offset..offset + len]);
+                }
+                let past = blob.read_at(0, expected.len() + 1, options).await;
+                assert!(matches!(past, Err(crate::Error::BlobInsufficientLength)));
+            }
+        };
+
+        let (blob, len) = open(crate::BlobMode::Direct).await;
+        assert_eq!(len, 0);
+        let mut expected: Vec<u8> = (0..3 * PAGE).map(|i| (i % 251) as u8).collect();
+        blob.write_at(0, expected[..2 * PAGE].to_vec(), WriteOptions::default())
+            .await
+            .unwrap();
+        blob.write_at(
+            2 * PAGE as u64,
+            expected[2 * PAGE..].to_vec(),
+            WriteOptions::SYNC,
+        )
+        .await
+        .unwrap();
+        for options in [
+            WriteOptions::default(),
+            WriteOptions::DONT_CACHE,
+            WriteOptions::SYNC | WriteOptions::DONT_CACHE,
+        ] {
+            for (offset, len) in [
+                (0, 1),
+                (0, PAGE - 1),
+                (1, PAGE),
+                (PAGE, PAGE + 1),
+                (3 * PAGE, 1),
+            ] {
+                let write = blob.write_at(offset as u64, vec![0xFF; len], options).await;
+                assert!(matches!(write, Err(crate::Error::BlobWriteUnaligned)));
+            }
+            blob.write_at(1, IoBufs::default(), options).await.unwrap();
+        }
+        check(&blob, &expected).await;
+
+        // A rejected write leaves the blob usable, and a direct blob can have any length.
+        blob.resize(PAGE as u64 + 7).await.unwrap();
+        expected.truncate(PAGE + 7);
+        check(&blob, &expected).await;
+        blob.sync().await.unwrap();
+        drop(blob);
+
+        // A buffered open accepts any write, and a later direct one reads it.
+        let (blob, len) = open(crate::BlobMode::Buffered).await;
+        assert_eq!(len, expected.len() as u64);
+        check(&blob, &expected).await;
+        blob.write_at(5, vec![0xEE; PAGE], WriteOptions::default())
+            .await
+            .unwrap();
+        expected[5..5 + PAGE].fill(0xEE);
+        check(&blob, &expected).await;
+        blob.sync().await.unwrap();
+        drop(blob);
+
+        let (blob, len) = open(crate::BlobMode::Direct).await;
+        assert_eq!(len, expected.len() as u64);
+        check(&blob, &expected).await;
+        blob.write_at(PAGE as u64, vec![0xDD; PAGE], WriteOptions::DONT_CACHE)
+            .await
+            .unwrap();
+        expected.resize(2 * PAGE, 0);
+        expected[PAGE..].fill(0xDD);
+        check(&blob, &expected).await;
+        drop(blob);
+        storage.remove(PARTITION, None).await.unwrap();
     }
 
     /// Test that an empty blob name is rejected without changing the namespace, and that

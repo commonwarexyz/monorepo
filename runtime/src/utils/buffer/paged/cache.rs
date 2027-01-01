@@ -53,7 +53,7 @@ use super::{
     CHECKSUM_SIZE, WarmError, get_page_with_checksum_from_blob, physical_page,
     validate_physical_page,
 };
-use crate::{BLOB_PAGE_SIZE, Blob, Error, IoBuf, IoBufMut, ReadOptions};
+use crate::{BLOB_PAGE_SIZE, Blob, BlobMode, Error, IoBuf, IoBufMut, ReadOptions};
 use ahash::{AHashMap, AHashSet};
 use bytes::buf::UninitSlice;
 use commonware_utils::{
@@ -937,6 +937,19 @@ impl CacheRef {
     #[inline]
     pub const fn page_size(&self) -> NonZeroU16 {
         self.page_size
+    }
+
+    /// The mode to open a blob in when it is read and written through this page cache.
+    ///
+    /// Every write covers whole physical pages, so a blob can be [BlobMode::Direct] when a physical
+    /// page spans whole blob pages (see [super::page_size]).
+    pub fn blob_mode(&self) -> BlobMode {
+        let physical = u64::from(self.page_size.get()) + CHECKSUM_SIZE;
+        if physical.is_multiple_of(BLOB_PAGE_SIZE.into()) {
+            BlobMode::Direct
+        } else {
+            BlobMode::Buffered
+        }
     }
 
     /// The most pages one [super::Sealed::warm] considers, at least one.
