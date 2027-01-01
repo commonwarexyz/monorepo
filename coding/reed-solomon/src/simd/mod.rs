@@ -32,6 +32,30 @@ impl<S: Simd> Operation<S> for Transform<'_> {
     }
 
     #[inline(always)]
+    fn wasm(self, simd: S) {
+        if self.plan.layout.m != 1 {
+            return self.portable(simd);
+        }
+
+        // With one parity shard, the XOR of the whole codeword is zero.
+        // Encoding and recovery both XOR the available shards.
+        let Self { plan, data, stride } = self;
+        let (dst, rest) = if let Some(interpolation) = &plan.interpolation {
+            // Exclude FFT padding and clear the missing point before reusing it.
+            let missing = interpolation.missing[0].point;
+            let (left, right) = data[..plan.layout.end() * stride].split_at_mut(missing * stride);
+            let (dst, right) = right.split_at_mut(stride);
+            dst.fill([0; CHUNK_BYTES]);
+            xor_blocks(simd, dst, left);
+            (dst, right)
+        } else {
+            // Accumulate parity in the first original shard.
+            data.split_at_mut(stride)
+        };
+        xor_blocks(simd, dst, rest);
+    }
+
+    #[inline(always)]
     fn x86_v4c(self, simd: S)
     where
         S: X86V4C,
@@ -50,6 +74,12 @@ impl Transform<'_> {
         } else {
             encode::<S, M>(simd, data, stride, layout);
         }
+    }
+}
+
+fn xor_blocks<S: Simd>(simd: S, dst: &mut [Chunk], blocks: &[Chunk]) {
+    for block in blocks.chunks_exact(dst.len()) {
+        xor(simd, dst, block);
     }
 }
 
