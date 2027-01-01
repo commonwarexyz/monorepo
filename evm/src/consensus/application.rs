@@ -1342,7 +1342,7 @@ where
         let included_senders = output.included_senders;
         let gas_used = output.gas_used;
         let committed_nonces = output.committed_nonces;
-        debug_assert!(limits.fits(&output.included_raws));
+        assert!(limits.fits(&output.included_raws));
         let transactions = output.included_raws;
 
         // The child can prepare a prefix while this block commits.
@@ -1928,7 +1928,8 @@ where
 mod tests {
     use super::*;
     use crate::{BaseFee, BuiltEvmNode, Ed25519Preset, EvmNode, Forks, SchemeBuilder};
-    use commonware_consensus::simplex::marshal::ancestry;
+    use commonware_codec::{Decode as _, Encode as _};
+    use commonware_consensus::{BoundedBlock as _, simplex::marshal::ancestry};
     use commonware_cryptography::{Secret, Signer as _, ed25519};
     use commonware_evm_rules::{
         ACCOUNT_MANAGER_ADDRESS, AdminValidatorPolicy, DEFAULT_BASE_FEE, StateSnapshot,
@@ -2333,13 +2334,22 @@ mod tests {
             );
             assert!(outcome.rejected_hashes.is_empty());
 
+            // Replay the cold proposal from the wire without the proposer's state reads.
+            type Block = EvmBlock<ed25519::PublicKey, Whole>;
+            let limits = BlockLimits::new(parent.block.inner().header.gas_limit).unwrap();
+            let encoded = child.block.inner().encode();
+            assert!(encoded.len() <= Block::max_encode_size(&limits));
+            let decoded = Block::decode_cfg(encoded, &limits).unwrap();
+            assert_eq!(decoded, *child.block.inner());
+            let received = Digested::compute(decoded, &Sequential).await;
+
             // A replica with no preview checks the exact sequence and all roots.
             let mut follower = validator(&context.child("follower"), (*app.config).clone())
                 .await
                 .application;
             let replay = Box::pin(follower.process(
                 (context.child("replay"), turn(2, digest)),
-                ancestry::from_iter([child.block, parent.block.clone()]),
+                ancestry::from_iter([received, parent.block.clone()]),
                 Databases::fork_batches(&parent.merkleized),
                 Finality::Candidate,
             ))

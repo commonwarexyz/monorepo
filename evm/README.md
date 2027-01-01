@@ -340,8 +340,10 @@ hold existing records.
 
 The leader reserves the signed gas limits of one parallel batch at a time.
 After execution, only the gas charged counts against the next batch.
-The minimum charge for each transaction covers its signed bytes, so this
-one budget also bounds the number of transactions and the size of the body.
+The minimum charge for each transaction covers its signed bytes, including
+the access list. This bounds the transaction count and the size of the body.
+Keys discovered during execution stay local. The proposer sends no
+supplemental key list.
 
 ```text
 block limit       1,000,000 gas

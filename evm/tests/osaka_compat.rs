@@ -21,7 +21,7 @@ use alloy_eips::{
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, keccak256};
 use alloy_sol_types::SolCall as _;
 use alloy_trie::root::ordered_trie_root_encoded;
-use commonware_codec::{Copying, Encode as _, MaxEncodeSize as _, Read as _};
+use commonware_codec::{Copying, Decode as _, Encode as _, MaxEncodeSize as _, Read as _};
 use commonware_coding::Scheme as _;
 use commonware_coding_reed_solomon::ReedSolomon;
 use commonware_consensus::{
@@ -1773,6 +1773,16 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
     assert!(
         block.encode().len() <= EvmBlock::<ed25519::PublicKey, Whole>::max_encode_size(&limits)
     );
+
+    // A proposer cannot append a storage key to a full block.
+    let mut extra = block.encode().to_vec();
+    extra.extend_from_slice(B256::ZERO.as_slice());
+    assert!(matches!(
+        EvmBlock::<ed25519::PublicKey, Whole>::decode_cfg(extra, &limits),
+        Err(commonware_codec::Error::ExtraData(32))
+    ));
+
+    // One extra byte inside the signed body exceeds the same budget.
     block.transactions[1] = Bytes::from(vec![1; limits.body() / 2 + 1]);
     assert!(decode(&block).is_err());
     block.transactions = vec![Bytes::from_static(&[1]); 3];
