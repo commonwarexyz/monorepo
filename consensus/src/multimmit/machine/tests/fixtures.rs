@@ -40,8 +40,8 @@ use crate::{
         },
         mocks::{FnDsa, keys},
         types::{
-            Activity, Artifact, ArtifactId, ChainId, CodecConfig, DaCertificate, DigestedLeader,
-            Extension, LeaderBlock, Lqc, NoVote, Nullification, Nullify, Position,
+            Activity, Artifact, ArtifactId, BlockRef, ChainId, CodecConfig, DaCertificate,
+            DigestedLeader, Extension, LeaderBlock, Lqc, NoVote, Nullification, Nullify, Position,
             SignedLeaderBlock, SignedTransactionBlock, TipRecord, TransactionBlockHeader,
             ViewMessage, ViewProof, Vote, VoteBody, Vqc,
         },
@@ -613,7 +613,7 @@ type RoutedBlock = (
     ArtifactId<Digest>,
     Observation,
     Arc<SignedTransactionBlock<FnDsa, Digest>>,
-    bool,
+    Option<Vec<BlockRef<Digest>>>,
 );
 
 /// An accepted step with no capabilities, to seed [`settle`] when driving the machine outside an
@@ -647,7 +647,7 @@ pub(super) fn route_blocks(
                             block,
                             custodied,
                         }),
-                    ) => Some((*id, *observation, block.clone(), *custodied)),
+                    ) => Some((*id, *observation, block.clone(), custodied.clone())),
                     _ => None,
                 })
                 .expect("an authenticated block must route to its chain plane")
@@ -666,7 +666,7 @@ pub(super) fn plane_eligible_run(
     machine: &TestMachine,
     chain: u32,
     routed: &[RoutedBlock],
-) -> (Vec<Arc<SignedTransactionBlock<Suite, Digest>>>, Height) {
+) -> DaVotesOffer<Suite, Digest> {
     let chain_id = ChainId::new(chain);
     let mut plane = InlineChain::new(
         machine.profile(),
@@ -680,12 +680,11 @@ pub(super) fn plane_eligible_run(
                 id: *id,
                 observation: *observation,
                 block: Arc::clone(block),
-                custodied: *custodied,
+                custodied: custodied.clone(),
             }));
         }
     }
-    let run = plane.offer(machine.generation());
-    (run.candidates, run.ready_through)
+    plane.offer()
 }
 
 /// Offers the machine the eligible DA-vote run its chain's validator task would offer from
@@ -702,14 +701,8 @@ pub(super) fn offer_eligible(
 /// Stages one chain's eligible DA-vote run into the machine's frontier shadow without draining it,
 /// so a test can arm several chains and capture the whole frontier atomically in one later drain.
 pub(super) fn stage_eligible(machine: &mut TestMachine, chain: u32, routed: &[RoutedBlock]) {
-    let (candidates, ready_through) = plane_eligible_run(machine, chain, routed);
-    let offered = machine.offer_da_votes(DaVotesOffer {
-        generation: machine.generation(),
-        chain: ChainId::new(chain),
-        candidates,
-        ready_through,
-    });
-    assert_eq!(offered, StepStatus::Accepted);
+    let offer = plane_eligible_run(machine, chain, routed);
+    assert_eq!(machine.offer_da_votes(offer), StepStatus::Accepted);
 }
 
 pub(super) fn symbolic_da_certificate(

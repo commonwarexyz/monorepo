@@ -1,7 +1,7 @@
 //! Deterministic application and attachment fixtures for attached-actor tests.
 
 use crate::{
-    Automaton, Epochable, Heightable, Relay, Reporter,
+    Automaton, Epochable, Heightable, History, Relay, Reporter,
     multimmit::{
         scheme::Scheme,
         types::{Activity as MultimmitActivity, ChainId, Context},
@@ -15,15 +15,7 @@ use commonware_utils::{
     channel::{oneshot, ring},
     sync::Mutex,
 };
-use std::{
-    collections::VecDeque,
-    future::Future,
-    marker::PhantomData,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{collections::VecDeque, marker::PhantomData, sync::Arc};
 
 /// Namespace for the commitments [`MockApplication`] builds.
 const BLOCK_NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MOCK_APPLICATION_BLOCK";
@@ -56,15 +48,19 @@ impl commonware_p2p::Blocker for RecordingBlocker {
 }
 
 #[cfg(test)]
-type VerifyPayload = dyn Fn(Context<Sha256Digest>, Sha256Digest) -> futures::future::BoxFuture<'static, bool>
-    + Send
-    + Sync;
+type VerifyPayload =
+    dyn Fn(Context<Sha256Digest>, Sha256Digest, oneshot::Sender<bool>) + Send + Sync;
 
 /// Observable state of one [`MockApplication`].
 #[derive(Default)]
 pub struct MockApplicationLog {
     /// Number of proposals requested.
     pub proposed: u64,
+    /// First branch delivered to a build and a custody check, respectively.
+    #[cfg(test)]
+    pub(crate) first_proposal: Option<History<Sha256Digest>>,
+    #[cfg(test)]
+    pub(crate) first_verification: Option<History<Sha256Digest>>,
     /// Number of bodies built.
     pub built: u64,
     /// Maps a build context to a concrete body's commitment when the application also drives
@@ -104,30 +100,84 @@ impl BuildPolicy {
     }
 }
 
-/// State shared by a [`MockGate`] and the application operation it holds.
-struct GateState {
-    started: Mutex<Option<oneshot::Sender<()>>>,
-    release: Mutex<Option<oneshot::Receiver<()>>>,
-    active: AtomicBool,
+/// The gate owns the response until release. A cancelled request closes its receiver.
+enum Pending {
+    Build(
+        MockApplication,
+        Context<Sha256Digest>,
+        oneshot::Sender<Sha256Digest>,
+    ),
+    Verify(
+        MockApplication,
+        Context<Sha256Digest>,
+        Sha256Digest,
+        oneshot::Sender<bool>,
+    ),
 }
 
-impl GateState {
-    /// Reports that the held operation started, then waits until its gate releases or drops.
-    async fn pass(&self) {
-        if let Some(started) = self.started.lock().take() {
-            let _ = started.send(());
-        }
-        let release = self.release.lock().take();
-        if let Some(release) = release {
-            let _ = release.await;
+impl Pending {
+    fn complete(self) {
+        match self {
+            Self::Build(app, context, response) => {
+                if response.is_closed() || !app.control.lock().permit_build() {
+                    return;
+                }
+                let mut log = app.log.lock();
+                log.built += 1;
+                let payload = format!("mock payload {}{}", app.salt, log.built);
+                let commitment = MockApplication::block_digest(context, payload.as_bytes());
+                #[cfg(any(test, feature = "fuzz"))]
+                let commitment = log.body.map_or(commitment, |body| body(context));
+                log.builds.push((context, commitment));
+
+                // A gated receiver can inspect the log as soon as it wakes.
+                drop(log);
+                let _ = response.send(commitment);
+            }
+            Self::Verify(app, context, payload, response) => {
+                #[cfg(test)]
+                if app.verify_result == Some(true) {
+                    // The validator can inspect the request recorded in the log.
+                    let validate = app.log.lock().validate.clone();
+                    if let Some(validate) = validate {
+                        if !response.is_closed() {
+                            validate(context, payload, response);
+                        }
+                        return;
+                    }
+                }
+                #[cfg(not(test))]
+                let _ = (context, payload);
+                if let Some(result) = app.verify_result {
+                    let _ = response.send(result);
+                }
+            }
         }
     }
+
+    fn dispatch(self, gate: Option<GateSender>) {
+        if let Some(gate) = gate {
+            let _ = gate.started.send(());
+            if let Err(pending) = gate.pending.send(self) {
+                pending.complete();
+            }
+        } else {
+            self.complete();
+        }
+    }
+}
+
+/// Early release passes the result through. The start notification
+/// still occupies its slot until the operation starts or the gate drops.
+struct GateSender {
+    started: oneshot::Sender<()>,
+    pending: oneshot::Sender<Pending>,
 }
 
 /// A pending verification gate, optionally limited to one chain height.
 struct VerificationGate {
     height: Option<Height>,
-    state: Arc<GateState>,
+    sender: GateSender,
 }
 
 /// The application's mutable controls, shared by every clone.
@@ -135,7 +185,7 @@ struct Control {
     /// Requests to decline before `build_policy` applies. The policy setters leave it intact.
     declines: u64,
     build_policy: BuildPolicy,
-    build_gate: Option<Arc<GateState>>,
+    build_gate: Option<GateSender>,
     verify_gates: VecDeque<VerificationGate>,
 }
 
@@ -152,61 +202,53 @@ impl Control {
 
 /// One-shot control over a mock application's next build or verification result.
 pub struct MockGate {
-    started: Option<oneshot::Receiver<()>>,
-    release: Option<oneshot::Sender<()>>,
-    state: Arc<GateState>,
+    started: oneshot::Receiver<()>,
+    pending: oneshot::Receiver<Pending>,
 }
 
 impl MockGate {
-    fn new() -> Self {
-        let (started_sender, started) = oneshot::channel();
-        let (release, release_receiver) = oneshot::channel();
-        Self {
-            started: Some(started),
-            release: Some(release),
-            state: Arc::new(GateState {
-                started: Mutex::new(Some(started_sender)),
-                release: Mutex::new(Some(release_receiver)),
-                active: AtomicBool::new(true),
-            }),
-        }
+    fn new() -> (GateSender, Self) {
+        let (start, started) = oneshot::channel();
+        let (hold, pending) = oneshot::channel();
+        (
+            GateSender {
+                started: start,
+                pending: hold,
+            },
+            Self { started, pending },
+        )
     }
 
-    /// Waits until the application operation starts.
+    /// Waits until the application operation starts, even after early release.
     pub async fn wait_started(&mut self) {
-        self.started
-            .take()
-            .expect("application start must be awaited once")
+        (&mut self.started)
             .await
             .expect("application must report operation start");
     }
 
-    /// Releases the pending application result.
+    /// Releases the pending application result, even if the request has not arrived yet.
     pub fn release(&mut self) {
-        self.release
-            .take()
-            .expect("application operation must be released once")
-            .send(())
-            .expect("application must still await release");
+        self.pending.close();
+        if let Ok(pending) = self.pending.try_recv() {
+            pending.complete();
+        }
     }
 
     /// Waits until cancellation drops the pending application operation.
     pub async fn wait_cancelled(&mut self) {
-        let mut release = self
-            .release
-            .take()
-            .expect("application cancellation must be checked once");
-        release.closed().await;
-        assert!(
-            release.send(()).is_err(),
-            "application operation must be dropped",
-        );
+        match (&mut self.pending)
+            .await
+            .expect("application operation must be pending")
+        {
+            Pending::Build(_, _, mut response) => response.closed().await,
+            Pending::Verify(_, _, _, mut response) => response.closed().await,
+        }
     }
 }
 
 impl Drop for MockGate {
     fn drop(&mut self) {
-        self.state.active.store(false, Ordering::Release);
+        self.release();
     }
 }
 
@@ -333,8 +375,8 @@ impl MockApplication {
 
     /// Holds the next build until the returned gate is released or dropped.
     pub fn gate_build(&self) -> MockGate {
-        let gate = MockGate::new();
-        self.control.lock().build_gate = Some(Arc::clone(&gate.state));
+        let (sender, gate) = MockGate::new();
+        self.control.lock().build_gate = Some(sender);
         gate
     }
 
@@ -366,11 +408,10 @@ impl MockApplication {
         heights
             .into_iter()
             .map(|height| {
-                let gate = MockGate::new();
-                control.verify_gates.push_back(VerificationGate {
-                    height,
-                    state: Arc::clone(&gate.state),
-                });
+                let (sender, gate) = MockGate::new();
+                control
+                    .verify_gates
+                    .push_back(VerificationGate { height, sender });
                 gate
             })
             .collect()
@@ -386,87 +427,52 @@ impl Automaton for MockApplication {
     type Context = Context<Sha256Digest>;
     type Digest = Sha256Digest;
 
-    #[expect(
-        clippy::async_yields_async,
-        reason = "the Automaton contract returns a receiver for separately cancelable application work"
-    )]
     fn propose(
         &mut self,
         context: Self::Context,
-    ) -> impl Future<Output = oneshot::Receiver<Self::Digest>> + Send {
-        let log = Arc::clone(&self.log);
-        let control = Arc::clone(&self.control);
-        let salt = self.salt;
-        let gate = self.control.lock().build_gate.take();
-        async move {
-            let (sender, receiver) = oneshot::channel();
-            log.lock().proposed += 1;
-            if let Some(gate) = gate {
-                gate.pass().await;
-            }
-            if !control.lock().permit_build() {
-                drop(sender);
-                return receiver;
-            }
-            let commitment = {
-                let mut log = log.lock();
-                log.built += 1;
-                let payload = format!("mock payload {salt}{}", log.built);
-                let commitment = Self::block_digest(context, payload.as_bytes());
-                #[cfg(any(test, feature = "fuzz"))]
-                let commitment = log.body.map_or(commitment, |body| body(context));
-                log.builds.push((context, commitment));
-                commitment
-            };
-            let _ = sender.send(commitment);
-            receiver
+        _history: History<Self::Digest>,
+    ) -> oneshot::Receiver<Self::Digest> {
+        let (response, receiver) = oneshot::channel();
+        {
+            let mut log = self.log.lock();
+            log.proposed += 1;
+            #[cfg(test)]
+            log.first_proposal.get_or_insert(_history);
         }
+        let gate = self.control.lock().build_gate.take();
+        Pending::Build(self.clone(), context, response).dispatch(gate);
+        receiver
     }
 
-    #[expect(
-        clippy::async_yields_async,
-        reason = "the Automaton contract returns a receiver for separately cancelable application work"
-    )]
     fn verify(
         &mut self,
         context: Self::Context,
         payload: Self::Digest,
-    ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
-        let log = Arc::clone(&self.log);
+        _history: History<Self::Digest>,
+    ) -> oneshot::Receiver<bool> {
+        let (response, receiver) = oneshot::channel();
+        {
+            let mut log = self.log.lock();
+            log.verifications.push((context, payload));
+            #[cfg(test)]
+            log.first_verification.get_or_insert(_history);
+        }
         let gate = if self.gate_chain.is_none_or(|chain| chain == context.chain()) {
             let mut control = self.control.lock();
             control
                 .verify_gates
-                .retain(|gate| gate.state.active.load(Ordering::Acquire));
+                .retain(|gate| !gate.sender.started.is_closed());
             control
                 .verify_gates
                 .iter()
                 .position(|gate| gate.height.is_none_or(|height| height == context.height()))
                 .and_then(|index| control.verify_gates.remove(index))
-                .map(|gate| gate.state)
+                .map(|gate| gate.sender)
         } else {
             None
         };
-        let result = self.verify_result;
-        async move {
-            let (sender, receiver) = oneshot::channel();
-            log.lock().verifications.push((context, payload));
-            #[cfg(test)]
-            let result = {
-                let validate = log.lock().validate.clone();
-                match (result, validate) {
-                    (Some(true), Some(validate)) => Some(validate(context, payload).await),
-                    _ => result,
-                }
-            };
-            if let Some(gate) = gate {
-                gate.pass().await;
-            }
-            if let Some(result) = result {
-                let _ = sender.send(result);
-            }
-            receiver
-        }
+        Pending::Verify(self.clone(), context, payload, response).dispatch(gate);
+        receiver
     }
 }
 
@@ -509,6 +515,114 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Epoch;
+    use futures::FutureExt as _;
+    use std::{
+        pin::Pin,
+        task::{Context as TaskContext, Wake, Waker},
+    };
+
+    /// The validation hook can inspect the request that invoked it.
+    #[test]
+    fn validation_can_read_the_application_log() {
+        // Observe the request inside the hook without keeping the log alive.
+        let mut app = MockApplication::new();
+        let observed = Arc::downgrade(&app.log());
+        app.log().lock().validate = Some(Arc::new(move |context, payload, response| {
+            let log = observed.upgrade().unwrap();
+            assert_eq!(
+                log.try_lock()
+                    .expect("validation must have access to the log")
+                    .verifications,
+                [(context, payload)]
+            );
+            response.send(true).unwrap();
+        }));
+
+        // The application records the request before asking for a verdict.
+        let parent = Sha256::hash(&[b"parent"]);
+        let context = Context::new(Epoch::zero(), ChainId::new(0), Height::new(1), parent).unwrap();
+        let mut result = app.verify(context, Sha256::hash(&[b"body"]), History::suffix([parent]));
+        assert_eq!(result.try_recv(), Ok(true));
+    }
+
+    /// Releasing a build can wake a consumer that inspects the completed proposal.
+    #[test]
+    fn build_wakes_after_unlocking_the_application_log() {
+        // The receiver's waker runs inside the send.
+        struct Inspect(Arc<Mutex<MockApplicationLog>>);
+
+        impl Wake for Inspect {
+            fn wake(self: Arc<Self>) {
+                let log = self
+                    .0
+                    .try_lock()
+                    .expect("the receiver must have access to the log");
+                assert_eq!(log.builds.len(), 1);
+            }
+        }
+
+        // Park the receiver before the gate releases the build.
+        let mut app = MockApplication::new();
+        let mut gate = app.gate_build();
+        let parent = Sha256::hash(&[b"parent"]);
+        let context = Context::new(Epoch::zero(), ChainId::new(0), Height::new(1), parent).unwrap();
+        let mut result = app.propose(context, History::suffix([parent]));
+        let waker = Waker::from(Arc::new(Inspect(app.log())));
+        let mut cx = TaskContext::from_waker(&waker);
+        assert!(Pin::new(&mut result).poll(&mut cx).is_pending());
+
+        // The published commitment is already in the log when the receiver wakes.
+        gate.release();
+        assert_eq!(
+            app.log().lock().builds,
+            [(context, result.try_recv().unwrap())]
+        );
+    }
+
+    /// Releasing a reserved slot lets that call through. Dropping it removes the slot.
+    #[rstest::rstest]
+    fn release_preserves_verification_order(#[values(false, true)] release: bool) {
+        // Only the second gate will hold a response.
+        let mut app = MockApplication::new();
+        let mut gates = app.gate_verifications(2);
+        let mut second = gates.pop().unwrap();
+        let mut first = gates.pop();
+        if release {
+            first.as_mut().unwrap().release();
+        } else {
+            drop(first.take());
+        }
+
+        // Releasing the result leaves the start notification pending.
+        let mut started = first.as_mut().map(|gate| Box::pin(gate.wait_started()));
+        if let Some(wait) = &mut started {
+            assert!(wait.now_or_never().is_none());
+        }
+
+        // The two calls arrive after the first gate was released or dropped.
+        let parent = Sha256::hash(&[b"parent"]);
+        let mut verify = |height| {
+            let context =
+                Context::new(Epoch::zero(), ChainId::new(0), Height::new(height), parent).unwrap();
+            app.verify(context, Sha256::hash(&[b"body"]), History::suffix([parent]))
+        };
+        let mut one = verify(1);
+        if let Some(wait) = started {
+            assert!(wait.now_or_never().is_some());
+        }
+        let mut two = verify(2);
+        let (ready, held) = if release {
+            (&mut one, &mut two)
+        } else {
+            (&mut two, &mut one)
+        };
+        assert_eq!(ready.try_recv(), Ok(true));
+        assert_eq!(held.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        second.release();
+        assert_eq!(held.try_recv(), Ok(true));
+        assert!(second.wait_started().now_or_never().is_some());
+    }
 
     #[test]
     fn build_policy_spends_permits_then_declines() {

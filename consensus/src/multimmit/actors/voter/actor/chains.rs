@@ -247,10 +247,10 @@ impl<T: VoterTypes> ChainTasks<T> {
             }
         }
         for plane in &mut self.planes {
-            let anchor = machine.machine().certified_anchor(plane.mailbox.chain());
+            let anchor = machine.machine().validator_anchor(plane.mailbox.chain());
             match plane.unstarted.take() {
                 Some(actor) => {
-                    plane.mailbox.started(anchor);
+                    plane.mailbox.started(anchor.block);
                     actor.start(generation, anchor);
                 }
                 None => {

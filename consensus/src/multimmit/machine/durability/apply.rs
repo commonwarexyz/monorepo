@@ -12,7 +12,7 @@ use crate::{
         machine::{
             durability::{
                 Change, DomainEvent, DurableEffect, EffectId, ProducedCarry, ProposalParent,
-                Publication, ReplayError, SignEffect, SignRequest, TransitionReason,
+                Publication, ReplayError, Retained, SignEffect, SignRequest, TransitionReason,
             },
             job::{Generation, Issued},
             reducer::machine::{Lifecycle, Machine},
@@ -245,10 +245,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .map_err(|_| reject(TransitionReason::ViewState))?;
         }
         self.chain
-            .reserve_signing(id, sign)
+            .reserve_signing::<H>(id, sign)
             .map_err(|_| reject(TransitionReason::ChainState))?;
 
         self.admit_durable_effect(id, requests.len(), ids)?;
+        sign.visit_retained(|item| self.retain_history(item));
         let replaced = self
             .durable
             .state
@@ -318,8 +319,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
         // Each plane replaces its entire copy. Publish only the last snapshot for this
         // reservation, after validating every intermediate height in request order.
-        for chain in first.into_iter().chain(others) {
-            self.chain.emit_validator_chosen(chain);
+        if self.lifecycle == Lifecycle::Live {
+            for chain in first.into_iter().chain(others) {
+                self.chain.emit_validator_chosen(chain);
+            }
         }
         Ok(())
     }
@@ -562,8 +565,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if let (Some(id), Some(successor)) = (publication, successor) {
             self.queue_publication(id, successor, vec![artifact_id])?;
         }
+        let live_carry = (self.lifecycle == Lifecycle::Live).then_some(&self.durable.state.carry);
         self.chain
-            .compact_certified::<H>(certificate, block.height())
+            .compact_certified::<H>(certificate, block.height(), live_carry)
             .map_err(|_| reject(TransitionReason::ChainState))?;
         let mut candidates = Vec::new();
         self.store
@@ -599,8 +603,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             })
             .collect::<Vec<_>>();
         for id in obsolete {
-            self.durable.state.local.remove(&id);
-            self.release_durable_artifact(id)?;
+            self.release_local(id)?;
         }
         Ok(())
     }
@@ -955,7 +958,21 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         artifact: &Arc<Artifact<S, H::Digest>>,
     ) -> Result<(), ReplayError> {
         self.durable.state.local.insert(id, Arc::clone(artifact));
+        self.retain_history(Retained::Artifact(artifact));
         self.retain_durable_artifact(id)
+    }
+
+    pub(crate) fn release_local(&mut self, id: ArtifactId<H::Digest>) -> Result<(), ReplayError> {
+        let artifact = self
+            .durable
+            .state
+            .local
+            .remove(&id)
+            .expect("a retired local artifact must still be held");
+        self.chain
+            .da
+            .release_history::<H>(Retained::Artifact(&artifact));
+        self.release_durable_artifact(id)
     }
 
     /// Admits a publication and queues it in the outbox with its discharges.
@@ -994,6 +1011,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .signing_reservations
             .remove(&id)
             .ok_or(reject(TransitionReason::Signing))?;
+        if let [SignRequest::TransactionBlock(header)] = effect.requests() {
+            self.chain.da.release_link::<H>(header);
+        }
         self.release_durable_effect(id, &DurableEffect::Sign(effect))
     }
 

@@ -10,7 +10,7 @@ use crate::{
         algebra::ValidatedVqc,
         machine::{
             artifact::Dependency,
-            durability::{ReplayError, TransitionReason},
+            durability::{ReplayError, Retained, TransitionReason},
             input::StepError,
             util::{drain_prefix, retire_prefix},
             view::RetireFloors,
@@ -61,12 +61,19 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             !matches!(dependency, Dependency::Leader { round, .. }
                 if !round.view().is_zero() && round.view() <= transition_floor)
         });
-        let retired_parents = self.views.retire(RetireFloors {
-            transitions: transition_floor,
-            parents: finality_floor.max(anchor_view),
-            anchor,
-            reports: self.retention_floor(),
-        });
+        let retired_parents = self.views.retire(
+            RetireFloors {
+                transitions: transition_floor,
+                parents: finality_floor.max(anchor_view),
+                anchor,
+                reports: self.retention_floor(),
+            },
+            |artifact| {
+                self.chain
+                    .da
+                    .release_history::<H>(Retained::Artifact(artifact))
+            },
+        );
         self.finality.retire_proofs_through(finality_floor);
         for id in retired_parents {
             self.dependencies.forget(&Dependency::Vqc(id));
@@ -161,8 +168,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             })
             .collect::<Vec<_>>();
         for id in local {
-            self.durable.state.local.remove(&id);
-            self.release_durable_artifact(id)?;
+            self.release_local(id)?;
         }
 
         let forwarded = drain_prefix(&mut self.durable.state.forwarded_vqcs, |view| {
@@ -270,7 +276,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     pub(super) fn forget_retired_artifacts(&mut self) -> Result<(), StepError> {
         let retired = self.durable.state.retired_view;
         let accountability_floor = self.retention_floor();
-        self.accountability
+        self.chain
+            .accountability
             .retire(accountability_floor, &self.durable.state.certified_tips);
         let mut candidates = take(&mut self.store.retirement_pending);
         self.store.sweep_retired_views(retired, &mut candidates);

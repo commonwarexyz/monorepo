@@ -7,6 +7,7 @@
 
 use super::{
     chain::ChainError,
+    durability::Retained,
     util::{ObservedList, retire_prefix},
     verification::Observation,
 };
@@ -110,6 +111,11 @@ pub(super) struct PerChainDa<S: Scheme, D: Digest> {
     candidates: BTreeMap<Height, BTreeMap<BlockRef<D>, CertificateCandidates<S, D>>>,
     /// The parent each observed header names, by height and then block.
     ancestry: BTreeMap<Height, BTreeMap<BlockRef<D>, BlockRef<D>>>,
+    /// Incomplete paths shared with the validator. A late certificate can fill
+    /// a gap even after an intermediate header retires.
+    pub(super) suffixes: Vec<(BlockRef<D>, Arc<[D]>)>,
+    /// Parent links and the number of holders that outlive ordinary DA retirement.
+    retained: BTreeMap<BlockRef<D>, (BlockRef<D>, usize)>,
     /// The contiguous eligible DA-vote run the chain plane last offered, lowest height first. The
     /// machine drains it in its reservation loop and reads it synchronously at vote and proposal
     /// time as its copy of the plane's eligible frontier.
@@ -136,9 +142,66 @@ impl<S: Scheme, D: Digest> PerChainDa<S, D> {
             )]),
             candidates: BTreeMap::new(),
             ancestry: BTreeMap::new(),
+            suffixes: Vec::new(),
+            retained: BTreeMap::new(),
             offered: Vec::new(),
             ready_through: genesis.height(),
         }
+    }
+
+    /// A link below the tip can extend any branch. A link at the tip's height
+    /// can extend a rival still named by a custodied descendant.
+    pub(super) fn settled_at_or_above(&self, height: Height) -> Option<BlockRef<D>> {
+        let settled = self.data_retired_through;
+        if height > settled {
+            return None;
+        }
+        self.certified.get(&settled).map(|tip| tip.block)
+    }
+
+    /// Pending descendants can follow any observed header at the retiring height.
+    pub(super) fn branches_at(&self, height: Height) -> impl Iterator<Item = BlockRef<D>> + '_ {
+        self.ancestry
+            .get(&height)
+            .into_iter()
+            .flat_map(|links| links.keys().copied())
+    }
+
+    /// Signing and publishing a DA vote keep the exact header of the
+    /// recorded choice. A covered vote or a rival can lack that choice.
+    fn retained_block<H: Hasher<Digest = D>>(
+        &self,
+        header: &TransactionBlockHeader<D>,
+    ) -> BlockRef<D> {
+        self.local_da_votes
+            .get(&header.height())
+            .filter(|choice| choice.header() == header)
+            .map_or_else(|| header.block_ref::<H>(), DaChoice::block_ref)
+    }
+
+    /// Recovery restores choices and certified tips without rebuilding every observed link.
+    pub(super) fn parent_of(&self, block: BlockRef<D>) -> Option<BlockRef<D>> {
+        let height = block.height();
+        if let Some(parent) = self
+            .ancestry
+            .get(&height)
+            .and_then(|links| links.get(&block))
+        {
+            return Some(*parent);
+        }
+        if let Some(choice) = self.local_da_votes.get(&height)
+            && choice.block_ref() == block
+        {
+            return Some(choice.header().parent_ref());
+        }
+        if let Some(&(parent, _)) = self.retained.get(&block) {
+            return Some(parent);
+        }
+        let certified = self
+            .certified
+            .get(&height)
+            .filter(|entry| entry.block == block)?;
+        Some(certified.certificate.as_ref()?.header().parent_ref())
     }
 
     /// Returns whether `header` directly extends `voted_tip`.
@@ -211,6 +274,49 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
             chains,
             next_da_chain: 0,
             discarded_certificates: Vec::new(),
+        }
+    }
+
+    /// Hold a link for one signed proposal, vote or signing reservation.
+    /// Return the settled tip when the link can extend its current prefix.
+    pub(super) fn retain_link<H: Hasher<Digest = D>>(
+        &mut self,
+        header: &TransactionBlockHeader<D>,
+    ) -> Option<BlockRef<D>> {
+        let chain = &mut self.chains[header.chain().index()];
+        let block = chain.retained_block::<H>(header);
+        let refresh = chain
+            .settled_at_or_above(block.height())
+            .filter(|_| chain.parent_of(block).is_none());
+        let (_, holders) = chain
+            .retained
+            .entry(block)
+            .or_insert((header.parent_ref(), 0));
+        *holders = holders
+            .checked_add(1)
+            .expect("history reference count overflow");
+        refresh
+    }
+
+    pub(super) fn release_history<H: Hasher<Digest = D>>(&mut self, item: Retained<'_, S, D>) {
+        item.visit_headers(|header| self.release_link::<H>(header));
+    }
+
+    pub(super) fn release_link<H: Hasher<Digest = D>>(
+        &mut self,
+        header: &TransactionBlockHeader<D>,
+    ) {
+        let chain = &mut self.chains[header.chain().index()];
+        let block = chain.retained_block::<H>(header);
+        let links = &mut chain.retained;
+        let (_, holders) = links
+            .get_mut(&block)
+            .expect("retained header must have a link");
+        *holders = holders
+            .checked_sub(1)
+            .expect("history reference count underflow");
+        if *holders == 0 {
+            links.remove(&block);
         }
     }
 

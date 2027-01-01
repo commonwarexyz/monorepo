@@ -68,6 +68,15 @@ impl<D: Digest> AccountabilityState<D> {
         }
     }
 
+    /// The first authenticated producer header at this position, while retained.
+    pub(super) fn producer_header(
+        &self,
+        chain: ChainId,
+        height: Height,
+    ) -> Option<&TransactionBlockHeader<D>> {
+        self.producer.get(&(chain, height))
+    }
+
     /// Records one verified artifact and the votes in its verified transcript, and returns the
     /// participants they newly prove faulty.
     pub(super) fn observe<H: Hasher<Digest = D>, S: Scheme>(

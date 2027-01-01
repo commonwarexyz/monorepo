@@ -6,7 +6,7 @@ use commonware_actor::{
     mailbox::{Overflow, Policy, Sender},
 };
 use commonware_consensus::{
-    Automaton, Reporter,
+    Automaton, History, Reporter,
     multimmit::{
         FinalityFact,
         types::{Activity, BlockRef, ChainId, Context, Placement},
@@ -16,12 +16,7 @@ use commonware_consensus::{
 use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
 use commonware_runtime::Clock;
 use commonware_utils::channel::oneshot;
-use std::{
-    collections::VecDeque,
-    future::{Future, ready},
-    sync::Arc,
-    time::SystemTime,
-};
+use std::{collections::VecDeque, sync::Arc, time::SystemTime};
 
 /// Work sent to the application actor.
 pub(super) enum Message {
@@ -67,7 +62,7 @@ pub(super) enum Message {
 
 impl Message {
     /// Returns whether the requester stopped waiting for the answer.
-    fn is_obsolete(&self) -> bool {
+    pub(super) fn is_obsolete(&self) -> bool {
         match self {
             Self::Propose { response, .. } => response.is_closed(),
             Self::Verify { response, .. } => response.is_closed(),
@@ -167,6 +162,8 @@ impl<C: Clock> Mailbox<C> {
     }
 }
 
+// The workload generates each body from its context. Custody checks the resulting
+// header against the durable block, so neither operation reads ancestor bodies.
 impl<C: Clock> Automaton for Mailbox<C> {
     type Context = Context<Sha256Digest>;
     type Digest = Sha256Digest;
@@ -174,24 +171,26 @@ impl<C: Clock> Automaton for Mailbox<C> {
     fn propose(
         &mut self,
         context: Self::Context,
-    ) -> impl Future<Output = oneshot::Receiver<Self::Digest>> + Send {
+        _: History<Self::Digest>,
+    ) -> oneshot::Receiver<Self::Digest> {
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::Propose { context, response });
-        ready(receiver)
+        receiver
     }
 
     fn verify(
         &mut self,
         context: Self::Context,
         body: Self::Digest,
-    ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
+        _: History<Self::Digest>,
+    ) -> oneshot::Receiver<bool> {
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::Verify {
             context,
             body,
             response,
         });
-        ready(receiver)
+        receiver
     }
 }
 

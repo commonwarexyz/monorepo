@@ -3,7 +3,7 @@
 
 use super::relay::Relay;
 use crate::{
-    Automaton as Au, CertifiableAutomaton as CAu, Handoff, Relay as Re,
+    Automaton as Au, CertifiableAutomaton as CAu, Handoff, History, Relay as Re,
     simplex::{Plan, types::Context},
     types::{Epoch, Round},
 };
@@ -11,7 +11,7 @@ use bytes::Bytes;
 use commonware_actor::Feedback;
 use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::{Digest, Hasher};
-use commonware_macros::select_loop;
+use commonware_macros::{select, select_loop};
 use commonware_p2p::Recipients;
 use commonware_runtime::{Clock, ContextCell, Handle, Spawner, spawn_cell};
 use commonware_utils::{
@@ -25,7 +25,9 @@ use rand::{Rng, RngExt as _};
 use rand_distr::{Distribution, Normal};
 use std::{
     collections::{HashMap, HashSet},
+    future::poll_fn,
     sync::Arc,
+    task::Poll,
     time::Duration,
 };
 use tracing::debug;
@@ -33,20 +35,24 @@ use tracing::debug;
 pub enum Message<D: Digest, N: Array> {
     Prepare {
         context: Context<D, N>,
+        history: History<D>,
         response: oneshot::Sender<Handoff<D>>,
     },
     Propose {
         context: Context<D, N>,
+        history: History<D>,
         response: oneshot::Sender<D>,
     },
     Verify {
         context: Context<D, N>,
         payload: D,
+        history: History<D>,
         response: oneshot::Sender<bool>,
     },
     Certify {
         round: Round,
         payload: D,
+        history: History<D>,
         response: oneshot::Sender<bool>,
     },
     Broadcast {
@@ -70,22 +76,31 @@ impl<D: Digest, N: Array> Au for Mailbox<D, N> {
     type Digest = D;
     type Context = Context<D, N>;
 
-    async fn propose(&mut self, context: Self::Context) -> oneshot::Receiver<Self::Digest> {
+    fn propose(
+        &mut self,
+        context: Self::Context,
+        history: History<Self::Digest>,
+    ) -> oneshot::Receiver<Self::Digest> {
         let (response, receiver) = oneshot::channel();
-        self.sender
-            .send_lossy(Message::Propose { context, response });
+        self.sender.send_lossy(Message::Propose {
+            context,
+            history,
+            response,
+        });
         receiver
     }
 
-    async fn verify(
+    fn verify(
         &mut self,
         context: Self::Context,
         payload: Self::Digest,
+        history: History<Self::Digest>,
     ) -> oneshot::Receiver<bool> {
         let (response, receiver) = oneshot::channel();
         self.sender.send_lossy(Message::Verify {
             context,
             payload,
+            history,
             response,
         });
         receiver
@@ -93,21 +108,31 @@ impl<D: Digest, N: Array> Au for Mailbox<D, N> {
 }
 
 impl<D: Digest, N: Array> CAu for Mailbox<D, N> {
-    async fn prepare(
+    fn prepare(
         &mut self,
         context: Self::Context,
+        history: History<Self::Digest>,
     ) -> oneshot::Receiver<Handoff<Self::Digest>> {
         let (response, receiver) = oneshot::channel();
-        self.sender
-            .send_lossy(Message::Prepare { context, response });
+        self.sender.send_lossy(Message::Prepare {
+            context,
+            history,
+            response,
+        });
         receiver
     }
 
-    async fn certify(&mut self, round: Round, payload: Self::Digest) -> oneshot::Receiver<bool> {
+    fn certify(
+        &mut self,
+        round: Round,
+        payload: Self::Digest,
+        history: History<Self::Digest>,
+    ) -> oneshot::Receiver<bool> {
         let (tx, rx) = oneshot::channel();
         self.sender.send_lossy(Message::Certify {
             round,
             payload,
+            history,
             response: tx,
         });
         rx
@@ -152,6 +177,10 @@ type VerifyObserver<H, N> =
 /// so a test decides when (or whether) to answer it.
 type VerifyHolder<H, N> =
     Box<dyn Fn(Context<<H as Hasher>::Digest, N>, oneshot::Sender<bool>) + Send + 'static>;
+
+/// Observer invoked with the round and history of every proposal, prepare, verification, and
+/// certification request. The candidate payload is present only for certification.
+pub type HistoryObserver<D> = Box<dyn Fn(Round, Option<D>, &History<D>) + Send + 'static>;
 
 /// Callback that receives a certification request's round, payload, and response sender.
 type CertificationController<D> = Box<dyn Fn(Round, D, oneshot::Sender<bool>) + Send + 'static>;
@@ -211,6 +240,7 @@ pub struct Application<E: Clock + Rng + Spawner, H: Hasher, N: Array> {
     handoff: Handoff<()>,
     drop_verifications: bool,
     should_certify: Certifier<H::Digest>,
+    history_observer: Option<HistoryObserver<H::Digest>>,
 
     pending: HashMap<H::Digest, Bytes>,
     seen: HashMap<H::Digest, Bytes>,
@@ -277,6 +307,7 @@ impl<E: Clock + Rng + Spawner, H: Hasher, N: Array> Application<E, H, N> {
                 handoff: Handoff::Wait,
                 drop_verifications: false,
                 should_certify: cfg.should_certify,
+                history_observer: None,
 
                 pending: HashMap::new(),
                 seen: HashMap::new(),
@@ -335,9 +366,35 @@ impl<E: Clock + Rng + Spawner, H: Hasher, N: Array> Application<E, H, N> {
         self.verify_holder = Some(holder);
     }
 
+    /// Sets the observer called with the history of each propose, prepare, verify, and certify
+    /// request.
+    pub fn set_history_observer(&mut self, observer: HistoryObserver<H::Digest>) {
+        self.history_observer = Some(observer);
+    }
+
+    /// Passes a request's round, certification candidate, and history to the history observer,
+    /// if one is set.
+    fn observe_history(
+        &self,
+        round: Round,
+        candidate: Option<H::Digest>,
+        history: &History<H::Digest>,
+    ) {
+        if let Some(observer) = &self.history_observer {
+            observer(round, candidate, history);
+        }
+    }
+
     #[cfg(not(feature = "mocks"))]
     fn panic(&self, msg: &str) -> ! {
         panic!("[{:?}] {}", self.me, msg);
+    }
+
+    async fn answer<T>(mut response: oneshot::Sender<T>, work: impl Future<Output = T>) {
+        select! {
+            _ = response.closed() => (),
+            value = work => { response.send_lossy(value); },
+        }
     }
 
     /// When proposing a block, we do not care if the parent is verified (or even in our possession).
@@ -423,14 +480,18 @@ impl<E: Clock + Rng + Spawner, H: Hasher, N: Array> Application<E, H, N> {
         &mut self,
         round: Round,
         payload: H::Digest,
-        _contents: Bytes,
-        response: oneshot::Sender<bool>,
+        mut response: oneshot::Sender<bool>,
     ) {
-        // Simulate the certify latency
+        // A queued request may already have lost its caller. Leave the
+        // shared random stream untouched until the delay is needed.
+        if response.is_closed() {
+            return;
+        }
         let duration = self.certify_latency.sample(self.context.as_mut());
-        self.context
-            .sleep(Duration::from_millis(duration as u64))
-            .await;
+        select! {
+            _ = response.closed() => return,
+            _ = self.context.sleep(Duration::from_millis(duration as u64)) => (),
+        }
 
         // Complete, hand off, park, or drop the response as configured.
         match &self.should_certify {
@@ -500,12 +561,27 @@ impl<E: Clock + Rng + Spawner, H: Hasher, N: Array> Application<E, H, N> {
             on_stopped => {
                 debug!("context shutdown, stopping application");
             },
+            // A missing payload may never arrive to release canceled waiters.
+            _ = poll_fn(|cx| {
+                if waiters.values_mut().flatten().any(|(_, tx)| tx.poll_closed(cx).is_ready()) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }) => {
+                waiters.retain(|_, waiting| {
+                    waiting.retain(|(_, tx)| !tx.is_closed());
+                    !waiting.is_empty()
+                });
+            },
             Some(message) = self.mailbox.recv() else break => {
                 match message {
                     Message::Prepare {
                         context,
-                        response,
+                        history,
+                        mut response,
                     } => {
+                        self.observe_history(context.round, None, &history);
                         if let Some(observer) = &self.propose_observer {
                             observer(context.clone());
                         }
@@ -522,7 +598,10 @@ impl<E: Clock + Rng + Spawner, H: Hasher, N: Array> Application<E, H, N> {
                             continue;
                         }
                         let round = context.round;
-                        let digest = self.propose(context).await;
+                        let digest = select! {
+                            _ = response.closed() => continue,
+                            digest = self.propose(context) => digest,
+                        };
                         let proposal = decision.map(|()| digest);
                         if let Some(controller) = &self.handoff_controller {
                             controller(round, proposal, response);
@@ -530,7 +609,8 @@ impl<E: Clock + Rng + Spawner, H: Hasher, N: Array> Application<E, H, N> {
                             response.send_lossy(proposal);
                         }
                     }
-                    Message::Propose { context, response } => {
+                    Message::Propose { context, history, response } => {
+                        self.observe_history(context.round, None, &history);
                         if let Some(observer) = &self.propose_observer {
                             observer(context.clone());
                         }
@@ -541,14 +621,15 @@ impl<E: Clock + Rng + Spawner, H: Hasher, N: Array> Application<E, H, N> {
                         if self.drop_proposals {
                             continue;
                         }
-                        let digest = self.propose(context).await;
-                        response.send_lossy(digest);
+                        Self::answer(response, self.propose(context)).await;
                     }
                     Message::Verify {
                         context,
                         payload,
+                        history,
                         response,
                     } => {
+                        self.observe_history(context.round, None, &history);
                         if let Some(observer) = &self.verify_observer {
                             observer(context.clone(), payload);
                         }
@@ -560,8 +641,8 @@ impl<E: Clock + Rng + Spawner, H: Hasher, N: Array> Application<E, H, N> {
                             continue;
                         }
                         if let Some(contents) = self.seen.get(&payload) {
-                            let verified = self.verify(context, payload, contents.clone()).await;
-                            response.send_lossy(verified);
+                            let verify = self.verify(context, payload, contents.clone());
+                            Self::answer(response, verify).await;
                         } else {
                             waiters
                                 .entry(payload)
@@ -572,10 +653,11 @@ impl<E: Clock + Rng + Spawner, H: Hasher, N: Array> Application<E, H, N> {
                     Message::Certify {
                         round,
                         payload,
+                        history,
                         response,
                     } => {
-                        let contents = self.seen.get(&payload).cloned().unwrap_or_default();
-                        self.certify(round, payload, contents, response).await;
+                        self.observe_history(round, Some(payload), &history);
+                        self.certify(round, payload, response).await;
                     }
                     Message::Broadcast { payload, plan } => {
                         self.broadcast(payload, plan);
@@ -589,11 +671,139 @@ impl<E: Clock + Rng + Spawner, H: Hasher, N: Array> Application<E, H, N> {
                 // Check if we have a waiter
                 if let Some(waiters) = waiters.remove(&digest) {
                     for (context, sender) in waiters {
-                        let verified = self.verify(context, digest, contents.clone()).await;
-                        sender.send_lossy(verified);
+                        let verify = self.verify(context, digest, contents.clone());
+                        Self::answer(sender, verify).await;
                     }
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::View;
+    use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
+    use commonware_runtime::{Runner, Supervisor as _, deterministic};
+
+    fn config() -> Config<Sha256, Sha256Digest> {
+        Config {
+            relay: Arc::new(Relay::new()),
+            me: Sha256::hash(&[b"validator"]),
+            propose_latency: (1., 0.),
+            verify_latency: (500., 0.),
+            certify_latency: (500., 0.),
+            should_certify: Certifier::Always,
+        }
+    }
+
+    /// The observer sees a certification even if consensus has stopped waiting.
+    #[test]
+    fn abandoned_certification_still_reports_its_history() {
+        fn first_live_proposal(abandon: bool) -> Sha256Digest {
+            deterministic::Runner::seeded(11).start(|context| async move {
+                // Record certification requests independently of their responses.
+                let cfg = config();
+                let leader = cfg.me;
+                let (mut app, mut mailbox) = Application::new(context.child("app"), cfg);
+                let (tx, mut seen) = mpsc::unbounded_channel();
+                app.set_history_observer(Box::new(move |round, candidate, history| {
+                    if let Some(digest) = candidate {
+                        tx.send_lossy((round, digest, history.clone()));
+                    }
+                }));
+
+                // Cancel before the actor starts, then wait for the following proposal.
+                let parent = genesis::<Sha256>(Epoch::zero());
+                let round = Round::new(Epoch::zero(), View::new(1));
+                let digest = Sha256::hash(&[b"candidate"]);
+                let history = History::anchored([parent]);
+                if abandon {
+                    drop(mailbox.certify(round, digest, history.clone()));
+                }
+                let ctx = Context {
+                    round,
+                    leader,
+                    parent: (View::zero(), parent),
+                };
+                let live = mailbox.propose(ctx, history);
+                let start = context.current();
+                let actor = app.start();
+                let proposal = live.await.unwrap();
+                assert!(
+                    context.current().duration_since(start).unwrap() < Duration::from_millis(50)
+                );
+
+                // Dispatch carries the exact history even though certification did no work.
+                if abandon {
+                    let (actual, candidate, history) = seen.try_recv().unwrap();
+                    assert_eq!((actual, candidate), (round, digest));
+                    assert!(history.is_anchored());
+                    assert_eq!(history.commitments().as_ref(), &[parent]);
+                }
+                assert!(seen.try_recv().is_err());
+                actor.abort();
+                proposal
+            })
+        }
+
+        assert_eq!(first_live_proposal(true), first_live_proposal(false));
+    }
+
+    /// Cancellation frees the actor before it spends the verification delay.
+    #[rstest::rstest]
+    #[case::waiting(true, false)]
+    #[case::verifying(false, true)]
+    #[case::live(false, false)]
+    fn dropped_verification_releases_the_mock_actor(
+        #[case] before_delivery: bool,
+        #[case] during_delay: bool,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(3)).start(|context| async move {
+            let cfg = config();
+            let me = cfg.me;
+            let relay = cfg.relay.clone();
+            let leader = Sha256::hash(&[b"leader"]);
+            let (app, mut mailbox) = Application::new(context.child("app"), cfg);
+            let actor = app.start();
+            let parent = genesis::<Sha256>(Epoch::zero());
+            let round = Round::new(Epoch::zero(), View::new(1));
+            let ctx = Context {
+                round,
+                leader,
+                parent: (View::zero(), parent),
+            };
+            let contents = (round, parent, 7u64).encode();
+            let digest = Sha256::hash(&[&contents]);
+            let history = History::anchored([parent]);
+
+            // Dispatch before the payload arrives, then deliver it during the wait.
+            let mut verification = Some(mailbox.verify(ctx.clone(), digest, history.clone()));
+            context.sleep(Duration::from_millis(5)).await;
+            if before_delivery {
+                drop(verification.take());
+            }
+            relay.broadcast(&leader, Recipients::One(me), (digest, contents));
+            context.sleep(Duration::from_millis(5)).await;
+            if during_delay {
+                drop(verification.take());
+            }
+
+            // A live verification spends the delay. An abandoned one frees the actor.
+            let start = context.current();
+            mailbox.propose(ctx, history).await.unwrap();
+            let elapsed = context.current().duration_since(start).unwrap();
+            if let Some(verdict) = verification {
+                assert!(verdict.await.unwrap());
+                assert!(elapsed >= Duration::from_millis(400));
+            } else {
+                assert!(
+                    elapsed < Duration::from_millis(50),
+                    "canceled verification delayed proposal by {elapsed:?}"
+                );
+            }
+            actor.abort();
+        });
     }
 }

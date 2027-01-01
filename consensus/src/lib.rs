@@ -146,6 +146,9 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     };
     use std::future::Future;
 
+    mod history;
+    pub use history::History;
+
     mod reporter;
     pub use reporter::*;
 
@@ -157,6 +160,11 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     ];
 
     /// Automaton proposes payload commitments and verifies the payloads they identify.
+    ///
+    /// Each request synchronously dispatches work and returns a response receiver. Perform
+    /// application work behind the receiver. When the receiver closes, cancel work owned only
+    /// by that request. Work with an independent owner may continue. This contract also
+    /// applies to [`CertifiableAutomaton`] requests.
     pub trait Automaton: Clone + Send + 'static {
         /// Context is metadata provided by the consensus engine associated with a given payload.
         ///
@@ -184,26 +192,29 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         /// rather than rebuilding them from current local state. If consensus
         /// later abandons a dependency, it also abandons the proposal.
         ///
+        /// `history` is the [`History`] consensus holds on the selected parent branch at
+        /// dispatch. It can be empty. A nonempty history ends at the parent. The
+        /// engine defines which commitments identify blocks on this branch.
+        ///
         /// Closing the response declines this request, which consensus may
         /// treat as final for the context. Keep the response pending when
         /// temporary unavailability should not abandon the context.
         fn propose(
             &mut self,
             context: Self::Context,
-        ) -> impl Future<Output = oneshot::Receiver<Self::Digest>> + Send;
+            history: History<Self::Digest>,
+        ) -> oneshot::Receiver<Self::Digest>;
 
         /// Verify the payload is valid.
         ///
         /// Honest participants must agree on validity for the same `(context, payload)`.
         ///
-        /// This request is single-shot for the given `(context, payload)`. Once the returned
-        /// channel resolves or closes, consensus treats verification as concluded and will not
-        /// retry the same request. After a restart, however, consensus may request verification
-        /// for the same `(context, payload)` again if the result was not durably recorded before
-        /// shutdown.
+        /// Each request ends when its channel resolves or closes. Simplex can request
+        /// the same verification again after a restart. Multimmit can also check the
+        /// same payload separately for recovery, custody and peer validation.
         ///
-        /// Implementations should therefore keep the request pending while the verdict may still
-        /// change. Return `false` only when the payload is permanently invalid for this context.
+        /// Keep the request pending while the verdict may still change. Return `false` only
+        /// when the payload is permanently invalid for this context.
         /// For example, temporary conditions such as time skew, missing dependencies, or data
         /// that may arrive later should not conclude verification with `false`.
         ///
@@ -215,11 +226,15 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         ///
         /// The future-context requirement on [`Self::propose`] applies here
         /// too: the context's dependencies may not be resolvable locally yet.
+        ///
+        /// A nonempty `history` ends at the selected proposal parent, as in [`Self::propose`].
+        /// For a boundary re-proposal that parent can be `payload` itself.
         fn verify(
             &mut self,
             context: Self::Context,
             payload: Self::Digest,
-        ) -> impl Future<Output = oneshot::Receiver<bool>> + Send;
+            history: History<Self::Digest>,
+        ) -> oneshot::Receiver<bool>;
     }
 
     /// An application's response to a handoff proposal request.
@@ -294,12 +309,10 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         /// then drops the request and can request a proposal on the replacement, unless it has
         /// voted to nullify this view or has left it.
         ///
-        /// Return the receiver promptly and do any work behind it. Parent certification does not
-        /// cancel this request, and while the response is pending, consensus requests no other
-        /// proposal for this view.
+        /// Parent certification does not cancel this request. While the response is pending,
+        /// consensus requests no other proposal for this view.
         ///
-        /// Consensus drops the receiver when it abandons the context, so stop pending work when
-        /// the receiver closes.
+        /// Consensus drops the receiver when it abandons the context.
         ///
         /// Consensus also drops the receiver once the parent can no longer be built on before it
         /// certifies, as after a nullification in the parent's term, or once it votes to nullify
@@ -307,6 +320,8 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         /// blocks only after this build completes could otherwise keep that parent or view from
         /// certifying. The request then waits as if the application had returned
         /// [`Handoff::Wait`].
+        ///
+        /// `history` is the selected parent branch as in [`Automaton::propose`].
         ///
         /// # Request Contract
         ///
@@ -318,14 +333,11 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         fn prepare(
             &mut self,
             _context: Self::Context,
-        ) -> impl Future<Output = oneshot::Receiver<Handoff<Self::Digest>>> + Send
-        {
-            #[allow(clippy::async_yields_async)]
-            async move {
-                let (sender, receiver) = oneshot::channel();
-                sender.send_lossy(Handoff::Wait);
-                receiver
-            }
+            _history: History<Self::Digest>,
+        ) -> oneshot::Receiver<Handoff<Self::Digest>> {
+            let (sender, receiver) = oneshot::channel();
+            sender.send_lossy(Handoff::Wait);
+            receiver
         }
 
         /// Determine whether a notarized payload is safe to commit.
@@ -341,15 +353,15 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         /// payload this participant was never asked to verify. Once certification is requested
         /// for a round, [`Automaton::verify`] is not requested for that round until a restart.
         ///
-        /// Like [`Automaton::verify`], payloads produced by [`Automaton::propose`] are certifiable-by-construction.
-        /// Also like [`Automaton::verify`], certification is single-shot for the given
-        /// `(round, payload)`. Once the returned channel resolves or closes, consensus treats
-        /// certification as concluded and will not retry the same request. After a restart,
-        /// however, consensus may request certification for the same `(round, payload)` again
-        /// if the result was not durably recorded before shutdown. Until that repeated request
-        /// resolves, the proposal is pending again, exactly as before the first request
-        /// completed, so consensus may still verify or build upon proposals that build upon
-        /// it. A `false` result takes effect once consensus records it.
+        /// A nonempty `history` ends at the selected proposal parent, as in [`Automaton::propose`].
+        /// For a boundary re-proposal that parent can be `payload` itself.
+        ///
+        /// Payloads produced by [`Automaton::propose`] are certifiable by construction.
+        /// Consensus requests certification at most once per `(round, payload)` per run.
+        /// Resolving or closing the channel ends the request. After a restart, consensus may
+        /// ask again if it did not durably record the result. While that request is pending,
+        /// consensus may still verify or build on descendants. A `false` result takes effect
+        /// once consensus records it.
         ///
         /// Implementations should therefore keep the request pending while the verdict may still
         /// change. Return `false` only when the payload is permanently uncertifiable for that
@@ -374,13 +386,11 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
             &mut self,
             _round: Round,
             _payload: Self::Digest,
-        ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
-            #[allow(clippy::async_yields_async)]
-            async move {
-                let (sender, receiver) = oneshot::channel();
-                sender.send_lossy(true);
-                receiver
-            }
+            _history: History<Self::Digest>,
+        ) -> oneshot::Receiver<bool> {
+            let (sender, receiver) = oneshot::channel();
+            sender.send_lossy(true);
+            receiver
         }
     }
 

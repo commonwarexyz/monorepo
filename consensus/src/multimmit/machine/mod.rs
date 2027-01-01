@@ -96,7 +96,7 @@ mod vote_body;
 pub(crate) use artifact::{Held, IdentifiedArtifact, VqcKind};
 pub(crate) use capability::{
     AppJob, Capabilities, Capability, ChainCommand, CryptoJob, ObservedBlock, ResolverCommand,
-    TimerCommand, ValidatorCommand,
+    TimerCommand, ValidatorAnchor, ValidatorCommand,
 };
 pub(crate) use core_state::{
     CoreBootstrapError, CoreError, CoreState, CoreTurn, InputTicket, ServicedInput,

@@ -156,6 +156,59 @@ fn prefix_crash_plan() -> ReplayPlan {
     plan
 }
 
+#[rstest::rstest]
+#[case::certificate(true)]
+#[case::vote(false)]
+fn crash_after_append_reseeds_the_validator(#[case] certificate: bool) {
+    // The first and third transaction blocks belong to chain zero.
+    let mut fixture = Fixture::new(3);
+    let first = FIRST_TRANSACTION_BLOCK;
+    if certificate {
+        let Artifact::TransactionBlock(block) = &fixture.artifacts[first] else {
+            unreachable!()
+        };
+        fixture.artifacts[first] =
+            Artifact::DaCertificate(unsigned_da_certificate(block.header().clone()));
+    }
+
+    // Append the certificate or vote reservation, then crash before the plane gets the update.
+    let mut world = World::new(&fixture);
+    let replica = 1;
+    let order = CompletionOrder::Oldest;
+    let deliver = |world: &mut World<'_>, artifact| {
+        let message = Action::new(replica, ActionKind::Deliver { artifact });
+        world.apply(message);
+        world.apply(Action::new(
+            replica,
+            ActionKind::Verify { order, valid: true },
+        ));
+
+        // A duplicate flushes the observation to the plane before the machine polls its offer.
+        world.apply(message);
+    };
+    world.apply(Action::new(replica, ActionKind::Start));
+    world.drive(replica, Until::Quiesce, order, order, false);
+    deliver(&mut world, first);
+    world.drive(replica, Until::Persist, order, order, false);
+    world.apply(Action::new(replica, ActionKind::CrashAfterAppend));
+    world.drive(replica, Until::Quiesce, order, order, false);
+
+    // Inspect the plane before the machine can filter out a repeated vote.
+    let seen = world.replicas[replica].counters.validations;
+    deliver(&mut world, if certificate { first + 2 } else { first });
+    assert_eq!(world.replicas[replica].counters.validations, seen + 1);
+    let driver = &mut world.replicas[replica].driver;
+    let progress = driver.runner.inspect().chain_progress()[0];
+    let offer = driver.validators[0].offer();
+    if certificate {
+        assert_eq!(progress.certified(), Height::new(1));
+        assert_eq!(offer.ready_through, Height::new(2));
+    } else {
+        assert_eq!(progress.da_voted(), Height::new(1));
+        assert!(offer.candidates.is_empty());
+    }
+}
+
 #[test]
 fn crash_prefix_boundaries_recover_and_replay() {
     let plan = prefix_crash_plan();

@@ -7,8 +7,7 @@
 //! - [`DependencyIndex`]: which dependencies are available, who provides them, and who waits.
 //! - [`Pipeline`]: staged journal batches and the ordering of releases behind them.
 //! - [`Completions`]: issued verification and signing work awaiting completion.
-//! - Protocol partitions: [`ChainState`], [`ViewState`], [`FinalityState`],
-//!   [`ResolutionState`], and accountability.
+//! - Protocol partitions: [`ChainState`], [`ViewState`], [`FinalityState`] and [`ResolutionState`].
 //! - [`PlacementState`]: how far local finality fixed the canonical order.
 //! - [`Scheduler`]: which components have work ready.
 
@@ -24,17 +23,17 @@ use super::{
 #[cfg(test)]
 use crate::multimmit::machine::durability::OrdinaryCarry;
 use crate::{
-    Epochable as _,
+    Epochable as _, History,
     multimmit::{
         config::{Profile, Role},
         machine::{
-            accountability::AccountabilityState,
             artifact::Dependency,
+            capability::ValidatorAnchor,
             chain::ChainState,
             da::DaChoice,
             durability::{
-                BatchId, Cursor, DurableState, EffectId, ReplayError, SignRequest, Snapshot,
-                TransitionReason,
+                BatchId, Cursor, DurableState, EffectId, ReplayError, Retained, SignRequest,
+                Snapshot, TransitionReason,
             },
             finality::FinalityState,
             input::{DaVotesOffer, StepStatus},
@@ -342,8 +341,6 @@ pub(crate) struct Machine<H: Hasher, S: Scheme> {
     pub(in crate::multimmit::machine) pipeline: Pipeline<S, H::Digest>,
     /// Issued work whose completions are outstanding or parked.
     pub(in crate::multimmit::machine) completions: Completions<S, H::Digest>,
-    /// Fault evidence gathered from verified artifacts.
-    pub(in crate::multimmit::machine) accountability: AccountabilityState<H::Digest>,
     /// Participants proven faulty and not yet handed out in a quarantine capability.
     pub(in crate::multimmit::machine) quarantine: Vec<Participant>,
     /// Which DA work the next DA drive tries first.
@@ -365,6 +362,28 @@ pub(crate) struct Machine<H: Hasher, S: Scheme> {
 }
 
 impl<H: Hasher, S: Scheme> Machine<H, S> {
+    /// Returns the retained header commitments through this request's exact parent.
+    pub(crate) fn parent_history(&self, parent: BlockRef<H::Digest>) -> History<H::Digest> {
+        self.chain
+            .parent_history::<H>(parent, &self.durable.state.carry)
+    }
+
+    /// The first authenticated holder can extend a live validator's history
+    /// even when the leader's own parent certificate is still outstanding.
+    pub(in crate::multimmit::machine) fn retain_history(
+        &mut self,
+        item: Retained<'_, S, H::Digest>,
+    ) {
+        item.visit_headers(|header| {
+            if let Some(tip) = self.chain.da.retain_link::<H>(header)
+                && self.lifecycle == Lifecycle::Live
+            {
+                self.chain
+                    .emit_validator_anchor::<H>(tip, &self.durable.state.carry);
+            }
+        });
+    }
+
     /// Returns application payloads that must be reverified before recovered authority is released.
     pub(crate) fn recovered_payloads(&self) -> Vec<(Context<H::Digest>, H::Digest)> {
         self.chain.recovered_payloads()
@@ -420,7 +439,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             dependencies: DependencyIndex::new(available),
             pipeline: Pipeline::new(),
             completions: Completions::new(),
-            accountability: AccountabilityState::new(resources.max_cached_artifacts()),
             quarantine: Vec::new(),
             da_order: DaOrder::CertificateFirst,
             view_certificates: ViewCertificates::CurrentOnly,
@@ -470,7 +488,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         for (id, effect) in machine.durable.state.signing_reservations.iter() {
             machine
                 .chain
-                .reserve_signing(*id, effect)
+                .reserve_signing::<H>(*id, effect)
                 .map_err(|_| ReplayError::Transition(TransitionReason::ChainState))?;
         }
         machine.durable.signing_reservations = machine.durable.state.signing_reservations();
@@ -530,6 +548,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .da
             .reconcile_choices::<H>(da_headers)
             .map_err(|_| ReplayError::Transition(TransitionReason::ChainState))?;
+
+        // The custody check precedes live admission. Index the checkpoint's
+        // signed evidence now, then replay changes each holder as usual.
+        machine.durable.state.visit_retained(|_, retained| {
+            retained.visit_headers(|header| {
+                machine.chain.da.retain_link::<H>(header);
+            });
+        });
 
         // Rebuild view and DA state from signing requests, local artifacts, and forwarded exits.
         for request in machine.durable.state.sign_requests() {
@@ -1041,6 +1067,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// Returns one producer chain's certified anchor, for re-seeding its chain plane.
     pub(crate) fn certified_anchor(&self, chain: ChainId) -> BlockRef<H::Digest> {
         self.chain.da.certified_anchor(chain)
+    }
+
+    /// Rebuild the plane's exact prefixes from recovered headers at its certified tip.
+    pub(crate) fn validator_anchor(&self, chain: ChainId) -> ValidatorAnchor<H::Digest> {
+        self.chain
+            .validator_anchor::<H>(self.certified_anchor(chain), &self.durable.state.carry)
     }
 
     /// Returns one producer chain's durable DA choices, for re-seeding its chain plane.

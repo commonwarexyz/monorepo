@@ -2,7 +2,7 @@
 
 use super::{DigestOf, Finished, VoterTypes};
 use crate::{
-    Automaton as _, Epochable as _,
+    Automaton as _, Epochable as _, History,
     multimmit::{
         actors::voter::{
             tasks::{TaskError, TaskPermit},
@@ -86,6 +86,7 @@ impl<T: VoterTypes> AppExecutor<T> {
         runtime: &T::Context,
         permit: TaskPermit,
         job: &BuildJob<DigestOf<T>>,
+        history: History<DigestOf<T>>,
         root: &Span,
     ) {
         let parent = job.parent();
@@ -100,7 +101,7 @@ impl<T: VoterTypes> AppExecutor<T> {
         let started_at = runtime.current();
         let mut automaton = self.automaton.clone();
         self.spawn(runtime, permit, "build", span, root, async move {
-            let receiver = automaton.propose(context).await;
+            let receiver = automaton.propose(context, history);
             let result = receiver.await.ok();
             AppOutcome::Built {
                 started_at,
@@ -118,6 +119,7 @@ impl<T: VoterTypes> AppExecutor<T> {
         runtime: &T::Context,
         permit: TaskPermit,
         job: &CustodyJob<DigestOf<T>>,
+        history: History<DigestOf<T>>,
         root: &Span,
     ) {
         let (id, generation) = (job.issued().id(), job.issued().generation());
@@ -137,7 +139,7 @@ impl<T: VoterTypes> AppExecutor<T> {
         let mut automaton = self.automaton.clone();
         self.spawn(runtime, permit, "custody", span, root, async move {
             let custody = async {
-                let receiver = automaton.verify(context, commitment).await;
+                let receiver = automaton.verify(context, commitment, history);
                 receiver.await.ok()
             };
             select! {
@@ -173,13 +175,14 @@ impl<T: VoterTypes> AppExecutor<T> {
         });
     }
 
-    /// Cancels a running custody check.
-    pub(crate) fn cancel(&mut self, id: BuildId) -> Result<(), TaskError> {
-        let custody = self.custody.get_mut(&id).ok_or(TaskError::Accounting)?;
-        if let Custody::Running(cancel) = mem::replace(custody, Custody::CancelRequested) {
+    /// Stops a running check. If it already finished, its result in the
+    /// local completion lane releases the producer instead.
+    pub(crate) fn cancel(&mut self, id: BuildId) {
+        if let Some(custody) = self.custody.get_mut(&id)
+            && let Custody::Running(cancel) = mem::replace(custody, Custody::CancelRequested)
+        {
             let _ = cancel.send(());
         }
-        Ok(())
     }
 
     /// Returns whether the machine cancelled the custody check for `id`.

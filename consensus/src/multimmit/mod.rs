@@ -54,6 +54,11 @@
 //!   DA vote. The [specification comparison](docs::properties#deviations-from-the-specification)
 //!   explains how this affects receipts.
 //!
+//! - Both calls receive a [history](crate::History) of producer header digests ending at the
+//!   context's parent. An anchored history starts with the exact epoch genesis tip, which can
+//!   be a synthetic digest with no block. The payload argument and proposal result identify
+//!   the body.
+//!
 //! - [`Relay`](crate::Relay) receives the digest of the complete header. [`marshal::Relay`] uses
 //!   it to broadcast the corresponding block.
 //!

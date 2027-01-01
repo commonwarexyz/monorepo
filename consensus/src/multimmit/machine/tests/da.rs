@@ -4,9 +4,9 @@ use super::fixtures::{
     Harness, TEST_RESOURCES, TestConfig, TestMachine, active_machine, attestation,
     authenticate_block, complete_custody, da_run_headers, digest, drain_da_choices, durable_effect,
     durable_job, frontier_chain, genesis_tip_history, leader, lqc, observe, offer_eligible,
-    plane_eligible_run, poll_seed, produce_own_header, queued_effect_id, reserved_da_runs,
-    role_attestation, route_blocks, sign_job, sign_request, stage_eligible, start_profile,
-    symbolic_da_certificate, symbolic_nullification, validate_block,
+    plane_eligible_run, poll_seed, produce_own_header, proposal_request, queued_effect_id,
+    reserved_da_runs, role_attestation, route_blocks, sign_job, sign_request, stage_eligible,
+    start_profile, symbolic_da_certificate, symbolic_nullification, validate_block,
 };
 use crate::{
     Epochable,
@@ -20,11 +20,8 @@ use crate::{
                 EffectId, OutboxEntry, PersistDirective, Publication, SendRequest, SignEffect,
                 SignRequest, SigningCompletion, Snapshot, SnapshotCodecConfig,
             },
-            input::{
-                CryptoCompletion, DaVotesOffer, Input, ObservationStatus, Rejection, StepError,
-                StepStatus,
-            },
-            job::Generation,
+            eligibility::ChainEligibility,
+            input::{CryptoCompletion, Input, ObservationStatus, Rejection, StepError, StepStatus},
             producer::BuildCompletion,
             reducer::machine::Machine,
             scheduler::DA_VOTE_RUN,
@@ -36,8 +33,8 @@ use crate::{
         },
         mocks::FnDsa,
         types::{
-            Activity, Anchor, Artifact, ChainId, ChainProposal, DaVote, DigestedLeader, Extension,
-            LeaderBlock, Position, SignedLeaderBlock, SignedTransactionBlock,
+            Activity, Anchor, Artifact, ChainId, ChainProposal, Context, DaVote, DigestedLeader,
+            Extension, LeaderBlock, Position, SignedLeaderBlock, SignedTransactionBlock,
             TransactionBlockHeader, Vote, VoteBody,
         },
     },
@@ -82,6 +79,7 @@ fn da_choices_below_a_newer_certificate_still_endorse_proposed_positions() {
         .compact_certified::<Sha256>(
             &symbolic_da_certificate(headers[2].clone(), 0),
             Height::new(3),
+            Some(&Default::default()),
         )
         .unwrap();
     let depth = protocol.codec_config().pipeline_depth();
@@ -493,6 +491,1221 @@ fn delayed_da_vote_signing_completion_retires_after_certification() {
             .local_artifacts()
             .contains_key(&vote_id)
     );
+}
+
+fn leader_with_anchor(
+    machine: &TestMachine,
+    header: &TransactionBlockHeader<Digest>,
+    view: View,
+) -> LeaderBlock<FnDsa, Digest> {
+    let protocol = machine.profile().protocol();
+    let proposals = protocol
+        .genesis()
+        .tips()
+        .iter()
+        .map(|genesis| {
+            let anchor = if genesis.chain() == header.chain() {
+                Anchor::Certificate(symbolic_da_certificate(header.clone(), 1))
+            } else {
+                Anchor::Tip(*genesis)
+            };
+            ChainProposal::new(
+                genesis.chain(),
+                anchor,
+                Vec::new(),
+                protocol.codec_config().pipeline_depth(),
+            )
+            .unwrap()
+        })
+        .collect();
+    LeaderBlock::new(
+        Round::new(protocol.epoch(), view),
+        protocol.genesis().vqc(),
+        genesis_tip_history(protocol),
+        proposals,
+        protocol.codec_config(),
+    )
+    .unwrap()
+}
+
+/// Accountability retains the exact parent at the settled height minus one.
+#[rstest::rstest]
+fn late_producer_header_extends_settled_history(#[values(false, true)] rival: bool) {
+    // B2 settles before the validator sees B1.
+    let profile = Harness::validator(5).participants(6).profile();
+    let (mut machine, started) = start_profile(profile);
+    machine.drain_persisting(started);
+    let headers = da_run_headers(&machine, 1, 2, "late-header");
+    let tip = headers[1].block_ref::<Sha256>();
+    let proof = symbolic_da_certificate(headers[1].clone(), 2);
+    super::history::admit(&mut machine, Artifact::DaCertificate(proof));
+    assert!(!machine.parent_history(tip).is_anchored());
+
+    // A competing header at the same height supplies no link for B2.
+    let header = if rival {
+        da_run_headers(&machine, 1, 1, "rival").pop().unwrap()
+    } else {
+        headers[0].clone()
+    };
+    let verified = authenticate_block(&mut machine, header, 1);
+    let effects = machine.drain_persisting(verified);
+    assert_eq!(machine.parent_history(tip).is_anchored(), !rival);
+    assert_eq!(
+        effects.has(|effect| matches!(effect,
+            Capability::Validator(chain, ValidatorCommand::AnchorAdvanced(anchor))
+                if *chain == tip.chain() && anchor.block == tip && anchor.prefixes[&tip].is_anchored()
+        )),
+        !rival,
+        "the plane needs the same exact prefix"
+    );
+    assert!(machine.chosen_choices(tip.chain()).is_empty());
+}
+
+/// A finality pool can retain a signed leader after its view stops accepting proposals.
+#[rstest::rstest]
+fn finality_held_header_extends_settled_history(#[values(false, true)] late: bool) {
+    // Certify B3 and advance past the view of the delayed leader.
+    let profile = Harness::observer()
+        .participants(6)
+        .retention(crate::types::ViewDelta::new(4))
+        .profile();
+    let (mut machine, started) = start_profile(profile);
+    machine.drain_persisting(started);
+    let headers = da_run_headers(&machine, 1, 3, "pool");
+    let tip = headers[2].block_ref::<Sha256>();
+    let proof = symbolic_da_certificate(headers[2].clone(), 2);
+    super::history::admit(&mut machine, Artifact::DaCertificate(proof));
+    let later = leader(&machine, 3);
+    let votes = (0..5)
+        .map(|signer| super::fixtures::view_vote(&machine, &later, signer))
+        .collect::<Vec<_>>();
+    let exit = lqc(&machine, later, &votes);
+    super::history::admit(&mut machine, Artifact::Lqc(exit));
+    assert!(machine.inspect().view() > View::new(3));
+
+    // The delayed proposal carries B1. Only finality still needs it.
+    if late {
+        let view = View::new(2);
+        let signer = machine.profile().protocol().leader(view);
+        let proposal = leader_with_anchor(&machine, &headers[0], view);
+        let signed =
+            Artifact::LeaderBlock(SignedLeaderBlock::new(proposal, attestation(signer.get())));
+        let id = signed.id::<Sha256>();
+        super::history::admit(&mut machine, signed);
+        assert!(!machine.inspect().ready_artifacts().contains(&id));
+    }
+
+    // B2 connects the tip to the retained link, if present.
+    let view = machine.inspect().view();
+    let signer = machine.profile().protocol().leader(view);
+    let proposal = leader_with_anchor(&machine, &headers[1], view);
+    let signed = Artifact::LeaderBlock(SignedLeaderBlock::new(proposal, attestation(signer.get())));
+    super::history::admit(&mut machine, signed);
+    let history = machine.parent_history(tip);
+    let anchor = machine.validator_anchor(tip.chain());
+    assert_eq!(anchor.prefixes[&tip].commitments(), history.commitments());
+    assert_eq!(anchor.prefixes[&tip].is_anchored(), late);
+    assert_eq!(
+        history.is_anchored(),
+        late,
+        "signed leader still held for finality"
+    );
+    assert_eq!(history.commitments().len(), if late { 4 } else { 3 });
+
+    // Retiring the pool releases its last link without advancing the chain.
+    for _ in 0..4 {
+        let view = machine.inspect().view();
+        let exit = symbolic_nullification(&machine, view, view.get());
+        super::history::admit(&mut machine, Artifact::Nullification(exit));
+    }
+    assert!(machine.retention_floor() >= View::new(2));
+    assert!(
+        machine.chain.da.chains[tip.chain().index()]
+            .parent_of(headers[0].block_ref::<Sha256>())
+            .is_none()
+    );
+}
+
+/// A signed proposal can lose its dependency slot while finality still owns the leader.
+#[rstest::rstest]
+#[case::waiting(false, false, true)]
+#[case::immediate(true, false, true)]
+#[case::queued(true, true, true)]
+#[case::invalid_signature(true, true, false)]
+fn rejected_leader_extends_a_retained_finality_pool(
+    #[case] saturate_first: bool,
+    #[case] queued: bool,
+    #[case] valid_signature: bool,
+) {
+    // B2 is settled, but the proposal's parent V-QC has not arrived.
+    let profile = Harness::observer()
+        .participants(6)
+        .resources(
+            TEST_RESOURCES
+                .with_max_inflight_verifications(NZUsize!(3))
+                .with_max_dependency_waiters(NZUsize!(1)),
+        )
+        .profile();
+    let (mut machine, started) = start_profile(profile);
+    machine.drain_persisting(started);
+    let headers = da_run_headers(&machine, 1, 2, "rejected");
+    let tip = headers[1].block_ref::<Sha256>();
+    let proof = symbolic_da_certificate(headers[1].clone(), 2);
+    super::history::admit(&mut machine, Artifact::DaCertificate(proof));
+    let view = View::new(2);
+    let signer = machine.profile().protocol().leader(view);
+    let proposal = leader_with_anchor(&machine, &headers[0], view);
+    let parent = super::fixtures::view_one_vqc(&machine);
+    let proposal = LeaderBlock::new(
+        proposal.round(),
+        parent.id::<Sha256>(),
+        parent.leader().history(),
+        proposal.proposals().to_vec(),
+        machine.profile().codec(),
+    )
+    .unwrap();
+
+    // The quorum alone does not authenticate the embedded DA certificate.
+    let votes = super::fixtures::view_messages(&machine, &proposal, &[0, 1, 2], &[3, 4]);
+    let certificate = super::fixtures::vqc(&machine, proposal.clone(), &votes);
+    let quorum = observe(&mut machine, Artifact::Vqc(certificate));
+    if !queued {
+        let accepted = machine.verify(&quorum, true, Until::CursorAdvance);
+        machine.drain_persisting(accepted);
+    }
+    assert!(!machine.parent_history(tip).is_anchored());
+
+    // Exhaust the rejection budget on unrelated proofs before or after the signature.
+    let saturate = |machine: &mut TestMachine| {
+        let other = leader(machine, 3);
+        for nonvoters in [[3, 4], [3, 5]] {
+            let votes = super::fixtures::view_messages(machine, &other, &[0, 1, 2], &nonvoters);
+            let proof = super::fixtures::vqc(machine, other.clone(), &votes);
+            let verification = observe(machine, Artifact::Vqc(proof));
+            machine.verify(&verification, false, Until::CursorAdvance);
+        }
+        assert!(machine.dependencies.rejections_saturated);
+    };
+    if saturate_first {
+        saturate(&mut machine);
+    }
+    let digest = proposal.digest::<Sha256>();
+    let signed = Artifact::LeaderBlock(SignedLeaderBlock::new(proposal, attestation(signer.get())));
+    let id = signed.id::<Sha256>();
+    let job = observe(&mut machine, signed);
+    let verified = machine.verify(&job, valid_signature, Until::CursorAdvance);
+    machine.drain_persisting(verified);
+    if !saturate_first {
+        assert_eq!(machine.inspect().waiting_artifacts(), 1);
+        saturate(&mut machine);
+    }
+
+    // The earlier quorum can finish verification after the proposal was rejected.
+    if queued {
+        let accepted = machine.verify(&quorum, true, Until::CursorAdvance);
+        machine.drain_persisting(accepted);
+    }
+
+    // Only a verified signature makes the pool's header usable for history.
+    assert!(!machine.store.artifacts.contains_key(&id));
+    assert!(
+        machine
+            .inspect()
+            .pools()
+            .iter()
+            .any(|pool| pool.leader() == digest)
+    );
+    assert_eq!(machine.parent_history(tip).is_anchored(), valid_signature);
+}
+
+fn apply_validator(
+    plane: &mut ChainEligibility<FnDsa, Digest>,
+    chain: ChainId,
+    effect: Capability<FnDsa, Digest>,
+) {
+    let Capability::Validator(c, command) = effect else {
+        return;
+    };
+    if c != chain {
+        return;
+    }
+    match command {
+        ValidatorCommand::Observe(item) => {
+            plane.observe::<Sha256>(item.id, item.observation, item.block, item.custodied)
+        }
+        ValidatorCommand::AnchorAdvanced(anchor) => {
+            plane.advance_anchor(anchor);
+        }
+        ValidatorCommand::Chosen(choices) => plane.note_chosen(choices),
+    }
+}
+
+/// Retaining a future proposal in view state keeps its authenticated links available.
+#[rstest::rstest]
+fn future_proposal_keeps_its_history_after_gossip_eviction(#[values(false, true)] evict: bool) {
+    // B3 is certified. B1 cannot extend its history until B2 arrives.
+    let profile = Harness::validator(5)
+        .participants(6)
+        .resources(TEST_RESOURCES.with_max_future_artifacts(NZUsize!(1)))
+        .retention(crate::types::ViewDelta::new(2))
+        .profile();
+    let (mut machine, started) = start_profile(profile);
+    machine.drain_persisting(started);
+    let headers = da_run_headers(&machine, 1, 3, "future-link");
+    let tip = headers[2].block_ref::<Sha256>();
+    let proof = symbolic_da_certificate(headers[2].clone(), 3);
+    super::history::admit(&mut machine, Artifact::DaCertificate(proof));
+    let proposal = |machine: &TestMachine, index: usize, view: View| {
+        let signer = machine.profile().protocol().leader(view);
+        let leader = leader_with_anchor(machine, &headers[index], view);
+        Artifact::LeaderBlock(SignedLeaderBlock::new(leader, attestation(signer.get())))
+    };
+    let future = View::new(2);
+    let first = proposal(&machine, 0, future);
+    let id = first.id::<Sha256>();
+    super::history::admit(&mut machine, first);
+    assert!(machine.inspect().ready_artifacts().contains(&id));
+
+    // A future proof can displace gossip before verification, while the
+    // proposal still tells the view which nullification it needs.
+    if evict {
+        let exit = symbolic_nullification(&machine, View::new(3), 3);
+        let job = observe(&mut machine, Artifact::Nullification(exit));
+        let rejected = machine.verify(&job, false, Until::CursorAdvance);
+        machine.drain_persisting(rejected);
+    }
+    assert_eq!(machine.inspect().ready_artifacts().contains(&id), !evict);
+    assert_eq!(
+        machine.views.missing_nullification(future, false),
+        Some(View::new(1))
+    );
+    assert!(!machine.parent_history(tip).is_anchored());
+
+    // Only the retained proposal can link B1 back to genesis.
+    let second = proposal(&machine, 1, View::new(1));
+    let job = observe(&mut machine, second);
+    let verified = machine.verify(&job, true, Until::CursorAdvance);
+    let effects = machine.drain_persisting(verified);
+    let path = machine.parent_history(tip);
+    let mut expected = vec![headers[0].parent()];
+    expected.extend(headers.iter().map(|header| header.digest::<Sha256>()));
+    assert_eq!(path.commitments().as_ref(), &expected);
+    assert!(path.is_anchored());
+    assert!(effects.has(|effect| matches!(effect,
+        Capability::Validator(_, ValidatorCommand::AnchorAdvanced(anchor))
+            if anchor.block == tip && anchor.prefixes[&tip].is_anchored()
+                && anchor.prefixes[&tip].commitments() == path.commitments()
+    )));
+
+    // Redelivery can restore a gossip entry but cannot retain the view twice.
+    if evict {
+        let again = proposal(&machine, 0, future);
+        super::history::admit(&mut machine, again);
+    }
+    for _ in 0..4 {
+        let view = machine.inspect().view();
+        let exit = symbolic_nullification(&machine, view, view.get());
+        super::history::admit(&mut machine, Artifact::Nullification(exit));
+    }
+    assert!(machine.retention_floor() >= future);
+    assert!(
+        machine.chain.da.chains[tip.chain().index()]
+            .parent_of(headers[0].block_ref::<Sha256>())
+            .is_none()
+    );
+}
+
+/// B2 can outlive its signed leader in the validator's history for B3.
+#[rstest::rstest]
+#[case::held(false, false)]
+#[case::retired(true, false)]
+#[case::recovered(true, true)]
+fn successive_links_at_one_tip(#[case] retire: bool, #[case] restart: bool) {
+    // B3 is the only certified tip. Its immediate predecessor is unknown.
+    let profile = Harness::validator(5)
+        .participants(6)
+        .retention(crate::types::ViewDelta::new(2))
+        .profile();
+    let (mut machine, started) = start_profile(profile.clone());
+    machine.drain_persisting(started);
+    let headers = da_run_headers(&machine, 1, 4, "two-gaps");
+    let tip = headers[2].block_ref::<Sha256>();
+    let chain = tip.chain();
+    let proof = symbolic_da_certificate(headers[2].clone(), 3);
+    super::history::admit(&mut machine, Artifact::DaCertificate(proof));
+    if restart {
+        machine = TestMachine::restore(profile, machine.live_snapshot_for_test()).unwrap();
+        let recovery = machine.step(Input::RecoveryComplete).unwrap();
+        machine.drain_persisting(recovery);
+    }
+    let mut plane = ChainEligibility::new(
+        chain,
+        machine.chain.pipeline_window(chain),
+        2,
+        1 << 20,
+        machine.validator_anchor(chain),
+        machine.generation(),
+    );
+    assert_eq!(plane.parent_history(tip).commitments().len(), 2);
+
+    // Learn B2 and B1 from separate leaders, with the producer idle.
+    for index in [1, 0] {
+        let view = machine.inspect().view();
+        let signer = machine.profile().protocol().leader(view);
+        let leader = leader_with_anchor(&machine, &headers[index], view);
+        let signed =
+            Artifact::LeaderBlock(SignedLeaderBlock::new(leader, attestation(signer.get())));
+        let job = observe(&mut machine, signed);
+        let verified = machine.verify(&job, true, Until::CursorAdvance);
+        for effect in machine.drain_persisting(verified) {
+            apply_validator(&mut plane, chain, effect);
+        }
+        if index == 1 {
+            assert_eq!(plane.parent_history(tip).commitments().len(), 3);
+            for _ in 0..if retire { 4 } else { 1 } {
+                let view = machine.inspect().view();
+                let exit = symbolic_nullification(&machine, view, view.get());
+                let job = observe(&mut machine, Artifact::Nullification(exit));
+                let verified = machine.verify(&job, true, Until::CursorAdvance);
+                for effect in machine.drain_persisting(verified) {
+                    apply_validator(&mut plane, chain, effect);
+                }
+            }
+            let second = headers[1].block_ref::<Sha256>();
+            assert_eq!(
+                machine.chain.da.chains[chain.index()]
+                    .parent_of(second)
+                    .is_none(),
+                retire
+            );
+        }
+    }
+
+    // The validator has the complete path and needs no further joins.
+    assert!(machine.chain.da.chains[chain.index()].suffixes.is_empty());
+
+    // A new B4 request must use all the links still held for this tip.
+    assert_eq!(machine.certified_anchor(chain), tip);
+    assert!(
+        machine.chain.da.chains[chain.index()]
+            .parent_of(headers[0].block_ref::<Sha256>())
+            .is_some()
+    );
+    for (id, order, body, local) in route_blocks(&mut machine, 1, &headers[3..]) {
+        plane.observe::<Sha256>(id, order, body, local);
+    }
+    let job = plane.ready_validation().unwrap();
+    let path = plane.parent_history(job.block_arc().header().parent_ref());
+    let mut expected = vec![headers[0].parent()];
+    expected.extend(headers[..3].iter().map(|header| header.digest::<Sha256>()));
+    assert_eq!(path.commitments().as_ref(), &expected);
+    assert!(path.is_anchored());
+}
+
+/// A child routed before compaction can be published after another link arrives.
+#[rstest::rstest]
+#[case::early_link(false, false)]
+#[case::remote(true, false)]
+#[case::recovered(true, true)]
+fn queued_child_uses_links_known_at_publication(#[case] late: bool, #[case] recovered: bool) {
+    // Settle B2 on chain 1. Its producer can recover a certificate for B3.
+    let profile = Harness::validator(if recovered { 1 } else { 5 })
+        .participants(6)
+        .depth(4)
+        .profile();
+    let (mut machine, started) = start_profile(profile);
+    machine.drain_persisting(started);
+    let headers = da_run_headers(&machine, 1, 4, "queued");
+    let chain = headers[0].chain();
+    let third = headers[2].block_ref::<Sha256>();
+    let proof = symbolic_da_certificate(headers[1].clone(), 2);
+    let cert = observe(&mut machine, Artifact::DaCertificate(proof));
+    let advanced = machine.verify(&cert, true, Until::CursorAdvance);
+    let effects = machine.drain_persisting(advanced);
+    if recovered {
+        let prepared = super::fixtures::prepare_block(
+            &mut machine,
+            &effects.build_job(),
+            headers[2].body_digest(),
+        );
+        let custody = prepared.custody_job();
+        assert_eq!(custody.header(), &headers[2]);
+        let reserved = complete_custody(&mut machine, &custody);
+        machine.drain_persisting(reserved);
+    }
+
+    // B4 can dispatch on a pending or locally custodied B3.
+    let _ = authenticate_block(&mut machine, headers[1].clone(), 1);
+    let mut plane = ChainEligibility::new(
+        chain,
+        machine.chain.pipeline_window(chain),
+        2,
+        1 << 20,
+        machine.validator_anchor(chain),
+        machine.generation(),
+    );
+    for (id, order, body, local) in route_blocks(&mut machine, 1, &headers[2..3]) {
+        plane.observe::<Sha256>(id, order, body, local);
+    }
+    let pending = plane.ready_validation();
+    if recovered {
+        assert!(pending.is_none());
+    } else {
+        assert_eq!(pending.unwrap().block_arc().header(), &headers[2]);
+    }
+    assert!(!plane.parent_history(third).is_anchored());
+
+    // Admit the child and the leader that can fill the gap below B2.
+    let child = observe(
+        &mut machine,
+        Artifact::TransactionBlock(SignedTransactionBlock::new(
+            headers[3].clone(),
+            attestation(1),
+        )),
+    );
+    let proof = symbolic_da_certificate(headers[2].clone(), 3);
+    let cert = (!recovered).then(|| observe(&mut machine, Artifact::DaCertificate(proof.clone())));
+    let view = machine.inspect().view();
+    let signer = machine.profile().protocol().leader(view);
+    let leader = leader_with_anchor(&machine, &headers[0], view);
+    let first = observe(
+        &mut machine,
+        Artifact::LeaderBlock(SignedLeaderBlock::new(leader, attestation(signer.get()))),
+    );
+
+    // Leave DA at the front after the finality and view turns.
+    //
+    //     input           next machine turn
+    //     B3 certificate  DA
+    //     verified B4     recover B3
+    //     leader with B1  finality
+    if recovered {
+        machine.step(Input::ProducerWake).unwrap();
+        machine.poll(NonZeroUsize::MIN).unwrap();
+        machine.poll(NonZeroUsize::MIN).unwrap();
+        machine
+            .step(Input::Crypto(CryptoCompletion::DaCertificate {
+                block: third,
+                certificate: proof,
+            }))
+            .unwrap();
+        machine.poll(NonZeroUsize::MIN).unwrap();
+    }
+
+    // Apply the link on either side of the transition that publishes B4.
+    let queued = machine.step(Input::Verified(child.all_valid())).unwrap();
+    assert!(!queued.has(|effect| matches!(effect, Capability::Validator(..))));
+    if !late {
+        let learned = machine.step(Input::Verified(first.all_valid())).unwrap();
+        assert!(!learned.has(|effect| matches!(effect, Capability::Validator(..))));
+    }
+    let advanced = match cert {
+        Some(cert) => machine.verify(&cert, true, Until::CursorAdvance),
+        None => machine.settle(queued, Until::CursorAdvance),
+    };
+    let published = advanced.has(|effect| {
+        matches!(effect,
+            Capability::Validator(c, ValidatorCommand::Observe(item))
+                if *c == chain && item.block.header() == &headers[3]
+        )
+    });
+    if late {
+        // The first cursor change here is B3's settlement. In the other
+        // order, the leader can stage a separate durable change first.
+        assert_eq!(
+            machine.chain.da.chains[chain.index()].data_retired_through,
+            third.height()
+        );
+        let learned = machine.step(Input::Verified(first.all_valid())).unwrap();
+        assert!(!learned.has(|effect| matches!(effect, Capability::Validator(..))));
+    }
+    assert!(machine.parent_history(third).is_anchored());
+
+    // Check the first dispatch, then the view held for subsequent requests.
+    let mut dispatched = None;
+    for effect in machine.drain_persisting(advanced) {
+        apply_validator(&mut plane, chain, effect);
+        if let Some(job) = plane.ready_validation() {
+            assert_eq!(job.block_arc().header(), &headers[3]);
+            dispatched = Some(plane.parent_history(third));
+        }
+    }
+    let history = dispatched.expect("the plane must validate B4");
+    assert_eq!(
+        history.is_anchored(),
+        !late || !published,
+        "the first dispatch must include every link known at publication"
+    );
+    assert!(
+        !late || published,
+        "the observation must leave with the advance"
+    );
+    let mut expected = Vec::new();
+    if !late {
+        expected.push(headers[0].parent());
+    }
+    expected.extend(headers[..3].iter().map(|header| header.digest::<Sha256>()));
+    assert_eq!(history.commitments().as_ref(), &expected);
+    assert!(plane.parent_history(third).is_anchored());
+}
+
+/// A custodied parent can reach the plane before its own producer-signed parent.
+#[rstest::rstest]
+#[case::ordered(true, false, false)]
+#[case::missing_first(false, false, false)]
+#[case::settled_rival(false, true, false)]
+#[case::recovered_rival(false, false, true)]
+#[case::redelivered_rival(true, false, true)]
+fn validation_uses_the_local_producer_prefix(
+    #[case] receive_first: bool,
+    #[case] settle_rival: bool,
+    #[case] early_rival: bool,
+    #[values(false, true)] checkpoint: bool,
+) {
+    // A producer can pipeline two signing reservations before either signature arrives.
+    let profile = Harness::validator(0).depth(3).profile();
+    let (mut machine, start) = start_profile(profile.clone());
+    machine.drain_persisting(start);
+    let wake = machine.step(Input::ProducerWake).unwrap();
+    let first = machine.settle(wake, Until::CursorAdvance).build_job();
+    let ready = super::fixtures::prepare_block(&mut machine, &first, digest(b"first"));
+    let next = ready.build_job();
+    let one = ready.custody_job();
+    let signed = complete_custody(&mut machine, &one);
+    let first_sign = sign_job(&signed);
+    machine.drain_persisting(signed);
+    let ready = super::fixtures::prepare_block(&mut machine, &next, digest(b"second"));
+    let two = ready.custody_job();
+    let signed = complete_custody(&mut machine, &two);
+    machine.drain_persisting(signed);
+    let chain = one.header().chain();
+    let parent = two.header().block_ref::<Sha256>();
+    let expected = [
+        first.parent().digest(),
+        next.parent().digest(),
+        parent.digest(),
+    ];
+
+    // A completed signature lets settlement retire the last local copy of B1.
+    let redeliver = early_rival && receive_first;
+    if redeliver {
+        let block = SignedTransactionBlock::new(one.header().clone(), attestation(0));
+        let completed = machine
+            .step(Input::SigningCompleted(SigningCompletion::new(
+                first_sign.issued(),
+                vec![Arc::new(Artifact::TransactionBlock(block))],
+            )))
+            .unwrap();
+        let completed = machine.settle(completed, Until::CursorAdvance);
+        machine.drain_persisting(completed);
+    }
+
+    // A competing certificate can precede recovery or arrive during validation.
+    let rival = TransactionBlockHeader::new(
+        machine.profile().protocol().epoch(),
+        chain,
+        Height::new(1),
+        first.parent().digest(),
+        digest(b"rival"),
+    )
+    .unwrap();
+    let certificate = Artifact::DaCertificate(symbolic_da_certificate(rival.clone(), 0));
+    if early_rival {
+        let before = machine.live_snapshot_for_test();
+        let job = observe(&mut machine, certificate.clone());
+        let advanced = machine.verify(&job, true, Until::CursorAdvance);
+        let journal = advanced.persist_job();
+        machine.drain_persisting(advanced);
+        if !checkpoint {
+            machine = TestMachine::restore(profile.clone(), before).unwrap();
+            for event in journal.events() {
+                machine.replay(event.clone()).unwrap();
+            }
+        }
+    }
+    if checkpoint {
+        machine = TestMachine::restore(profile, machine.live_snapshot_for_test()).unwrap();
+    }
+    if early_rival {
+        assert_eq!(
+            machine.recovered_payloads(),
+            vec![(Context::from(two.header()), two.header().body_digest())]
+        );
+    }
+    if early_rival || checkpoint {
+        let recovered = machine.step(Input::RecoveryComplete).unwrap();
+        machine.drain_persisting(recovered);
+    }
+    assert!(machine.chain.da.choices_above_floor(chain).is_empty());
+    assert_eq!(
+        machine.parent_history(parent).commitments().as_ref(),
+        if redeliver {
+            &expected[1..]
+        } else {
+            &expected[..]
+        }
+    );
+    let mut plane = ChainEligibility::new(
+        chain,
+        machine.chain.pipeline_window(chain),
+        1,
+        1 << 20,
+        machine.validator_anchor(chain),
+        machine.generation(),
+    );
+    let third = TransactionBlockHeader::new(
+        machine.profile().protocol().epoch(),
+        chain,
+        Height::new(3),
+        parent.digest(),
+        digest(b"external third"),
+    )
+    .unwrap();
+
+    // B2 is custodied locally. The plane can dispatch B3 without receiving signed B1.
+    for header in [one.header(), two.header()]
+        .into_iter()
+        .skip(usize::from(!receive_first))
+    {
+        let verified = authenticate_block(&mut machine, header.clone(), 0);
+        for effect in machine.drain_persisting(verified) {
+            if let Capability::Validator(_, ValidatorCommand::Observe(item)) = &effect {
+                let count = usize::from(!early_rival && !receive_first && header == two.header());
+                let settled = early_rival && header == one.header();
+                assert_eq!(
+                    item.custodied.as_ref().map(Vec::len),
+                    (!settled).then_some(count)
+                );
+            }
+            apply_validator(&mut plane, chain, effect);
+        }
+    }
+
+    // A certificate for a different B1 can retire that height before B3 arrives.
+    if settle_rival {
+        let job = observe(&mut machine, certificate);
+        let advanced = machine.verify(&job, true, Until::CursorAdvance);
+        for effect in machine.drain_persisting(advanced) {
+            apply_validator(&mut plane, chain, effect);
+        }
+    }
+    if early_rival || settle_rival {
+        assert_eq!(machine.certified_anchor(chain), rival.block_ref::<Sha256>());
+    }
+
+    // The exact producer path survives without giving B1 permission to vote.
+    assert_eq!(
+        machine.parent_history(parent).commitments().as_ref(),
+        &expected
+    );
+    let verified = authenticate_block(&mut machine, third.clone(), 0);
+    for effect in machine.drain_persisting(verified) {
+        apply_validator(&mut plane, chain, effect);
+    }
+    let job = plane.ready_validation().unwrap();
+    assert_eq!(job.block_arc().header(), &third);
+    let path = plane.parent_history(parent);
+    assert_eq!(
+        path.commitments().as_ref(),
+        &expected,
+        "missing reserved predecessor"
+    );
+    assert!(path.is_anchored());
+    if !receive_first || early_rival {
+        assert!(plane.eligible_run(3).run.is_empty());
+    }
+}
+
+/// A verified batch can route a child and supply its missing prefix in either order.
+#[rstest::rstest]
+fn same_batch_history_reaches_the_first_validation(#[values(false, true)] leader_first: bool) {
+    // Settle B2 without receiving B1.
+    let profile = Harness::validator(5).participants(6).profile();
+    let (mut machine, started) = start_profile(profile);
+    machine.drain_persisting(started);
+    let headers = da_run_headers(&machine, 1, 3, "batch");
+    let chain = headers[0].chain();
+    let proof = symbolic_da_certificate(headers[1].clone(), 2);
+    super::history::admit(&mut machine, Artifact::DaCertificate(proof));
+    let tip = headers[1].block_ref::<Sha256>();
+    let anchor = machine.validator_anchor(chain);
+    assert!(!anchor.prefixes[&tip].is_anchored());
+    let mut plane = ChainEligibility::new(
+        chain,
+        machine.chain.pipeline_window(chain),
+        2,
+        1 << 20,
+        anchor,
+        machine.generation(),
+    );
+
+    // The signed leader provides B1 in the same verification as B3.
+    let view = machine.inspect().view();
+    let signer = machine.profile().protocol().leader(view);
+    let leader = leader_with_anchor(&machine, &headers[0], view);
+    let mut batch = vec![
+        Artifact::TransactionBlock(SignedTransactionBlock::new(
+            headers[2].clone(),
+            attestation(1),
+        )),
+        Artifact::LeaderBlock(SignedLeaderBlock::new(leader, attestation(signer.get()))),
+    ];
+    if leader_first {
+        batch.reverse();
+    }
+    let job = machine
+        .step(cohort::<Sha256, _>(batch))
+        .unwrap()
+        .verify_job();
+    assert_eq!(job.items().len(), 2);
+    let verified = machine.step(Input::Verified(job.all_valid())).unwrap();
+    assert!(machine.parent_history(tip).is_anchored());
+    let verified = machine.settle(verified, Until::CursorAdvance);
+
+    // The plane can dispatch after every command, including the first.
+    for effect in machine.drain_persisting(verified) {
+        apply_validator(&mut plane, chain, effect);
+        if let Some(job) = plane.ready_validation() {
+            assert_eq!(job.block_arc().header(), &headers[2]);
+            assert!(
+                plane.parent_history(tip).is_anchored(),
+                "dispatch missed the authenticated link"
+            );
+            return;
+        }
+    }
+    panic!("missing validation");
+}
+
+/// An older leader anchor can extend the history of an already certified tip.
+#[rstest::rstest]
+fn retained_leader_header_extends_the_validator_prefix(#[values(false, true)] waiting: bool) {
+    // B2 is known only by its certificate. The local DA floor covers B1.
+    let profile = Harness::validator(5).participants(6).profile();
+    let (mut machine, started) = start_profile(profile);
+    machine.drain_persisting(started);
+    let headers = da_run_headers(&machine, 1, 2, "leader");
+    let tip = headers[1].block_ref::<Sha256>();
+    let verification = observe(
+        &mut machine,
+        Artifact::DaCertificate(symbolic_da_certificate(headers[1].clone(), 2)),
+    );
+    let certified = machine.verify(&verification, true, Until::CursorAdvance);
+    machine.drain_persisting(certified);
+    let old = machine.validator_anchor(tip.chain());
+    assert_eq!(old.block, tip);
+    assert!(!old.prefixes[&tip].is_anchored());
+
+    // A leader that had seen only B1 supplies the missing link to genesis.
+    let protocol = machine.profile().protocol();
+    let view = View::new(if waiting { 2 } else { 1 });
+    let mut leader = leader_with_anchor(&machine, &headers[0], view);
+    if waiting {
+        let parent = super::fixtures::view_one_vqc(&machine);
+        leader = LeaderBlock::new(
+            leader.round(),
+            parent.id::<Sha256>(),
+            parent.leader().history(),
+            leader.proposals().to_vec(),
+            machine.profile().codec(),
+        )
+        .unwrap();
+    }
+    let proposal = SignedLeaderBlock::new(leader, attestation(protocol.leader(view).get()));
+    let verification = observe(&mut machine, Artifact::LeaderBlock(proposal));
+    let observed = machine.verify(&verification, true, Until::CursorAdvance);
+    let observed = machine.drain_persisting(observed);
+    assert_eq!(machine.inspect().waiting_artifacts(), usize::from(waiting));
+    assert!(
+        machine.parent_history(tip).is_anchored(),
+        "retained leader missing from machine"
+    );
+
+    // The plane learns the link without advancing the floor.
+    let update = observed
+        .find(|effect| match effect {
+            Capability::Validator(chain, ValidatorCommand::AnchorAdvanced(anchor))
+                if *chain == tip.chain() =>
+            {
+                Some(anchor.clone())
+            }
+            _ => None,
+        })
+        .expect("the plane needs the new prefix");
+    assert_eq!(update.block, tip);
+    let history = &update.prefixes[&tip];
+    assert_eq!(
+        history.commitments().as_ref(),
+        &[
+            headers[0].parent(),
+            headers[0].digest::<Sha256>(),
+            tip.digest(),
+        ]
+    );
+    assert!(history.is_anchored());
+    assert!(machine.chosen_choices(tip.chain()).is_empty());
+}
+
+/// A late certificate can extend a branch that survived only in the validator.
+#[test]
+fn delayed_leader_extends_a_pending_rival() {
+    // The certificate for B2 also remains in a leader proposal.
+    //
+    // G -> B1 -> B2 +-> L3 (certified)
+    //               +-> R3 -> R4 (pending) -> R5
+    let profile = Harness::validator(5).participants(6).depth(4).profile();
+    let (mut machine, started) = start_profile(profile);
+    machine.drain_persisting(started);
+    let right = da_run_headers(&machine, 1, 5, "right");
+    let chain = right[0].chain();
+    let leader = |machine: &TestMachine, header: &TransactionBlockHeader<Digest>, index| {
+        let view = View::new(index);
+        let signer = machine.profile().protocol().leader(view);
+        Artifact::LeaderBlock(SignedLeaderBlock::new(
+            leader_with_anchor(machine, header, view),
+            attestation(signer.get()),
+        ))
+    };
+    let proof = symbolic_da_certificate(right[1].clone(), 1);
+    super::history::admit(&mut machine, Artifact::DaCertificate(proof));
+    let held = leader(&machine, &right[1], 1);
+    super::history::admit(&mut machine, held);
+    let mut plane = ChainEligibility::new(
+        chain,
+        machine.chain.pipeline_window(chain),
+        2,
+        1 << 20,
+        machine.validator_anchor(chain),
+        machine.generation(),
+    );
+    for (id, order, body, local) in route_blocks(&mut machine, 1, &right[2..4]) {
+        plane.observe::<Sha256>(id, order, body, local);
+    }
+    assert_eq!(
+        plane.ready_validation().unwrap().block_arc().header(),
+        &right[2]
+    );
+    let fourth = plane.ready_validation().unwrap();
+    assert_eq!(fourth.block_arc().header(), &right[3]);
+
+    // L3 settles R3. Its pending child R4 still selects the rival branch.
+    let left = TransactionBlockHeader::new(
+        machine.profile().protocol().epoch(),
+        chain,
+        right[2].height(),
+        right[1].digest::<Sha256>(),
+        digest(b"left"),
+    )
+    .unwrap();
+    let certificate = Artifact::DaCertificate(symbolic_da_certificate(left.clone(), 2));
+    let delayed = leader(&machine, &right[0], 2);
+    for (artifact, anchored) in [(certificate, false), (delayed, true)] {
+        let job = observe(&mut machine, artifact);
+        let verified = machine.verify(&job, true, Until::CursorAdvance);
+        let output = machine.drain_persisting(verified);
+        let update = output
+            .find(|cap| match cap {
+                Capability::Validator(c, ValidatorCommand::AnchorAdvanced(anchor))
+                    if *c == chain =>
+                {
+                    Some(anchor.clone())
+                }
+                _ => None,
+            })
+            .expect("missing validator update");
+        assert_eq!(update.block, left.block_ref::<Sha256>());
+        assert_eq!(update.prefixes[&update.block].is_anchored(), anchored);
+        plane.advance_anchor(update);
+        assert_eq!(
+            plane
+                .parent_history(right[3].block_ref::<Sha256>())
+                .is_anchored(),
+            anchored
+        );
+    }
+
+    // Dispatch R5 without any new vote authority for the rival.
+    for (id, order, body, local) in route_blocks(&mut machine, 1, &right[4..]) {
+        plane.observe::<Sha256>(id, order, body, local);
+    }
+    let fifth = plane.ready_validation().unwrap();
+    assert_eq!(fifth.block_arc().header(), &right[4]);
+    assert!(plane.eligible_run(4).run.is_empty());
+    let history = plane.parent_history(fifth.block_arc().header().parent_ref());
+    assert!(
+        history.is_anchored(),
+        "late shared predecessor missing from the rival branch"
+    );
+    let mut expected = vec![right[0].parent()];
+    expected.extend(right[..4].iter().map(|header| header.digest::<Sha256>()));
+    assert_eq!(history.commitments().as_ref(), &expected);
+}
+
+/// A journal replay must not publish pre-retirement history after the plane is seeded.
+#[test]
+fn replay_cannot_extend_the_restored_validator_anchor() {
+    let profile = Harness::validator(5).participants(6).profile();
+    let (mut machine, started) = start_profile(profile.clone());
+    machine.drain_persisting(started);
+    let headers = da_run_headers(&machine, 1, 2, "replay");
+    let tip = headers[1].block_ref::<Sha256>();
+
+    // The checkpoint keeps B1. Only B2 is held at the end of the journal.
+    let proof = symbolic_da_certificate(headers[0].clone(), 1);
+    super::history::admit(&mut machine, Artifact::DaCertificate(proof));
+    let checkpoint = machine.live_snapshot_for_test();
+    let proof = symbolic_da_certificate(headers[1].clone(), 2);
+    let verification = observe(&mut machine, Artifact::DaCertificate(proof));
+    let certified = machine.verify(&verification, true, Until::CursorAdvance);
+    let mut restored = TestMachine::restore(profile, checkpoint).unwrap();
+    for event in certified.persist_job().events() {
+        restored.replay(event.clone()).unwrap();
+    }
+
+    // The generation starts with the surviving header and no stale prefix update.
+    let recovery = restored.step(Input::RecoveryComplete).unwrap();
+    let seed = restored.validator_anchor(tip.chain());
+    assert!(!seed.prefixes[&tip].is_anchored());
+    let emitted = restored.drain_persisting(recovery);
+    assert!(!emitted.has(|effect| matches!(
+        effect, Capability::Validator(chain, ValidatorCommand::AnchorAdvanced(anchor))
+            if *chain == tip.chain() && anchor.block == tip && anchor.prefixes[&tip].is_anchored()
+    )), "the replayed command restored a retired link");
+}
+
+/// A recovered signing request contributes no link until its signature arrives.
+#[test]
+fn recovered_leader_signature_refreshes_the_validator_anchor() {
+    let profile = Harness::validator(0).participants(6).depth(4).profile();
+    let (mut machine, started) = start_profile(profile.clone());
+    machine.drain_persisting(started);
+    let headers = da_run_headers(&machine, 1, 2, "reissued");
+    let tip = headers[1].block_ref::<Sha256>();
+    let proposal = leader_with_anchor(&machine, &headers[0], View::new(6));
+    let reserved = machine
+        .reserve_test_effect(DurableEffect::sign(SignRequest::LeaderBlock(
+            proposal_request(proposal.clone()),
+        )))
+        .unwrap();
+    machine.persist(&reserved.persist_job(), Until::CursorAdvance);
+    let proof = symbolic_da_certificate(headers[1].clone(), 7);
+    super::history::admit(&mut machine, Artifact::DaCertificate(proof));
+
+    // Only B2 is certified when the plane starts.
+    let mut restored = TestMachine::restore(profile, machine.live_snapshot_for_test()).unwrap();
+    let recovery = restored.step(Input::RecoveryComplete).unwrap();
+    let recovered = restored.persist(&recovery.persist_job(), Until::CursorAdvance);
+    let sign = sign_job(&recovered);
+    assert!(matches!(sign_request(&sign), SignRequest::LeaderBlock(_)));
+    restored.drain_persisting(recovered);
+    assert!(!restored.validator_anchor(tip.chain()).prefixes[&tip].is_anchored());
+
+    // Completing the signature must extend the plane's existing prefix.
+    let signed = SignedLeaderBlock::new(proposal, attestation(0));
+    let completed = restored
+        .step(Input::SigningCompleted(SigningCompletion::new(
+            sign.issued(),
+            vec![Arc::new(Artifact::LeaderBlock(signed))],
+        )))
+        .unwrap();
+    let effects = restored.drain_persisting(completed);
+    assert!(restored.parent_history(tip).is_anchored());
+    assert!(effects.has(|effect| matches!(
+        effect, Capability::Validator(chain, ValidatorCommand::AnchorAdvanced(anchor))
+            if *chain == tip.chain() && anchor.block == tip && anchor.prefixes[&tip].is_anchored()
+    )), "the plane did not receive the signed link");
+}
+
+/// A stalled chain cannot keep one additional header for every retired leader.
+#[test]
+fn old_leader_links_retire_with_their_proposals() {
+    // Only proposals carry the lower certificates. Their views can retire
+    // without another advance on this producer chain.
+    let profile = Harness::observer()
+        .participants(6)
+        .retention(crate::types::ViewDelta::new(2))
+        .profile();
+    let (mut machine, started) = start_profile(profile);
+    machine.drain_persisting(started);
+    let headers = da_run_headers(&machine, 1, 9, "retirement");
+    let tip = headers[8].block_ref::<Sha256>();
+    let proof = symbolic_da_certificate(headers[8].clone(), 7);
+    super::history::admit(&mut machine, Artifact::DaCertificate(proof));
+    assert_eq!(machine.certified_anchor(tip.chain()), tip);
+
+    // Each successive leader supplies a different old certificate.
+    let mut leaders = Vec::new();
+    for (index, header) in headers[..8].iter().rev().enumerate() {
+        let view = View::new(index as u64 + 1);
+        let signer = machine.profile().protocol().leader(view);
+        let leader = leader_with_anchor(&machine, header, view);
+        let artifact =
+            Artifact::LeaderBlock(SignedLeaderBlock::new(leader, attestation(signer.get())));
+        let id = artifact.id::<Sha256>();
+        leaders.push(id);
+        super::history::admit(&mut machine, artifact);
+        assert!(machine.inspect().ready_artifacts().contains(&id));
+        let exit = symbolic_nullification(&machine, view, view.get());
+        super::history::admit(&mut machine, Artifact::Nullification(exit));
+    }
+
+    // Retired proposals release their parent links. The saved suffix has its own bound.
+    let retained = machine.inspect();
+    assert!(
+        leaders
+            .iter()
+            .any(|id| !retained.ready_artifacts().contains(id))
+    );
+    assert_eq!(machine.certified_anchor(tip.chain()), tip);
+    let chain = &machine.chain.da.chains[tip.chain().index()];
+    let window = machine.chain.pipeline_window(tip.chain()) as usize;
+    assert_eq!(chain.suffixes.len(), 1);
+    assert!(chain.suffixes[0].1.len() <= window + 2);
+    for (id, header) in leaders.iter().zip(headers[..8].iter().rev()) {
+        let block = header.block_ref::<Sha256>();
+        assert_eq!(
+            chain.parent_of(block),
+            retained
+                .ready_artifacts()
+                .contains(id)
+                .then(|| header.parent_ref()),
+        );
+    }
+}
+
+/// Recovery checks custody before it can resume the live leader protocol.
+#[test]
+fn recovery_uses_the_header_in_a_retained_leader() {
+    // Keep a signed proposal anchored at B1, without casting a DA vote for B1.
+    let profile = Harness::validator(0).participants(6).depth(4).profile();
+    let (mut machine, started) = start_profile(profile.clone());
+    machine.drain_persisting(started);
+    let headers = da_run_headers(&machine, 1, 3, "leader-recovery");
+    let view = View::new(6);
+    assert_eq!(
+        machine.profile().protocol().leader(view),
+        Participant::new(0)
+    );
+    let proposal = leader_with_anchor(&machine, &headers[0], view);
+    let reserved = machine
+        .reserve_test_effect(DurableEffect::sign(SignRequest::LeaderBlock(
+            proposal_request(proposal.clone()),
+        )))
+        .unwrap();
+    let sign = sign_job(&reserved);
+    machine.persist(&reserved.persist_job(), Until::CursorAdvance);
+    let signed = SignedLeaderBlock::new(proposal, attestation(0));
+    let completed = machine
+        .step(Input::SigningCompleted(SigningCompletion::new(
+            sign.issued(),
+            vec![Arc::new(Artifact::LeaderBlock(signed))],
+        )))
+        .unwrap();
+    machine.drain_persisting(completed);
+
+    // Only B3 remains to be checked after B2 has been certified.
+    let proof = symbolic_da_certificate(headers[1].clone(), 7);
+    let verification = observe(&mut machine, Artifact::DaCertificate(proof));
+    let certified = machine.verify(&verification, true, Until::CursorAdvance);
+    machine.drain_persisting(certified);
+    let reserved = validate_block(&mut machine, headers[2].clone(), 1);
+    machine.persist(&reserved.persist_job(), Until::CursorAdvance);
+    let restored = TestMachine::restore(profile, machine.live_snapshot_for_test()).unwrap();
+    assert_eq!(
+        restored.recovered_payloads(),
+        vec![(Context::from(&headers[2]), headers[2].body_digest())]
+    );
+    assert!(
+        restored
+            .parent_history(headers[1].block_ref::<Sha256>())
+            .is_anchored(),
+        "the retained proposal proves B1 extends genesis"
+    );
+}
+
+/// A certificate can cover part of a batch whose remaining vote still needs custody.
+#[rstest::rstest]
+#[case::signing(false)]
+#[case::publication(true)]
+fn recovery_uses_covered_headers_without_reopening_custody(
+    #[case] signed: bool,
+    #[values(false, true)] replay: bool,
+) {
+    // Reserve one consecutive run for a peer producer.
+    let profile = Harness::validator(0).participants(6).depth(4).profile();
+    let (mut machine, _) = start_profile(profile.clone());
+    let headers = da_run_headers(&machine, 1, 3, "recovery");
+    let routed = route_blocks(&mut machine, 1, &headers);
+    let reserved = offer_eligible(&mut machine, 1, &routed);
+    let job = reserved.persist_job();
+    assert_eq!(reserved_da_runs(&job), vec![headers.clone()]);
+    let signing = reserved
+        .find(|effect| match effect {
+            Capability::Released(job) if job.request().sign_many().is_some() => Some(job.clone()),
+            _ => None,
+        })
+        .unwrap();
+    machine.persist(&job, Until::CursorAdvance);
+
+    // Take the cut with the batch still signing or with its publication outstanding.
+    if signed {
+        let votes = headers
+            .iter()
+            .cloned()
+            .map(|header| Arc::new(Artifact::DaVote(DaVote::new(header, role_attestation(0)))))
+            .collect();
+        let completed = machine
+            .step(Input::SigningCompleted(SigningCompletion::new(
+                signing.issued(),
+                votes,
+            )))
+            .unwrap();
+        let completed = machine.settle(completed, Until::CursorAdvance);
+        machine.persist(&completed.persist_job(), Until::CursorAdvance);
+    }
+    let proof = symbolic_da_certificate(headers[0].clone(), 6);
+    let verification = observe(&mut machine, Artifact::DaCertificate(proof));
+    let certified = machine.verify(&verification, true, Until::CursorAdvance);
+    machine.persist(&certified.persist_job(), Until::CursorAdvance);
+    let checkpoint = machine.live_snapshot_for_test();
+
+    // The same cut can come from a checkpoint alone or a checkpoint and a journal entry.
+    let proof = symbolic_da_certificate(headers[1].clone(), 7);
+    let verification = observe(&mut machine, Artifact::DaCertificate(proof));
+    let certified = machine.verify(&verification, true, Until::CursorAdvance);
+    let job = certified.persist_job();
+    machine.persist(&job, Until::CursorAdvance);
+    let restored = if replay {
+        let mut restored = TestMachine::restore(profile, checkpoint).unwrap();
+        for event in job.events() {
+            restored.replay(event.clone()).unwrap();
+        }
+        restored
+    } else {
+        TestMachine::restore(profile, machine.live_snapshot_for_test()).unwrap()
+    };
+
+    // Replay retains the choice for B2 in its endorsement window. Neither cut
+    // needs custody of B1, whose header still proves the link to genesis.
+    let first = if replay { 1 } else { 2 };
+    let expected: Vec<_> = headers[first..]
+        .iter()
+        .map(|header| (Context::from(header), header.body_digest()))
+        .collect();
+    assert_eq!(restored.recovered_payloads(), expected);
+    let tip = headers[1].block_ref::<Sha256>();
+    let seed = restored.validator_anchor(tip.chain());
+    for history in [restored.parent_history(tip), seed.prefixes[&tip].clone()] {
+        assert_eq!(
+            history.commitments().as_ref(),
+            &[
+                headers[0].parent(),
+                headers[0].digest::<Sha256>(),
+                tip.digest(),
+            ]
+        );
+        assert!(history.is_anchored());
+    }
 }
 
 /// Items a DA certificate already covers do not count against the live DA obligation bound, so
@@ -914,15 +2127,9 @@ fn a_delayed_offer_must_extend_the_current_certified_parent() {
         let other = da_run_headers(&machine, 1, 2, "rival");
         let parent = if rival { &other[0] } else { &path[0] };
         let routed = route_blocks(&mut machine, 1, &path);
-        let (candidates, ready_through) = plane_eligible_run(&machine, 1, &routed);
-        assert_eq!(candidates.len(), 2);
-        let child = Arc::clone(&candidates[1]);
-        let offer = DaVotesOffer {
-            generation: machine.generation(),
-            chain,
-            candidates,
-            ready_through,
-        };
+        let offer = plane_eligible_run(&machine, 1, &routed);
+        assert_eq!(offer.candidates.len(), 2);
+        let child = Arc::clone(&offer.candidates[1]);
 
         // Certify the offered parent or a rival before the delayed offer arrives.
         let verification = observe(
@@ -971,14 +2178,10 @@ fn da_vote_offer_from_another_generation_is_stale() {
     let (mut machine, _) = Harness::validator(0).participants(6).start();
     let headers = da_run_headers(&machine, 1, 1, "stale offer");
     let routed = route_blocks(&mut machine, 1, &headers);
-    let (candidates, ready_through) = plane_eligible_run(&machine, 1, &routed);
+    let mut offer = plane_eligible_run(&machine, 1, &routed);
+    offer.generation = offer.generation.next().unwrap();
 
-    let stale = machine.offer_da_votes(DaVotesOffer {
-        generation: Generation::new(machine.generation().get() + 1),
-        chain: ChainId::new(1),
-        candidates,
-        ready_through,
-    });
+    let stale = machine.offer_da_votes(offer);
     assert_eq!(stale, StepStatus::StaleCompletion);
     machine.settle(poll_seed(), Until::CursorAdvance);
     assert!(
@@ -1530,7 +2733,7 @@ fn da_fork_selection_does_not_depend_on_verification_completion_order() {
                     block,
                     custodied,
                 }),
-            ) => Some((*id, *observation, block.clone(), *custodied)),
+            ) => Some((*id, *observation, block.clone(), custodied.clone())),
             _ => None,
         })
         .expect("the verified fork must route to its chain plane");
