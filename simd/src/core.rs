@@ -686,16 +686,17 @@ pub trait Simd: Copy + Send + Sync + 'static {
 
     /// Executes an operation using this backend's algorithm path.
     ///
-    /// Scalar and x86-64-v3 invoke [`Operation::portable`]. The other backends invoke
-    /// [`Operation::x86_v4c`], [`Operation::arm_v9`], [`Operation::neon`], or
-    /// [`Operation::wasm`]. Emulated backends need no corresponding hardware features.
+    /// Scalar and x86-64-v3 backends invoke [`Operation::portable`], x86v4c backends
+    /// invoke [`Operation::x86_v4c`], Armv9 backends invoke [`Operation::arm_v9`], NEON
+    /// backends invoke [`Operation::neon`], and Wasm SIMD128 backends invoke [`Operation::wasm`].
+    /// Native implementations establish the required target-feature scope. Emulated
+    /// implementations require no corresponding hardware features.
     ///
-    /// Native x86-64 and AArch64 backends enable target features at the kernel entry point.
-    /// The WebAssembly SIMD128 backend uses features enabled for the whole module.
-    ///
-    /// Use `simd.execute(#[inline(always)] |simd: S| ...)` for a whole kernel to keep intermediate
-    /// values in registers. Mark the closure and hot shared SIMD helpers with `#[inline(always)]`
-    /// so they share the kernel's target features. Scalar helpers and independently scoped kernels
+    /// Enter a whole SIMD kernel with `simd.execute(#[inline(always)] |simd: S| ...)`.
+    /// A kernel is a substantial SIMD computation that keeps intermediates in registers.
+    /// The closure body and hot shared SIMD helpers must inline into the target-feature scope;
+    /// annotate both with `#[inline(always)]`. Receiving a token alone does not give an
+    /// ordinary function those features. Scalar helpers and independently scoped kernels
     /// may remain calls.
     ///
     /// # Examples

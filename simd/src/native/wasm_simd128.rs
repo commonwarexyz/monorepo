@@ -810,6 +810,7 @@ impl Simd for NativeWasmSimd128 {
     }
 
     #[inline]
+    #[target_feature(enable = "simd128")]
     fn execute<O: Operation<Self>>(self, operation: O) -> O::Output {
         operation.wasm(self)
     }

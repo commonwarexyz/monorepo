@@ -520,11 +520,9 @@ Enter a whole SIMD kernel through `dispatch` or
 `#[inline(always)]` function returning `impl Operation<S>` and pass its result
 to `simd.execute`. Annotate the returned operation's methods with
 `#[inline(always)]` as well, as in the `add` and `Xor3` examples above.
-
-On x86-64 and AArch64, native kernels enter a function with the required
-`#[target_feature]` attributes. Passing the token to an ordinary helper does
-not enable those features there. On `wasm32`, `+simd128` enables SIMD for the
-whole module.
+Native execution establishes the required CPU target features at this boundary.
+Passing a backend token to an ordinary helper does not give that helper the same
+target features.
 
 Annotate hot shared SIMD helpers and every closure invoked inside a kernel with
 `#[inline(always)]` so they inline into that target-feature scope. Closures
@@ -536,11 +534,13 @@ initialization, or child `Operation`s in hot paths and verify in release
 assembly. Scalar helpers and independently scoped kernels can remain function
 calls.
 
-On x86-64 and AArch64, nested `simd.execute` calls re-enter the native
-backend's `#[inline]` entry point with the same target features as the parent.
-LLVM can inline small child operations marked `#[inline(always)]` and keep
-larger kernels, such as a full permutation, in a shared function. Check
-release assembly to confirm that small operations stay inline in hot loops.
+Nested `simd.execute` calls re-enter the backend's `#[target_feature]` entry
+point, which is marked `#[inline]`. Because the enclosing `Operation` already
+runs with the same target features, LLVM can inline small child operations
+directly into the caller when their `Operation` methods are `#[inline(always)]`,
+while larger child kernels (such as a full permutation) may stay a single shared
+call. For hot loops inside large kernels, check release assembly to confirm
+that tiny child operations stay inline.
 
 When an operation's `portable` path runs a large scalar fallback (such as a full
 hash compression), keep the scalar helper `#[inline(never)]` so `dispatch`
