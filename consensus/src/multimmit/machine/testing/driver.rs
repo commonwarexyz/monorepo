@@ -629,7 +629,7 @@ impl<S: Scheme, D: Digest> CapabilityExt for Capability<S, D> {
     }
 
     fn is_build(&self) -> bool {
-        matches!(self, Self::Application(AppJob::Build(_)))
+        matches!(self, Self::Application(AppJob::Build(..)))
     }
 
     fn is_custody(&self) -> bool {

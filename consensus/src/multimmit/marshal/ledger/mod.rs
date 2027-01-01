@@ -33,15 +33,15 @@ mod waiters;
 mod window;
 
 use super::{
-    config::Limits,
-    input::{Delivered, Feed, Message, Request},
+    config::{APPEND_BYTES, Limits},
+    input::{Delivered, Feed, LANE_PROOFS, Message, Request},
     metrics::Metrics,
     store::{
         Error as StoreError,
         blocks::{self, Block, Blocks, Stream},
         log::{self, Loaded, Opened},
         meta::{self, Meta},
-        proofs::{self, CutEntry, Part, Proofs, Stored},
+        proofs::{self, CutEntry, LEADER_LQCS, Part, Proofs, Stored},
     },
     types::{Error, LqcVerifier, Update},
     wire::Key,
@@ -72,7 +72,7 @@ use futures::FutureExt as _;
 use order::{Boundary, Order, Target};
 use requests::Owner;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     num::NonZeroU16,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -89,15 +89,26 @@ const PEER_TURN: usize = 8;
 /// How often the owner wakes without other input, to retry fetches and walks.
 const TICK: Duration = Duration::from_millis(250);
 
-/// How long marshal waits for consensus to report a proof before asking peers.
+/// How long marshal waits for consensus to report a proof before asking peers, and before it makes
+/// durable what would share the proof's cut.
 const QUIET: Duration = Duration::from_secs(2);
-
-/// Most bytes one block append takes.
-const APPEND_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Appends to one log after which a cut starts even while more appends are queued, so a steady
 /// stream of appends cannot postpone durability indefinitely.
 const MAX_UNCUT_APPENDS: u32 = 4;
+
+/// Most stored parts being read, or L-QCs being read for the finality they prove, at once.
+const PART_READS: usize = 16;
+
+/// Most whole L-QCs the owner holds: reported ones in the feed and on their way to storage, ones
+/// being read, and one each for a peer's proof, a floor install and a floor query. Those it
+/// verifies for callers are extra.
+pub(super) const HELD_LQCS: usize = 2 * LANE_PROOFS + PART_READS + 3;
+
+/// Most durable history records and finality facts the owner holds, each about one record's size,
+/// when leaders have no more L-QCs than the store keeps of one.
+pub(super) const HELD_RECORDS: usize =
+    (feed::KEEP_AHEAD as usize + 1) * (1 + LEADER_LQCS) + feed::KEEP_UNPROVEN + PART_READS + 1;
 
 /// Why the ledger stops while its mailbox is open.
 ///
@@ -154,7 +165,7 @@ pub(super) enum Verify<D: commonware_cryptography::Digest> {
     /// A proof answering a `Proofs` request, with its leader's history record and the verdict
     /// on the peer's response.
     Proof {
-        after: Option<D>,
+        after: Option<(D, u64)>,
         record: Arc<TipRecord<D>>,
         verdict: oneshot::Sender<Outcome>,
     },
@@ -218,6 +229,7 @@ enum Input<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     Feed,
     Delivered(Option<Delivered<H, S, B>>),
     Request(Option<Request<H::Digest>>),
+    Publish(Option<H::Digest>),
     Tick,
 }
 
@@ -234,6 +246,8 @@ pub(crate) struct Inputs<H: Hasher, S: Scheme, B: Body<H>> {
     pub(crate) feed: Feed<S, H::Digest>,
     pub(crate) deliveries: mpsc::Receiver<Delivered<H, S, B>>,
     pub(crate) requests: mpsc::Receiver<Request<H::Digest>>,
+    /// Digests of the blocks consensus publishes, with a sender that keeps the queue open.
+    pub(crate) publications: (mpsc::Sender<H::Digest>, mpsc::Receiver<H::Digest>),
 }
 
 /// The services the owner drives.
@@ -266,8 +280,15 @@ where
 
     mailbox: mpsc::Receiver<Message<H, S, B>>,
     feed: Feed<S, H::Digest>,
+    /// What each batch taken from the feed holds until the proof store makes it durable.
+    storing: VecDeque<feed::Batch>,
+    /// How many L-QCs those batches hold.
+    storing_proofs: usize,
+    /// Whether the feed kept L-QCs back for lack of room.
+    feed_waiting: bool,
     deliveries: mpsc::Receiver<Delivered<H, S, B>>,
     requests: mpsc::Receiver<Request<H::Digest>>,
+    publications: (mpsc::Sender<H::Digest>, mpsc::Receiver<H::Digest>),
     jobs: Pool<'static, Event<E, H, S, B>>,
 
     resolver: R,
@@ -284,28 +305,38 @@ where
     /// Stored parts being read.
     reading: HashSet<PartKey<H::Digest>>,
     /// Stored bodies being read.
-    reading_bodies: HashSet<BlockRef<H::Digest>>,
+    reading_bodies: HashMap<BlockRef<H::Digest>, hot::Reading>,
     /// Bodies held in memory.
     hot: hot::Hot<H, B>,
 
-    /// Records held in memory, by commitment: those the order still needs, and recent ones.
+    /// Records held in memory, by commitment. [`Self::evict`] decides how long each of these four
+    /// maps keeps a part.
     records: HashMap<H::Digest, Arc<TipRecord<H::Digest>>>,
     /// L-QCs held in memory, by identifier.
     lqcs: HashMap<CertificateId<H::Digest>, LqcProof<S, H::Digest>>,
     /// Cut entries held in memory, by L-QC.
     cuts: HashMap<CertificateId<H::Digest>, Arc<CutEntry<H::Digest>>>,
-    /// The finality each known L-QC proves.
+    /// The finality L-QCs prove, held in memory.
     facts: HashMap<CertificateId<H::Digest>, Arc<SweepFact<H::Digest>>>,
+    /// The newest records stored, oldest first.
+    unproven: VecDeque<H::Digest>,
+    /// The floor whose parts a request is collecting: its L-QC and history.
+    collecting: Option<(CertificateId<H::Digest>, H::Digest)>,
     /// L-QCs whose facts are being derived.
     extracting: HashSet<CertificateId<H::Digest>>,
     /// The proven positions from the delivered cut.
     order: Order<H::Digest>,
     /// The L-QC the order is fed up to.
     target: Option<Target<H::Digest>>,
+    /// The newest connected ordinal and how many of its durable L-QCs have already been scored
+    /// against `target`.
+    scored_tip: Option<(u64, usize)>,
     /// Where the order each L-QC proves ends, and the floors delivery closes there.
     ends: ends::Ends<H::Digest>,
 
     delivery: DeliveryWindow<H::Digest>,
+    /// The acknowledged history at the last [`Self::trim`].
+    trimmed: H::Digest,
 
     /// Custody tokens waiting for their blocks to become durable.
     custody: Waiters<BlockRef<H::Digest>, ()>,
@@ -315,6 +346,8 @@ where
     waiting: Waiters<BlockRef<H::Digest>, Option<Block<H, B>>>,
     /// Exact lookups being checked. A replacement caller joins the same verification.
     verifying_lqcs: HashSet<CertificateId<H::Digest>>,
+    /// Proof-log ends of fetched L-QCs still awaiting durability.
+    fetched_storing: VecDeque<u64>,
     /// Wanted blocks being looked up in the broadcast buffer, each with one block of fetch budget
     /// set aside.
     buffering: HashMap<BlockRef<H::Digest>, Probe>,
@@ -339,10 +372,15 @@ where
     max_walk: NonZeroU16,
     /// The record walk in progress.
     walk: Option<feed::Walk<H::Digest>>,
-    /// History of the one quiet-period request. Kept until the verifier returns.
-    proof_after: Option<H::Digest>,
+    /// History and output index of the one quiet-period request. Kept until the verifier returns.
+    proof_after: Option<(H::Digest, u64)>,
     /// Whether a peer proof is being verified. One is verified at a time.
     verifying_proof: bool,
+    /// The verdict on an answer to the query that did not help, held until the next attempt is due.
+    unhelpful: Option<oneshot::Sender<Outcome>>,
+    /// The proof store's end after the last history or proof a peer supplied. The next is asked for
+    /// once this one is durable.
+    supplied: u64,
     /// When consensus last reported a proof.
     last_proof: SystemTime,
     /// When marshal last asked peers for a proof.
@@ -361,6 +399,8 @@ where
     closing_waiters: Waiters<(), CertificateId<H::Digest>>,
     /// Retained closing L-QCs whose callers wait for them to become durable.
     closing_sync: Waiters<CertificateId<H::Digest>, ()>,
+    /// Held blocks to broadcast once their bodies are read.
+    publishing: BTreeSet<BlockRef<H::Digest>>,
     /// Certificate requests waiting for answers.
     certificate_waiters: CertificateWaiters<S, H::Digest>,
     /// Progress subscriptions waiting for progress to differ from theirs.
@@ -404,8 +444,7 @@ where
             .index()
             .ordinal(&state.ack.history)
             .ok_or_else(|| Fatal::Safety("the acknowledged history is not stored"))?;
-        let capacity = 4 * codec.chains() * codec.pipeline_depth().max(1);
-        let mut order = Order::new(cut, ordinal, capacity, lanes);
+        let mut order = Order::new(cut, ordinal, order::window(codec), lanes);
         if !state.ack.closed {
             // The acknowledged position completed its record's opening, and the application has
             // not acknowledged the boundary that follows it.
@@ -438,8 +477,12 @@ where
             proofs,
             mailbox: inputs.mailbox,
             feed: inputs.feed,
+            storing: VecDeque::new(),
+            storing_proofs: 0,
+            feed_waiting: false,
             deliveries: inputs.deliveries,
             requests: inputs.requests,
+            publications: inputs.publications,
             jobs: Pool::default(),
             resolver: services.resolver,
             verifier: services.verifier,
@@ -449,21 +492,26 @@ where
             proofs_uncut: 0,
             durability_wanted: false,
             reading: HashSet::new(),
-            reading_bodies: HashSet::new(),
+            reading_bodies: HashMap::new(),
             hot: hot::Hot::new(limits.max_hot_bytes.get(), limits.max_block_bytes.get()),
             records: HashMap::new(),
             lqcs: HashMap::new(),
             cuts: HashMap::new(),
             facts: HashMap::new(),
+            unproven: VecDeque::new(),
+            collecting: None,
             extracting: HashSet::new(),
             order,
             target: None,
+            scored_tip: None,
             ends: ends::Ends::new(ordinal),
+            trimmed: state.ack.history,
             delivery: DeliveryWindow::new(state.ack),
             custody: Waiters::new(limits.mailbox_size.get()),
             subscribers: Waiters::new(limits.mailbox_size.get()),
             waiting: Waiters::new(limits.mailbox_size.get()),
             verifying_lqcs: HashSet::new(),
+            fetched_storing: VecDeque::new(),
             buffering: HashMap::new(),
             subscribing: HashMap::new(),
             buffer_closed: false,
@@ -476,6 +524,8 @@ where
             walk: None,
             proof_after: None,
             verifying_proof: false,
+            unhelpful: None,
+            supplied: 0,
             last_proof: now,
             last_ask: None,
             released: vec![None; codec.chains()],
@@ -484,6 +534,7 @@ where
             floor_waiters: Vec::new(),
             closing_waiters: Waiters::new(limits.mailbox_size.get()),
             closing_sync: Waiters::new(limits.mailbox_size.get()),
+            publishing: BTreeSet::new(),
             certificate_waiters: Waiters::new(limits.mailbox_size.get()),
             progress_waiters: Vec::new(),
             limits,
@@ -502,7 +553,7 @@ where
     /// Runs until the public mailbox or the resolver closes, or marshal cannot continue.
     pub(crate) async fn run(mut self) -> Result<(), Fatal> {
         loop {
-            let peers = self.take_peers(PEER_TURN)?;
+            let peers = self.take_peers(PEER_TURN);
             self.drive()?;
             let input = select! {
                 event = self.jobs.next_completed() => Input::Event(event),
@@ -511,21 +562,23 @@ where
                 _ = self.feed.signal.recv() => Input::Feed,
                 delivered = self.deliveries.recv() => Input::Delivered(delivered),
                 request = self.requests.recv() => Input::Request(request),
+                digest = self.publications.1.recv() => Input::Publish(digest),
                 _ = self.context.sleep(TICK) => Input::Tick,
             };
             let mut taken = 1;
             match input {
                 Input::Event(event) => self.on_event(event)?,
                 Input::Ack(result) => result?,
-                Input::Message(Some(message)) => self.on_message(message)?,
+                Input::Message(Some(message)) => self.on_message(message),
                 Input::Message(None) => return Ok(()),
                 Input::Feed => self.on_feed()?,
-                Input::Delivered(Some(delivered)) => self.on_delivered(delivered)?,
+                Input::Delivered(Some(delivered)) => self.on_delivered(delivered),
                 Input::Request(Some(request)) => self.on_request(request),
+                Input::Publish(Some(digest)) => self.publish(digest),
 
                 // The resolver is gone, so nothing can bring what is missing.
                 Input::Delivered(None) | Input::Request(None) => return Ok(()),
-                Input::Tick => taken = 0,
+                Input::Publish(None) | Input::Tick => taken = 0,
             }
             let Some(ready) = self.take_ready()? else {
                 return Ok(());
@@ -555,10 +608,15 @@ where
         }
         for _ in 0..TURN {
             match self.mailbox.try_recv() {
-                Ok(message) => self.on_message(message)?,
+                Ok(message) => self.on_message(message),
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => return Ok(None),
             }
+            taken += 1;
+        }
+
+        while let Ok(digest) = self.publications.1.try_recv() {
+            self.publish(digest);
             taken += 1;
         }
 
@@ -567,19 +625,19 @@ where
             self.on_feed()?;
             taken += 1;
         }
-        taken += self.take_peers(TURN)?;
+        taken += self.take_peers(TURN);
         Ok(Some(taken))
     }
 
     /// Takes the ready peer responses, then the ready peer requests, at most `limit` of each,
     /// and returns how many it took.
-    fn take_peers(&mut self, limit: usize) -> Result<usize, Fatal> {
+    fn take_peers(&mut self, limit: usize) -> usize {
         let mut taken = 0;
         for _ in 0..limit {
             let Ok(delivered) = self.deliveries.try_recv() else {
                 break;
             };
-            self.on_delivered(delivered)?;
+            self.on_delivered(delivered);
             taken += 1;
         }
         for _ in 0..limit {
@@ -589,20 +647,28 @@ where
             self.on_request(request);
             taken += 1;
         }
-        Ok(taken)
+        taken
     }
 
     /// Advances every machine as far as its inputs allow.
     fn drive(&mut self) -> Result<(), Fatal> {
+        // What the application acknowledged needs no memory, even while a progress write stalls.
+        let acknowledged = self.delivery.acknowledged().history;
+        if self.trimmed != acknowledged {
+            self.trimmed = acknowledged;
+            self.trim();
+        }
+
         // An install goes first, so budget that one of its blocks returns pays for the next one.
         self.drive_floors()?;
-        self.drive_feed()?;
+        self.drive_feed();
         self.drive_order()?;
         self.drive_dispatch()?;
         self.drive_acquire();
         self.drive_walk();
         self.reassert();
         self.drive_custody();
+        self.evict();
         self.drive_storage()?;
         self.drive_meta();
         self.drive_progress();
@@ -636,6 +702,15 @@ where
         metrics
             .pending_acks
             .observe(self.delivery.outstanding(), limits.max_pending_acks.get());
+        metrics
+            .queued_boundaries
+            .observe(self.order.boundaries(), self.order.capacity());
+        metrics.held_records.observe(self.records.len());
+        metrics.held_lqcs.observe(self.lqcs.len());
+        metrics.held_facts.observe(self.facts.len());
+        metrics
+            .held_cuts
+            .observe(self.order.held_cuts() + self.proofs.pending_cuts());
         metrics.inflight_requests.observe(self.asked.len());
         let classes = [
             self.custody.counts(),
@@ -687,7 +762,9 @@ where
     ///
     /// Appends batch while more are queued. A log cuts once its queue drains, after
     /// [`MAX_UNCUT_APPENDS`] appends, or, for a block stream, when the next output waits only for
-    /// durability. Cuts return before their sync completes, so appends continue meanwhile.
+    /// durability. The proof log cuts only once something waits for what it appended, or when no
+    /// L-QC came for a while. Cuts return before their sync completes, so appends continue
+    /// meanwhile.
     fn drive_storage(&mut self) -> Result<(), Fatal> {
         for stream in Stream::ALL {
             if !self.blocks.idle(stream) {
@@ -696,11 +773,10 @@ where
             let dirty = self.blocks.dirty(stream);
             let cut_first = dirty
                 && (self.uncut[stream.index()] >= MAX_UNCUT_APPENDS || self.durability_wanted);
-            let max_bytes = (self.limits.max_fetch_bytes.get() as u64).max(APPEND_BYTES);
             let job = if cut_first {
                 self.blocks.start_cut(stream).map_err(Fatal::from)?
             } else {
-                match self.blocks.start_append(stream, max_bytes) {
+                match self.blocks.start_append(stream, APPEND_BYTES as u64) {
                     Some(job) => Some(job),
                     None if dirty => self.blocks.start_cut(stream).map_err(Fatal::from)?,
                     None => self.blocks.start_reclaim(stream),
@@ -722,12 +798,15 @@ where
         }
         if self.proofs.idle() {
             let dirty = self.proofs.dirty();
+            let wanted = self.proofs.wanted()
+                || self.quiet()
+                || self.install.as_ref().is_some_and(floor::Install::storing);
             let job = if dirty && self.proofs_uncut >= MAX_UNCUT_APPENDS {
                 self.proofs.start_cut().map_err(Fatal::from)?
             } else {
                 match self.proofs.start_append() {
                     Some(job) => Some(job),
-                    None if dirty => self.proofs.start_cut().map_err(Fatal::from)?,
+                    None if dirty && wanted => self.proofs.start_cut().map_err(Fatal::from)?,
                     None => self.proofs.start_reclaim(),
                 }
             };
@@ -775,9 +854,13 @@ where
             }
             Event::ProofsDurable(end) => {
                 let end = end.map_err(Fatal::from)?;
-                let indexed = self.proofs.mark_durable(end).map_err(Fatal::from)?;
-                self.on_connected(&indexed.connected);
-                self.on_indexed(&indexed.lqcs);
+                let lqcs = self.proofs.mark_durable(end).map_err(Fatal::from)?;
+                self.on_indexed(&lqcs);
+                self.evict();
+                self.settle_feed();
+                if self.feed_waiting {
+                    self.on_feed()?;
+                }
                 self.retry_parked();
             }
             Event::Meta(written) => {
@@ -790,7 +873,11 @@ where
                 self.on_meta_durable(writer)?;
             }
             Event::Body(reference, stream, read) => {
-                self.reading_bodies.remove(&reference);
+                let reading = self
+                    .reading_bodies
+                    .remove(&reference)
+                    .expect("a finished read must be recorded");
+                self.hot.finish_read(reading);
                 let Loaded { value, opened } = read.map_err(Fatal::from)?;
                 if let Some(opened) = opened {
                     self.blocks.finish_open(stream, opened);
@@ -811,13 +898,14 @@ where
                     self.retry_parked();
                 }
                 self.on_part(key, value)?;
+                self.evict();
             }
             Event::Fact(id, fact) => {
                 self.extracting.remove(&id);
                 match fact {
                     Some(fact) => {
                         // Its end is projected on the next drive.
-                        if self.proofs.known(&id.get()) {
+                        if self.proofs.known_lqc(&id) {
                             self.facts.insert(id, fact);
                         }
                     }
@@ -857,27 +945,34 @@ where
         Ok(())
     }
 
-    /// Reads the body of a held block, unless it is being read.
-    fn read_body(&mut self, reference: BlockRef<H::Digest>) {
-        if self.reading_bodies.contains(&reference) {
+    /// Reads the body of a held block, unless it is being read or the hot budget has no room for
+    /// it. Whoever wants it asks again on the next turn.
+    fn read_body(&mut self, reference: BlockRef<H::Digest>, reader: hot::Reader) {
+        if self.reading_bodies.contains_key(&reference) {
             return;
         }
         let Some(held) = self.blocks.index().get(reference) else {
             return;
         };
         let (stream, location) = (held.stream, held.location());
-        let Some(job) = self.blocks.start_read(stream, held.position) else {
+        let (position, bytes) = (held.position, held.encoded_len() as usize);
+        let Some(reading) = self.hot.start_read(bytes, reader) else {
             return;
         };
-        self.reading_bodies.insert(reference);
+        let Some(job) = self.blocks.start_read(stream, position) else {
+            self.hot.finish_read(reading);
+            return;
+        };
+        self.reading_bodies.insert(reference, reading);
         self.spawn("read_body", job.run(location), move |read| {
             Event::Body(reference, stream, read)
         });
     }
 
-    /// Reads a stored part, unless it is being read.
+    /// Reads a stored part, unless it is being read or as many as allowed are. Whoever wants it
+    /// asks again on the next turn.
     fn read_part(&mut self, key: PartKey<H::Digest>, stored: Stored) {
-        if self.reading.contains(&key) {
+        if self.reading.contains(&key) || self.reading.len() + self.extracting.len() >= PART_READS {
             return;
         }
         let Some(job) = self.proofs.start_read(stored) else {
@@ -889,12 +984,13 @@ where
         });
     }
 
-    /// Takes a read part into memory.
+    /// Takes a read part into memory and answers the callers waiting for it, since [`Self::evict`]
+    /// keeps nothing for them.
     fn on_part(&mut self, key: PartKey<H::Digest>, part: Part<S, H::Digest>) -> Result<(), Fatal> {
         match (key, part) {
             // A part dropped while it was read is not cached again.
             (PartKey::Record(commitment), Part::Record(record)) => {
-                if self.proofs.known(&commitment) {
+                if self.proofs.known_record(&commitment) {
                     self.records.insert(commitment, record);
                 }
             }
@@ -902,11 +998,11 @@ where
                 let proof = part
                     .into_proof(id)
                     .ok_or_else(|| Fatal::Safety("a stored L-QC part is not an L-QC"))?;
-                if self.proofs.known(&id.get()) {
-                    self.lqcs.insert(id, proof);
-                    if !self.facts.contains_key(&id) {
-                        self.extract(id);
+                if self.proofs.known_lqc(&id) {
+                    if self.certificate_waiters.contains_key(&id) {
+                        self.answer_certificate(id, Arc::new(proof.lqc().clone()));
                     }
+                    self.lqcs.insert(id, proof);
                 }
             }
             (PartKey::Cut(id), Part::Cut(cut)) => {
@@ -930,6 +1026,9 @@ where
         }
         for waiter in self.waiting.remove(&reference) {
             let _ = waiter.send(Ok(Some(Arc::clone(&block))));
+        }
+        if self.publishing.remove(&reference) {
+            self.broadcast(Arc::clone(&block));
         }
         if self.blocks.durable(reference) {
             for subscriber in self.subscribers.remove(&reference) {

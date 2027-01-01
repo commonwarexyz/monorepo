@@ -16,7 +16,7 @@ use super::{
 use crate::{
     multimmit::{
         scheme::Scheme,
-        types::{BlockRef, CertificateId, ChainId, Context, TransactionBlockHeader},
+        types::{BlockRef, CertificateId, ChainId, Context, LqcProof, TransactionBlockHeader},
     },
     types::Height,
 };
@@ -666,25 +666,35 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         producer.wake = true;
     }
 
+    /// Returns whether the blocks this node builds name an L-QC: payments in an epoch that follows
+    /// or precedes another.
+    pub(crate) fn names_reference(&self) -> bool {
+        (self.config.successor || self.config.closing_view().is_some())
+            && self
+                .producer
+                .as_ref()
+                .is_some_and(|producer| self.payment_chain(producer.chain))
+    }
+
     /// Issues the next build when production credit, the pipeline window, and the producer's
     /// state all allow one. `finalized` is the highest final block height finality reported, by
     /// chain index.
     ///
     /// `carry_limit` caps the next height. A payment chain in a successor epoch or an epoch with a
-    /// closing view also needs an L-QC `floor` to reference. A header the previous epoch already
+    /// closing view also needs an L-QC to `reference`. A header the previous epoch already
     /// produced at the next height re-enters custody instead of a new build.
     pub(crate) fn drive<H: Hasher<Digest = D>>(
         &mut self,
         generation: Generation,
         finalized: &[Height],
-        floor: Option<&crate::multimmit::types::Artifact<S, D>>,
+        reference: Option<LqcProof<S, D>>,
         carry_limit: Option<Height>,
     ) -> Result<(), ChainError> {
         let Some(chain) = self.producer.as_ref().map(|producer| producer.chain) else {
             return Ok(());
         };
         let window = self.pipeline_window(chain);
-        let payment = self.payment_chain(chain);
+        let names_reference = self.names_reference();
         let Some(producer) = &mut self.producer else {
             return Ok(());
         };
@@ -714,21 +724,15 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         if carry_limit.is_some_and(|limit| next > limit.get()) {
             return Ok(());
         }
-        let reference =
-            if payment && (self.config.successor || self.config.closing_view().is_some()) {
-                let Some(crate::multimmit::types::Artifact::Lqc(proof)) = floor else {
-                    return Ok(());
-                };
-                Some(proof.id::<H>())
-            } else {
-                None
-            };
+        if names_reference && reference.is_none() {
+            return Ok(());
+        }
         let id = producer
             .next_job
             .issue()
             .ok_or(ChainError::IdentifierExhausted)?;
         let job = BuildJob {
-            reference,
+            reference: reference.as_ref().map(LqcProof::id),
             issued: Issued::new(id, generation),
             parent,
         };
@@ -755,7 +759,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         }
         producer.pending_build = Some(job.clone());
         self.capabilities
-            .push(Capability::Application(AppJob::Build(job)));
+            .push(Capability::Application(AppJob::Build(job, reference)));
         Ok(())
     }
 }

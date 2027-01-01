@@ -88,7 +88,7 @@ pub(super) fn assert_test_roots(recorder: &SpanRecorder) {
 /// The application doubles, voter hooks, and storage syncs one test node runs with.
 pub(super) struct Attachments<S: Fixture = FnDsa> {
     /// The automaton the voter builds and verifies with.
-    pub(super) application: MockApplication,
+    pub(super) application: MockApplication<S>,
     /// The relay the voter announces staged blocks to.
     pub(super) relay: TestRelay,
     /// The reporter the voter sends activity to.

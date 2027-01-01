@@ -166,8 +166,8 @@ pub struct Failure(#[from] StorageError);
 
 /// Completion of one staged block's durable custody.
 ///
-/// The block is crash-recoverable once [`Custody::wait`] succeeds. A marshal that stops first
-/// resolves it to [`Error::Closed`].
+/// The block, and the L-QC it names if it is a payment, are crash-recoverable once
+/// [`Custody::wait`] succeeds. A marshal that stops first resolves it to [`Error::Closed`].
 pub type Custody = Completion<Error>;
 
 /// A state-sync floor from which marshal can resume ordering.

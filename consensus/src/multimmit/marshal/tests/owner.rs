@@ -2,33 +2,41 @@
 
 use super::harness::*;
 use crate::{
-    Epochable as _, Reporter as _,
+    Epochable as _, Relay as _, Reporter as _,
     multimmit::{
         actors::util::Completion,
         marshal::{
-            Bridge, ConfigError, Error, Key, Limits, Mailbox, OpenError, OutputIndex,
-            input::{Feed, Message},
+            self, Bridge, Config, ConfigError, Error, Key, Limits, Mailbox, OpenError, OutputIndex,
+            config::MIN_BACKLOG_RECORDS,
+            input::{Feed, LANE_PROOFS, Message},
+            ledger::order,
+            store::proofs::LEADER_LQCS,
             wire,
         },
-        types::genesis_history,
+        types::{
+            Activity, Artifact, BlockRef, ChainId, Context as BlockContext, Lqc, LqcProof,
+            TipRecord, TransactionBlock, genesis_history,
+        },
     },
-    types::View,
+    types::{Height, View},
 };
 use commonware_actor::Feedback;
 use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{Digest as _, Sha256};
 use commonware_resolver::{Consumer as _, Delivery, Outcome, p2p::Producer as _};
 use commonware_runtime::{
-    Clock as _, Metrics as _, Runner as _, Spawner as _, Supervisor as _, deterministic,
-    mocks::{PendingSyncs, drive_pending_syncs, release_pending_syncs},
+    Clock as _, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
+    buffer::paged::CacheRef,
+    deterministic,
+    mocks::{PendingSyncs, drive_pending_syncs, next_pending_sync, release_pending_syncs},
     telemetry::metrics::metric_sum,
 };
-use commonware_utils::{NZU64, NZUsize, channel::mpsc, probability, vec::NonEmptyVec};
+use commonware_utils::{NZU16, NZU64, NZUsize, channel::mpsc, probability, vec::NonEmptyVec};
 use futures::FutureExt as _;
 use std::{
     num::NonZeroU16,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -45,7 +53,10 @@ fn staging_checks_the_encoded_block_limit_even_when_idle() {
         harness.limits.max_block_bytes = NZUsize!(size - 1);
         harness.start(0).await;
         assert!(matches!(
-            harness.mailbox(0).stage_block(Arc::clone(&block)).await,
+            harness
+                .mailbox(0)
+                .stage_block(Arc::clone(&block), None)
+                .await,
             Err(Error::Rejected(_))
         ));
 
@@ -54,8 +65,8 @@ fn staging_checks_the_encoded_block_limit_even_when_idle() {
         harness.limits.max_staged_bytes = NZUsize!(size);
         harness.start(1).await;
         let mailbox = harness.mailbox(1);
-        let first = mailbox.stage_block(Arc::clone(&block)).await.unwrap();
-        let duplicate = mailbox.stage_block(block).await.unwrap();
+        let first = mailbox.stage_block(Arc::clone(&block), None).await.unwrap();
+        let duplicate = mailbox.stage_block(block, None).await.unwrap();
         first.wait().await.unwrap();
         duplicate.wait().await.unwrap();
     });
@@ -141,7 +152,10 @@ fn acknowledged_custody_survives_any_held_sync(#[values(0, 1, 2)] held: usize) {
 
         // The first cut opens the stream's segment, so it syncs the index, the values and the
         // manifest that names them. One of those syncs never completes.
-        let first = mailbox.stage_block(Arc::clone(&blocks[0])).await.unwrap();
+        let first = mailbox
+            .stage_block(Arc::clone(&blocks[0]), None)
+            .await
+            .unwrap();
         custody.push(Box::pin(first.wait()));
         harness.settle(Duration::from_millis(20)).await;
         assert_eq!(syncs.lock().len(), 3);
@@ -149,7 +163,10 @@ fn acknowledged_custody_survives_any_held_sync(#[values(0, 1, 2)] held: usize) {
         release_pending_syncs(&syncs);
 
         // Every sync of the next cut completes.
-        let second = mailbox.stage_block(Arc::clone(&blocks[1])).await.unwrap();
+        let second = mailbox
+            .stage_block(Arc::clone(&blocks[1]), None)
+            .await
+            .unwrap();
         custody.push(Box::pin(second.wait()));
         for _ in 0..20 {
             harness.settle(Duration::from_millis(5)).await;
@@ -170,6 +187,60 @@ fn acknowledged_custody_survives_any_held_sync(#[values(0, 1, 2)] held: usize) {
             let found = harness.mailbox(0).get_block(block.reference()).await;
             assert!(found.unwrap().is_some() || !acknowledged);
         }
+    });
+}
+
+/// A record that connects acknowledged history to its proof must outlive a crash before anything it
+/// connects is acknowledged.
+#[test]
+fn a_crash_never_disconnects_acknowledged_history() {
+    let script = |harness: &mut Harness| {
+        for _ in 0..3 {
+            harness.script.certify([0, 0]);
+        }
+        harness.limits.proofs_per_segment = NZU64!(3);
+    };
+    let ((), checkpoint) = runner(7).start_and_recover(|context| async move {
+        let mut harness = Harness::new(context, 7, 1).await;
+        let syncs = PendingSyncs::default();
+        harness.syncs = syncs.clone();
+        script(&mut harness);
+        drive_pending_syncs(&syncs, harness.start(0)).await;
+        let settle = async || {
+            for _ in 0..20 {
+                harness.settle(Duration::from_millis(5)).await;
+                release_pending_syncs(&syncs);
+            }
+        };
+
+        // The first and the third record are durable with the proof of the third.
+        let mut mailbox = harness.mailbox(0);
+        let _ = mailbox.report(harness.script.views[0].accepted());
+        harness.script.prove(&mailbox, 2);
+        settle().await;
+
+        // A peer fills the gap, but the cut that names the new segment never completes.
+        let gap = &harness.script.views[1].history;
+        let key = harness.walk(gap.commitment::<Sha256>());
+        let records = wire::encode(&wire::Records::Records(vec![Arc::clone(gap)]));
+        let verdict = harness.supply(0, key, records).await.unwrap();
+        assert!(matches!(verdict, Outcome::Resolved(_)));
+        harness.settle(Duration::from_millis(20)).await;
+        let _stalled = std::mem::take(&mut *syncs.lock());
+        settle().await;
+    });
+
+    // Marshal opens again and delivers every record.
+    deterministic::Runner::from(checkpoint).start(|context| async move {
+        let mut harness = Harness::new(context, 7, 1).await;
+        script(&mut harness);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        for view in 0..3 {
+            harness.script.prove(&mailbox, view);
+        }
+        harness.settle(Duration::from_millis(100)).await;
+        assert_eq!(harness.applications[0].boundaries().len(), 3);
     });
 }
 
@@ -243,6 +314,74 @@ fn a_full_hot_cache_answers_a_subscription_with_one_read() {
         harness.settle(Duration::from_millis(100)).await;
         assert_eq!(subscription.now_or_never().unwrap().unwrap(), later);
         assert!(counter(&context, "ledger_turns_total") - turns < 5);
+    });
+}
+
+#[test]
+fn a_backlog_read_from_disk_does_not_hold_up_a_subscription() {
+    const BACKLOG: usize = 40;
+
+    runner(65).start(|context| async move {
+        let mut harness = Harness::with_payments(context, 65, 1).await;
+        let backlog = harness.script.certify([0, BACKLOG]).blocks[1].clone();
+        let later = Arc::clone(&harness.script.certify([1, 0]).blocks[0][0]);
+        let size = backlog[BACKLOG - 1].encode_size();
+        harness.limits.max_block_bytes = NZUsize!(size);
+        harness.limits.max_hot_bytes = NZUsize!(size);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        mailbox.put_block(Arc::clone(&later)).await.unwrap();
+        harness.script.stage(&mailbox, 0).await;
+
+        // The cache holds one body, so delivery reads every block of the backlog.
+        harness.script.prove(&mailbox, 0);
+        harness.wait_delivered(0, 1).await;
+        let found = mailbox.subscribe_block(later.reference()).await.unwrap();
+        assert_eq!(found, later);
+        assert!(harness.applications[0].delivered().len() < BACKLOG);
+        harness.wait_delivered(0, BACKLOG).await;
+    });
+}
+
+#[test]
+fn the_relay_publishes_what_custody_holds() {
+    const BLOCKS: usize = 48;
+
+    runner(68).start(|context| async move {
+        let mut harness = Harness::with_payments(context, 68, 2).await;
+        harness.limits.max_block_bytes = NZUsize!(128);
+        harness.limits.max_hot_bytes = NZUsize!(1024);
+        let blocks = harness.script.certify([0, BLOCKS]).blocks[1].clone();
+        harness.start(0).await;
+        harness.start(1).await;
+        harness.script.stage(&harness.mailbox(0), 0).await;
+
+        // Memory holds no more than the hot cache, however many blocks await publication. The
+        // script and this test hold one reference each.
+        let held = blocks.iter().filter(|block| Arc::strong_count(block) > 2);
+        assert!(held.map(|block| block.encode_size()).sum::<usize>() <= 1024);
+
+        // Before and after a restart, consensus can publish any of them.
+        for restart in [false, true] {
+            if restart {
+                harness.crash(0).await;
+                harness.crash(1).await;
+                harness.start(0).await;
+                harness.start(1).await;
+            }
+            let publisher = harness.nodes[0].as_ref().unwrap();
+            let peer = harness.nodes[1].as_ref().unwrap();
+            let mut relay = publisher.relay.clone();
+            assert_eq!(relay.broadcast(D::EMPTY, ()), Feedback::Ok);
+            for block in [&blocks[0], &blocks[BLOCKS - 1], &blocks[7]] {
+                let digest = block.reference().digest();
+                assert!(peer.buffer.get(digest).await.is_none());
+                assert_eq!(relay.broadcast(digest, ()), Feedback::Ok);
+                harness.settle(Duration::from_millis(50)).await;
+                let received = peer.buffer.get(digest).await.unwrap();
+                assert_eq!(received.inner(), block.as_ref());
+            }
+        }
     });
 }
 
@@ -352,6 +491,52 @@ fn a_response_limit_must_fit_one_proof() {
         ));
         harness.limits.max_response_bytes = proof;
         harness.start(0).await;
+    });
+}
+
+#[test]
+fn a_node_refuses_a_bad_config_and_stores_of_another_epoch_or_layout() {
+    runner(67).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 67, 1).await;
+        harness.start(0).await;
+        let buffer = harness.nodes[0].as_ref().unwrap().buffer.clone();
+        let other = Script::new(68);
+        let open = |label, script: &Script, prefix: &str, limits| {
+            let cache = CacheRef::new(NZU16!(1024), NZUsize!(1));
+            let config = Config::<D, ()>::new(&script.committee.config, prefix.into(), cache, ());
+            let config = config.with_limits(limits);
+            let context = context.child(label);
+            let opened = marshal::open::<_, Sha256, S, _, _>(context, config, buffer.clone());
+            async move { opened.await.err() }
+        };
+        let limits = harness.limits;
+        let small = NZUsize!(limits.max_block_bytes.get() - 1);
+        let [mut staging, mut fetch, mut segments] = [limits; 3];
+        staging.max_staged_bytes = small;
+        fetch.max_fetch_bytes = small;
+        segments.blocks_per_segment = NZU64!(16);
+        for (prefix, limits, expected) in [
+            ("", limits, ConfigError::InvalidPartitionPrefix),
+            ("a/b", limits, ConfigError::InvalidPartitionPrefix),
+            ("shared", staging, ConfigError::StagingTooSmall),
+            ("shared", fetch, ConfigError::FetchTooSmall),
+        ] {
+            let error = open("config", &harness.script, prefix, limits).await;
+            assert!(matches!(error, Some(OpenError::Config(error)) if error == expected));
+        }
+
+        // The first open binds the partitions to its epoch and segment size.
+        let script = &harness.script;
+        assert!(open("first", script, "shared", limits).await.is_none());
+        assert!(matches!(
+            open("epoch", &other, "shared", limits).await,
+            Some(OpenError::Epoch)
+        ));
+        assert!(matches!(
+            open("layout", script, "shared", segments).await,
+            Some(OpenError::Storage(_))
+        ));
+        assert!(open("again", script, "shared", limits).await.is_none());
     });
 }
 
@@ -520,6 +705,39 @@ fn only_a_parked_request_opens_a_segment() {
     });
 }
 
+#[test]
+fn records_request_for_a_durable_lqc_id_is_not_parked() {
+    runner(69).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 69, 1).await;
+        let blocks = harness.script.certify([2, 0]).blocks[0].clone();
+        reopened_over(&mut harness, &blocks).await;
+        let mailbox = harness.mailbox(0);
+        harness.script.prove(&mailbox, 0);
+        harness
+            .wait_progress(0, |progress| progress.acknowledged.get() == 2)
+            .await;
+
+        // With max_serving = 1, asking for Key::Records using a durable L-QC's digest must drop
+        // instead of parking forever and blocking cold block opens.
+        let lqc_id = harness.script.views[0].lqc.id::<Sha256>();
+        let mut bridge = harness.nodes[0].as_ref().unwrap().bridge.clone();
+        let bogus = bridge.produce(Key::Records {
+            before: lqc_id.get(),
+            len: NonZeroU16::MIN,
+        });
+        assert!(bogus.await.is_err());
+
+        let cold = bridge
+            .produce(Key::Blocks {
+                head: blocks[0].reference(),
+                len: NonZeroU16::MIN,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cold, wire::encode_blocks::<Sha256, TestBody>(&blocks[..1]));
+    });
+}
+
 #[rstest::rstest]
 #[case::blocks(|first: &Certified| Key::Blocks {
     head: first.blocks[0][0].reference(),
@@ -529,7 +747,7 @@ fn only_a_parked_request_opens_a_segment() {
     before: first.history.commitment::<Sha256>(),
     len: NonZeroU16::MIN,
 })]
-#[case::proofs(|first: &Certified| Key::Proofs { after: Some(first.history.commitment::<Sha256>()) })]
+#[case::proofs(|first: &Certified| Key::Proofs { after: Some((first.history.commitment::<Sha256>(), 1)) })]
 #[case::lqc(|first: &Certified| Key::Lqc { id: first.lqc.id::<Sha256>() })]
 fn a_failed_peer_read_panics_and_an_interrupted_one_stops_quietly(
     #[case] key: fn(&Certified) -> Key<D>,
@@ -756,7 +974,10 @@ fn restart_reclaims_saturated_custody_fetch_and_waiter_slots() {
         // Stall a custody append, then fill the fetch, custody and waiter budgets.
         let mailbox = harness.mailbox(1);
         let gate = harness.nodes[1].as_ref().unwrap().opens.arm();
-        let custody = mailbox.stage_block(Arc::clone(&blocks[0])).await.unwrap();
+        let custody = mailbox
+            .stage_block(Arc::clone(&blocks[0]), None)
+            .await
+            .unwrap();
         gate.blocked.await.unwrap();
         let mut missing = Box::pin(mailbox.fetch_block(blocks[1].reference()));
         let mut listener = Box::pin(mailbox.subscribe_block(blocks[0].reference()));
@@ -773,7 +994,7 @@ fn restart_reclaims_saturated_custody_fetch_and_waiter_slots() {
             blocks[0].encode_size() as u64
         );
         assert!(matches!(
-            mailbox.stage_block(Arc::clone(&blocks[1])).await,
+            mailbox.stage_block(Arc::clone(&blocks[1]), None).await,
             Err(Error::Busy)
         ));
         assert!(matches!(
@@ -941,10 +1162,13 @@ fn a_broadcast_waits_for_staging_credit_and_recovers_after_append() {
 
         // Stall custody of the first block so staging has no credit left.
         let gate = harness.nodes[1].as_ref().unwrap().opens.arm();
-        let custody = mailbox.stage_block(Arc::clone(&blocks[0])).await.unwrap();
+        let custody = mailbox
+            .stage_block(Arc::clone(&blocks[0]), None)
+            .await
+            .unwrap();
         gate.blocked.await.unwrap();
         assert!(matches!(
-            mailbox.stage_block(Arc::clone(&blocks[1])).await,
+            mailbox.stage_block(Arc::clone(&blocks[1]), None).await,
             Err(Error::Busy)
         ));
 
@@ -970,7 +1194,7 @@ fn a_broadcast_waits_for_staging_credit_and_recovers_after_append() {
 }
 
 /// Sums every series of the counter `name` that `context`'s metrics report.
-fn counter(context: &impl commonware_runtime::Metrics, name: &str) -> u64 {
+pub(super) fn counter(context: &impl commonware_runtime::Metrics, name: &str) -> u64 {
     context
         .encode()
         .lines()
@@ -992,7 +1216,7 @@ fn staging_waits_behind_subscriptions_for_room_in_a_full_queue() {
         let (sender, mut queue) = mpsc::channel(1);
         let feed = Feed::new(&context, CHAINS, 1024);
         let lane = Arc::clone(&feed.lane);
-        let mailbox: TestMailbox = Mailbox::new(D::EMPTY, sender, lane, None, NZUsize!(1));
+        let mailbox: TestMailbox = Mailbox::new(D::EMPTY, sender, lane, NZUsize!(1));
 
         // One subscription fills the queue and another waits for room.
         for block in blocks {
@@ -1011,7 +1235,7 @@ fn staging_waits_behind_subscriptions_for_room_in_a_full_queue() {
             let block = Arc::clone(&blocks[0]);
             let staged = Arc::clone(&staged);
             context.child("stage").spawn(move |_| async move {
-                let result = mailbox.stage_block(block).await;
+                let result = mailbox.stage_block(block, None).await;
                 staged.store(true, Ordering::SeqCst);
                 result
             })
@@ -1034,7 +1258,7 @@ fn staging_waits_behind_subscriptions_for_room_in_a_full_queue() {
             .collect::<Vec<_>>();
         wanted.sort();
         assert_eq!(subscribed, wanted);
-        let Some(Message::Stage { block, reply }) = queue.recv().await else {
+        let Some(Message::Stage { block, reply, .. }) = queue.recv().await else {
             panic!("the stage must follow the subscriptions");
         };
         assert_eq!(block.reference(), blocks[0].reference());
@@ -1095,7 +1319,7 @@ fn record_feed_accepts_exact_fit_and_discards_everything_on_overflow() {
         for _ in 0..2 {
             assert_eq!(feed.lane.report(view.accepted()), Feedback::Ok);
         }
-        assert_eq!(feed.lane.take().unwrap().records.len(), 2);
+        assert_eq!(feed.lane.take(0).unwrap().records.len(), 2);
 
         // Overflow closes the lane, drops everything queued, and refuses later reports.
         let overflow = context.child("overflow");
@@ -1105,9 +1329,54 @@ fn record_feed_accepts_exact_fit_and_discards_everything_on_overflow() {
         assert_eq!(feed.lane.report(view.accepted()), Feedback::Ok);
         assert_eq!(reporters.report(view.accepted()), Feedback::Closed);
         assert_eq!(Arc::strong_count(record), before);
-        assert!(feed.lane.take().is_none());
+        assert!(feed.lane.take(0).is_none());
         assert_eq!(reporters.report(view.accepted()), Feedback::Closed);
-        assert!(feed.lane.take().is_none());
+        assert!(feed.lane.take(0).is_none());
+    });
+}
+
+#[test]
+fn a_valid_backlog_carries_the_records_it_must() {
+    runner(43).start(|context| async move {
+        let script = Script::new(43);
+        let config = |limits| {
+            let cache = CacheRef::new(NZU16!(1024), NZUsize!(1));
+            let protocol = &script.committee.config;
+            Config::<D, ()>::new(protocol, "marshal".into(), cache, ()).with_limits(limits)
+        };
+
+        // Small blocks leave the smallest budgets.
+        let limits = Limits::for_block_bytes(NZUsize!(512)).within_memory(NZUsize!(1));
+        assert_eq!(
+            config(limits).validate::<S>(),
+            Err(ConfigError::ResponseTooSmall)
+        );
+        let sized = config(limits).within_memory::<S>(NZUsize!(1));
+        assert_eq!(sized.validate::<S>(), Ok(()));
+        let mut limits = sized.limits;
+        let budget = limits.max_record_backlog_bytes.get();
+        limits.max_record_backlog_bytes = NZUsize!(budget - 1);
+        assert_eq!(
+            config(limits).validate::<S>(),
+            Err(ConfigError::RecordBacklogTooSmall)
+        );
+
+        // Given enough memory, the certificates and records of the epoch fit in it too.
+        let sized = config(Limits::default()).within_memory::<S>(NZUsize!(1 << 30));
+        assert_eq!(sized.validate::<S>(), Ok(()));
+        assert!(sized.limits.memory_bound() < sized.memory_bound::<S>());
+        assert!(sized.memory_bound::<S>() <= 1 << 30);
+
+        // The feed takes that many of the largest records.
+        let tips = (0..CHAINS as u32)
+            .map(|chain| BlockRef::new(ChainId::new(chain), Height::new(u64::MAX), D::EMPTY))
+            .collect();
+        let record = Arc::new(TipRecord::at_tips(D::EMPTY, tips).unwrap());
+        let feed = Feed::<S, D>::new(&context, CHAINS, budget);
+        for view in 1..=MIN_BACKLOG_RECORDS as u64 {
+            let report = accepted(View::new(view), &record);
+            assert_eq!(feed.lane.report(report), Feedback::Ok);
+        }
     });
 }
 
@@ -1120,7 +1389,10 @@ fn closing_the_feed_releases_queued_records_while_reporters_survive() {
         let lane = Arc::clone(&feed.lane);
         let before = Arc::strong_count(&view.history);
         assert_eq!(lane.report(view.accepted()), Feedback::Ok);
-        drop(lane.take().unwrap());
+
+        // Records the owner took stay charged until they are durable.
+        let taken = lane.take(0).unwrap().record_bytes;
+        lane.settle(taken);
         assert_eq!(lane.report(view.accepted()), Feedback::Ok);
         assert!(Arc::strong_count(&view.history) > before);
 
@@ -1129,26 +1401,58 @@ fn closing_the_feed_releases_queued_records_while_reporters_survive() {
         drop(feed);
         assert_eq!(Arc::strong_count(&view.history), before);
         assert_eq!(lane.report(view.accepted()), Feedback::Closed);
-        assert!(lane.take().is_none());
+        assert!(lane.take(0).is_none());
     });
 }
 
 #[test]
-fn an_oversized_record_panics_and_closes_the_reporter() {
-    let cause = panic_cause(|| {
+fn a_stalled_proof_store_holds_the_feed_to_its_budget() {
+    // Enough views to fill the L-QC allowances of the feed and of the store.
+    const VIEWS: usize = 3 * LANE_PROOFS;
+
+    let run = |overflow: bool| {
         runner(46).start(|context| async move {
-            let mut harness = Harness::new(context, 46, 1).await;
-            harness.limits.max_record_backlog_bytes = NZUsize!(1);
+            let mut harness = Harness::new(context.child("harness"), 46, 1).await;
+            let largest = TipRecord::<D>::max_encode_size(harness.script.codec()).unwrap();
+            let budget = MIN_BACKLOG_RECORDS * largest;
+            harness.limits.max_record_backlog_bytes = NZUsize!(budget);
             harness.start(0).await;
+
+            // The first append has to open its segment. Consensus keeps reporting meanwhile.
+            let gate = harness.nodes[0].as_ref().unwrap().opens.arm();
             let mut mailbox = harness.mailbox(0);
-            let view = harness.script.certify([1, 0]);
-            assert_eq!(mailbox.report(view.accepted()), Feedback::Closed);
-            assert_eq!(mailbox.report(view.accepted()), Feedback::Closed);
+            for view in 0..VIEWS {
+                harness.script.certify([0, 0]);
+                harness.script.prove(&mailbox, view);
+                harness.settle(Duration::from_millis(1)).await;
+            }
+            assert_eq!(counter(&context, "ledger_lqcs_total"), LANE_PROOFS as u64);
+
+            // A store that recovers takes everything the feed kept, the newest proof included.
+            if !overflow {
+                gate.release.send(()).unwrap();
+                harness.settle(Duration::from_millis(100)).await;
+                assert_eq!(harness.applications[0].boundaries().len(), VIEWS);
+                assert_eq!(counter(&context, "record_backlog_bytes"), 0);
+                return;
+            }
+
+            // One that does not stops marshal once the records it owes fill the budget.
+            let view = &harness.script.views[VIEWS - 1];
+            let size = view.history.encode_size();
+            let mut held = VIEWS * size;
+            while mailbox.report(view.accepted()) == Feedback::Ok {
+                held += size;
+                assert!(held <= budget, "the feed must close");
+                harness.settle(Duration::from_millis(1)).await;
+            }
+            assert!(held + size > budget);
             let _ = (&mut harness.nodes[0].as_mut().unwrap().marshal).await;
         });
-    });
+    };
+    run(false);
     assert_eq!(
-        cause,
+        panic_cause(|| run(true)),
         "marshal failed: the backlog of history records exceeded its bound"
     );
 }
@@ -1237,7 +1541,10 @@ fn an_invalid_quiet_proof_preserves_the_immediate_retry() {
         harness.settle(Duration::from_millis(2250)).await;
 
         // After a quiet period, a forged proof is rejected and the genuine one still resolves.
-        let after = genesis_history::<Sha256>(harness.script.committee.config.genesis());
+        let after = (
+            genesis_history::<Sha256>(harness.script.committee.config.genesis()),
+            0,
+        );
         let mut bridge = harness.nodes[0].as_ref().unwrap().bridge.clone();
         let mut submit = |proof: &Certified| {
             bridge.deliver(
@@ -1262,6 +1569,80 @@ fn an_invalid_quiet_proof_preserves_the_immediate_retry() {
         assert_eq!(
             stream(&harness.wait_delivered(0, 1).await),
             numbered(1, &harness.script.ordered())
+        );
+    });
+}
+
+#[test]
+fn a_proof_that_moves_nothing_leaves_the_query_open() {
+    runner(906).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 906, 1).await;
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        for view in 0..4 {
+            harness.script.certify([2, 0]);
+            harness.script.stage(&mailbox, view).await;
+        }
+
+        // The order stands inside the third view, above a floor at the second.
+        let floor = harness.script.views[1].floor(harness.script.tips[2].clone());
+        mailbox.install_floor(floor).await.unwrap();
+
+        // The engine may prove the floor's leader with another quorum, and payments name that one.
+        let own = harness.script.recertify(1, [2, 0], 0);
+        harness.script.prove_certified(&mailbox, &own);
+        harness.settle(Duration::from_millis(50)).await;
+        let id = own.lqc.id::<Sha256>();
+        assert_eq!(mailbox.get_certificate(id).await.unwrap(), Some(own.lqc));
+        let weaker = harness.script.weaker(2, [1, 0]);
+        harness.script.prove_certified(&mailbox, &weaker);
+        harness.wait_delivered(0, 1).await;
+        harness.settle(Duration::from_millis(2250)).await;
+
+        let after = harness.script.views[2].history.commitment::<Sha256>();
+        let node = harness.nodes[0].as_ref().unwrap();
+        let mut bridge = node.bridge.clone();
+        let mut submit = |end: u64, proof: &Certified| {
+            bridge.deliver(
+                Delivery {
+                    key: Key::Proofs {
+                        after: Some((after, end)),
+                    },
+                    subscribers: NonEmptyVec::new(((), tracing::Span::none())),
+                },
+                wire::encode(&wire::Proof {
+                    lqc: Arc::clone(&proof.lqc),
+                    record: Arc::clone(&proof.history),
+                }),
+            )
+        };
+
+        // Proofs below the floor, at it, and already held are not even verified.
+        let started = node.verifier.total();
+        for stale in [&harness.script.views[0], &harness.script.views[1], &weaker] {
+            assert_eq!(submit(5, stale).await.unwrap(), Outcome::Unresolved);
+        }
+        assert_eq!(node.verifier.total(), started);
+
+        // Another quorum for the current leader helps only when its sweep reaches further.
+        let stored = counter(&context, "ledger_lqcs_total");
+        for rival in [
+            harness.script.weaker(2, [0, 0]),
+            harness.script.recertify(2, [1, 0], 0),
+        ] {
+            assert_eq!(submit(5, &rival).await.unwrap(), Outcome::Unresolved);
+        }
+        assert_eq!(counter(&context, "ledger_lqcs_total"), stored);
+        for (view, end, delivered) in [(2, 5, 2), (3, 6, 4)] {
+            harness.settle(Duration::from_millis(2250)).await;
+            let verdict = submit(end, &harness.script.views[view]).await.unwrap();
+            assert!(matches!(verdict, Outcome::Resolved(_)));
+            harness.wait_delivered(0, delivered).await;
+        }
+        let expected = harness.script.ordered();
+        assert_eq!(
+            stream(&harness.applications[0].delivered()),
+            numbered(5, &expected[4..])
         );
     });
 }
@@ -1310,6 +1691,272 @@ fn newer_proofs_keep_the_fetch_and_timer_for_the_same_missing_record() {
     });
 }
 
+/// What one marshal keeps alive of what consensus and the application handed it, by owner: L-QCs,
+/// history records, bodies, finality facts, boundaries and undurable record bytes.
+fn census(harness: &Harness, lqcs: &[Weak<Artifact<S, D>>]) -> [u64; 6] {
+    let views = &harness.script.views;
+    let blocks = views.iter().flat_map(|view| view.blocks.iter().flatten());
+    let live = |alive: usize| alive as u64;
+    let context = &harness.context;
+    [
+        live(lqcs.iter().filter(|lqc| lqc.strong_count() > 0).count()),
+        live(
+            views
+                .iter()
+                .filter(|view| Arc::strong_count(&view.history) > 1)
+                .count(),
+        ),
+        live(blocks.filter(|block| Arc::strong_count(block) > 1).count()),
+        counter(context, "ledger_held_facts"),
+        counter(context, "ledger_queued_boundaries"),
+        counter(context, "record_backlog_bytes"),
+    ]
+}
+
+/// Delivery stands still behind a missing history record or a slow application while consensus
+/// goes on. What marshal holds must not depend on for how long.
+#[rstest::rstest]
+fn stalled_delivery_holds_a_constant_amount(#[values(false, true)] withheld: bool) {
+    // Enough to fill the window and everything read ahead of it.
+    const VIEWS: usize = 72;
+
+    runner(910).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 910, 1).await;
+        harness.limits.max_block_bytes = NZUsize!(128);
+        harness.limits.max_hot_bytes = NZUsize!(1024);
+        harness.limits.max_pending_acks = NZUsize!(4);
+        harness.applications[0].set_auto(false);
+        harness.start(0).await;
+        let mut mailbox = harness.mailbox(0);
+        let mut lqcs = Vec::new();
+        let mut samples = Vec::new();
+        for view in 0..2 * VIEWS {
+            harness.script.certify([1, 0]);
+            harness.script.stage(&mailbox, view).await;
+            let certified = &harness.script.views[view];
+            let proven = certified.proven(harness.script.codec());
+            let Activity::Proven { proof, .. } = &proven else {
+                unreachable!()
+            };
+            lqcs.push(Arc::downgrade(proof.artifact()));
+            if view > 0 || !withheld {
+                let _ = mailbox.report(certified.accepted());
+                let _ = mailbox.report(proven);
+            }
+            harness.settle(Duration::from_millis(5)).await;
+            if view % VIEWS == VIEWS - 1 {
+                harness.settle(Duration::from_millis(500)).await;
+                samples.push(census(&harness, &lqcs));
+            }
+        }
+        assert_eq!(samples[0], samples[1]);
+
+        // Delivery resumes from storage alone and lets go of what it passed.
+        harness.applications[0].set_auto(true);
+        if withheld {
+            let _ = mailbox.report(harness.script.views[0].accepted());
+        }
+        let delivered = harness.wait_delivered(0, 2 * VIEWS).await;
+        assert_eq!(stream(&delivered), numbered(1, &harness.script.ordered()));
+        harness.settle(Duration::from_millis(500)).await;
+        harness.applications[0].clear();
+        drop(delivered);
+        let left = census(&harness, &lqcs);
+        assert!(left.iter().all(|held| *held <= 1), "{left:?}");
+    });
+}
+
+/// The application acknowledges a long run of records while the progress record, or every store,
+/// stops syncing. What marshal holds does not grow with the run.
+#[rstest::rstest]
+fn stalled_syncs_hold_a_constant_number_of_cuts(#[values(false, true)] every: bool) {
+    runner(917).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 917, 1).await;
+        harness.limits.max_pending_acks = NZUsize!(4);
+        let window = order::window(harness.script.codec());
+        let views = 5 * window;
+        let syncs = PendingSyncs::default();
+        harness.syncs = syncs.clone();
+        drive_pending_syncs(&syncs, harness.start(0)).await;
+        let settle = async |harness: &Harness| {
+            for _ in 0..8 {
+                harness.settle(Duration::from_millis(1)).await;
+                release_pending_syncs(&syncs);
+            }
+        };
+
+        // Everything is durable before the first acknowledgement.
+        let app = harness.applications[0].clone();
+        app.hold_boundaries(true);
+        let mailbox = harness.mailbox(0);
+        let ready = if every { views } else { 1 };
+        for view in 0..views {
+            harness.script.certify([0, 0]);
+            if view < ready {
+                harness.script.prove(&mailbox, view);
+                settle(&harness).await;
+            }
+        }
+        settle(&harness).await;
+
+        // The first acknowledgement starts a progress write, which never completes.
+        app.hold_boundaries(false);
+        syncs.arm();
+        let mut stalled = next_pending_sync(&syncs);
+        assert!(app.release_boundary());
+        harness.settle(Duration::from_millis(10)).await;
+        assert!(stalled.blocked.try_recv().is_ok());
+        while app.release_boundary() {}
+        for view in ready..views {
+            harness.script.prove(&mailbox, view);
+            settle(&harness).await;
+        }
+        if every {
+            harness.settle(Duration::from_millis(500)).await;
+        } else {
+            drive_pending_syncs(&syncs, harness.wait_boundaries(0, views)).await;
+        }
+        let held = counter(&context, "ledger_held_cuts_peak");
+        assert!(held <= 3 * window as u64, "{held} cuts");
+
+        // Delivery goes on once the stores do.
+        let _ = stalled.release.send(Ok(()));
+        drive_pending_syncs(&syncs, harness.wait_boundaries(0, views)).await;
+    });
+}
+
+/// Any quorum forms an L-QC, and one signer can make any number for one leader.
+#[test]
+fn only_l_qcs_that_prove_more_of_the_order_are_stored() {
+    runner(911).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 911, 1).await;
+        harness.start(0).await;
+        for _ in 0..3 {
+            harness.script.certify([4, 0]);
+        }
+        let stored = || counter(&context, "ledger_lqcs_total");
+        let ends = |harness: &Harness, view, positions: &[u32]| {
+            for position in positions {
+                let certified = harness.script.weaker(view, [*position, 0]);
+                harness
+                    .script
+                    .prove_certified(&harness.mailbox(0), &certified);
+            }
+        };
+
+        // Each one that ends the newest leader's order further is stored, and none that does not.
+        ends(&harness, 0, &[1, 0, 1, 3, 2, 3, 4, 0, 4]);
+        for absent in 0..harness.script.codec().participants() {
+            let rival = harness.script.recertify(0, [4, 0], absent);
+            harness.script.prove_certified(&harness.mailbox(0), &rival);
+        }
+        harness.settle(Duration::from_millis(50)).await;
+        assert_eq!(stored(), 3);
+
+        // While the leader's record is missing nobody can tell their ends, so a few are stored.
+        let mailbox = harness.mailbox(0);
+        let mut reporter = mailbox.clone();
+        for absent in 0..5 {
+            let bare = harness.script.recertify(1, [1, 0], absent);
+            let _ = reporter.report(bare.proven(harness.script.codec()));
+        }
+        harness.settle(Duration::from_millis(50)).await;
+        assert_eq!(stored(), 3 + LEADER_LQCS as u64);
+
+        // That decides nothing about the one that proves more, before and after a restart.
+        for view in 0..2 {
+            harness.script.stage(&mailbox, view).await;
+        }
+        ends(&harness, 1, &[2, 1, 2, 0]);
+        harness
+            .wait_progress(0, |progress| progress.acknowledged.get() == 6)
+            .await;
+        assert_eq!(stored(), 4 + LEADER_LQCS as u64);
+        harness.crash(0).await;
+        drop((mailbox, reporter));
+        harness.start(0).await;
+        let before = stored();
+        harness.settle(Duration::from_millis(50)).await;
+        ends(&harness, 1, &[1, 2, 4, 3]);
+        harness
+            .wait_progress(0, |progress| progress.acknowledged.get() == 8)
+            .await;
+        assert_eq!(stored(), before + 1);
+
+        // A newer leader's history covers all that older ones prove.
+        harness.script.stage(&harness.mailbox(0), 2).await;
+        ends(&harness, 2, &[0]);
+        ends(&harness, 1, &[4]);
+        ends(&harness, 0, &[4]);
+        harness.settle(Duration::from_millis(50)).await;
+        assert_eq!(stored(), before + 2);
+
+        // A caller that names one still gets it.
+        let rival = harness.script.recertify(0, [4, 0], 1);
+        let id = rival.lqc.id::<Sha256>();
+        let mailbox = harness.mailbox(0);
+        let mut fetch = Box::pin(mailbox.fetch_certificate(id));
+        assert!(futures::poll!(&mut fetch).is_pending());
+        harness.settle(Duration::from_millis(10)).await;
+        let verdict = harness.supply(0, Key::Lqc { id }, wire::encode(rival.lqc.as_ref()));
+        assert!(matches!(verdict.await.unwrap(), Outcome::Resolved(_)));
+        assert_eq!(fetch.await.unwrap(), rival.lqc);
+        assert!(mailbox.get_certificate(id).await.unwrap().is_some());
+    });
+}
+
+/// A record comes ahead of its L-QC, and the L-QC's cut entry once delivery reached its end. All
+/// that a view adds to the proof store shares the cut of one L-QC.
+#[test]
+fn a_view_costs_one_proof_cut() {
+    const VIEWS: usize = 20;
+    const WARM: usize = 4;
+
+    runner(917).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 917, 1).await;
+        harness.limits.proofs_per_segment = NZU64!(1024);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        let syncs = || counter(&context, "storage_syncs_total");
+        let mut before = 0;
+        for view in 0..WARM + VIEWS {
+            if view == WARM {
+                before = syncs();
+            }
+            harness.script.certify([0, 0]);
+            let record = harness.script.views[view].accepted();
+            assert_eq!(mailbox.clone().report(record), Feedback::Ok);
+            harness.settle(Duration::from_millis(20)).await;
+            harness.script.prove_bare(&mailbox, view);
+            harness.settle(Duration::from_millis(20)).await;
+        }
+
+        // A cut syncs the rows and the parts, and the acknowledgement syncs the progress record.
+        assert_eq!((syncs() - before) as usize, 3 * VIEWS);
+        assert_eq!(harness.applications[0].boundaries().len(), WARM + VIEWS);
+    });
+}
+
+/// Records of leaders that nobody proves do not pile up until an L-QC comes.
+#[test]
+fn unproven_records_get_a_cut_of_their_own() {
+    runner(919).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 919, 1).await;
+        harness.start(0).await;
+        harness.settle(Duration::from_millis(20)).await;
+        let mut reporter = harness.mailbox(0);
+        let before = counter(&context, "storage_syncs_total");
+        for durable in [false, true] {
+            for _ in 0..3 {
+                let record = harness.script.extend();
+                let _ = reporter.report(accepted(View::new(1), &record));
+            }
+            harness.settle(Duration::from_millis(20)).await;
+            assert_eq!(counter(&context, "storage_syncs_total") > before, durable);
+        }
+    });
+}
+
 /// Without the resolver nothing can bring a missing proof or block, so Marshal stops.
 #[test]
 fn marshal_stops_quietly_once_the_resolver_is_gone() {
@@ -1321,6 +1968,496 @@ fn marshal_stops_quietly_once_the_resolver_is_gone() {
         drop(node.bridge);
         node.marshal.await.unwrap();
         assert!(matches!(node.mailbox.progress().await, Err(Error::Closed)));
+    });
+}
+
+/// Other nodes may hold only other L-QCs of the leader a payment names, so the node that vouches
+/// for the payment holds and serves the one its engine handed over.
+#[rstest::rstest]
+#[case::released(false, false)]
+#[case::crashed(true, false)]
+#[case::staged_after_the_leader_was_pruned(false, true)]
+fn custody_of_a_payment_includes_the_l_qc_it_names(#[case] crash: bool, #[case] late: bool) {
+    runner(913).start(|context| async move {
+        let mut harness = Harness::with_payments(context, 913, 2).await;
+        for _ in 0..3 {
+            harness.script.certify([1, 1]);
+        }
+        let named = harness.script.recertify(0, [1, 0], 0).lqc;
+        let id = named.id::<Sha256>();
+
+        // The next height of the payment chain, which no leader has proposed yet.
+        let tip = harness.script.tips[3][1];
+        let context = BlockContext::new(
+            harness.script.views[0].blocks[1][0].header().epoch(),
+            tip.chain(),
+            tip.height().next(),
+            tip.digest(),
+        );
+        let payment = TransactionBlock::from_context(context.unwrap().payment(id), TestBody(99));
+        let payment = Arc::new(payment);
+
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        let other = Arc::clone(&harness.script.views[1].lqc);
+        for wrong in [None, Some(proof_of(&other))] {
+            let staged = mailbox.stage_block(Arc::clone(&payment), wrong).await;
+            assert!(matches!(staged, Err(Error::Rejected(_))));
+        }
+        if late {
+            deliver_and_prune(&harness).await;
+        }
+
+        // The proof store cannot append while the block reaches custody.
+        let ordinary = &harness.script.views[0].blocks[0][0];
+        mailbox.put_block(Arc::clone(ordinary)).await.unwrap();
+        let gate = harness.nodes[0].as_ref().unwrap().opens.arm();
+        let staged = mailbox.stage_block(Arc::clone(&payment), Some(proof_of(&named)));
+        let mut custody = Box::pin(staged.await.unwrap().wait());
+        let held = mailbox.subscribe_block(payment.reference()).await.unwrap();
+        assert_eq!(held, payment);
+        harness.settle(Duration::from_millis(50)).await;
+        if !late {
+            assert!(futures::poll!(&mut custody).is_pending());
+        }
+
+        // A producer that stops here has not signed the block. Nothing names the L-QC.
+        if crash {
+            harness.crash(0).await;
+            assert!(matches!(custody.await, Err(Error::Closed)));
+            return;
+        }
+
+        // One that signs it can serve the L-QC, though its Marshal holds another of the same
+        // leader, prunes past the leader, and restarts.
+        let _ = gate.release.send(());
+        custody.await.unwrap();
+        if !late {
+            deliver_and_prune(&harness).await;
+        }
+        for restart in [false, true] {
+            if restart {
+                harness.crash(0).await;
+                harness.start(0).await;
+                harness.start(1).await;
+            }
+            let found = harness.mailbox(0).get_certificate(id).await.unwrap();
+            assert_eq!(found.as_ref(), Some(&named));
+        }
+        let fetched = harness.mailbox(1).fetch_certificate(id).await.unwrap();
+        assert_eq!(fetched, named);
+    });
+}
+
+/// Delivers the first three views on node 0 and prunes all of them.
+async fn deliver_and_prune(harness: &Harness) {
+    let mailbox = harness.mailbox(0);
+    for view in 0..3 {
+        harness.script.stage(&mailbox, view).await;
+        harness.script.prove(&mailbox, view);
+    }
+    harness
+        .wait_progress(0, |progress| progress.acknowledged.get() == 6)
+        .await;
+    let at = OutputIndex::new(6);
+    while mailbox
+        .floor_at(at)
+        .await
+        .unwrap()
+        .is_none_or(|(index, _)| index != at)
+    {
+        harness.settle(Duration::from_millis(10)).await;
+    }
+    mailbox.prune(at).await.unwrap();
+}
+
+/// Returns `lqc` as consensus hands it over with a build request.
+fn proof_of(lqc: &Arc<Lqc<S, D>>) -> LqcProof<S, D> {
+    let artifact = Arc::new(Artifact::Lqc(lqc.as_ref().clone()));
+    LqcProof::new(lqc.id::<Sha256>(), artifact).unwrap()
+}
+
+/// While the proof store is stuck, a peer cannot make a node take one proof after another.
+#[test]
+fn a_peer_is_asked_again_only_once_its_answer_is_durable() {
+    runner(916).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 916, 1).await;
+        harness.script.certify([1, 0]);
+        harness.start(0).await;
+        let gate = harness.nodes[0].as_ref().unwrap().opens.arm();
+        harness.settle(Duration::from_millis(2500)).await;
+        let asked = || counter(&context, "ledger_inflight_requests");
+        assert_eq!(asked(), 1);
+        let first = &harness.script.views[0];
+        let key = Key::Proofs {
+            after: Some((
+                genesis_history::<Sha256>(harness.script.committee.config.genesis()),
+                0,
+            )),
+        };
+        let proof = wire::encode(&wire::Proof {
+            lqc: Arc::clone(&first.lqc),
+            record: Arc::clone(&first.history),
+        });
+        let verdict = harness.supply(0, key, proof).await.unwrap();
+        assert!(matches!(verdict, Outcome::Resolved(_)));
+        harness.settle(Duration::from_secs(10)).await;
+        assert_eq!(asked(), 0);
+
+        // The view's block and the next proof are asked for once the store goes on.
+        gate.release.send(()).unwrap();
+        harness.settle(Duration::from_millis(50)).await;
+        assert!(asked() > 0);
+    });
+}
+
+#[test]
+fn redundant_l_qcs_leave_their_room_in_the_store_to_others() {
+    runner(914).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 914, 1).await;
+        harness.start(0).await;
+        let _gate = harness.nodes[0].as_ref().unwrap().opens.arm();
+        let mailbox = harness.mailbox(0);
+        for _ in 0..4 {
+            harness.script.certify([1, 0]);
+        }
+        harness.script.prove(&mailbox, 0);
+        for _ in 0..3 {
+            for repeat in 0..LANE_PROOFS {
+                let rival = harness.script.recertify(0, [1, 0], repeat % 5);
+                harness.script.prove_certified(&mailbox, &rival);
+            }
+            harness.settle(Duration::from_millis(1)).await;
+        }
+        for view in 1..4 {
+            harness.script.prove(&mailbox, view);
+        }
+        harness.settle(Duration::from_millis(10)).await;
+        assert_eq!(counter(&context, "ledger_lqcs_total"), 4);
+    });
+}
+
+/// A server that answers with what the node already has is asked once per quiet interval. One that
+/// is ahead brings the node level without a pause.
+#[test]
+fn a_quiet_node_paces_unhelpful_answers_and_follows_a_server_that_is_ahead() {
+    const AHEAD: usize = 60;
+
+    runner(915).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 915, 2).await;
+        harness.start(0).await;
+        harness.start(1).await;
+        let (node, server) = (harness.mailbox(0), harness.mailbox(1));
+        for view in 0..2 {
+            harness.script.certify([1, 0]);
+            harness.script.stage(&node, view).await;
+            harness.script.prove(&node, view);
+        }
+
+        // The server takes the second proof from the node. After that neither can help the other.
+        harness.script.stage(&server, 0).await;
+        harness.script.prove(&server, 0);
+        let served = counter(&context, "ledger_served_total");
+        harness.settle(Duration::from_secs(20)).await;
+        let served = counter(&context, "ledger_served_total") - served;
+        assert!((5..=20).contains(&served), "{served} answers");
+        assert_level(&harness, 1, 1).await;
+
+        for view in 1..AHEAD {
+            if view > 1 {
+                harness.script.certify([1, 0]);
+            }
+            harness.script.stage(&server, view).await;
+            harness.script.prove(&server, view);
+        }
+        harness.settle(Duration::from_secs(5)).await;
+        let progress = node.progress().await.unwrap();
+        assert_eq!(progress.acknowledged.get(), AHEAD as u64);
+        assert_level(&harness, 1, AHEAD - 1).await;
+    });
+}
+
+/// Checks that node `index` sends no proof to a peer that is level with it at `view`.
+async fn assert_level(harness: &Harness, index: usize, view: usize) {
+    let history = harness.script.views[view].lqc.leader().history();
+    let end = harness.script.views[..=view]
+        .iter()
+        .map(|certified| certified.ordered().len() as u64)
+        .sum();
+    let after = Some((history, end));
+    let mut bridge = harness.nodes[index].as_ref().unwrap().bridge.clone();
+    assert!(
+        bridge
+            .produce(Key::Proofs { after })
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn fetched_certificates_stay_within_memory_bounds_while_stalled_and_at_tip() {
+    runner(917).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 917, 1).await;
+        harness.limits.max_serving = NZUsize!(1);
+        harness.limits.proofs_per_segment = NZU64!(3);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        harness.script.certify([2, 2]);
+        harness.script.stage(&mailbox, 0).await;
+        harness.script.prove(&mailbox, 0);
+        harness
+            .wait_progress(0, |progress| progress.acknowledged.get() == 4)
+            .await;
+        let at = OutputIndex::new(4);
+        while mailbox
+            .floor_at(at)
+            .await
+            .unwrap()
+            .is_none_or(|(index, _)| index != at)
+        {
+            harness.settle(Duration::from_millis(10)).await;
+        }
+
+        // Build distinct valid L-QCs for the same newest connected leader.
+        let variants = (0..6)
+            .map(|absent| harness.script.recertify(0, [1, 1], absent))
+            .collect::<Vec<_>>();
+
+        // Segment 0 holds the record, L-QC, and cut entry (3 parts), so the next fetched L-QC
+        // must open segment 1. While that open is stalled, max_serving = 1 bounds fetched L-QCs
+        // awaiting durability so dropped callers cannot pile them up in memory.
+        let gate = harness.nodes[0].as_ref().unwrap().opens.arm();
+        let first_id = variants[0].lqc.id::<Sha256>();
+        let mut first_fetch = Box::pin(mailbox.fetch_certificate(first_id));
+        assert!(futures::poll!(&mut first_fetch).is_pending());
+        harness.settle(Duration::from_millis(10)).await;
+        let first_verdict = harness
+            .supply(
+                0,
+                Key::Lqc { id: first_id },
+                wire::encode(variants[0].lqc.as_ref()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(first_verdict, Outcome::Resolved(_)));
+        assert_eq!(first_fetch.await.unwrap(), variants[0].lqc);
+
+        // A second exact fetch cannot enter verification until the first is durable.
+        let second_id = variants[1].lqc.id::<Sha256>();
+        let mut second_fetch = Box::pin(mailbox.fetch_certificate(second_id));
+        assert!(futures::poll!(&mut second_fetch).is_pending());
+        harness.settle(Duration::from_millis(10)).await;
+        let second_verdict = harness
+            .supply(
+                0,
+                Key::Lqc { id: second_id },
+                wire::encode(variants[1].lqc.as_ref()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_verdict, Outcome::Unresolved);
+        drop(second_fetch);
+        let _ = gate.release.send(());
+        harness.settle(Duration::from_millis(50)).await;
+
+        // After durability resumes, fetching many variants for the same tip scores and evicts
+        // losing facts instead of pinning them all in memory.
+        for variant in &variants[1..] {
+            let id = variant.lqc.id::<Sha256>();
+            let mut fetch = Box::pin(mailbox.fetch_certificate(id));
+            assert!(futures::poll!(&mut fetch).is_pending());
+            harness.settle(Duration::from_millis(10)).await;
+            let verdict = harness
+                .supply(0, Key::Lqc { id }, wire::encode(variant.lqc.as_ref()))
+                .await
+                .unwrap();
+            assert!(matches!(verdict, Outcome::Resolved(_)));
+            assert_eq!(fetch.await.unwrap(), variant.lqc);
+            harness.settle(Duration::from_millis(20)).await;
+        }
+        assert_eq!(counter(&context, "ledger_held_facts"), 0);
+        assert_eq!(counter(&context, "ledger_held_lqcs"), 0);
+    });
+}
+
+#[test]
+fn stalled_first_cold_read_at_tip_still_bounds_held_facts() {
+    runner(920).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 920, 1).await;
+        harness.limits.proofs_per_segment = NZU64!(1);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        harness.script.certify([2, 2]);
+        harness.script.stage(&mailbox, 0).await;
+        harness.script.prove(&mailbox, 0);
+        harness
+            .wait_progress(0, |progress| progress.acknowledged.get() == 4)
+            .await;
+
+        // Store distinct weaker L-QC variants at the same tip across separate segments, then
+        // crash and reopen so every L-QC is cold on disk.
+        let variants = (0..6)
+            .map(|absent| harness.script.recertify(0, [1, 1], absent))
+            .collect::<Vec<_>>();
+        for variant in &variants {
+            let id = variant.lqc.id::<Sha256>();
+            let mut fetch = Box::pin(mailbox.fetch_certificate(id));
+            assert!(futures::poll!(&mut fetch).is_pending());
+            harness.settle(Duration::from_millis(10)).await;
+            let verdict = harness
+                .supply(0, Key::Lqc { id }, wire::encode(variant.lqc.as_ref()))
+                .await
+                .unwrap();
+            assert!(matches!(verdict, Outcome::Resolved(_)));
+            assert_eq!(fetch.await.unwrap(), variant.lqc);
+        }
+        harness.settle(Duration::from_millis(100)).await;
+        harness.crash(0).await;
+        drop(mailbox);
+
+        // Reopen with the first cold open stalled; later fetches and reads stay bounded and
+        // evict once released.
+        harness.start(0).await;
+        let gate = harness.nodes[0].as_ref().unwrap().opens.arm();
+        harness.settle(Duration::from_millis(50)).await;
+        assert!(counter(&context, "ledger_held_facts") <= 16);
+        let _ = gate.release.send(());
+        harness.settle(Duration::from_millis(200)).await;
+        assert_eq!(counter(&context, "ledger_held_facts"), 0);
+        assert_eq!(counter(&context, "ledger_held_lqcs"), 0);
+    });
+}
+
+#[test]
+fn stage_block_rejects_proof_with_wrong_predecessor() {
+    runner(918).start(|context| async move {
+        let mut harness = Harness::with_payments(context, 918, 1).await;
+        harness.script.certify([1, 1]);
+        let base_lqc = &harness.script.views[0].lqc;
+        let base_leader = base_lqc.leader();
+        let mut wrong_codec = harness.script.codec();
+        wrong_codec.successor = true;
+        let wrong_leader = crate::multimmit::types::LeaderBlock::with_predecessor(
+            base_leader.round(),
+            base_leader.parent(),
+            Some(crate::multimmit::types::CertificateId::new(
+                <Sha256 as commonware_cryptography::Hasher>::hash(&[b"wrong-predecessor"]),
+            )),
+            base_leader.history(),
+            base_leader.proposals().to_vec(),
+            wrong_codec,
+        )
+        .unwrap();
+        let wrong_lqc = Arc::new(
+            crate::multimmit::types::Lqc::new(
+                wrong_leader,
+                base_lqc.tally().clone(),
+                base_lqc.bundle().clone(),
+                wrong_codec,
+            )
+            .unwrap(),
+        );
+        let wrong_id = wrong_lqc.id::<Sha256>();
+
+        let tip = harness.script.tips[1][1];
+        let block_context = BlockContext::new(
+            harness.script.views[0].blocks[1][0].header().epoch(),
+            tip.chain(),
+            tip.height().next(),
+            tip.digest(),
+        )
+        .unwrap()
+        .payment(wrong_id);
+        let payment = Arc::new(TransactionBlock::from_context(block_context, TestBody(77)));
+
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        let staged = mailbox
+            .stage_block(Arc::clone(&payment), Some(proof_of(&wrong_lqc)))
+            .await;
+        assert!(matches!(staged, Err(Error::Rejected(_))));
+        assert!(
+            mailbox
+                .get_block(payment.reference())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn unacknowledged_outputs_do_not_stop_the_fetches_behind_them() {
+    const VIEWS: usize = 10;
+
+    runner(912).start(|context| async move {
+        let mut harness = Harness::new(context, 912, 2).await;
+        harness.start(1).await;
+        harness.limits.max_pending_acks = NZUsize!(1);
+        harness.applications[0].hold_boundaries(true);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        for view in 0..VIEWS {
+            harness.script.certify([1, 0]);
+            harness.script.stage(&harness.mailbox(1), view).await;
+            harness.script.prove(&mailbox, view);
+        }
+
+        // Every record brings one block. All arrive while the first boundary is held.
+        harness.settle(Duration::from_millis(500)).await;
+        for block in harness.script.ordered() {
+            let held = mailbox.get_block(block.reference()).await.unwrap();
+            assert!(held.is_some());
+        }
+        assert_eq!(harness.applications[0].boundaries().len(), 1);
+
+        // After a restart nothing is left to fetch, and the open boundary does not hold the
+        // order until the next tick.
+        harness.crash(0).await;
+        drop(mailbox);
+        harness.applications[0].hold_boundaries(false);
+        harness.start(0).await;
+        harness.settle(Duration::from_millis(100)).await;
+        let progress = harness.mailbox(0).progress().await.unwrap();
+        assert_eq!(progress.acknowledged.get(), VIEWS as u64);
+    });
+}
+
+#[test]
+fn records_that_emit_nothing_wait_for_acknowledgements() {
+    runner(909).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 909, 1).await;
+        harness.limits.max_pending_acks = NZUsize!(4);
+        harness.applications[0].hold_boundaries(true);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+
+        // More records than the window and the outstanding acknowledgements take.
+        let window = order::window(harness.script.codec());
+        let records = window + 8;
+        for view in 0..records {
+            harness.script.certify([0, 0]);
+            harness.script.prove(&mailbox, view);
+            harness.settle(Duration::from_millis(5)).await;
+        }
+        assert_eq!(harness.applications[0].boundaries().len(), 4);
+        assert_eq!(
+            counter(&context, "ledger_queued_boundaries_peak"),
+            window as u64
+        );
+
+        // Every record still reports its boundary, in order.
+        for _ in 0..records {
+            assert!(harness.applications[0].release_boundary());
+            harness.settle(Duration::from_millis(5)).await;
+        }
+        let closed = harness.applications[0].boundaries();
+        let views = &harness.script.views;
+        assert_eq!(closed.len(), records);
+        for (closed, view) in closed.iter().zip(views) {
+            assert_eq!(closed.record, view.history.commitment::<Sha256>());
+        }
     });
 }
 
@@ -1376,7 +2513,7 @@ fn pruning_replies_cannot_advance_or_reset_the_current_walk() {
         let verdict = bridge.deliver(
             Delivery {
                 key: Key::Proofs {
-                    after: Some(before),
+                    after: Some((before, 3)),
                 },
                 subscribers: NonEmptyVec::new(((), tracing::Span::none())),
             },
@@ -1389,7 +2526,9 @@ fn pruning_replies_cannot_advance_or_reset_the_current_walk() {
         harness
             .wait_progress(0, |p| p.acknowledged.get() == 4)
             .await;
-        assert_eq!(counter(&context, "ledger_inflight_requests"), 0);
+
+        // An answer that helps is followed by the next question at once.
+        assert_eq!(counter(&context, "ledger_inflight_requests"), 1);
         assert_eq!(
             stream(&harness.applications[0].delivered()),
             numbered(4, &harness.script.ordered()[3..])
@@ -1440,6 +2579,18 @@ fn quiet_follower_can_recover_when_servers_pruned_its_starting_history() {
         assert!(counter(&context, "ledger_history_wait_seconds") >= 1);
         assert!(harness.applications[2].delivered().is_empty());
 
+        // The servers go on, and the follower keeps the one proof it cannot connect.
+        for view in 4..12 {
+            harness.script.certify([1, 0]);
+            for server in 0..2 {
+                let mailbox = harness.mailbox(server);
+                harness.script.stage(&mailbox, view).await;
+                harness.script.prove(&mailbox, view);
+            }
+            harness.settle(Duration::from_millis(2500)).await;
+        }
+        assert_eq!(counter(&context, "ledger_lqcs_total"), 2 * 12 + 1);
+
         // A floor from the application lets the follower finish.
         let (_, floor) = harness
             .mailbox(0)
@@ -1449,7 +2600,7 @@ fn quiet_follower_can_recover_when_servers_pruned_its_starting_history() {
             .unwrap();
         harness.mailbox(2).install_floor(floor).await.unwrap();
         harness
-            .wait_progress(2, |p| p.acknowledged.get() == 4)
+            .wait_progress(2, |p| p.acknowledged.get() == 12)
             .await;
         assert_eq!(counter(&context, "ledger_history_wait_seconds"), 0);
         assert_eq!(

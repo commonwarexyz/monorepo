@@ -258,14 +258,18 @@ where
             .ok_or(Fatal::Step(StepError::UnauthorizedEffect))
     }
 
-    fn execute_application(&mut self, job: AppJob<DigestOf<T>>, root: &Span) -> Result<(), Fatal> {
+    fn execute_application(
+        &mut self,
+        job: AppJob<T::Scheme, DigestOf<T>>,
+        root: &Span,
+    ) -> Result<(), Fatal> {
         match job {
-            AppJob::Build(job) => {
+            AppJob::Build(job, reference) => {
                 // Validation work never consumes this slot. The machine issues at most one build
                 // at a time, so reserving it before spawning keeps local production bounded
                 // without waiting.
                 let permit = self.tasks.reserve_units(TaskClass::LocalBuild, 1)?;
-                self.app.build(&self.context, permit, &job, root);
+                self.app.build(&self.context, permit, &job, reference, root);
             }
             AppJob::Custody(job) => {
                 let permit = self.tasks.reserve_units(TaskClass::LocalCustody, 1)?;

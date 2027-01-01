@@ -32,7 +32,7 @@ use crate::{
             SnapshotCodecConfig,
         },
         scheme::{Error as SchemeError, Generic, Scheme},
-        types::{Artifact, Context},
+        types::{Artifact, Context, Request},
     },
 };
 use commonware_cryptography::{Digest, Hasher};
@@ -233,7 +233,7 @@ where
     H: Hasher,
     S: Scheme,
     T: Strategy,
-    A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
+    A: Automaton<Context = Request<S, H::Digest>, Digest = H::Digest>,
 {
     let checkpoint_interval = config.checkpoint_interval;
     let inflight_application = config.inflight_application;
@@ -527,20 +527,21 @@ where
     skip_all,
     fields(payloads = requirements.len().traced())
 )]
-async fn verify_recovered_payloads<A, D>(
+async fn verify_recovered_payloads<A, S, D>(
     automaton: &A,
     requirements: Vec<(Context<D>, D)>,
     max_inflight: NonZeroUsize,
 ) -> Result<(), OpenError>
 where
+    S: Scheme,
     D: Digest,
-    A: Automaton<Context = Context<D>, Digest = D>,
+    A: Automaton<Context = Request<S, D>, Digest = D>,
 {
     stream::iter(requirements)
         .map(|(context, commitment)| {
             let mut automaton = automaton.clone();
             async move {
-                let verdict = automaton.verify(context, commitment).await;
+                let verdict = automaton.verify(context.into(), commitment).await;
                 if matches!(verdict.await, Ok(true)) {
                     Ok(())
                 } else {
@@ -776,7 +777,7 @@ mod tests {
     fn recovered_payload_verification_is_bounded_and_unordered() {
         DeterministicRunner::timed(Duration::from_secs(1)).start(|context| async move {
             // An empty set verifies without any application call.
-            let application = MockApplication::new();
+            let application = MockApplication::<FnDsa>::new();
             verify_recovered_payloads(&application, Vec::new(), NZUsize!(2))
                 .await
                 .unwrap();
@@ -828,7 +829,8 @@ mod tests {
 
             // A rejected or dropped verdict fails recovery.
             for result in [Some(false), None] {
-                let application = MockApplication::builder().verify_result(result).build();
+                let application: MockApplication =
+                    MockApplication::builder().verify_result(result).build();
                 let failure = verify_recovered_payloads(
                     &application,
                     vec![(payload_context, commitment)],
@@ -841,7 +843,8 @@ mod tests {
 
             // A failing verdict ends recovery while a sibling verification is still pending.
             for result in [Some(false), None] {
-                let application = MockApplication::builder().verify_result(result).build();
+                let application: MockApplication =
+                    MockApplication::builder().verify_result(result).build();
                 let mut pending = application.gate_verification();
                 let check = context
                     .child("recovery_verification")

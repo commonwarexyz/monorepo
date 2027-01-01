@@ -36,7 +36,7 @@ use crate::{
         },
         machine::{CoreError, StepError},
         scheme::{Error as SchemeError, Scheme},
-        types::{Activity, Context},
+        types::{Activity, Request},
         wire::Plane,
     },
 };
@@ -65,7 +65,7 @@ pub(crate) trait VoterTypes: 'static {
     type Hasher: Hasher;
     type Name: Array;
     type Scheme: Scheme<Name = Self::Name>;
-    type Automaton: Automaton<Context = Context<DigestOf<Self>>, Digest = DigestOf<Self>>;
+    type Automaton: Automaton<Context = Request<Self::Scheme, DigestOf<Self>>, Digest = DigestOf<Self>>;
     type Relay: Relay<Digest = DigestOf<Self>, Name = Self::Name, Plan = ()>;
     type Reporter: Reporter<Activity = Activity<Self::Scheme, DigestOf<Self>>>;
 
@@ -110,7 +110,7 @@ where
     H: Hasher,
     P: Array,
     S: Scheme<Name = P>,
-    A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
+    A: Automaton<Context = Request<S, H::Digest>, Digest = H::Digest>,
     R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
     F: Reporter<Activity = Activity<S, H::Digest>>,
     T: Strategy,
@@ -137,7 +137,7 @@ where
     H: Hasher,
     P: Array,
     S: Scheme<Name = P>,
-    A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
+    A: Automaton<Context = Request<S, H::Digest>, Digest = H::Digest>,
     R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
     F: Reporter<Activity = Activity<S, H::Digest>>,
     T: Strategy,
@@ -301,7 +301,7 @@ where
     H: Hasher,
     P: Array,
     S: Scheme<Name = P>,
-    A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
+    A: Automaton<Context = Request<S, H::Digest>, Digest = H::Digest>,
     R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
     F: Reporter<Activity = Activity<S, H::Digest>>,
     T: Strategy,
@@ -326,7 +326,7 @@ where
     H: Hasher,
     P: Array,
     S: Scheme<Name = P>,
-    A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
+    A: Automaton<Context = Request<S, H::Digest>, Digest = H::Digest>,
     R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
     F: Reporter<Activity = Activity<S, H::Digest>>,
     T: Strategy,

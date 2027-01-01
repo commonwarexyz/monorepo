@@ -143,7 +143,7 @@ async fn advance<C: Fixture, N: Fixture>(
     active.app(0).log().lock().body = Some(|ctx| body(ctx).digest());
     active.app(0).permit_builds(1);
     active.wait_produced(&[0], 1, TIMEOUT).await;
-    mailbox.put_block(built(&active, 0, 0)).await.unwrap();
+    segment.hold(0, built(&active, 0, 0)).await;
     active.wait_view(&[0], View::new(8), TIMEOUT).await;
     let mut closings = Vec::new();
     for activity in reporter.activities() {
@@ -661,7 +661,7 @@ fn a_retained_link_recovers_missing_ancestors_and_waits_for_the_empty_boundary()
             let block = TestBlock::from_context(ctx, body(ctx));
             tip = block.header().block_ref::<Sha256>();
             headers.push(block.header().clone());
-            segment.mailbox(0).put_block(block).await.unwrap();
+            segment.hold(0, block).await;
         }
 
         // Only the last block and its certified parent are embedded in the closing proof.
@@ -840,7 +840,7 @@ fn backfill_from_epoch_zero_through_twenty_with_known_rosters() {
             .await;
             segment.start(0).await;
             let expected = block.reference();
-            segment.mailbox(0).put_block(block).await.unwrap();
+            segment.hold(0, block).await;
             segment.start(1).await;
             let (mut index, mut link) = open_link(
                 hop,

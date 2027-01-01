@@ -817,9 +817,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
 
         // Recovery never reports, so a restarted engine reports once more the history of the
-        // leaders its retained state still proves, and the L-QCs it retains. A producer's next
-        // payment names the signing-floor L-QC, and the first report of it may have reached no
-        // Marshal.
+        // leaders its retained state still proves, and the L-QCs it retains. The first report may
+        // have reached no Marshal, which would otherwise wait for a later proof.
         self.report_finality_histories();
         let histories = self.views.take_histories();
         let mut certified = self.finality.drain_updates();

@@ -5,7 +5,7 @@ use super::{
     input::{Bridge, Feed, Message},
     ledger::{Fatal, Inputs, Ledger, Services, Stores},
     mailbox::Mailbox,
-    relay::{Relay, Staged},
+    relay::Relay,
     store::{
         Buffers, Error as StoreError,
         blocks::{self, Blocks},
@@ -18,11 +18,11 @@ use super::{
 use crate::{
     Reporter,
     multimmit::{
-        config::{Protocol, max_outbox_effects},
+        config::Protocol,
         order::Lanes,
         scheme::Scheme,
         types::{
-            BlockRef, Body, CertificateId, ChainId, CodecConfig, TipRecord, TransactionBlock,
+            BlockRef, Body, CertificateId, CodecConfig, TipRecord, TransactionBlock,
             genesis_history,
         },
     },
@@ -33,7 +33,7 @@ use commonware_cryptography::{Digest, Hasher};
 use commonware_resolver::Resolver;
 use commonware_runtime::{Handle, Spawner};
 use commonware_storage::Context;
-use commonware_utils::{Array, channel::mpsc, sync::Mutex};
+use commonware_utils::{Array, channel::mpsc};
 use std::sync::Arc;
 use tracing::{error, warn};
 
@@ -87,8 +87,8 @@ impl From<StoreError> for OpenError {
     }
 }
 
-/// Capacity of the peer delivery and serving queues. The bridge drops what arrives while one is
-/// full.
+/// Capacity of the peer delivery, serving and publication queues. The bridge and the relay drop
+/// what arrives while one is full.
 const PEER_QUEUE: usize = 1024;
 
 /// A segment orders the active chains locally. Earlier outputs on departed
@@ -146,7 +146,6 @@ where
     inputs: Inputs<H, S, B>,
     sender: mpsc::Sender<Message<H, S, B>>,
     buffer: buffered::Mailbox<P, TransactionBlock<H, B>>,
-    staged: Option<Arc<Mutex<Staged<H, B>>>>,
 }
 
 /// Opens marshal's stores and returns the service and the bridge to attach to a network
@@ -233,6 +232,7 @@ where
         state.retained.clone(),
     ))
     .await?;
+    let named = blocks.named();
     let mut proofs = Box::pin(Proofs::open(
         context.child("proofs"),
         proofs::Config {
@@ -243,6 +243,7 @@ where
         },
         state.base,
         state.floor,
+        |id| named.contains(id),
     ))
     .await?;
 
@@ -284,10 +285,10 @@ where
                 feed,
                 deliveries,
                 requests,
+                publications: mpsc::channel(PEER_QUEUE),
             },
             sender,
             buffer,
-            staged: None,
         },
         bridge,
     ))
@@ -301,24 +302,16 @@ where
     B: Body<H>,
     P: Array,
 {
-    /// Returns a relay that broadcasts blocks staged through this service's mailbox.
-    ///
-    /// The relay keeps as many of this node's blocks (those of `chain`) as an engine of this
-    /// committee keeps publications awaiting acknowledgement. Call before [`Self::start`]. Later
-    /// calls share the first call's settings.
-    pub fn relay(&mut self, chain: Option<ChainId>) -> Relay<H, B, P> {
-        let retention = max_outbox_effects(self.codec);
-        let staged = self
-            .staged
-            .get_or_insert_with(|| Arc::new(Mutex::new(Staged::new(retention, chain))));
-        Relay::new(Arc::clone(staged), self.buffer.clone())
+    /// Returns a relay that broadcasts the blocks this service holds.
+    pub fn relay(&self) -> Relay<H::Digest, P> {
+        Relay::new(self.inputs.publications.0.clone())
     }
 
     /// Starts marshal after the bridge is attached to the network resolver.
     ///
-    /// The task ends quietly once the mailbox or the application is gone, or when the runtime
-    /// interrupts it. It owns the stores, so it panics with the cause when one fails or stored
-    /// state contradicts itself.
+    /// The task ends quietly once the mailbox, the application or the resolver with its bridge is
+    /// gone, or when the runtime interrupts it. It owns the stores, so it panics with the cause
+    /// when one fails or stored state contradicts itself.
     pub fn start<R, V, A>(
         self,
         resolver: R,
@@ -334,7 +327,6 @@ where
             self.ordering,
             self.sender,
             Arc::clone(&self.inputs.feed.lane),
-            self.staged,
             self.limits.max_pending_acks,
         );
         let codec = self.codec;

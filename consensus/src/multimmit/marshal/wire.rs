@@ -10,7 +10,11 @@
 //!   is `before` and following parent links, or [`Records::Pruned`] when the server has pruned
 //!   that part of the history.
 //! - [`Key::Proofs`]: an L-QC with the history record its leader commits to. The requester
-//!   verifies the certificate before using it.
+//!   verifies the certificate before using it. A server whose target shares the key's history and
+//!   proves no more than the key's output index answers with an empty value instead; a same-history
+//!   server with a stronger L-QC (or without a scored target yet) answers with the proof. A key
+//!   that names no history asks for an L-QC that closes the epoch, which may prove nothing else
+//!   that is new.
 //! - [`Key::Lqc`]: the L-QC with exactly that identifier.
 
 use super::store::blocks::Block;
@@ -71,12 +75,12 @@ pub enum Key<D: Digest> {
         /// Most records requested.
         len: NonZeroU16,
     },
-    /// A durable L-QC and its leader's history record. The server chooses the highest view at
-    /// the latest connected record with a proof, or the nearest such record after `after`.
-    /// If `after` is unknown, only a server with a floor can answer with its latest proof.
+    /// A durable L-QC and its leader's history record: the one that proves the most of the server's
+    /// order, or an empty value when the server proves no more than `after`.
     Proofs {
-        /// The last history known to the requester.
-        after: Option<D>,
+        /// The last history and output index known to the requester, or `None` when it wants an
+        /// L-QC that closes the epoch.
+        after: Option<(D, u64)>,
     },
     /// The L-QC with exactly this identifier.
     Lqc {
@@ -143,7 +147,7 @@ impl<D: Digest> Read for Key<D> {
                 len: read_len(buf, MAX_RECORDS)?,
             }),
             PROOFS => Ok(Self::Proofs {
-                after: Option::<D>::read(buf)?,
+                after: Option::<(D, u64)>::read_cfg(buf, &((), ()))?,
             }),
             LQC => Ok(Self::Lqc {
                 id: CertificateId::read(buf)?,
@@ -206,6 +210,7 @@ where
 pub(crate) type Committed<D> = (D, Arc<TipRecord<D>>);
 
 /// Encodes blocks answering a [`Key::Blocks`] request.
+#[cfg(any(test, feature = "mocks", feature = "fuzz"))]
 pub(crate) fn encode_blocks<H: Hasher, B: Body<H>>(blocks: &[Block<H, B>]) -> Bytes {
     let mut buf = Vec::with_capacity(
         blocks.len().encode_size()
@@ -253,12 +258,19 @@ pub(crate) enum Records<D: Digest> {
     Pruned,
 }
 
+impl<D: Digest> Records<D> {
+    /// Writes what precedes `count` records, so a server can encode each one as it reads it.
+    pub(crate) fn write_prefix(count: usize, buf: &mut impl BufMut) {
+        0u8.write(buf);
+        count.write(buf);
+    }
+}
+
 impl<D: Digest> Write for Records<D> {
     fn write(&self, buf: &mut impl BufMut) {
         match self {
             Self::Records(records) => {
-                0u8.write(buf);
-                records.len().write(buf);
+                Self::write_prefix(records.len(), buf);
                 for record in records {
                     record.write(buf);
                 }
@@ -648,7 +660,7 @@ mod tests {
             },
             Key::Proofs { after: None },
             Key::Proofs {
-                after: Some(Sha256::hash(&[b"after"])),
+                after: Some((Sha256::hash(&[b"after"]), 7)),
             },
             Key::Lqc {
                 id: CertificateId::new(Sha256::hash(&[b"lqc"])),

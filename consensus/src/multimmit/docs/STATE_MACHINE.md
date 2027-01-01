@@ -172,7 +172,7 @@ application log    frozen prefix | B's payment tail | end | new blocks
    even when a later committee switches back to the same signature scheme.
 
    That segment missed what the opening engine reported. On recovery the engine reports each
-   L-QC its journal retains once more, so Marshal can serve the one the next payment names. Keep
+   L-QC its journal retains once more, so Marshal has a proof without waiting for the next. Keep
    the opening engine's `Proven` and `HistoryAccepted` activities and report them to the segment
    once it opens. Peers can then fetch the rest of the history too. Marshal ignores repeats.
 
@@ -364,11 +364,13 @@ through a current DA certificate. Only native headers can be reconstructed from 
 commitments in proposals and extensions.
 
 Payment production waits for a current-epoch L-QC. The application context and signed header
-include its ID. Every reference is an L-QC the producer's engine has reported, again after a
-restart, so the producer's Marshal can serve it. The first payment parent commits to the adopted
-cut. Verify the proof and ancestry, acquire the full path, and validate transactions against the
-state at that reference even if the application has executed further. The protocol omits the
-optional prospective payment lane.
+include its ID. The build `Request` carries that exact L-QC, once the node's journal protects the
+certificate, and the application stages it in Marshal together with the block. Their custody
+completes together, so a producer signs a payment only once its Marshal can serve what the payment
+names. The first payment parent commits to the adopted cut. Verify the
+proof and ancestry, acquire the full path, and validate transactions against the state at that
+reference even if the application has executed further. The protocol omits the optional
+prospective payment lane.
 
 ## Transition system
 
@@ -452,8 +454,8 @@ and the application's acknowledgements.
 | `CertificateRecorded` | Advance the height through which Marshal may reclaim bodies when pruning. |
 
 The `Mailbox` accepts these reports without blocking consensus. Under pressure it can drop
-placement hints and older proofs. If queued history records exceed their byte budget, Marshal
-panics. Marshal retrieves missing links from other Marshals by commitment.
+placement hints and older proofs. If the history records that are not durable yet exceed their
+byte budget, Marshal panics. Marshal retrieves missing links from other Marshals by commitment.
 
 The correct nodes must therefore report every record of the finalized history between them. A
 node reports a record as soon as it has the leader block that commits to it and that leader's
@@ -479,6 +481,14 @@ resolver is gone.
   local ordinals.
 - **Meta** stores the acknowledged cut, floor, ordinal base, and block retention height of
   each chain in one record.
+
+Proofs cuts, which makes its appended parts durable, once something waits for them. Delivery,
+custody, and callers wait for every L-QC, and delivery waits for every record while an L-QC lacks
+part of its history. A record that comes ahead of its L-QC and the cut entries of earlier ones share
+the next L-QC's cut, so a view costs one. They get their own once there are four, or once no L-QC
+came for two seconds. Until then a crash loses them. The engine reports
+the records its journal holds again when it recovers, and Marshal walks to any other from the next
+L-QC. A lost cut entry leaves an older floor as the newest.
 
 Marshal takes genesis, codec limits, and payment chains from the validated `Protocol`. Metadata
 version 3 stores ordering commitment version 4. It binds the genesis history, epoch parameters
@@ -511,7 +521,8 @@ acknowledged cut --> connected history records --> target L-QC's final sweep
    ordinary chain can halt a sweep.
 3. Keep at most four openings ahead of the one in progress and read records a few ordinals
    ahead. Before advancing past an opening, determine where each L-QC at that record ends.
-   Otherwise delivery could pass an endpoint before Marshal can record its cut.
+   Otherwise delivery could pass an endpoint before Marshal can record its cut. L-QCs of one record
+   that end at the same output share one cut.
 4. Resolve each position by following parent links from its authenticated tip. Height alone
    cannot distinguish forks. Dispatch a block when the proof, path, and body are durable and
    the acknowledgement window has room. Report a boundary when a record closes, even if it
@@ -528,8 +539,15 @@ record's tip.
 
 When a proof lacks a connection to stored history, fetch records backward from the commitment
 in the L-QC. Each record authenticates its parent. During a gap in consensus reports, Marshal
-can ask peers for a proof after its delivered history. Only a proof that moves the order answers
-that request. A stale one costs its sender nothing and leaves the request open.
+can ask peers for a newer proof once the order has taken everything the stored ones prove. A server
+answers with the L-QC that proves the most, and the node walks to it. A server whose scored target
+shares the history and proves no more than the output index the node names answers that it is level,
+without a certificate; a same-history server with a stronger L-QC (or no scored target yet) still
+returns its proof. Only a proof that moves the order
+answers the request, and the node asks again at once until it is level. Any other answer costs its
+sender nothing and leaves the request open, and the next peer is asked two seconds after the last.
+Peers cannot make a node queue anything: it asks for more history only once the last answer is
+durable.
 
 Nodes choose their own response limit, and a server cannot know the requester's. A request
 therefore names no more blocks or records than fit the requester's limit at their largest
@@ -1430,16 +1448,57 @@ before the engine builds its actors.
 ### Marshal memory
 
 The ordering window holds `4 * chains * max(maximum proposal depth, 1)` positions.
-Marshal bounds cached bodies, fetch reservations, peer requests, and the feed separately.
-`Limits::within_memory` accounts first for blocks awaiting acknowledgement, responses being
-served, and journal buffers. It divides the remainder among hot bodies, fetches, staged blocks,
-and records awaiting storage.
+Every byte Marshal holds has one owner, one bound, and one event that releases it:
+
+| Held | Bound | Released by |
+| --- | --- | --- |
+| Reported history records | `max_record_backlog_bytes`, at least 512 records | A cut that makes them durable |
+| Reported L-QCs | 16 in the feed, which keeps the newest views, and 16 on their way to storage | A cut that makes them durable |
+| L-QCs that staged payments name | One per block in the producer's pipeline | A cut that makes them durable |
+| History or a proof that peers supplied | One response | A cut that makes it durable |
+| Durable records and finality facts | The newest proven history, the next 32, and the 32 newest records no L-QC proves | Delivery, or their distance from it |
+| Boundaries and the cuts they open | One order window waiting for dispatch and `max_pending_acks` for acknowledgement | Acknowledgement |
+| Cut entries on their way to storage | One order window, and one per boundary held when it filled | A cut that makes them durable |
+| Certificates being verified, read, or collected for a floor | A fixed number and `max_serving` | The answer |
+| Bodies ahead of delivery or a reply, and those being read | `max_hot_bytes` and one read for a caller | Dispatch or eviction |
+| Staged and fetched blocks | `max_staged_bytes` and `max_fetch_bytes` | Append |
+| Encoded copies of appending blocks | 32 MiB or one block per stream | Append |
+| Delivered blocks | `max_pending_acks` blocks | Acknowledgement |
+| Responses being served | `max_serving` responses and blocks | Reply |
+
+A record is charged from the report on, wherever Marshal holds it, so a proof store that stalls
+stops Marshal instead of growing a queue. What is durable leaves memory unless the order is about
+to use it, and is read back when the order approaches. The relay holds nothing. It publishes a
+block by asking for it by digest, and custody keeps every block the engine may still publish.
+
+Any view quorum forms its own L-QC, so a leader can have any number. All of them prove prefixes of
+one order, and a newer leader's history covers everything older ones prove. Marshal therefore
+stores an L-QC of a newer leader than any before, or one that reaches further for the newest
+leader. The same rule holds for consensus and for peers. Closing leaders share one frozen history,
+which each of their L-QCs proves in full, so they count as one leader. The first L-QC that closes
+the epoch is stored even if it reaches no further, as in an idle epoch, and answers every observer
+that asks for one. While the newest leader's record is missing nobody can compare its L-QCs, and
+Marshal stores up to four.
+
+A node can still fetch any identifier an honest node names, because whoever names one hands the
+L-QC to its Marshal first:
+
+- A payment names the producer's signing floor. The build request carries that L-QC, and the
+  application stages it with the block, whose custody waits until both are durable. A prune keeps
+  it for as long as Marshal holds a block that names it.
+- An opening leader names a closing candidate. The leader and each honest voter stored it through
+  `Closing::recover` before the successor opened.
+- A floor or a caller names an L-QC by identifier. Marshal stores what it installs or fetches.
+
+`Limits::memory_bound` adds these bounds and the journal buffers. `Config::memory_bound` adds the
+certificates and records, whose size follows the committee. `within_memory` takes the fixed costs
+first and divides the remainder among hot bodies, fetches, staged blocks, and undurable records.
 
 Each budget must fit at least one maximum-size block or response. Raising one to its minimum
 reduces the others. The total can exceed the requested budget if the fixed costs and minima
 alone exceed it. Read-ahead and pinning never exceed the number of maximum-size blocks the
 hot cache can hold. Indexes grow with retained records and blocks. The application bounds
-that growth by pruning.
+that growth by pruning, and owns the blocks it queues and the answers it asks for.
 
 ### Conditions for progress
 
