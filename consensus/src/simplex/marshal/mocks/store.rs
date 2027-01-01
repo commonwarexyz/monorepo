@@ -179,10 +179,6 @@ impl<T: Certificates> Certificates for WithheldSync<T> {
         self.inner.get(id).await
     }
 
-    async fn has(&self, height: Height) -> Result<bool, Self::Error> {
-        self.inner.has(height).await
-    }
-
     async fn prune(mut self, min: Height) -> Result<Self, Self::Error> {
         self.inner = self.inner.prune(min).await?;
         Ok(self)
@@ -315,10 +311,6 @@ impl<T: Certificates> Certificates for PacedStore<T> {
         id: Identifier<'_, Self::BlockDigest>,
     ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
         self.inner.get(id).await
-    }
-
-    async fn has(&self, height: Height) -> Result<bool, Self::Error> {
-        self.inner.has(height).await
     }
 
     async fn prune(mut self, min: Height) -> Result<Self, Self::Error> {
@@ -599,10 +591,6 @@ impl<T: Certificates> Certificates for Held<T> {
         id: Identifier<'_, Self::BlockDigest>,
     ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
         self.inner.get(id).await
-    }
-
-    async fn has(&self, height: Height) -> Result<bool, Self::Error> {
-        self.inner.has(height).await
     }
 
     async fn prune(mut self, min: Height) -> Result<Self, Self::Error> {

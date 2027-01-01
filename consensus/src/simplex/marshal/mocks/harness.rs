@@ -8,16 +8,12 @@ use crate::{
     simplex::{
         marshal::{
             Identifier, Update,
-            ancestry::BlockProvider,
             coding::{
                 Coding, shards,
                 types::{CodedBlock, coding_config_for_participants, hash_context},
             },
             config::{Config, Start},
-            core::{
-                Actor, Buffer, CheckPayload, CommitmentFallback, Cutoff, DigestFallback, Floor,
-                Mailbox, Message, Processed, Variant, cache,
-            },
+            core::{Actor, Buffer, Cutoff, Floor, Mailbox, Message, Processed, Variant, cache},
             mocks::{
                 application::{Application, ApplicationReporter},
                 block::{Block, encode_block, ready},
@@ -68,10 +64,7 @@ use commonware_runtime::{
         DeferredRemoveContext, DelayedSyncContext, PendingSyncs, drive_pending_syncs,
         next_pending_sync,
     },
-    telemetry::metrics::{
-        MetricsExt as _, has_metric_value,
-        histogram::{Buckets, Timed},
-    },
+    telemetry::metrics::has_metric_value,
 };
 use commonware_storage::{
     archive::{Identifier as ArchiveID, immutable, prunable},
@@ -87,7 +80,7 @@ use commonware_utils::{
     test_rng,
     vec::NonEmptyVec,
 };
-use futures::{FutureExt as _, StreamExt};
+use futures::FutureExt as _;
 use rand::{
     RngExt as _,
     seq::{IteratorRandom, SliceRandom},
@@ -256,22 +249,19 @@ pub(crate) async fn take_proposed<V: Variant>(held: &mut HeldMarshal<V>) -> (Rou
     }
 }
 
-/// Receives the next message, which must request `parent` by its commitment with a fetch by
-/// `round`, and answers it with `parent`.
+/// Answers an exact request for the parent of a proposal.
 pub(crate) async fn answer_parent_request<V: Variant>(
     held: &mut HeldMarshal<V>,
-    round: Round,
     parent: &V::Block,
 ) {
     match held.recv().await {
-        Some(Message::SubscribeByCommitment {
+        Some(Message::Acquire {
             commitment,
-            fallback,
+            fetch: true,
             response,
             ..
         }) => {
             assert_eq!(commitment, V::commitment(parent));
-            assert_eq!(fallback, CommitmentFallback::FetchByRound { round });
             response.send_lossy(parent.clone());
         }
         Some(message) => panic!("expected a parent request, received {}", message.name()),
@@ -442,8 +432,7 @@ pub trait TestHarness: 'static + Sized {
     type ApplicationBlock: BoundedBlock<Cfg = ()> + Digestible<Digest = D>;
 
     /// The marshal variant type.
-    type Variant: CheckPayload<S>
-        + Variant<ApplicationBlock = Self::ApplicationBlock, Commitment = Self::Commitment>;
+    type Variant: Variant<ApplicationBlock = Self::ApplicationBlock, Commitment = Self::Commitment>;
 
     /// The block type used in test operations.
     type TestBlock: Heightable
@@ -3215,8 +3204,9 @@ pub fn finalize<H: TestHarness>(seed: u64, link: Link, quorum_sees_finalization:
         setup_network_links(&mut oracle, &participants, link.clone()).await;
 
         let mut blocks = Vec::new();
-        let mut parent = Sha256::hash(&[b""]);
-        let mut parent_commitment = H::genesis_parent_commitment(participants.len() as u16);
+        let genesis = H::genesis_block(participants.len() as u16);
+        let mut parent = H::digest(&genesis);
+        let mut parent_commitment = H::commitment(&genesis);
         for i in 1..=NUM_BLOCKS {
             let block = H::make_test_block(
                 parent,
@@ -3628,8 +3618,9 @@ pub fn sync_height_floor<H: TestHarness>() {
         setup_network_links(&mut oracle, &participants[1..], LINK).await;
 
         let mut blocks = Vec::new();
-        let mut parent = Sha256::hash(&[b""]);
-        let mut parent_commitment = H::genesis_parent_commitment(participants.len() as u16);
+        let genesis = H::genesis_block(participants.len() as u16);
+        let mut parent = H::digest(&genesis);
+        let mut parent_commitment = H::commitment(&genesis);
         for i in 1..=NUM_BLOCKS {
             let block = H::make_test_block(
                 parent,
@@ -4210,144 +4201,6 @@ pub fn reject_stale_block_delivery_after_floor_update<H: TestHarness>() {
     });
 }
 
-/// Commitment fetch height metadata bounds caching without changing response delivery.
-pub fn commitment_fetch_height_hint_mismatch_wakes_subscriber<H: TestHarness>() {
-    let runner = deterministic::Runner::timed(Duration::from_secs(60));
-    runner.start(|mut context| async move {
-        let Fixture {
-            participants,
-            schemes,
-            ..
-        } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-
-        let victim = participants[0].clone();
-        let server = participants[1].clone();
-        let peers = vec![victim.clone(), server.clone()];
-        let mut oracle = setup_network_with_participants(
-            context.child("network"),
-            NZUsize!(1),
-            peers.clone(),
-            1024 * 1024,
-        )
-        .await;
-
-        let victim_setup = H::setup_validator(
-            context.child("victim"),
-            &mut oracle,
-            victim.clone(),
-            ConstantProvider::new(schemes[0].clone()),
-        )
-        .await;
-        let server_setup = H::setup_validator(
-            context.child("server"),
-            &mut oracle,
-            server.clone(),
-            ConstantProvider::new(schemes[1].clone()),
-        )
-        .await;
-
-        let victim_handle: ValidatorHandle<H> = ValidatorHandle {
-            mailbox: victim_setup.mailbox,
-            extra: victim_setup.extra,
-        };
-        let mut server_handle: ValidatorHandle<H> = ValidatorHandle {
-            mailbox: server_setup.mailbox,
-            extra: server_setup.extra,
-        };
-
-        let actual_height = Height::new(7);
-        let expected_height = Height::new(1_000_000);
-        let block = H::make_test_block(
-            Sha256::hash(&[b"commitment-fetch-height-hint-mismatch"]),
-            H::genesis_parent_commitment(NUM_VALIDATORS as u16),
-            actual_height,
-            7,
-            NUM_VALIDATORS as u16,
-        );
-        let commitment = H::commitment(&block);
-        H::propose(
-            &mut server_handle,
-            Round::new(Epoch::zero(), View::new(actual_height.get())),
-            &block,
-        )
-        .await;
-
-        let subscription = victim_handle.mailbox.subscribe_by_commitment(
-            commitment,
-            CommitmentFallback::FetchByCommitment {
-                height: expected_height,
-                round: None,
-            },
-        );
-
-        setup_network_links(&mut oracle, &peers, LINK).await;
-
-        let received = select! {
-            result = subscription => {
-                result.expect("commitment subscription should receive the fetched block")
-            },
-            _ = context.sleep(Duration::from_secs(5)) => {
-                panic!("commitment subscription was not woken by height-hint-mismatched block");
-            },
-        };
-        assert_eq!(
-            <<H as TestHarness>::Variant as crate::simplex::marshal::core::Variant>::commitment(
-                &received
-            ),
-            commitment
-        );
-        assert_eq!(received.height(), actual_height);
-        let cached = victim_handle
-            .mailbox
-            .get_block(&received.digest())
-            .await
-            .expect("height-hint-mismatched fetch should cache by decoded height");
-        assert_eq!(cached.height(), actual_height);
-
-        let expected_height = Height::new(7);
-        let actual_height = Height::new(8);
-        let block = H::make_test_block(
-            Sha256::hash(&[b"commitment-fetch-height-above-hint"]),
-            H::genesis_parent_commitment(NUM_VALIDATORS as u16),
-            actual_height,
-            8,
-            NUM_VALIDATORS as u16,
-        );
-        let commitment = H::commitment(&block);
-        H::propose(
-            &mut server_handle,
-            Round::new(Epoch::zero(), View::new(8)),
-            &block,
-        )
-        .await;
-
-        let subscription = victim_handle.mailbox.subscribe_by_commitment(
-            commitment,
-            CommitmentFallback::FetchByCommitment {
-                height: expected_height,
-                round: None,
-            },
-        );
-        let received = select! {
-            result = subscription => {
-                result.expect("commitment subscription should receive the block above its hint")
-            },
-            _ = context.sleep(Duration::from_secs(5)) => {
-                panic!("commitment subscription was not woken by block above height hint");
-            },
-        };
-        assert_eq!(received.height(), actual_height);
-        assert!(
-            victim_handle
-                .mailbox
-                .get_block(&received.digest())
-                .await
-                .is_none(),
-            "block above the local height hint must not be cached"
-        );
-    });
-}
-
 /// Test basic block subscription delivery.
 pub fn subscribe_basic_block_delivery<H: TestHarness>() {
     let runner = deterministic::Runner::timed(Duration::from_secs(60));
@@ -4395,12 +4248,7 @@ pub fn subscribe_basic_block_delivery<H: TestHarness>() {
         let digest = H::digest(&block);
         let commitment = H::commitment(&block);
 
-        let subscription_rx = handle.mailbox.subscribe_by_digest(
-            digest,
-            DigestFallback::FetchByRound {
-                round: Round::new(Epoch::zero(), View::new(1)),
-            },
-        );
+        let subscription_rx = handle.mailbox.acquire(commitment);
         H::propose(&mut handle, Round::new(Epoch::zero(), View::new(1)), &block).await;
         H::verify(
             &mut handle,
@@ -4481,24 +4329,9 @@ pub fn subscribe_multiple_subscriptions<H: TestHarness>() {
         let digest1 = H::digest(&block1);
         let digest2 = H::digest(&block2);
 
-        let sub1_rx = handle.mailbox.subscribe_by_digest(
-            digest1,
-            DigestFallback::FetchByRound {
-                round: Round::new(Epoch::zero(), View::new(1)),
-            },
-        );
-        let sub2_rx = handle.mailbox.subscribe_by_digest(
-            digest2,
-            DigestFallback::FetchByRound {
-                round: Round::new(Epoch::zero(), View::new(2)),
-            },
-        );
-        let sub3_rx = handle.mailbox.subscribe_by_digest(
-            digest1,
-            DigestFallback::FetchByRound {
-                round: Round::new(Epoch::zero(), View::new(1)),
-            },
-        );
+        let sub1_rx = handle.mailbox.acquire(H::commitment(&block1));
+        let sub2_rx = handle.mailbox.acquire(H::commitment(&block2));
+        let sub3_rx = handle.mailbox.acquire(H::commitment(&block1));
         for (view, block) in [(1u64, &block1), (2, &block2)] {
             let round = Round::new(Epoch::zero(), View::new(view));
             H::propose(&mut handle, round, block).await;
@@ -4580,21 +4413,10 @@ pub fn subscribe_canceled_subscriptions<H: TestHarness>() {
             2,
             participants.len() as u16,
         );
-        let digest1 = H::digest(&block1);
         let digest2 = H::digest(&block2);
 
-        let sub1_rx = handle.mailbox.subscribe_by_digest(
-            digest1,
-            DigestFallback::FetchByRound {
-                round: Round::new(Epoch::zero(), View::new(1)),
-            },
-        );
-        let sub2_rx = handle.mailbox.subscribe_by_digest(
-            digest2,
-            DigestFallback::FetchByRound {
-                round: Round::new(Epoch::zero(), View::new(2)),
-            },
-        );
+        let sub1_rx = handle.mailbox.acquire(H::commitment(&block1));
+        let sub2_rx = handle.mailbox.acquire(H::commitment(&block2));
         drop(sub1_rx);
 
         for (view, block) in [(1u64, &block1), (2, &block2)] {
@@ -4693,21 +4515,11 @@ pub fn subscribe_blocks_from_different_sources<H: TestHarness>() {
             n,
         );
 
-        let sub1_rx = handle
-            .mailbox
-            .subscribe_by_digest(H::digest(&block1), DigestFallback::Wait);
-        let sub2_rx = handle
-            .mailbox
-            .subscribe_by_digest(H::digest(&block2), DigestFallback::Wait);
-        let sub3_rx = handle
-            .mailbox
-            .subscribe_by_digest(H::digest(&block3), DigestFallback::Wait);
-        let sub4_rx = handle
-            .mailbox
-            .subscribe_by_digest(H::digest(&block4), DigestFallback::Wait);
-        let sub5_rx = handle
-            .mailbox
-            .subscribe_by_digest(H::digest(&block5), DigestFallback::Wait);
+        let sub1_rx = handle.mailbox.acquire(H::commitment(&block1));
+        let sub2_rx = handle.mailbox.acquire(H::commitment(&block2));
+        let sub3_rx = handle.mailbox.acquire(H::commitment(&block3));
+        let sub4_rx = handle.mailbox.acquire(H::commitment(&block4));
+        let sub5_rx = handle.mailbox.acquire(H::commitment(&block5));
 
         // Block1: Broadcasted by the actor
         H::propose(
@@ -5379,98 +5191,6 @@ pub fn hint_finalized_triggers_fetch<H: TestHarness>() {
     })
 }
 
-/// Test ancestry stream.
-pub fn ancestry_stream<H: TestHarness>()
-where
-    Mailbox<S, H::Variant>: BlockProvider<Block = H::ApplicationBlock>,
-{
-    let runner = deterministic::Runner::timed(Duration::from_secs(60));
-    runner.start(|mut context| async move {
-        let Fixture {
-            participants,
-            schemes,
-            ..
-        } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-        let mut oracle = setup_network_with_participants(
-            context.child("network"),
-            NZUsize!(1),
-            participants.clone(),
-            1024 * 1024,
-        )
-        .await;
-
-        let me = participants[0].clone();
-        let setup = H::setup_validator(
-            context.child("validator").with_attribute("index", 0),
-            &mut oracle,
-            me,
-            ConstantProvider::new(schemes[0].clone()),
-        )
-        .await;
-        let mut handle = ValidatorHandle {
-            mailbox: setup.mailbox,
-            extra: setup.extra,
-        };
-
-        // Finalize blocks at heights 1-5
-        let mut parent = Sha256::hash(&[b""]);
-        let mut parent_commitment = H::genesis_parent_commitment(participants.len() as u16);
-        for i in 1..=5u64 {
-            let block = H::make_test_block(
-                parent,
-                parent_commitment,
-                Height::new(i),
-                i,
-                participants.len() as u16,
-            );
-            let digest = H::digest(&block);
-            let commitment = H::commitment(&block);
-            let round = Round::new(Epoch::zero(), View::new(i));
-
-            H::propose(&mut handle, round, &block).await;
-            context.sleep(LINK.latency).await;
-
-            let proposal = Proposal {
-                round,
-                parent: View::new(i - 1),
-                payload: commitment,
-            };
-            let finalization = H::make_finalization(proposal, &schemes, QUORUM);
-            H::report_finalization(&mut handle.mailbox, finalization).await;
-
-            parent = digest;
-            parent_commitment = commitment;
-        }
-
-        // Stream from latest -> height 1
-        let (_, commitment) = handle.mailbox.get_info(Identifier::Latest).await.unwrap();
-        let fetch_duration = Timed::new(context.histogram(
-            "ancestor_fetch_duration",
-            "Histogram of time taken to fetch a block via the ancestry stream, in seconds",
-            Buckets::LOCAL,
-        ));
-        let ancestry = handle
-            .mailbox
-            .ancestry(
-                Arc::new(context.child("ancestor_stream")),
-                (DigestFallback::Wait, commitment),
-                fetch_duration,
-            )
-            .await
-            .unwrap();
-
-        // Consume the known finalized range. The stream may keep waiting for
-        // an older parent while that parent can still become available.
-        let blocks = ancestry.take(5).collect::<Vec<_>>().await;
-
-        // Ensure correct delivery order: 5,4,3,2,1
-        assert_eq!(blocks.len(), 5);
-        (0..5).for_each(|i| {
-            assert_eq!(blocks[i].height().get(), 5 - i as u64);
-        });
-    })
-}
-
 /// Test finalize same height different views.
 pub fn finalize_same_height_different_views<H: TestHarness>() {
     let runner = deterministic::Runner::timed(Duration::from_secs(60));
@@ -6090,10 +5810,6 @@ impl<H: TestHarness> Buffer<H::Variant> for HeldBlocks<H> {
             .cloned()
     }
 
-    fn subscribe_by_digest(&self, _digest: D) -> Option<oneshot::Receiver<VariantBlock<H>>> {
-        None
-    }
-
     fn subscribe_by_commitment(
         &self,
         _commitment: H::Commitment,
@@ -6149,7 +5865,7 @@ pub async fn seed_stores<H: TestHarness, St: Stores<H>>(
         assert!(has_block(&archive, H::height(block)).await);
     }
     for (block, _) in finalized {
-        assert!(certificates.has(H::height(block)).await.unwrap());
+        assert!(has_finalization(&certificates, H::height(block)).await);
     }
 }
 
@@ -6169,6 +5885,15 @@ pub async fn has_block<FB: Blocks>(blocks: &FB, height: Height) -> bool {
         .get(ArchiveID::Index(height.get()))
         .await
         .expect("block lookup must succeed")
+        .is_some()
+}
+
+/// Returns whether the certificate archive holds a readable finalization at `height`.
+async fn has_finalization<FC: Certificates>(certificates: &FC, height: Height) -> bool {
+    certificates
+        .get(ArchiveID::Index(height.get()))
+        .await
+        .expect("finalization lookup must succeed")
         .is_some()
 }
 
@@ -6399,10 +6124,7 @@ pub async fn hint_finalized<H: TestHarness>(
     // The fetch asks for the finalization at that height and names the hinted peer alone.
     let (fetch, targets) = recorded.pop().expect("the hint must record a fetch");
     assert_eq!(fetch.key, handler::Key::Finalized { height });
-    assert_eq!(
-        fetch.subscriber,
-        handler::Annotation::Finalized(handler::Finalized::ByHeight { height })
-    );
+    assert_eq!(fetch.subscriber, handler::Annotation::Height(height));
     assert_eq!(targets.into_vec(), vec![peer]);
     fetch
 }
@@ -6877,7 +6599,7 @@ pub fn issue_5831_regression<H: TestHarness>(gap: bool) {
             deterministic::Runner::from(checkpoint).start_and_recover(async |context| {
                 let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
                 assert_eq!(has_block(&blocks, Height::new(4)).await, gap);
-                assert!(!certificates.has(Height::new(11)).await.unwrap());
+                assert!(!has_finalization(&certificates, Height::new(11)).await);
                 let config = Config {
                     start: Start::Floor(start.clone()),
                     ..actor_config::<H>(PREFIX, provider.clone(), NZUsize!(1))
@@ -7079,7 +6801,7 @@ pub fn restart_holds_block_until_delivered_finalization_is_stored<H: TestHarness
     deterministic::Runner::from(checkpoint).start(|context| async move {
         let (certificates, _) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
         assert!(
-            certificates.has(Height::new(1)).await.unwrap(),
+            has_finalization(&certificates, Height::new(1)).await,
             "the delivered finalization must be archived"
         );
     });
@@ -7160,7 +6882,7 @@ pub fn restart_dispatches_through_highest_cached_finalization<H: TestHarness>() 
         let (certificates, _) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
         for height in 1..=4 {
             assert_eq!(
-                certificates.has(Height::new(height)).await.unwrap(),
+                has_finalization(&certificates, Height::new(height)).await,
                 height >= 3,
                 "only the highest cached finalization and the delivered one must be archived"
             );
@@ -8110,6 +7832,8 @@ type SyncRelease = oneshot::Sender<Result<(), commonware_runtime::Error>>;
 struct HeldSyncRun<H: TestHarness> {
     /// The running actor.
     marshal: Marshal<H>,
+    /// Signers for the certificates this case reports.
+    schemes: Vec<S>,
     /// Holds the dispatched blocks until the case acknowledges them.
     application: Application<H::ApplicationBlock>,
     /// The syncs of the round cache and stream metadata.
@@ -8160,14 +7884,16 @@ impl<H: TestHarness> HeldSyncRun<H> {
         )
         .await;
         assert_eq!(application.acknowledged().await, Height::zero());
+        let chain = finalized_chain::<H, N>(&schemes);
         let run = Self {
             marshal,
+            schemes,
             application,
             cache,
             archives,
             operations,
         };
-        (run, finalized_chain::<H, N>(&schemes))
+        (run, chain)
     }
 
     /// Pause the first block's archive sync and the second certificate's cache sync.
@@ -8407,15 +8133,18 @@ pub fn shutdown_during_blocking_sync<H: TestHarness>(
                 sync
             }
             SyncPoint::PeerBlock => {
-                // A fetched ancestor without a finalization goes into the height cache.
-                let commitment = H::commitment(&one);
-                let subscription = mailbox.subscribe_by_commitment(
-                    commitment,
-                    CommitmentFallback::FetchByCommitment {
-                        height: H::height(&one),
-                        round: Some(proof.round()),
-                    },
+                // Certification of the child authenticates its missing parent. The parent's
+                // peer delivery must wait for the certified cache write.
+                let notarization =
+                    H::make_notarization(second.proposal.clone(), &run.schemes, QUORUM);
+                assert!(mailbox.certified(second.round(), two.into()).await);
+                assert!(
+                    mailbox
+                        .report_certificate(CertificateActivity::Certification(notarization))
+                        .accepted()
                 );
+                let commitment = H::commitment(&one);
+                let subscription = mailbox.acquire(commitment);
                 let _ = mailbox.get_processed().await;
                 let fetch = run
                     .marshal
@@ -8540,10 +8269,12 @@ pub fn late_notarized_reply_reuses_verified_block<H: TestHarness>() {
                 &schemes,
                 QUORUM,
             );
-            mailbox.hint_notarized(round, commitment);
-            mailbox.get_processed().await;
+            let mut reporter = mailbox.clone();
+            H::report_notarization(&mut reporter, proof).await;
+            let _request = mailbox.acquire(commitment);
+            drive_pending_syncs(&writes, mailbox.get_processed()).await;
             let fetch = marshal.resolver.fetches().pop().expect("missing fetch");
-            assert_eq!(fetch.key, handler::Key::Notarized { round });
+            assert_eq!(fetch.key, handler::Key::Block(commitment));
 
             // Leave a matching write pending. A different digest or view needs a new copy.
             let local = if same_digest {
@@ -8559,22 +8290,15 @@ pub fn late_notarized_reply_reuses_verified_block<H: TestHarness>() {
             let held = reuse.then(|| next_pending_sync(&writes));
             writes.unblock();
 
-            // Only the reply handler can poll the held write while we keep its receipt idle.
+            // The reply joins a matching verified write through the sync pool.
             let block: VariantBlock<H> = block.into();
-            let value = (proof, block).encode();
+            let value = block.encode();
             assert_eq!(
                 deliver(&marshal, fetch.key, fetch.subscriber, value).await,
                 Outcome::Resolved(Resolution::Complete)
             );
             if let Some(sync) = held {
-                select! {
-                    result = sync.blocked => result.expect("verified sync abandoned"),
-                    _ = mailbox.get_processed() => panic!("recovery bypassed the verified sync"),
-                }
-                select! {
-                    _ = mailbox.get_processed() => panic!("recovery advanced before durability"),
-                    _ = context.sleep(Duration::from_secs(1)) => {}
-                }
+                sync.blocked.await.expect("verified sync abandoned");
                 sync.release.send(Ok(())).unwrap();
             }
             receipt.await.expect("verified sync failed");
@@ -9071,8 +8795,7 @@ pub fn scheme_change<H: TestHarness>() {
             .assert_finalized(&context, &handle.mailbox, 20..=30, both::Kind::Second)
             .await;
 
-        // Start a peer that fetches a notarization of the second scheme. The first validator
-        // serves it from the cache it reopened.
+        // A peer fetches a second-epoch body from the reopened validator.
         let peer_schedule = indexed::Index::new();
         peer_schedule.set(Epoch::new(0), both::Kind::First);
         peer_schedule.set(Epoch::new(1), both::Kind::Second);
@@ -9083,17 +8806,9 @@ pub fn scheme_change<H: TestHarness>() {
             provider(&peer_schedule),
         )
         .await;
-        let notarized = chain.block(30);
-        peer.mailbox
-            .hint_notarized(Chain::<H>::round(30), H::commitment(notarized));
-        while peer
-            .mailbox
-            .get_block(&H::digest(notarized))
-            .await
-            .is_none()
-        {
-            context.sleep(Duration::from_millis(10)).await;
-        }
+        let block = chain.block(30);
+        let fetched = peer.mailbox.acquire(H::commitment(block)).await.unwrap();
+        assert_eq!(fetched.digest(), H::digest(block));
 
         // Finish epoch 1, name the first scheme again for epoch 2, then finalize part of it.
         for _ in 31..=39 {
@@ -9351,41 +9066,10 @@ pub fn start_anchor_starts_above_anchor_and_closes_epoch<H: TestHarness>() {
             assert!(application.blocks().is_empty());
             assert!(marshal.resolver.fetches().is_empty());
 
-            // Epoch 0 ended at height 19, so a notarized hint in epoch 0 for a block marshal does
-            // not hold issues no fetch.
-            let unknown = H::make_test_block(
-                Sha256::hash(&[b"unknown"]),
-                H::genesis_parent_commitment(NUM_VALIDATORS as u16),
-                Height::new(7),
-                70,
-                NUM_VALIDATORS as u16,
-            );
-            let closed_round = Round::new(Epoch::zero(), View::new(50));
-            marshal
-                .mailbox
-                .hint_notarized(closed_round, H::commitment(&unknown));
-            assert_eq!(
-                marshal.mailbox.get_processed().await,
-                Some(Processed::Block(anchor_height))
-            );
-            assert!(marshal.resolver.fetches().is_empty());
-
-            // The same hint in the open epoch 1 issues a fetch.
-            let open_round = Round::new(Epoch::new(1), View::new(50));
-            marshal
-                .mailbox
-                .hint_notarized(open_round, H::commitment(&unknown));
-            assert_eq!(
-                marshal.mailbox.get_processed().await,
-                Some(Processed::Block(anchor_height))
-            );
-            assert!(
-                marshal
-                    .resolver
-                    .fetches()
-                    .iter()
-                    .any(|fetch| fetch.key == handler::Key::Notarized { round: open_round })
-            );
+            // The anchor closes epoch zero and leaves epoch one open.
+            let cutoff = marshal.mailbox.wait_for_floor().await.unwrap().cutoff();
+            assert!(cutoff.covers(Round::new(Epoch::zero(), View::new(50))));
+            assert!(!cutoff.covers(Round::new(Epoch::new(1), View::new(50))));
 
             // Finalizing height 20 delivers only height 20 and advances processed to 20.
             let mut mailbox = marshal.mailbox.clone();

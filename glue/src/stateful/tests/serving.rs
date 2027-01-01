@@ -41,7 +41,7 @@ use commonware_consensus::{
         marshal::{
             self,
             ancestry::Ancestry,
-            core::{Actor as MarshalActor, CommitmentFallback},
+            core::Actor as MarshalActor,
             resolver::p2p as marshal_resolver,
             standard::{Deferred, Standard},
         },
@@ -855,10 +855,7 @@ macro_rules! serving_engine {
                 if should_state_sync {
                     let finalization = sync_floor.expect("joiner must have a sync floor");
                     marshal_mailbox
-                        .subscribe_by_commitment(
-                            finalization.proposal.payload,
-                            CommitmentFallback::Wait,
-                        )
+                        .acquire(finalization.proposal.payload)
                         .await
                         .expect("sync floor block must be available");
                 }

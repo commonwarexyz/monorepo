@@ -36,7 +36,7 @@
 //!
 //! With a pending verifier, certification can wait for one decode already in progress for
 //! the same commitment before fetching the block. Without a verification task, certification
-//! can fetch a missing block by round immediately and verify it under its embedded context.
+//! can fetch the exact commitment immediately and verify the block under its embedded context.
 //! The node may have restarted or verified a different proposal in the same round.
 //! The application may therefore verify more than one block in a round. Certifying a block
 //! stops verification of any conflicting block in that round.
@@ -96,7 +96,7 @@ use crate::{
     simplex::{
         Plan,
         marshal::{
-            ancestry::Ancestry,
+            ancestry::{AncestorStream, Ancestry},
             application::{
                 build::{self, Resolved},
                 gates::{self, GateOutcome, Gates},
@@ -138,7 +138,10 @@ use commonware_runtime::{
     },
 };
 use commonware_utils::channel::{fallible::OneshotExt, oneshot};
-use futures::future::Either;
+use futures::{
+    FutureExt as _,
+    future::{Either, OptionFuture},
+};
 use std::{future::Future, pin::pin, sync::Arc};
 use tracing::{Instrument as _, debug, info_span, warn};
 
@@ -335,9 +338,9 @@ where
     /// Verification is spawned in a background task and returns a receiver that will contain
     /// the verification result.
     ///
-    /// If `prefetched_block` is provided, it is used directly. This is useful in `certify` when
-    /// we've already fetched the block to extract its embedded context. Otherwise, a local-only
-    /// wait for the block is sent to marshal before this method returns.
+    /// If `prefetched_block` is provided, it is used directly, as in `certify` after it fetched
+    /// the block to extract its embedded context. Otherwise, a wait for local delivery is
+    /// registered with marshal before this method returns.
     fn deferred_verify(
         &self,
         consensus_context: Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>,
@@ -362,17 +365,12 @@ where
             )
         });
 
-        // Verification needs the full block but waits only for local delivery. Certification starts
-        // recovery only when the block is not available locally. If the shard engine evicts a
-        // cached block before verification registers its wait, verification is left with neither
-        // the block nor an active fetch. Register the wait before the caller publishes the gate so
-        // it receives the cached block or is waiting when recovery delivers it.
+        // A proposal alone does not show that its block is available, so verification waits for
+        // local reconstruction and certification acquires the notarized block from peers. Own
+        // the candidate or register the wait before the caller publishes the gate so it receives
+        // a cached block or is waiting when certification delivers one.
         let candidate = prefetched_block.map_or_else(
-            || {
-                Either::Right(
-                    marshal.subscribe_by_commitment(commitment, core::CommitmentFallback::Wait),
-                )
-            },
+            || Either::Right(marshal.subscribe(commitment)),
             Either::Left,
         );
 
@@ -391,21 +389,10 @@ where
                 let round = consensus_context.round;
                 let (parent_view, parent_commitment) = consensus_context.parent;
 
-                // The consensus context or the notarized block's embedded context binds the
-                // parent round. A missing parent can be fetched before the child arrives.
-                let mut parent_request = pin!(async {
-                    if let Some(job) = parent_job {
-                        let _ = job.await;
-                    }
-                    marshal
-                        .subscribe_by_commitment(
-                            parent_commitment,
-                            core::CommitmentFallback::FetchByRound {
-                                round: Round::new(consensus_context.epoch(), parent_view),
-                            },
-                        )
-                        .await
-                });
+                // Let reconstruction finish before fetching. Verification owns the
+                // request, so cancelling it releases the parent even during child sync.
+                let mut parent_request =
+                    OptionFuture::from(parent_job).then(|_| marshal.acquire(parent_commitment));
                 let mut early_parent = None;
 
                 // Drive the parent lookup while waiting locally for the candidate.
@@ -426,7 +413,7 @@ where
                         result = async {
                             select! {
                                 result = &mut block_request => return result,
-                                result = parent_request.as_mut() => early_parent = Some(result),
+                                result = &mut parent_request => early_parent = Some(result),
                             }
                             block_request.await
                         } => match result {
@@ -493,8 +480,9 @@ where
                         return Some(false);
                     }
 
-                    let ancestry_stream = marshal.unbounded_ancestry(
+                    let ancestry_stream = AncestorStream::new(
                         Arc::new(runtime_context.child("ancestor_stream")),
+                        marshal.clone(),
                         [block.inner_digested(), parent.inner_digested()],
                         ancestor_fetch_duration,
                     );
@@ -548,30 +536,22 @@ where
         &self,
         round: Round,
         payload: Commitment<B, C, H>,
+        block_rx: oneshot::Receiver<Arc<CodedBlock<B, C, H>>>,
         history: History<Commitment<B, C, H>>,
     ) -> oneshot::Receiver<bool> {
-        // No in-progress task means we never verified this proposal locally.
+        // A restart can erase a local verdict. A live gate can also request
+        // recovery if its verdict does not apply to the notarized proposal.
         // We can use the block's embedded context to move to the next view. If a Byzantine
         // proposer embedded a malicious context, the f+1 honest validators from the notarizing quorum
         // will verify against the proper context and reject the mismatch, preventing a 2f+1
         // finalization quorum.
         //
-        // We must fetch here rather than only wait for local reconstruction. A Byzantine
-        // leader can send enough shards to just f+1 honest validators, collect enough honest
-        // notarize votes to form a notarization, and leave the remaining honest validators
-        // unable to reconstruct the block. Those validators need the notarized round to
-        // recover and certify; otherwise they can remain stuck if the Byzantine validators
-        // stop participating in the next view.
-        //
-        // Subscribe to the block and verify using its embedded context once available.
+        // Verify the acquired block against its embedded context once it arrives.
         debug!(
             ?round,
             ?payload,
-            "subscribing to block for certification using embedded context"
+            "waiting for acquired block for certification using embedded context"
         );
-        let block_rx = self
-            .marshal
-            .subscribe_by_commitment(payload, core::CommitmentFallback::FetchByRound { round });
         let marshaled = self.clone();
         let (mut tx, rx) = oneshot::channel();
         let context = self.context.child("certify").with_attribute("round", round);
@@ -655,10 +635,6 @@ where
         reconstruction: oneshot::Receiver<()>,
         history: History<Commitment<B, C, H>>,
     ) -> oneshot::Receiver<bool> {
-        // A completed gate either carries an applicable local verdict or requests
-        // recovery. After an unclean restart the in-memory task is gone, which also
-        // recovers via the embedded-context fetch path.
-        let marshal = self.marshal.clone();
         let marshaled = self.clone();
         let (tx, rx) = oneshot::channel();
         let context = self
@@ -667,19 +643,25 @@ where
             .with_attribute("round", round);
         context.spawn(move |_| {
             async move {
-                // A ready verdict or cancellation can finish while shards are decoding.
-                let mut drive = pin!(gates::drive(tx, task, round, payload, move || {
-                    marshaled.certify_from_embedded_context(round, payload, history)
-                }));
-                select! {
-                    _ = drive.as_mut() => return,
-                    _ = reconstruction => {},
-                }
+                // Let a ready verdict or cancellation finish before requesting a block.
+                let mut gate = pin!(gates::wait_for_recovery(tx, task, round, payload));
+                let (recovery, acquisition) = select! {
+                    result = gate.as_mut() => (result, None),
+                    _ = reconstruction => {
+                        let acquisition = marshaled.marshal.acquire(payload);
+                        (gate.await, Some(acquisition))
+                    },
+                };
 
-                // Verification waits locally. Recheck the exact commitment before asking
-                // peers for the notarized block, including after a failed or evicted job.
-                marshal.hint_notarized(round, payload);
-                drive.await;
+                // Verification can be canceled after both requests receive the only
+                // buffered copy. Keep certification's copy for recovery.
+                if let Some(tx) = recovery {
+                    let block_rx =
+                        acquisition.unwrap_or_else(|| marshaled.marshal.acquire(payload));
+                    let fallback =
+                        marshaled.certify_from_embedded_context(round, payload, block_rx, history);
+                    gates::forward(tx, fallback, Some).await;
+                }
             }
             .instrument(info_span!(
                 "marshal.coding.certify.existing",
@@ -694,8 +676,8 @@ where
     /// next: re-propose the epoch boundary block, decline a parent the marshal cannot build on,
     /// or build on the fetched parent.
     ///
-    /// `parent_fallback` decides how a parent missing locally is acquired. A propose request
-    /// fetches it by round. A prepare request builds on a parent that only our own shard vote may
+    /// `fetch_parent` decides whether a parent missing locally is acquired from peers. A propose
+    /// request acquires it. A prepare request builds on a parent that only our own shard vote may
     /// attest to, so it draws no peer fetch. Local reconstruction or the parent's certification,
     /// which acquires the block from peers, delivers it.
     ///
@@ -705,7 +687,7 @@ where
         &self,
         consensus_context: Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>,
         _history: History<Commitment<B, C, H>>,
-        parent_fallback: core::CommitmentFallback,
+        fetch_parent: bool,
     ) -> impl Future<Output = CodingResolved<B, C, H, impl Ancestry<B>>> + Send + 'static {
         let verifier_provider = self.verifier_provider.clone();
         let context = self.context.clone();
@@ -728,14 +710,12 @@ where
             // boundary block of the previous epoch is the genesis block of the
             // current epoch.
             //
-            // Proposal context carries the parent view and commitment but not
-            // the parent height. The parent may sit above the finalized tip and
-            // may still be uncertified, so a fetch must stay round-bound until the
-            // block is returned.
+            // Consensus supplies the exact parent commitment. `fetch_parent` selects whether to
+            // acquire it from peers or await it locally.
             let (parent_view, parent_commitment) = consensus_context.parent;
             let parent_timer = proposal_parent_fetch_duration.timer(&*context);
             let Some(parent) =
-                build::parent(&gates, &marshal, parent_commitment, parent_fallback).await
+                build::parent(&gates, &marshal, parent_commitment, fetch_parent).await
             else {
                 debug!(
                     ?parent_commitment,
@@ -772,8 +752,9 @@ where
                 return Resolved::Reuse(parent.commitment(), parent);
             }
 
-            let ancestor_stream = marshal.unbounded_ancestry(
+            let ancestor_stream = AncestorStream::new(
                 context.clone(),
+                marshal,
                 [parent.inner_digested()],
                 ancestor_fetch_duration,
             );
@@ -829,13 +810,9 @@ where
         let erasure_encode_duration = self.erasure_encode_duration.clone();
         let clock = self.context.clone();
         let (parent_view, parent_commitment) = consensus_context.parent;
-        let checks = self.checks(
-            consensus_context.clone(),
-            history,
-            core::CommitmentFallback::FetchByRound {
-                round: Round::new(consensus_context.epoch(), parent_view),
-            },
-        );
+
+        // A certified proposal parent can be fetched from peers.
+        let checks = self.checks(consensus_context.clone(), history, true);
         let span = info_span!(
             "marshal.coding.propose.task",
             round = %consensus_context.round
@@ -938,18 +915,8 @@ where
         // 2. The parent-child height check would fail (parent IS the block)
         // 3. Waiting for shards could stall if the leader doesn't rebroadcast
         if is_reproposal {
-            // Fetch the block to verify it's at the epoch boundary. This should be fast
-            // since the parent block is typically already cached. A re-proposal names its
-            // own parent, so the parent round is a certified round for this commitment and
-            // lets a participant that never received the original proposal acquire it
-            // instead of waiting for shards it cannot yet classify.
-            let (parent_view, _) = consensus_context.parent;
-            let block_rx = self.marshal.subscribe_by_commitment(
-                payload,
-                core::CommitmentFallback::FetchByRound {
-                    round: Round::new(consensus_context.epoch(), parent_view),
-                },
-            );
+            // Acquire the boundary block before classifying the re-proposal.
+            let block_rx = self.marshal.acquire(payload);
             let marshal = self.marshal.clone();
             let shards = self.shards.clone();
             let epocher = self.epocher.clone();
@@ -1124,11 +1091,9 @@ where
         let erasure_encode_duration = self.erasure_encode_duration.clone();
         let clock = self.context.clone();
         let (parent_view, parent_commitment) = consensus_context.parent;
-        let checks = self.checks(
-            consensus_context.clone(),
-            history,
-            core::CommitmentFallback::Wait,
-        );
+
+        // A preparation parent may be uncertified, so it is awaited locally without a peer fetch.
+        let checks = self.checks(consensus_context.clone(), history, false);
         let span = info_span!(
             "marshal.coding.prepare.task",
             round = %consensus_context.round
@@ -1179,7 +1144,8 @@ where
             return self.certify_from_existing_task(round, payload, task, reconstruction, history);
         }
 
-        self.certify_from_embedded_context(round, payload, history)
+        let block_rx = self.marshal.acquire(payload);
+        self.certify_from_embedded_context(round, payload, block_rx, history)
     }
 }
 

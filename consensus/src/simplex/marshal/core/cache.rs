@@ -1,4 +1,7 @@
-use super::durability::{Interrupted, written};
+use super::{
+    durability::{Interrupted, written},
+    reader::read_error,
+};
 use crate::{
     simplex::{
         marshal::core::{Buffer, Variant},
@@ -78,7 +81,8 @@ where
     notarized_blocks: BlockArchive<R, V>,
     /// Certified blocks indexed by height and keyed by digest.
     ///
-    /// Also includes uncertified ancestors fetched during optimistic verification.
+    /// Holds fetched blocks whose commitments this node certified, directly or through the parent
+    /// link of a certified descendant.
     certified_blocks: BlockArchive<R, V>,
     /// Notarizations stored by view
     notarizations: prunable::Archive<
@@ -613,6 +617,7 @@ where
     }
 
     /// Add a notarization to the prunable archive and start syncing it.
+    #[cfg(test)]
     pub(crate) async fn put_notarization(
         mut self,
         round: Round,
@@ -803,6 +808,24 @@ where
             .get(Identifier::Index(round.view().get()))
             .await
             .expect("failed to get notarization")
+    }
+
+    /// Get a notarization from the prunable archive by block digest.
+    pub(crate) async fn get_notarization_for(
+        &self,
+        digest: <V::Block as Digestible>::Digest,
+    ) -> Result<Option<Notarization<S, V::Commitment>>, Interrupted> {
+        for cache in self.caches.values().rev() {
+            if let Some(notarization) = cache
+                .notarizations
+                .get(Identifier::Key(&digest))
+                .await
+                .map_err(|err| read_error("failed to read cached notarization", err))?
+            {
+                return Ok(Some(notarization));
+            }
+        }
+        Ok(None)
     }
 
     /// Returns whether the verified archive holds `digest` at `round`.

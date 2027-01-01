@@ -12,15 +12,9 @@
 //! mechanisms, though it is required that the digest can be extracted from the commitment
 //! for lookup purposes.
 
-use crate::{
-    Block,
-    types::{Epoch, Round},
-};
+use crate::{Block, types::Round};
 use commonware_codec::{Codec, Error as CodecError, Input, Read};
-use commonware_cryptography::{
-    Digest, Digested, Digestible,
-    certificate::{Provider, Scoped, Verifier},
-};
+use commonware_cryptography::{Digest, Digested, Digestible};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_utils::{Array, channel::oneshot};
@@ -78,8 +72,8 @@ pub trait Variant: Clone + Send + Sync + 'static {
 
     /// Extracts the block digest from a consensus commitment.
     ///
-    /// For blocks/certificates accepted by marshal in this variant instance, the digest
-    /// must uniquely determine the commitment. In other words, there should not be two accepted
+    /// For consensus-validated blocks/certificates in this variant instance, the digest must
+    /// uniquely determine the commitment. In other words, there should not be two accepted
     /// commitments with the same inner digest.
     fn commitment_to_inner(commitment: Self::Commitment) -> <Self::Block as Digestible>::Digest;
 
@@ -117,13 +111,12 @@ pub trait Variant: Clone + Send + Sync + 'static {
     /// Converts a working block to the application block without copying the payload.
     fn into_shared(block: Self::Block) -> Digested<Self::ApplicationBlock>;
 
-    /// Reconstructs a working block from an application block and the trusted consensus payload
-    /// that commits to it.
+    /// Reconstructs a working block from an application block and the trusted commitment to it.
     ///
-    /// Panics if `payload` does not commit to the block's digest.
+    /// Panics if `commitment` does not commit to the block's digest.
     fn from_application_block(
         block: Digested<Self::ApplicationBlock>,
-        payload: Self::Commitment,
+        commitment: Self::Commitment,
     ) -> Self::Block;
 
     /// Returns the largest encoded size of a [`Self::Block`] a backfill response carries for an
@@ -134,83 +127,6 @@ pub trait Variant: Clone + Send + Sync + 'static {
     /// variant sends for application blocks of at most `application` encoded bytes and a committee
     /// of at most `participants`. A custom [`Buffer`] implementation sizes its own payloads.
     fn max_buffer_payload_size(participants: u32, application: usize) -> usize;
-}
-
-/// A [`Variant`] that checks the payload of a certificate with a verifier of type `S`.
-///
-/// Each variant obtains the scope it needs from the provider.
-///
-/// ```text
-///   variant    provider lookup   payload check
-///   standard   scoped(epoch)     the block digest needs no committee information
-///   coding     verifier(epoch)   the coding config must match the roster size
-/// ```
-///
-/// A standard marshal runs on a provider of values that only verify. A coding marshal
-/// also needs a roster.
-///
-/// ```
-/// # use commonware_consensus::{
-/// #     Block, CertifiableBlock,
-/// #     simplex::{
-/// #         marshal::{coding::Coding, core::CheckPayload, standard::Standard},
-/// #         scheme::ed25519::Scheme,
-/// #         types::Context,
-/// #     },
-/// #     types::coding::Commitment,
-/// # };
-/// # use commonware_codec::Codec;
-/// # use commonware_coding::ReedSolomon;
-/// # use commonware_cryptography::{Sha256, certificate::{Scoped, Verifier}, ed25519::PublicKey};
-/// # type Coded<B> = Coding<B, ReedSolomon<Sha256>, Sha256, PublicKey>;
-/// # type Payload<B> = Commitment<B, ReedSolomon<Sha256>, Sha256>;
-/// fn checks<V: CheckPayload<S>, S: Verifier>() {}
-///
-/// // A scope verifies and hides its roster.
-/// fn standard<B: Block + Codec>() {
-///     checks::<Standard<B>, Scoped<Scheme<PublicKey>>>();
-/// }
-///
-/// // A scheme has a roster.
-/// fn coding<B: CertifiableBlock<Context = Context<Payload<B>, PublicKey>> + Codec>() {
-///     checks::<Coded<B>, Scheme<PublicKey>>();
-/// }
-/// ```
-///
-/// ```compile_fail,E0277
-/// # use commonware_consensus::{
-/// #     CertifiableBlock,
-/// #     simplex::{
-/// #         marshal::{coding::Coding, core::CheckPayload},
-/// #         scheme::ed25519::Scheme,
-/// #         types::Context,
-/// #     },
-/// #     types::coding::Commitment,
-/// # };
-/// # use commonware_codec::Codec;
-/// # use commonware_coding::ReedSolomon;
-/// # use commonware_cryptography::{Sha256, certificate::{Scoped, Verifier}, ed25519::PublicKey};
-/// # type Coded<B> = Coding<B, ReedSolomon<Sha256>, Sha256, PublicKey>;
-/// # type Payload<B> = Commitment<B, ReedSolomon<Sha256>, Sha256>;
-/// fn checks<V: CheckPayload<S>, S: Verifier>() {}
-///
-/// fn coding<B: CertifiableBlock<Context = Context<Payload<B>, PublicKey>> + Codec>() {
-///     checks::<Coded<B>, Scoped<Scheme<PublicKey>>>();
-/// }
-/// ```
-pub trait CheckPayload<S: Verifier>: Variant {
-    /// Epoch data needed to check a notarized payload.
-    type PayloadConfig;
-
-    /// Returns the verifier and payload configuration from the same epoch lookup.
-    /// Returns `None` if the provider lacks the state needed to judge the response.
-    fn payload_config(
-        provider: &impl Provider<Scope = Epoch, Verifier = S>,
-        epoch: Epoch,
-    ) -> Option<(Scoped<S>, Self::PayloadConfig)>;
-
-    /// Checks the payload against the configuration for its epoch.
-    fn check_payload(config: Self::PayloadConfig, payload: Self::Commitment) -> bool;
 }
 
 /// A buffer for block storage and retrieval, abstracting over different
@@ -250,21 +166,6 @@ pub trait Buffer<V: Variant>: Clone + Send + Sync + 'static {
         &self,
         commitment: V::Commitment,
     ) -> impl Future<Output = Option<V::Block>> + Send;
-
-    /// Subscribe to a block's availability by its digest.
-    ///
-    /// Returns a receiver that will resolve when the block becomes available.
-    /// If the block is already cached, the receiver may resolve immediately.
-    /// Returns `None` when the buffer cannot provide availability notifications.
-    ///
-    /// Keep the subscription open while the block may still arrive. Close it only when the buffer
-    /// shuts down or can no longer obtain the block from any source.
-    ///
-    /// The returned receiver can be dropped to cancel the subscription.
-    fn subscribe_by_digest(
-        &self,
-        digest: <V::Block as Digestible>::Digest,
-    ) -> Option<oneshot::Receiver<V::Block>>;
 
     /// Subscribe to a block's availability by its commitment.
     ///
@@ -319,13 +220,6 @@ where
     }
 
     async fn find_by_commitment(&self, _: V::Commitment) -> Option<V::Block> {
-        None
-    }
-
-    fn subscribe_by_digest(
-        &self,
-        _: <V::Block as Digestible>::Digest,
-    ) -> Option<oneshot::Receiver<V::Block>> {
         None
     }
 
