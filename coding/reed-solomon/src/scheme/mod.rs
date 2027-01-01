@@ -2,7 +2,10 @@
 
 use crate::{Error, Plan};
 use bytes::{Buf as _, BufMut, Bytes};
-use commonware_codec::{FixedSize, util::max_items_size};
+use commonware_codec::{
+    FixedSize,
+    util::{max_items_size, remaining_chunks},
+};
 use commonware_coding::{Config, Scheme};
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
@@ -151,16 +154,16 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         let width = checked_width(data.remaining(), k, m)?;
         let plan = Plan::encode(k, m)?;
 
-        // Assemble leading shards until the remaining input is contiguous.
-        // The length prefix is the first segment.
+        // Assemble leading shards until only the body and a short trailer remain.
         let prefix = (data.remaining() as u32).to_be_bytes();
         let mut input = prefix.as_slice().chain(data);
         let mut shards = Vec::with_capacity(k + m);
-        let mut rest = input.chunk();
-        while rest.len() < input.remaining() {
-            shards.push(read_original(&mut input, width));
-            rest = input.chunk();
-        }
+        let (body, trailer) = loop {
+            match remaining_chunks(&input) {
+                Some([body, trailer]) if trailer.len() < width => break (body, trailer),
+                _ => shards.push(read_original(&mut input, width)),
+            }
+        };
 
         // Borrow whole shards directly from the input. Padding can span
         // more than one shard, so assemble the entire suffix.
@@ -170,10 +173,10 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         // workers          [ copies          | parity ]
         // wire      [ head | copies          | tail | parity ]
         // ```
-        let middle = rest.chunks_exact(width);
+        let middle = body.chunks_exact(width);
         let start = shards.len();
         let end = start + middle.len();
-        let mut tail = middle.remainder();
+        let mut tail = middle.remainder().chain(&trailer[..]);
         for _ in end..k {
             shards.push(read_original(&mut tail, width));
         }

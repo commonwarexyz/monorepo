@@ -7,6 +7,7 @@ use super::Error;
 use bytes::{BufMut, Bytes, TryGetError, buf::Take};
 use commonware_codec::{
     Buf, Copying, Decode, Encode, EncodeSize, OwnedBytes, ReadExt as _, Write,
+    util::remaining_chunks,
     varint::{MAX_U32_VARINT_SIZE, UInt},
 };
 use commonware_runtime::{
@@ -163,16 +164,16 @@ pub(super) fn decode_item<V: Decode>(
     compressed: bool,
 ) -> Result<V, Error> {
     if compressed {
-        // Bulk decompression reads one slice, so only a payload split across chunks is copied.
+        // Borrow the compressed payload when the buffer exposes it in one slice.
         let len = item_data.remaining();
-        let chunk = item_data.chunk();
-        let decompressed = if chunk.len() == len {
-            let decompressed = decompress(chunk);
-            item_data.advance(len);
-            decompressed?
-        } else {
-            decompress(&item_data.copy_to_bytes(len))?
-        };
+        let decompressed = match remaining_chunks(&item_data) {
+            Some([chunk]) => {
+                let result = decompress(&chunk);
+                item_data.advance(len);
+                result
+            }
+            None => decompress(&item_data.copy_to_bytes(len)),
+        }?;
         V::decode_cfg(decompressed, cfg).map_err(Error::Codec)
     } else {
         V::decode_cfg(item_data, cfg).map_err(Error::Codec)
