@@ -16,7 +16,7 @@ use commonware_storage::{
     index::{Ordered as OrderedIndex, Unordered as UnorderedIndex},
     journal::{
         authenticated,
-        contiguous::{Contiguous, Mutable, Snapshottable},
+        contiguous::{Contiguous, Mutable, Snapshottable, variable},
     },
     merkle::{Graftable, Location},
     qmdb::{
@@ -244,6 +244,53 @@ where
     }
 }
 
+type VariableLog<F, E, U> = variable::Journal<E, Operation<F, U>>;
+type VariableDb<F, E, I, H, U, const N: usize, S> = Db<F, E, VariableLog<F, E, U>, I, H, U, N, S>;
+
+impl<F, E, I, H, K, V, const N: usize, S>
+    CurrentStaged<F, E, VariableLog<F, E, ordered::Update<K, V>>, I, H, ordered::Update<K, V>, N, S>
+where
+    VariableDb<F, E, I, H, ordered::Update<K, V>, N, S>:
+        Qmdb<MerkleizedBatch = MerkleizedBatch<F, H, ordered::Update<K, V>, N, S>>,
+    F: Graftable,
+    E: Context,
+    K: Key,
+    V: ValueEncoding,
+    I: OrderedIndex<Value = Location<F>> + 'static,
+    H: Hasher,
+    S: Strategy,
+    Operation<F, ordered::Update<K, V>>: Codec,
+{
+    /// Like [`Self::merkleize`], also encode this batch's journal entries for a later apply.
+    ///
+    /// Use this when batches are usually applied in order. Preparing a batch never publishes it.
+    /// Applying this batch takes the encoding shared by its clones. If ancestors are still pending,
+    /// storage re-encodes the whole chain in one append. Any cached clones of those ancestors
+    /// retain their own encodings until dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BatchError::Closed`] if the database is closed, or [`BatchError::Database`]
+    /// if merkleization or encoding fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the slot count differs from the staged read count.
+    pub async fn merkleize_prepared(
+        self,
+        slots: Vec<Slot<V::Value>>,
+        unstaged: Vec<(K, Option<V::Value>)>,
+    ) -> Result<Merkleized<VariableDb<F, E, I, H, ordered::Update<K, V>, N, S>>, BatchError<F>>
+    {
+        let Self { staged, db } = self;
+        let inner = {
+            let guard = db.read().await?;
+            staged.merkleize_prepared(slots, unstaged, &guard).await?
+        };
+        Ok(Merkleized { inner, db })
+    }
+}
+
 impl<F, E, C, I, H, U, const N: usize, S> Merkleized<Db<F, E, C, I, H, U, N, S>>
 where
     Db<F, E, C, I, H, U, N, S>: Qmdb<MerkleizedBatch = MerkleizedBatch<F, H, U, N, S>>,
@@ -389,11 +436,12 @@ mod tests {
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Runner as _, Supervisor as _,
+        Metrics as _, Runner as _, Supervisor as _,
         buffer::paged::CacheRef,
         deterministic::{
             self, Config as DeterministicConfig, FaultConfig, PartialWriteMode, WriteConfig,
         },
+        telemetry::metrics::metric_samples,
     };
     use commonware_storage::{
         journal::{
@@ -402,7 +450,7 @@ mod tests {
                 fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
             },
         },
-        merkle::mmr,
+        merkle::{mmb, mmr},
         qmdb::{
             any::unordered::fixed::Operation as FixedOperation,
             current::{
@@ -659,6 +707,91 @@ mod tests {
                 .root();
             assert_eq!(explicit_values, carried_values);
             assert_eq!(explicit_root, carried_root);
+        });
+    }
+
+    #[rstest]
+    #[case::in_order(true)]
+    #[case::together(false)]
+    fn prepared_batches_survive_cache_clones(#[case] apply_parent_first: bool) {
+        fn assert_send<T: Send>(_: &T) {}
+
+        type Set = Single<
+            ordered_variable::partitioned::p256::Db<
+                mmb::Family,
+                deterministic::Context,
+                Digest,
+                Digest,
+                Sha256,
+                TwoCap,
+                32,
+                Sequential,
+            >,
+        >;
+        deterministic::Runner::default().start(|context| async move {
+            let mut set = Set::init(context.child("db"), variable_config("prepared"), None).await;
+            let reader = set.reader();
+            let initial = set.committed_targets().await;
+            let key = Sha256::hash(&[b"key"]);
+            let value = Sha256::hash(&[b"value"]);
+            let staged = async || {
+                Set::new_batches(&reader)
+                    .await
+                    .unwrap()
+                    .stage(&[key])
+                    .await
+                    .unwrap()
+                    .0
+            };
+            let appends = || {
+                metric_samples(&context.encode(), "append_prepared_calls_total")
+                    .map(|(_, value)| value.parse::<u64>().unwrap())
+                    .sum::<u64>()
+            };
+            let before = appends();
+            let slots = vec![Slot::Put(value)];
+            let reference = staged()
+                .await
+                .merkleize(slots.clone(), vec![])
+                .await
+                .unwrap();
+            let prepared = staged().await.merkleize_prepared(slots, vec![]);
+            // Application::process must be able to await this future in a Send task.
+            assert_send(&prepared);
+            let parent = prepared.await.unwrap();
+            assert_eq!(parent.root(), reference.root());
+            assert!(Set::matches_sync_targets(&parent, &reference.target()));
+
+            // Discard a competing batch while the winner is still speculative.
+            let rejected = staged()
+                .await
+                .merkleize_prepared(vec![Slot::Delete], vec![])
+                .await
+                .unwrap();
+            assert_ne!(rejected.root(), parent.root());
+            drop(rejected);
+            let (child, values) = Set::fork_batches(&parent).stage(&[key]).await.unwrap();
+            assert_eq!(values, [Some(value)]);
+            let child = child
+                .merkleize_prepared(vec![Slot::Delete], vec![])
+                .await
+                .unwrap();
+            assert_eq!(set.committed_targets().await, initial);
+            assert_eq!(appends(), before);
+
+            // Apply a clone while the cache still holds the original at each height.
+            if apply_parent_first {
+                set = set.apply(parent.clone()).await;
+                assert_eq!(set.committed_targets().await, parent.target());
+                assert_eq!(parent.get(&key).await.unwrap(), Some(value));
+                assert_eq!(appends(), before + 1);
+            }
+            set = set.apply(child.clone()).await;
+            assert_eq!(set.committed_targets().await, child.target());
+            assert_eq!(reader.read().await.unwrap().root(), child.root());
+            assert_eq!(child.get(&key).await.unwrap(), None);
+            // A combined append re-encodes the pending suffix instead of reusing either batch.
+            assert_eq!(appends() - before, if apply_parent_first { 2 } else { 0 });
         });
     }
 
