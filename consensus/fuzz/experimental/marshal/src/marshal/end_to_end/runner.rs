@@ -55,6 +55,14 @@
 //! incarnation just before the abort and its new one at the end, and RB-2
 //! judges each engine only on blocks that engine held.
 //!
+//! A run that crashes a node on one runtime (not on hosts) wakes its honest
+//! engines' timers late on one run in four, as Chaos does ([`late_timers`]): a
+//! plan drawn from the input's runtime tape, each byte XORed with
+//! [`late_timers::LATE_TIMER_TAG`], makes a share of them wake up to
+//! [`late_timers::LATE_TIMER_MAX_DELAY`] after their deadlines, also after the
+//! restart. The harness's own waits, the marshal actors, the applications and
+//! the byzantine actor keep exact timers.
+//!
 //! Generic over the consensus scheme `P`, so the same driver serves every
 //! certificate scheme: most fuzz targets use the cheap `SimplexCertificateMock`,
 //! and the deferred disrupter also runs the production
@@ -152,6 +160,7 @@ use commonware_consensus_fuzz_core::{
     ingress::{self, Sample},
     journaled_votes, journaled_votes_with_digest,
     knobs::reject_override,
+    late_timers::{self, LateTimerController},
     mode_liveness::ModeLivenessInput,
     network::{ActivityKind, CertificatePoison, CertificatePoisonReceiver},
     progress::{
@@ -1238,6 +1247,22 @@ where
     }
 }
 
+/// The late-timer scope of a disrupter run over its runtime tape `tape`: a
+/// run that crashes a node, not on `hosts`, holds the controller
+/// [`LateTimerController::from_tape`] gives (none on three runs in four);
+/// every other run opens no scope.
+fn late_timer_scope(hosts: bool, tape: &[u8]) -> Option<late_timers::Scope> {
+    if crash::armed().is_none() || hosts {
+        return None;
+    }
+    #[cfg(test)]
+    if let Some(plan) = seams::forced_late_timers() {
+        let controller = LateTimerController::new(plan, FuzzRng::new(vec![0x5a; 8]));
+        return Some(late_timers::scope(Some(Arc::new(controller))));
+    }
+    Some(late_timers::scope(LateTimerController::from_tape(tape)))
+}
+
 /// The signer index of an honest node's `scheme`.
 pub(super) fn signer_of<P: Simplex>(scheme: &SchemeOf<P>) -> Participant {
     scheme
@@ -1843,6 +1868,7 @@ where
     // catches task panics.
     let hosts = crash::on_hosts();
     let _storage_io = (!hosts).then(|| storage_io::arm(&input.raw_bytes));
+    let _late = late_timer_scope(hosts, &input.raw_bytes);
     let cfg = deterministic::Config::new()
         .with_rng(rng)
         .with_catch_panics(!storage_io::armed().is_mild())
@@ -3344,7 +3370,9 @@ where
 #[cfg(test)]
 #[allow(dead_code, reason = "read by tests")]
 pub(crate) mod seams {
-    use super::{ApplicationChoice, ShardSite, poison_tape::RetryCheck};
+    use super::{
+        ApplicationChoice, ShardSite, late_timers::LateTimerPlan, poison_tape::RetryCheck,
+    };
     use std::{
         cell::{Cell, RefCell},
         time::Duration,
@@ -3468,6 +3496,7 @@ pub(crate) mod seams {
         static SHARD_PLANT: Cell<Option<(ShardPlant, ShardSite)>> = const { Cell::new(None) };
         static START_PLANT: Cell<Option<StartPlant>> = const { Cell::new(None) };
         static JOIN_FORCED: Cell<bool> = const { Cell::new(false) };
+        static LATE_TIMERS_FORCED: Cell<Option<LateTimerPlan>> = const { Cell::new(None) };
     }
 
     /// The guard of [`plant_start`]: on drop, the plant goes back to the
@@ -3514,6 +3543,29 @@ pub(crate) mod seams {
     /// Whether [`force_join`] holds on this thread.
     pub(crate) fn join_forced() -> bool {
         JOIN_FORCED.get()
+    }
+
+    /// The guard of [`force_late_timers`]: on drop, the force goes back to
+    /// the state it had before.
+    #[must_use = "the force clears when the guard drops"]
+    pub(crate) struct LateTimersForced(Option<LateTimerPlan>);
+
+    impl Drop for LateTimersForced {
+        fn drop(&mut self) {
+            LATE_TIMERS_FORCED.set(self.0);
+        }
+    }
+
+    /// Makes every run on this thread that would draw its late-timer plan
+    /// ([`super::late_timer_scope`]) hold a fresh controller of `plan`
+    /// instead, for the life of the guard.
+    pub(crate) fn force_late_timers(plan: LateTimerPlan) -> LateTimersForced {
+        LateTimersForced(LATE_TIMERS_FORCED.replace(Some(plan)))
+    }
+
+    /// The plan [`force_late_timers`] forces on this thread.
+    pub(crate) fn forced_late_timers() -> Option<LateTimerPlan> {
+        LATE_TIMERS_FORCED.get()
     }
 
     /// `delivered` and `first`, the deliveries and the parents of the first
@@ -4168,6 +4220,7 @@ where
     // catches task panics.
     let hosts = crash::on_hosts();
     let _storage_io = (!hosts).then(|| storage_io::arm(&input.raw_bytes));
+    let _late = late_timer_scope(hosts, &input.raw_bytes);
     let cfg = deterministic::Config::new()
         .with_rng(rng)
         .with_catch_panics(!storage_io::armed().is_mild())
@@ -5233,6 +5286,7 @@ mod tests {
     use commonware_consensus_fuzz_core::{
         N4F0C4, SimplexBls12381ThresholdVrf, SimplexCertificateMock,
         hetero::{HeteroMode, HeteroPlan, Pattern, TIMERS},
+        late_timers::LateTimerPlan,
         run_digest,
         simplex::SimplexEd25519,
         storage_io::StorageIoPlan,
@@ -6471,6 +6525,141 @@ mod tests {
             .0
         };
         assert_eq!(crashed(), crashed());
+    }
+
+    /// A run that crashes a node on one runtime holds the late-timer plan its
+    /// tape draws, and none for an `Off` draw; a run without a crash and a
+    /// crash run on hosts open no scope. Both kinds of draw occur over the
+    /// one-byte tapes.
+    #[test]
+    fn only_a_crash_run_on_one_runtime_draws_late_timers() {
+        let crash = crash(
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        let crashed = || Crashed {
+            inner: (),
+            crash: Some(crash),
+        };
+        let held = |scope: Option<late_timers::Scope>| {
+            let plan = late_timers::current().map(|controller| controller.plan());
+            drop(scope);
+            plan
+        };
+        let mut sampled = 0;
+        for byte in 0..=u8::MAX {
+            let tape = [byte];
+            let drawn = Some(LateTimerPlan::draw(&tape)).filter(|plan| *plan != LateTimerPlan::Off);
+            assert!(late_timer_scope(false, &tape).is_none());
+            assert_eq!(
+                crashed().run(|()| held(late_timer_scope(crash::on_hosts(), &tape))),
+                drawn
+            );
+            assert!(
+                crashed().run_on_hosts(|()| late_timer_scope(crash::on_hosts(), &tape).is_none())
+            );
+            sampled += usize::from(drawn.is_some());
+        }
+        assert!(late_timers::current().is_none());
+        assert!(sampled > 0 && sampled < 256, "{sampled}");
+        let _forced = seams::force_late_timers(LATEST);
+        assert!(late_timer_scope(false, &[0]).is_none());
+        assert_eq!(
+            crashed().run(|()| held(late_timer_scope(crash::on_hosts(), &[0]))),
+            Some(LATEST)
+        );
+        assert!(crashed().run_on_hosts(|()| late_timer_scope(crash::on_hosts(), &[0]).is_none()));
+    }
+
+    /// The largest share of timers and the longest delays a drawn late-timer
+    /// plan gives.
+    const LATEST: LateTimerPlan = LateTimerPlan::Sampled {
+        rate_pct: 20,
+        min_delay: late_timers::LATE_TIMER_MIN_DELAY,
+        max_delay: late_timers::LATE_TIMER_MAX_DELAY,
+    };
+
+    /// A disrupter input under a 2|2 static cut healed at GST: views time out
+    /// before the heal, so the engines' timeouts fire.
+    fn cut_input() -> MarshalDisrupterInput {
+        MarshalDisrupterInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..smoke_input(vec![0], 3)
+        }
+    }
+
+    /// The auditor state and end of a deferred and a coding disrupter run of
+    /// [`cut_input`] without a crash, whose engines start inside a late-timer
+    /// scope with a fresh controller of `plan`, or outside any scope for
+    /// `None`, and what the controller did.
+    fn late_timer_runs(
+        plan: Option<LateTimerPlan>,
+    ) -> ([(String, Duration); 2], Option<late_timers::Counters>) {
+        let controller =
+            plan.map(|plan| Arc::new(LateTimerController::new(plan, FuzzRng::new(vec![0x5a; 8]))));
+        let _late = late_timers::scope(controller.clone());
+        let (state, end, _) =
+            run_standard_disrupter::<SimplexCertificateMock>(cut_input(), None, None, None);
+        let coding = run_coding_disrupter::<SimplexCertificateMock>(cut_input(), false, None);
+        (
+            [(state, end), coding],
+            controller.map(|controller| controller.counters()),
+        )
+    }
+
+    /// The deferred and coding engines run under late timers replay exactly.
+    #[test]
+    fn disrupter_runs_with_late_timers_replay_exactly() {
+        assert_eq!(late_timer_runs(Some(LATEST)), late_timer_runs(Some(LATEST)));
+    }
+
+    /// Under an `Off` plan the deferred and coding engines run as they do
+    /// outside any scope.
+    #[test]
+    fn an_off_late_timer_plan_runs_as_no_scope() {
+        assert_eq!(
+            late_timer_runs(Some(LateTimerPlan::Off)).0,
+            late_timer_runs(None).0
+        );
+    }
+
+    /// A crash run on each standard wrapper and on the coding stack whose
+    /// engines' timers, the restarted engine's included, wake late under
+    /// [`LATEST`] replays exactly: the same end, restarts, delivery logs,
+    /// reach counts and run digests, and on coding the same auditor state and
+    /// shard checks.
+    #[test]
+    fn crash_runs_with_late_timers_replay_exactly() {
+        let _late = seams::force_late_timers(LATEST);
+        let crash = crash(
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        for inline in [false, true] {
+            let run = || {
+                run_digest::capture(|| {
+                    let (honest, end, restarts) = crash_run(inline, smoke_input(vec![0], 3), crash);
+                    (delivery_logs(&honest), end, restarts, reach::snapshot())
+                })
+            };
+            assert_eq!(run(), run(), "inline={inline}");
+        }
+        let coding = || {
+            run_digest::capture(|| {
+                let (run, restarts, checks) = coding_crash_run(smoke_input(vec![0], 3), crash);
+                (
+                    run.state,
+                    run.end,
+                    run.delivered,
+                    restarts,
+                    checks,
+                    reach::snapshot(),
+                )
+            })
+        };
+        assert_eq!(coding(), coding());
     }
 
     /// [`crash_run`] over the deferred wrapper with the victim on a host of its

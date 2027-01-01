@@ -55,6 +55,7 @@ use commonware_consensus_fuzz_core::{
     continuation::{MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
     ingress,
     knobs::KnobPlan,
+    late_timers::{self, LateTimerContext},
     simplex::Simplex,
     sizes, storage_io,
 };
@@ -1102,7 +1103,9 @@ where
 }
 
 /// [`start_engine_coding_with_networks`] whose engine stores its consensus
-/// state in the storage partition `partition`.
+/// state in the storage partition `partition`. Inside a
+/// [`late_timers::scope`] the engine's timers take the delays of the scope's
+/// controller.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_engine_coding_with_partition<P: Simplex, EC, A, R, X>(
     context: deterministic::Context,
@@ -1138,7 +1141,10 @@ where
 {
     let settings = EngineSettings::from_knobs(knobs);
     let engine = Engine::new(
-        storage_io::wrap_context(context.child("engine"), &partition),
+        LateTimerContext::new(
+            storage_io::wrap_context(context.child("engine"), &partition),
+            late_timers::current(),
+        ),
         config::Config {
             blocker,
             scheme,

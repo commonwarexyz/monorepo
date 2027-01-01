@@ -47,6 +47,7 @@ use commonware_consensus_fuzz_core::{
     continuation::{MAX_MESSAGE, MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
     gray_failure, ingress,
     knobs::KnobPlan,
+    late_timers::{self, LateTimerContext},
     network::{WedgeChannel, WedgeNode, WedgeReceiver},
     progress::{self, Phase, Watch},
     reach, rollback,
@@ -977,7 +978,8 @@ pub(crate) fn start_engine_with_floor<P: Simplex, EC, A, R>(
 
 /// Like [`start_engine_with_floor`], with the engine's `blocker`, and its
 /// timers, view retention, skip policy and vote tracking from `knobs`;
-/// returns the engine's task.
+/// returns the engine's task. Inside a [`late_timers::scope`] the engine's
+/// timers take the delays of the scope's controller.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_engine_with<P: Simplex, EC, A, R, X>(
     context: deterministic::Context,
@@ -1012,7 +1014,10 @@ where
 {
     let settings = EngineSettings::from_knobs(knobs);
     let engine = Engine::new(
-        storage_io::wrap_context(context.child("engine"), &partition),
+        LateTimerContext::new(
+            storage_io::wrap_context(context.child("engine"), &partition),
+            late_timers::current(),
+        ),
         config::Config {
             blocker,
             scheme,
