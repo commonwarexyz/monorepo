@@ -13,7 +13,7 @@ use std::{
     collections::BTreeMap,
     ops::RangeInclusive,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Weak},
     task::{Context, Poll, ready},
 };
 #[cfg(any(test, feature = "mocks"))]
@@ -24,6 +24,12 @@ use thiserror::Error;
 trait Source<B: Block>: Send + Sync {
     /// Returns the resident digest selected at `height`.
     fn digest(&self, height: Height) -> Option<B::Digest>;
+
+    /// The bottom of the contiguous suffix tracked by marshal, if any.
+    #[commonware_macros::stability(ALPHA)]
+    fn lowest(&self) -> Option<(Height, B::Digest)> {
+        None
+    }
 
     /// Acquires the selected block at `height` and checks it against the resident digest.
     fn fetch(self: Arc<Self>, height: Height) -> BoxFuture<'static, Result<Digested<B>, Error>>;
@@ -158,6 +164,18 @@ impl<B: Block> Clone for Blocks<B> {
     }
 }
 
+/// The parent of a block and the selected branch that ends at it.
+///
+/// Marshal supplies one for each block an [`Application`](crate::Application) builds or verifies.
+pub struct Ancestry<B: Block> {
+    /// The parent block.
+    pub parent: Digested<B>,
+    /// Access to the selected branch ending at [`Self::parent`], including finalized history.
+    /// Its [`tip`](Blocks::tip) is the parent's height.
+    /// Marshal reuses the parent while the application holds it.
+    pub blocks: Blocks<B>,
+}
+
 /// Returns the height of the first entry of a suffix of `len` commitments ending at
 /// `tip`, or `None` when the suffix cannot fit below `tip`.
 fn suffix_start(tip: Height, len: usize) -> Option<u64> {
@@ -219,6 +237,34 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         parent: V::Commitment,
         history: History<V::Commitment>,
     ) -> Blocks<V::ApplicationBlock> {
+        self.selected(parent_height, parent, history, Weak::new())
+    }
+
+    /// Bind the source to the checked application body. The outer coding block can drop
+    /// as soon as the wrapper hands the application its parent.
+    pub(super) fn ancestry(
+        &self,
+        parent: V::Block,
+        history: History<V::Commitment>,
+    ) -> Ancestry<V::ApplicationBlock> {
+        let commitment = V::commitment(&parent);
+        let parent = V::into_shared(parent);
+        let blocks = self.selected(
+            parent.height(),
+            commitment,
+            history,
+            Arc::downgrade(&parent.inner_shared()),
+        );
+        Ancestry { parent, blocks }
+    }
+
+    fn selected(
+        &self,
+        parent_height: Height,
+        parent: V::Commitment,
+        history: History<V::Commitment>,
+        body: Weak<V::ApplicationBlock>,
+    ) -> Blocks<V::ApplicationBlock> {
         // The commitments must end at the bound parent. An empty history selects the parent
         // alone, and a history that ends elsewhere selects nothing.
         let commitments = match history.commitments().last() {
@@ -241,7 +287,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
             }
             _ => Below::Unknown,
         };
-        self.source(parent_height, commitments, below)
+        self.source(parent_height, commitments, below, body)
     }
 
     /// Provides forward access to canonical finalized history through `tip`.
@@ -249,7 +295,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// Every height comes from finalized storage, and no commitment is resident. Neither this
     /// call nor the clones of its result start a request.
     pub fn finalized_blocks(&self, tip: Height) -> Blocks<V::ApplicationBlock> {
-        self.source(tip, Arc::from([]), Below::Canonical)
+        self.source(tip, Arc::from([]), Below::Canonical, Weak::new())
     }
 
     /// Wraps the selected commitments in a source whose ranges use the repair window.
@@ -258,11 +304,13 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         tip: Height,
         commitments: Arc<[V::Commitment]>,
         below: Below<V>,
+        parent: Weak<V::ApplicationBlock>,
     ) -> Blocks<V::ApplicationBlock> {
         Blocks {
             tip,
             source: Arc::new(SelectedSource {
                 parent_height: tip,
+                parent,
                 commitments,
                 below,
                 marshal: self.clone(),
@@ -276,6 +324,8 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
 struct SelectedSource<S: Verifier, V: Variant, N: Array> {
     /// Height of the branch's tip.
     parent_height: Height,
+    /// The checked body for this tip. A queued range must not keep it alive.
+    parent: Weak<V::ApplicationBlock>,
     /// Commitments consensus selected, ending at `parent_height`.
     commitments: Arc<[V::Commitment]>,
     /// How heights below `commitments` are read.
@@ -355,22 +405,33 @@ impl<V: Variant> Walk<V> {
 
     /// Takes one step from the lowest known commitment. The outcome is recorded before the
     /// step completes, so progress never depends on which caller observes it.
-    async fn step<S: Verifier, N: Array>(walk: Arc<Mutex<Self>>, marshal: Mailbox<S, V, N>) {
+    async fn step<S: Verifier, N: Array>(
+        walk: Arc<Mutex<Self>>,
+        marshal: Mailbox<S, V, N>,
+        held: Option<Digested<V::ApplicationBlock>>,
+    ) {
         // A block recorded as finalized at the lowest known height ends the walk, as a junction
         // when it matches and a conflict otherwise. Without one, the body establishes
         // the anchor height or supplies the next parent link.
         let (height, commitment) = walk.lock().lowest();
+        let retain = held.is_none();
         let outcome = match marshal.lookup_info(height.into(), true).await {
             Err(_) => Err(End::Failed(Error::Unavailable)),
             Ok(Some((_, digest))) if digest == V::commitment_to_inner(commitment) => {
                 Err(End::Junction)
             }
             Ok(Some(_)) => Err(End::Failed(Error::InvalidDigest)),
-            Ok(None) => match marshal.acquire(commitment).await {
-                Ok(block) if block.height() == height => Ok(block),
-                Ok(_) => Err(End::Failed(Error::InvalidHeight)),
-                Err(_) => Err(End::Failed(Error::Unavailable)),
-            },
+            Ok(None) => {
+                let body = match held {
+                    Some(parent) => Ok(V::from_application_block(parent, commitment)),
+                    None => marshal.acquire(commitment).await,
+                };
+                match body {
+                    Ok(block) if block.height() == height => Ok(block),
+                    Ok(_) => Err(End::Failed(Error::InvalidHeight)),
+                    Err(_) => Err(End::Failed(Error::Unavailable)),
+                }
+            }
         };
 
         // Record the outcome and clear the finished step.
@@ -393,11 +454,13 @@ impl<V: Variant> Walk<V> {
                     }
                 }
 
-                // Keep the body for a range to take, retaining at most a window of the lowest
-                // bodies. A body that ended the walk is still the block selected at its height.
-                walk.bodies.insert(height, block);
-                if walk.bodies.len() > marshal.max_repair.get() {
-                    walk.bodies.pop_last();
+                // Keep at most a window of acquired bodies for ranges to take. The application
+                // owns the supplied parent, even after the walk follows its link.
+                if retain {
+                    walk.bodies.insert(height, block);
+                    if walk.bodies.len() > marshal.max_repair.get() {
+                        walk.bodies.pop_last();
+                    }
                 }
             }
             Err(end) => walk.end = Some(end),
@@ -406,6 +469,16 @@ impl<V: Variant> Walk<V> {
 }
 
 impl<S: Verifier, V: Variant, N: Array> SelectedSource<S, V, N> {
+    /// The wrapper checked this body against the last commitment when it built the source.
+    fn held_parent(&self, height: Height) -> Option<Digested<V::ApplicationBlock>> {
+        if height != self.parent_height {
+            return None;
+        }
+        let body = self.parent.upgrade()?;
+        let digest = V::commitment_to_inner(*self.commitments.last()?);
+        Some(Digested::precomputed(body, digest))
+    }
+
     /// Returns the commitment selected at `height`, or `None` when the height is canonical
     /// finalized history, walking parent links until the height is reached.
     async fn discover(&self, height: Height) -> Result<Option<V::Commitment>, Error> {
@@ -435,7 +508,8 @@ impl<S: Verifier, V: Variant, N: Array> SelectedSource<S, V, N> {
                 }
                 let live = state.step.as_ref().and_then(WeakShared::upgrade);
                 live.unwrap_or_else(|| {
-                    let step = Walk::step(walk.clone(), self.marshal.clone())
+                    let parent = self.held_parent(state.lowest().0);
+                    let step = Walk::step(walk.clone(), self.marshal.clone(), parent)
                         .boxed()
                         .shared();
                     state.step = step.downgrade();
@@ -472,6 +546,19 @@ impl<S: Verifier, V: Variant, N: Array> SelectedSource<S, V, N> {
 }
 
 impl<S: Verifier, V: Variant, N: Array> Source<V::ApplicationBlock> for SelectedSource<S, V, N> {
+    #[commonware_macros::stability(ALPHA)]
+    fn lowest(&self) -> Option<(Height, <V::ApplicationBlock as Digestible>::Digest)> {
+        let (height, commitment) = match &self.below {
+            Below::Walked(walk) => walk.lock().lowest(),
+            Below::Canonical => (
+                Height::new(suffix_start(self.parent_height, self.commitments.len())?),
+                *self.commitments.first()?,
+            ),
+            Below::Unknown => return None,
+        };
+        Some((height, V::commitment_to_inner(commitment)))
+    }
+
     fn digest(&self, height: Height) -> Option<<V::ApplicationBlock as Digestible>::Digest> {
         suffix_at(self.parent_height, &self.commitments, height)
             .or_else(|| match &self.below {
@@ -489,6 +576,10 @@ impl<S: Verifier, V: Variant, N: Array> Source<V::ApplicationBlock> for Selected
             // A selected commitment identifies the body, and a canonical height comes from
             // finalized storage.
             let commitment = self.discover(height).await?;
+            let expected = commitment.map(V::commitment_to_inner);
+            if let Some(parent) = self.held_parent(height) {
+                return check_block(height, expected, parent);
+            }
             let block = match commitment {
                 Some(commitment) => {
                     // Where the walk reads this body to learn the commitment under it, waiting
@@ -511,7 +602,6 @@ impl<S: Verifier, V: Variant, N: Array> Source<V::ApplicationBlock> for Selected
             .map_err(|_| Error::Unavailable)?;
 
             // The body must be at this height and match the commitment selected there.
-            let expected = commitment.map(V::commitment_to_inner);
             check_block(height, expected, V::into_shared(block))
         })
     }
@@ -543,7 +633,11 @@ impl<S: Verifier, V: Variant, N: Array> Source<V::ApplicationBlock> for Selected
             first
         };
         let start = heights.start().get().max(held);
-        let end = heights.end().get().min(self.parent_height.get());
+        // A live parent needs no speculative slot. If it expires, the direct read acquires it.
+        let mut end = heights.end().get().min(self.parent_height.get());
+        if end == self.parent_height.get() && self.parent.strong_count() > 0 {
+            end = end.checked_sub(1)?;
+        }
         if start > end || self.commitments.is_empty() {
             return None;
         }
@@ -614,6 +708,16 @@ impl<B: Block> Blocks<B> {
             return None;
         }
         self.source.digest(height)
+    }
+
+    /// Returns the height and digest at the bottom of marshal's known suffix, without
+    /// starting a read. A walk can extend this suffix while a range is pending.
+    /// Canonical-only and callback sources do not track a suffix.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn lowest_known(&self) -> Option<(Height, B::Digest)> {
+        self.source
+            .lowest()
+            .filter(|(height, _)| *height <= self.tip)
     }
 
     /// Returns the selected digest at `height`, discovering it if it is not resident.
@@ -1159,6 +1263,36 @@ mod tests {
     }
 
     #[test]
+    fn held_parent_serves_the_tip_and_first_link_without_pinning_the_body() {
+        deterministic::Runner::default().start(|context| async move {
+            let (marshal, mut receiver) = marshal(context, 2);
+            let chain = chain(3);
+            let mut scripted = Scripted::default();
+            let tip = chain[2].height();
+            let parent = digested(chain[2].clone());
+            let weak = Arc::downgrade(&parent.inner_shared());
+            let Ancestry { parent, blocks } = marshal.ancestry(parent, History::suffix([]));
+
+            // The live body supplies both the tip and its link without a lease or acquisition.
+            let mut range = blocks.range(tip..=tip);
+            scripted.read(&mut receiver, &mut range, &chain[2..]);
+            let previous = scripted.drive(&mut receiver, blocks.resolve_digest(chain[1].height()));
+            assert_eq!(previous, Ok(Some(chain[1].digest())));
+            assert_eq!(scripted.infos, [tip]);
+            assert!(scripted.acquired.is_empty());
+            assert!(scripted.prefetched.is_empty());
+
+            // Only the application owns the parent. A later read falls back to its commitment.
+            drop(parent);
+            assert!(weak.upgrade().is_none());
+            scripted.serve(&chain[2..]);
+            let mut range = blocks.range(tip..=tip);
+            scripted.read(&mut receiver, &mut range, &chain[2..]);
+            assert_eq!(scripted.acquired, [chain[2].digest()]);
+        });
+    }
+
+    #[test]
     fn short_range_checks_the_anchored_height_before_reading_canonical_blocks() {
         deterministic::Runner::default().start(|context| async move {
             // The optimistic parent claims height 3 but directly extends genesis.
@@ -1562,6 +1696,10 @@ mod tests {
                 History::suffix(resident.clone()),
             );
             for source in [&anchored, &suffix] {
+                assert_eq!(
+                    source.lowest_known(),
+                    Some((Height::new(7), blocks[7].digest()))
+                );
                 let digest = source.resolve_digest(Height::new(8)).now_or_never();
                 assert_eq!(digest, Some(Ok(Some(blocks[8].digest()))));
                 let digest = source.resolve_digest(Height::new(10)).now_or_never();
@@ -1584,7 +1722,12 @@ mod tests {
             let digest = scripted.drive(&mut receiver, suffix.resolve_digest(Height::new(5)));
             assert_eq!(digest, Ok(Some(blocks[5].digest())));
             assert_eq!(suffix.digest(Height::new(5)), Some(blocks[5].digest()));
+            assert_eq!(
+                suffix.lowest_known(),
+                Some((Height::new(5), blocks[5].digest()))
+            );
             let above = suffix.ending_at(Height::new(4));
+            assert_eq!(above.lowest_known(), None);
             let digest = above.resolve_digest(Height::new(5)).now_or_never();
             assert_eq!(digest, Some(Ok(None)));
 

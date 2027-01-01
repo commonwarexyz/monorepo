@@ -6,8 +6,7 @@
 use crate::{
     CertifiableBlock, Epochable,
     simplex::marshal::{
-        ancestry::has_contiguous_height, application::validation::is_block_in_expected_epoch,
-        coding::types::hash_context,
+        application::validation::is_block_in_expected_epoch, coding::types::hash_context,
     },
     types::{Epocher, coding::Commitment},
 };
@@ -97,7 +96,7 @@ where
     if block.parent() != parent.digest() {
         return Err(BlockError::ParentDigest);
     }
-    if !has_contiguous_height(parent.height(), block.height()) {
+    if block.height().previous() != Some(parent.height()) {
         return Err(BlockError::Height);
     }
     let block_context = block.context();

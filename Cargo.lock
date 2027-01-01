@@ -2527,6 +2527,7 @@ dependencies = [
  "commonware-bench",
  "commonware-broadcast",
  "commonware-codec",
+ "commonware-coding",
  "commonware-conformance",
  "commonware-consensus",
  "commonware-cryptography",

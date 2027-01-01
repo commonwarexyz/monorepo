@@ -41,6 +41,7 @@ rand_core.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+commonware-consensus = { workspace = true, features = ["mocks"] }
 commonware-stream = { workspace = true, features = ["test-utils"] }
 rstest.workspace = true
 

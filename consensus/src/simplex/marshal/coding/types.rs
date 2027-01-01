@@ -282,15 +282,16 @@ impl<B: CertifiableBlock, C: Scheme, H: Hasher> CodedBlock<B, C, H> {
         config: CodingConfig,
         strategy: &impl Strategy,
     ) -> impl Future<Output = Self> + Send + 'static {
-        strategy.spawn(inner.encode_size(), move |strategy| {
-            let (root, shards) = Self::encode_shards(inner.inner(), config, &strategy)
-                .expect("must encode block successfully");
-            Self {
+        // A queued encoding has no consumer once its proposal is canceled.
+        let job = strategy.try_spawn(inner.encode_size(), move |strategy| {
+            let (root, shards) = Self::encode_shards(inner.inner(), config, &strategy)?;
+            Ok::<_, C::Error>(Self {
                 commitment: Self::commit(&inner, root, config),
                 inner: inner.into(),
                 shards: OnceLock::from(Arc::<[C::Shard]>::from(shards)),
-            }
-        })
+            })
+        });
+        async move { job.await.expect("must encode block successfully") }
     }
 
     /// Builds a [`CodedBlock`] from a decoded block and coding configuration, failing unless the

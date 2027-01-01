@@ -8,7 +8,10 @@ use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt as _,
 use commonware_consensus::{
     Block as ConsensusBlock, CertifiableBlock, Handoff, Heightable,
     simplex::{
-        marshal::{ancestry::Ancestry, standard::Standard},
+        marshal::{
+            blocks::{Ancestry, Blocks},
+            standard::Standard,
+        },
         mocks::scheme as scheme_mocks,
         types::Context as SimplexContext,
     },
@@ -343,6 +346,11 @@ impl TestBlock {
         }
     }
 
+    pub(crate) fn with_height(mut self, height: u64) -> Self {
+        self.height = Height::new(height);
+        self
+    }
+
     pub(crate) fn with_view(mut self, view: u64) -> Self {
         self.context.round =
             commonware_consensus::types::Round::new(self.context.round.epoch(), View::new(view));
@@ -520,7 +528,7 @@ impl<E: Send + Sync> Application<E> for TestApp {
     async fn prepare(
         &mut self,
         context: (E, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        ancestry: Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         input: Input<Self::Input, Self::Provider>,
     ) -> Result<Handoff<Proposed<Self, E>>, ExecutionError> {
@@ -537,7 +545,7 @@ impl<E: Send + Sync> Application<E> for TestApp {
     async fn propose(
         &mut self,
         _context: (E, Self::Context),
-        _ancestry: impl Ancestry<Self::Block>,
+        _ancestry: Ancestry<Self::Block>,
         _batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         _input: Input<Self::Input, Self::Provider>,
     ) -> Result<Option<Proposed<Self, E>>, ExecutionError> {
@@ -555,7 +563,8 @@ impl<E: Send + Sync> Application<E> for TestApp {
     async fn process(
         &mut self,
         _context: (E, Self::Context),
-        _ancestry: impl Ancestry<Self::Block>,
+        _block: Digested<Self::Block>,
+        _blocks: Blocks<Self::Block>,
         _batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         finality: Finality,
     ) -> Result<Option<<Self::Databases as DatabaseSet<E>>::Merkleized>, ExecutionError> {

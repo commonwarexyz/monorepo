@@ -17,10 +17,7 @@ use crate::stateful::{
 use commonware_actor::mailbox as actor_mailbox;
 use commonware_consensus::{
     CertifiableBlock, Epochable, Heightable, Viewable,
-    simplex::marshal::{
-        ancestry::BlockProvider,
-        core::{Mailbox as MarshalMailbox, Variant},
-    },
+    simplex::marshal::core::{Mailbox as MarshalMailbox, Variant},
 };
 use commonware_cryptography::{Digested, Digestible};
 use commonware_macros::{boxed, select, select_loop};
@@ -110,7 +107,6 @@ where
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
     N: Array,
-    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
     T: Strategy,
 {
     pub async fn run(mut self) {
@@ -291,7 +287,12 @@ where
                     if !processor.redelivered(&block) {
                         let Some(Ok(Applied { barrier, prune })) = until_stopped(
                             context,
-                            processor.finalize(context, &self.marshal, &block, false),
+                            processor.finalize(
+                                context,
+                                |tip| self.marshal.finalized_blocks(tip),
+                                &block,
+                                false,
+                            ),
                         )
                         .await
                         else {
@@ -442,7 +443,7 @@ mod tests {
         Application as _, CertifiableBlock as _, Heightable, Reporter as _,
         simplex::{
             marshal::{
-                self, Update, ancestry,
+                self, Update,
                 core::{Mailbox as MarshalMailbox, Processed},
             },
             mocks::scheme as scheme_mocks,
@@ -1281,7 +1282,7 @@ mod tests {
                     mailbox
                         .propose(
                             (context.child("queue_fence"), proposal.context()),
-                            ancestry::from_iter([]),
+                            fixtures::ancestry(digested(parent.clone())),
                             (),
                         )
                         .await
@@ -1369,7 +1370,7 @@ mod tests {
                     mailbox
                         .propose(
                             (queue_context.child("queue_fence"), proposal.context()),
-                            ancestry::from_iter([]),
+                            fixtures::ancestry(digested(parent.clone())),
                             (),
                         )
                         .await

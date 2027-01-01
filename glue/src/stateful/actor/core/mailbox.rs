@@ -9,10 +9,7 @@ use commonware_actor::{
 };
 use commonware_consensus::{
     Application as ConsensusApplication, CertifiableBlock, Epochable, Handoff, Reporter, Viewable,
-    simplex::marshal::{
-        Update,
-        ancestry::{Ancestry, BoxedAncestry},
-    },
+    simplex::marshal::{Update, blocks::Ancestry},
 };
 use commonware_cryptography::{Digested, Digestible};
 use commonware_runtime::telemetry::traces::TracedExt as _;
@@ -24,14 +21,14 @@ use commonware_utils::{
 use std::{
     collections::VecDeque,
     future::pending,
-    sync::Arc,
+    sync::{Arc, Weak},
     task::{Context, Poll},
 };
 use tracing::{Span, info_span};
 
-/// The caller owns the cursor until admission. Cancelling a queued verification
-/// frees its blocks, even while the actor is still starting.
-pub(super) type AncestrySlot<B> = Mutex<Option<BoxedAncestry<B>>>;
+/// A queued request borrows its input from the caller until admission.
+/// Cancellation releases the bodies even while the actor is starting.
+pub(super) type AncestrySlot<B> = Mutex<Option<(Digested<B>, Ancestry<B>)>>;
 
 /// Response channel for a caller-scoped verification request.
 pub(in crate::stateful::actor) struct Verification {
@@ -121,7 +118,10 @@ where
     A: Application<E>,
 {
     /// A request to prepare or propose a block.
-    Propose(ProposalRequest<E, A>, BoxedAncestry<A::Block>),
+    Propose(
+        ProposalRequest<E, A>,
+        Weak<Mutex<Option<Ancestry<A::Block>>>>,
+    ),
 
     /// A request to verify a block.
     Verify(VerificationRequest<E, A>),
@@ -243,13 +243,14 @@ where
         Self { sender }
     }
 
-    /// Queue a weak reference so only a live caller can supply the cursor.
+    /// Queue a weak reference so only a live caller can supply the block and its parent.
     pub(super) fn enqueue_verification(
         &self,
         span: Span,
-        ancestry: impl Ancestry<A::Block>,
+        block: Digested<A::Block>,
+        ancestry: Ancestry<A::Block>,
     ) -> (Arc<AncestrySlot<A::Block>>, oneshot::Receiver<bool>) {
-        let owner = Arc::new(Mutex::new(Some(BoxedAncestry::new(ancestry))));
+        let owner = Arc::new(Mutex::new(Some((block, ancestry))));
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::Verify(VerificationRequest {
             ancestry: Arc::downgrade(&owner),
@@ -296,7 +297,7 @@ where
     async fn prepare(
         &mut self,
         context: (E, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        ancestry: Ancestry<Self::Block>,
         upstream: Self::Input,
     ) -> Handoff<Digested<Self::Block>> {
         let (response, receiver) = oneshot::channel();
@@ -311,16 +312,19 @@ where
             upstream,
             proposal: Proposal::Prepare(response),
         };
+        let owner = Arc::new(Mutex::new(Some(ancestry)));
         let _ = self
             .sender
-            .enqueue(Message::Propose(request, BoxedAncestry::new(ancestry)));
-        receiver.await.unwrap_or(Handoff::Wait)
+            .enqueue(Message::Propose(request, Arc::downgrade(&owner)));
+        let result = receiver.await.unwrap_or(Handoff::Wait);
+        drop(owner);
+        result
     }
 
     async fn propose(
         &mut self,
         context: (E, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        ancestry: Ancestry<Self::Block>,
         upstream: Self::Input,
     ) -> Option<Digested<Self::Block>> {
         let (response, receiver) = oneshot::channel();
@@ -335,23 +339,27 @@ where
             upstream,
             proposal: Proposal::Propose(response),
         };
+        let owner = Arc::new(Mutex::new(Some(ancestry)));
         let _ = self
             .sender
-            .enqueue(Message::Propose(request, BoxedAncestry::new(ancestry)));
-        receiver.await.ok().flatten()
+            .enqueue(Message::Propose(request, Arc::downgrade(&owner)));
+        let result = receiver.await.ok().flatten();
+        drop(owner);
+        result
     }
 
     async fn verify(
         &mut self,
         context: (E, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        block: Digested<Self::Block>,
+        ancestry: Ancestry<Self::Block>,
     ) -> bool {
         let span = info_span!(
             "stateful.mailbox.verify",
             epoch = context.1.epoch().traced(),
             view = context.1.view().traced()
         );
-        let (owner, receiver) = self.enqueue_verification(span, ancestry);
+        let (owner, receiver) = self.enqueue_verification(span, block, ancestry);
 
         // Keep the queued input available until admission or caller cancellation.
         let result = receiver.await;

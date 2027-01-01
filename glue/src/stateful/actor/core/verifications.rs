@@ -1,6 +1,6 @@
 //! The actor polls acquisition and speculative execution alongside its other work.
 //!
-//! Each request keeps its path to known state as finalization advances. It processes one block at a
+//! Each request follows the selected branch as finalization advances. It processes one block at a
 //! time and checks for conflicts before using a shared result.
 //!
 //! A proposal builds in a supervised child task once its parent is ready. Finalization can proceed
@@ -13,9 +13,10 @@ use crate::stateful::{
     actor::processor::{Next, PrepareBatchesError, Prepared, Verifier},
 };
 use commonware_consensus::simplex::marshal::{
-    ancestry::{BlockProvider, BoxedAncestry},
+    blocks::Ancestry,
     core::{Mailbox as MarshalMailbox, Variant},
 };
+use commonware_cryptography::Digested;
 use commonware_macros::select;
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Spawner};
@@ -28,7 +29,7 @@ use std::{
 };
 use tracing::{Instrument as _, Span, info_span};
 
-/// A queued verification holds a weak reference to its caller's cursor.
+/// A queued verification holds a weak reference to its caller's inputs.
 pub(super) struct VerificationRequest<E, A>
 where
     A: Application<E>,
@@ -85,10 +86,7 @@ where
 
 /// A completed step returns the request and the work remaining on its acquired path.
 /// Cancellation and terminal builds leave no further work.
-type Completion<E, A> = Option<(
-    Request<E, A>,
-    Result<Prepared<<A as Application<E>>::Block>, PrepareBatchesError>,
-)>;
+type Completion<E, A> = Option<(Request<E, A>, Result<Prepared<E, A>, PrepareBatchesError>)>;
 
 /// Runs speculative requests concurrently, each through its phases.
 pub(super) struct Handler<E, A, V, T, N>
@@ -118,7 +116,6 @@ where
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
     N: Array,
-    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
     T: Strategy,
 {
     pub(super) fn new(
@@ -138,27 +135,36 @@ where
         }
     }
 
-    /// A queued verification owns no blocks until it gets a cursor from its caller.
+    /// A queued verification owns no blocks until it gets the inputs from its caller.
     pub(super) fn verify(&mut self, request: VerificationRequest<E, A>) {
         if let Some(owner) = request.ancestry.upgrade() {
-            let ancestry = owner
+            let (block, ancestry) = owner
                 .lock()
                 .take()
                 .expect("a verification must be admitted only once");
-            self.acquire(Request::Verify(request.verification), ancestry);
+            self.acquire(Request::Verify(request.verification), Some(block), ancestry);
         }
     }
 
-    /// Move the cursor into acquisition. A new subscription may never yield the same block.
-    pub(super) fn acquire(&mut self, request: Request<E, A>, ancestry: BoxedAncestry<A::Block>) {
+    /// Start recovery with the parent and any candidate already held by the caller.
+    pub(super) fn acquire(
+        &mut self,
+        request: Request<E, A>,
+        block: Option<Digested<A::Block>>,
+        ancestry: Ancestry<A::Block>,
+    ) {
         if request.is_cancelled() {
             return;
         }
-        let phase = self.verifier.prepare(
+        let prepared = self.verifier.prepare(&self.context, block, ancestry);
+        self.fetch(request, prepared);
+    }
+
+    fn fetch(&mut self, request: Request<E, A>, prepared: Prepared<E, A>) {
+        let phase = self.verifier.acquire(
             self.context.child("acquire"),
             self.marshal.clone(),
-            ancestry,
-            matches!(request, Request::Verify(_)),
+            prepared,
         );
         self.push(request, phase);
     }
@@ -167,7 +173,7 @@ where
     fn push(
         &mut self,
         mut request: Request<E, A>,
-        phase: impl Future<Output = Result<Prepared<A::Block>, PrepareBatchesError>> + Send + 'static,
+        phase: impl Future<Output = Result<Prepared<E, A>, PrepareBatchesError>> + Send + 'static,
     ) {
         let span = request.process_span();
         self.jobs.push(
@@ -231,26 +237,24 @@ where
 
     /// Starts the request's next execution step. Once no step remains, answers a verification
     /// and starts a proposal's build.
-    fn advance(&mut self, request: Request<E, A>, mut prepared: Prepared<A::Block>) {
+    fn advance(&mut self, request: Request<E, A>, mut prepared: Prepared<E, A>) {
         if request.is_cancelled() {
             return;
         }
 
         // Join shared processing before yielding. Otherwise the last other holder could cancel it
         // before this request's first poll.
-        match self
-            .verifier
-            .next(&self.context, &self.marshal, &mut prepared)
-        {
-            Next::Process(ancestry) => {
-                let processing = self
-                    .verifier
-                    .process(self.context.child("process"), ancestry);
+        match self.verifier.next(&self.context, &mut prepared) {
+            Ok(Next::Process(block, blocks)) => {
+                let processing =
+                    self.verifier
+                        .process(self.context.child("process"), block, blocks);
                 self.push(request, async move { processing.await.map(|()| prepared) });
                 return;
             }
-            Next::CheckHistory(ancestry) => return self.acquire(request, ancestry),
-            Next::Complete => {}
+            Ok(Next::Acquire) => return self.fetch(request, prepared),
+            Ok(Next::Complete) => {}
+            Err(_) => return request.reject(),
         }
 
         // A verification accepts, and a recovered proposal builds on the ancestry it acquired.
@@ -262,7 +266,7 @@ where
     }
 
     /// A build consumes its inputs and answers directly. It cannot restart.
-    fn build(&mut self, request: ProposalRequest<E, A>, ancestry: BoxedAncestry<A::Block>) {
+    fn build(&mut self, request: ProposalRequest<E, A>, ancestry: Ancestry<A::Block>) {
         let ProposalRequest {
             span,
             context,

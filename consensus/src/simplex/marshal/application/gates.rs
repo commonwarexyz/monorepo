@@ -282,11 +282,9 @@ impl<D: Digest, B: Clone> Gates<D, B> {
     /// Stages `block` for its relay broadcast and completes the propose
     /// durability handshake for `(round, digest)`.
     ///
-    /// Registers a certification gate and the staged block, publishes `digest` to
-    /// consensus through `publish`, then awaits the durable-sync handle so
-    /// [`certify`](crate::CertifiableAutomaton::certify) can require durability
-    /// before the finalize vote. Both registrations happen before `digest` is
-    /// published so the relay broadcast and `certify` always find them.
+    /// A live request hands ownership to the relay and certification together.
+    /// Release the lock before publishing. Waking the receiver can immediately
+    /// call back into the relay on this thread.
     ///
     /// The handle arrives once marshal persists the staged block, which happens
     /// when consensus locks it in with a propose broadcast, or at certification
@@ -297,18 +295,21 @@ impl<D: Digest, B: Clone> Gates<D, B> {
     /// round. The first two leave the gate unresolved, so `certify` falls back
     /// to its recovery fetch. Staging again also replaces the gate, so `certify`
     /// awaits the later stage's gate instead.
-    pub(crate) async fn stage(
+    pub(crate) async fn stage<T>(
         &self,
         round: Round,
         digest: D,
         block: B,
-        publish: impl FnOnce(D),
+        (response, value): (oneshot::Sender<T>, T),
         name: &'static str,
     ) {
         let (durable_tx, durable_rx) = oneshot::channel();
         let (ack, persist) = oneshot::channel();
         {
             let mut inner = self.inner.lock();
+            if response.is_closed() {
+                return;
+            }
             inner.certifications.insert(
                 (round, digest),
                 Gate {
@@ -326,7 +327,7 @@ impl<D: Digest, B: Clone> Gates<D, B> {
                 .proposals
                 .insert((round, digest), Staged { block, ack });
         }
-        publish(digest);
+        response.send_lossy(value);
         let Ok(handle) = persist.await else {
             return;
         };
@@ -432,6 +433,10 @@ mod tests {
     use commonware_runtime::{Runner, Spawner, Supervisor, deterministic};
     use futures::FutureExt as _;
     use rstest::rstest;
+    use std::{
+        pin::Pin,
+        task::{Context, Wake, Waker},
+    };
 
     type D = Sha256Digest;
     type TestGates = Gates<D, u64>;
@@ -454,15 +459,7 @@ mod tests {
                     let gates = gates.clone();
                     tasks.push(context.child("stage").spawn(move |_| async move {
                         gates
-                            .stage(
-                                round(view),
-                                digest,
-                                view,
-                                |digest| {
-                                    tx.send_lossy(digest);
-                                },
-                                "test",
-                            )
+                            .stage(round(view), digest, view, (tx, digest), "test")
                             .await;
                     }));
                     rx.await.expect("digest published");
@@ -715,21 +712,11 @@ mod tests {
             context.spawn({
                 let gates = gates.clone();
                 move |_| async move {
-                    gates
-                        .stage(
-                            round(1),
-                            digest,
-                            7,
-                            |digest| {
-                                tx.send_lossy(digest);
-                            },
-                            "test",
-                        )
-                        .await;
+                    gates.stage(round(1), digest, 7, (tx, digest), "test").await;
                 }
             });
 
-            // The digest is published only after the gate and staged block are registered.
+            // Both entries must be visible to the receiver.
             assert_eq!(rx.await.expect("digest published"), digest);
             assert!(!gates.store_on_delivery(round(1), digest));
             let gate = gates.take(round(1), digest).expect("gate registered");
@@ -761,24 +748,15 @@ mod tests {
             let stage = context.child("stage").spawn({
                 let gates = gates.clone();
                 move |_| async move {
-                    gates
-                        .stage(
-                            round(1),
-                            digest,
-                            7,
-                            |digest| {
-                                tx.send_lossy(digest);
-                            },
-                            "test",
-                        )
-                        .await;
+                    gates.stage(round(1), digest, 7, (tx, digest), "test").await;
                 }
             });
             assert_eq!(rx.await.expect("digest published"), digest);
 
             // The second stage registers while the claimed proposal is persisted and then
             // stays pending, so only the first stage can resolve a gate.
-            let mut restage = Box::pin(gates.stage(round(1), digest, 7, |_| {}, "test"));
+            let (publish, _receiver) = oneshot::channel();
+            let mut restage = Box::pin(gates.stage(round(1), digest, 7, (publish, digest), "test"));
             let gate = gates
                 .claim(round(1), digest, |block, ack| {
                     assert_eq!(block, 7);
@@ -866,17 +844,7 @@ mod tests {
                 context.child("stage").spawn({
                     let gates = gates.clone();
                     move |_| async move {
-                        gates
-                            .stage(
-                                round(1),
-                                digest,
-                                7,
-                                |digest| {
-                                    tx.send_lossy(digest);
-                                },
-                                "test",
-                            )
-                            .await;
+                        gates.stage(round(1), digest, 7, (tx, digest), "test").await;
                     }
                 });
                 assert_eq!(rx.await.expect("digest published"), digest);
@@ -918,15 +886,7 @@ mod tests {
                 let (tx, rx) = oneshot::channel();
                 context.child("stage").spawn(move |_| async move {
                     gates
-                        .stage(
-                            round(view),
-                            digest,
-                            7,
-                            |digest| {
-                                tx.send_lossy(digest);
-                            },
-                            "test",
-                        )
+                        .stage(round(view), digest, 7, (tx, digest), "test")
                         .await;
                 });
                 rx
@@ -978,15 +938,7 @@ mod tests {
                     let gates = gates.clone();
                     move |_| async move {
                         gates
-                            .stage(
-                                round(view),
-                                digest,
-                                7,
-                                |digest| {
-                                    tx.send_lossy(digest);
-                                },
-                                "test",
-                            )
+                            .stage(round(view), digest, 7, (tx, digest), "test")
                             .await;
                     }
                 });
@@ -1018,17 +970,7 @@ mod tests {
             context.spawn({
                 let gates = gates.clone();
                 move |_| async move {
-                    gates
-                        .stage(
-                            round(1),
-                            digest,
-                            7,
-                            |digest| {
-                                tx.send_lossy(digest);
-                            },
-                            "test",
-                        )
-                        .await;
+                    gates.stage(round(1), digest, 7, (tx, digest), "test").await;
                 }
             });
             assert_eq!(rx.await.expect("digest published"), digest);
@@ -1052,7 +994,8 @@ mod tests {
         // A prepare broadcast sends the candidate while consensus can still abandon it.
         let gates = TestGates::new();
         let digest = Sha256::hash(&[b"block"]);
-        let mut stage = Box::pin(gates.stage(round(2), digest, 7, |_| {}, "test"));
+        let (publish, _receiver) = oneshot::channel();
+        let mut stage = Box::pin(gates.stage(round(2), digest, 7, (publish, digest), "test"));
         assert!((&mut stage).now_or_never().is_none());
         assert_eq!(gates.send_staged(round(2), digest), Some(7));
         assert_eq!(gates.latest(digest), None);
@@ -1069,6 +1012,42 @@ mod tests {
         assert_eq!(gates.latest(digest), None);
     }
 
+    /// A synchronous receiver can try to broadcast as soon as publication wakes it.
+    #[test]
+    fn publication_wakes_after_staging_and_unlocking() {
+        // Register a waker that checks the same lock and entries as the relay.
+        struct RelayWake(TestGates, D);
+
+        impl Wake for RelayWake {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                let inner = self
+                    .0
+                    .inner
+                    .try_lock()
+                    .expect("relay must be able to reenter the gate");
+                let key = (round(1), self.1);
+                assert!(inner.proposals.contains_key(&key));
+                assert!(inner.certifications.contains_key(&key));
+            }
+        }
+
+        let gates = TestGates::new();
+        let digest = Sha256::hash(&[b"proposal"]);
+        let waker = Waker::from(Arc::new(RelayWake(gates.clone(), digest)));
+        let mut cx = Context::from_waker(&waker);
+        let (tx, mut rx) = oneshot::channel();
+        assert!(Pin::new(&mut rx).poll(&mut cx).is_pending());
+
+        // Sending the digest wakes the parked receiver inside the send call.
+        let stage = gates.stage(round(1), digest, 7, (tx, digest), "test");
+        assert!(stage.now_or_never().is_none());
+        assert_eq!(rx.try_recv().unwrap(), digest);
+    }
+
     /// An abandoned prepare can finish encoding after consensus locks in its replacement.
     #[test]
     fn test_latest_ignores_late_prepare() {
@@ -1077,20 +1056,18 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         drop(rx);
         let selected = Sha256::hash(&[b"selected"]);
-        let mut proposal = Box::pin(gates.stage(round(3), selected, 7, |_| {}, "proposal"));
+        let (publish, _receiver) = oneshot::channel();
+        let mut proposal =
+            Box::pin(gates.stage(round(3), selected, 7, (publish, selected), "proposal"));
         assert!((&mut proposal).now_or_never().is_none());
         assert!(gates.take_staged(round(3), selected).is_some());
 
-        // The late prepare stages its block before discovering the closed receiver.
+        // Closing the receiver before staging leaves neither a block nor a gate.
         let abandoned = Sha256::hash(&[b"abandoned"]);
-        let mut prepare = Box::pin(gates.stage(
-            round(3),
-            abandoned,
-            8,
-            |digest| assert!(!tx.send_lossy(digest)),
-            "prepare",
-        ));
-        assert!((&mut prepare).now_or_never().is_none());
+        let mut prepare = Box::pin(gates.stage(round(3), abandoned, 8, (tx, abandoned), "prepare"));
+        assert!((&mut prepare).now_or_never().is_some());
+        assert!(gates.take_staged(round(3), abandoned).is_none());
+        assert!(gates.take(round(3), abandoned).is_none());
 
         // The child still finds the selected parent without asking marshal.
         assert_eq!(gates.latest(selected), Some(7));
@@ -1106,13 +1083,15 @@ mod tests {
         // Lock in a block at round 3.
         let gates = TestGates::new();
         let current = Sha256::hash(&[b"current"]);
-        let mut stage = Box::pin(gates.stage(round(3), current, 7, |_| {}, "test"));
+        let (publish, _receiver) = oneshot::channel();
+        let mut stage = Box::pin(gates.stage(round(3), current, 7, (publish, current), "test"));
         assert!((&mut stage).now_or_never().is_none());
         assert!(gates.take_staged(round(3), current).is_some());
 
         // Only lock-in can replace the parent, even when a higher round is staged.
         let other = Sha256::hash(&[b"other"]);
-        let mut restage = Box::pin(gates.stage(round(view), other, 8, |_| {}, "test"));
+        let (publish, _receiver) = oneshot::channel();
+        let mut restage = Box::pin(gates.stage(round(view), other, 8, (publish, other), "test"));
         assert!((&mut restage).now_or_never().is_none());
         assert_eq!(gates.latest(current), Some(7));
         assert!(gates.take_staged(round(view), other).is_some());
@@ -1134,7 +1113,8 @@ mod tests {
 
         // Lock in a block after the cutoff has been set.
         let digest = Sha256::hash(&[b"block"]);
-        let mut stage = Box::pin(gates.stage(round(view), digest, 7, |_| {}, "test"));
+        let (publish, _receiver) = oneshot::channel();
+        let mut stage = Box::pin(gates.stage(round(view), digest, 7, (publish, digest), "test"));
         assert!((&mut stage).now_or_never().is_none());
         assert!(gates.take_staged(round(view), digest).is_some());
 

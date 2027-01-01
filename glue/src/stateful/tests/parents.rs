@@ -38,7 +38,7 @@ async fn serial_chain(
         let proposed = app
             .propose(
                 (context.child("propose"), round),
-                ancestry::from_iter([digested(parent)]),
+                fixtures::ancestry(digested(parent)),
                 Databases::new_batches(&databases.readers()).await.unwrap(),
                 Input {
                     upstream: (),
@@ -69,7 +69,8 @@ async fn verify(
     mailbox
         .verify(
             (context.child("verify"), block.context.clone()),
-            ancestry::from_iter([digested(block.clone()), digested(parent.clone())]),
+            digested(block.clone()),
+            fixtures::ancestry(digested(parent.clone())),
         )
         .await
 }
@@ -84,7 +85,7 @@ async fn propose(
     mailbox
         .propose(
             (context.child("propose"), round),
-            ancestry::from_iter([digested(parent.clone())]),
+            fixtures::ancestry(digested(parent.clone())),
             (),
         )
         .await

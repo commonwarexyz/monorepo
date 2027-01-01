@@ -32,7 +32,7 @@ use commonware_consensus::{
         elector::RoundRobin,
         marshal::{
             self,
-            ancestry::{self, Ancestry},
+            blocks::{Ancestry, Blocks},
             core::Actor as MarshalActor,
             resolver::handler,
             standard::{Deferred, Standard},
@@ -74,7 +74,6 @@ use commonware_utils::{
     sync::Mutex,
     vec::NonEmptyVec,
 };
-use futures::StreamExt as _;
 use properties::{
     BlockAgreementAtHeight, CrashDuringStateSyncRecovery, LateJoinerStateSyncHandoff,
     MarshalPrunedBelow, QmdbPruned,
@@ -85,14 +84,11 @@ use std::{
     convert::Infallible,
     error::Error as _,
     future::Future,
-    marker::PhantomData,
     ops::Range,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    task::{self, Poll},
     time::Duration,
 };
 
@@ -1121,14 +1117,11 @@ impl Application<deterministic::Context> for GatedMultiApp {
     async fn propose(
         &mut self,
         context: (deterministic::Context, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        ancestry: Ancestry<Self::Block>,
         batches: MultiBatches,
         _input: Input<Self::Input, Self::Provider>,
     ) -> Result<Option<Proposed<Self, deterministic::Context>>, ExecutionError> {
-        let mut ancestry = Box::pin(ancestry);
-        let Some(parent) = ancestry.next().await else {
-            return Ok(None);
-        };
+        let parent = ancestry.parent;
 
         // The batch must see this parent's input even with a cached sibling at the same height.
         if let Some(&(value, _)) = self.writes.get(&parent.inner().context.round.view()) {
@@ -1187,7 +1180,8 @@ impl Application<deterministic::Context> for GatedMultiApp {
     async fn process(
         &mut self,
         context: (deterministic::Context, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        block: Digested<Self::Block>,
+        blocks: Blocks<Self::Block>,
         batches: MultiBatches,
         finality: Finality,
     ) -> Result<
@@ -1206,7 +1200,8 @@ impl Application<deterministic::Context> for GatedMultiApp {
         <MultiApp as Application<deterministic::Context>>::process(
             &mut self.inner,
             context,
-            ancestry,
+            block,
+            blocks,
             batches,
             finality,
         )
@@ -1256,25 +1251,6 @@ impl Application<deterministic::Context> for GatedMultiApp {
         block: &Self::Block,
     ) -> <Self::Databases as DatabaseSet<deterministic::Context>>::SyncTargets {
         <MultiApp as Application<deterministic::Context>>::sync_targets(block)
-    }
-}
-
-/// An ancestry whose parent never arrives, so a proposal built on it stays active until the
-/// proposal is dropped.
-#[derive(Clone)]
-struct PendingAncestry<B>(PhantomData<fn() -> B>);
-
-impl<B: commonware_consensus::Block> futures::Stream for PendingAncestry<B> {
-    type Item = Digested<B>;
-
-    fn poll_next(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Pending
-    }
-}
-
-impl<B: commonware_consensus::Block> Ancestry<B> for PendingAncestry<B> {
-    fn peek(&self) -> Option<&Digested<B>> {
-        None
     }
 }
 
@@ -1514,13 +1490,14 @@ fn out_of_order_certifications_complete_on_qmdb() {
 }
 
 /// On a real QMDB, finalizations and the out-of-order certifications queued after them
-/// complete while a proposal still waits for its parent.
+/// complete while a proposal still waits for an uncached ancestor.
 #[test]
 fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qmdb() {
-    // The runner budget is only a hang guard. The proposal's parent never arrives, so a
-    // finalization or certification waiting for the proposal would never complete.
+    // Keep block 7 out of both marshal and the execution cache. Certifying the first
+    // six blocks cannot release the proposal's wait for it.
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-        let (genesis, blocks) = build_chain(&context, 6).await;
+        let (genesis, chain) = build_chain(&context, 9).await;
+        let blocks = &chain[..6];
         let ancestor_commitments = blocks.iter().map(|block| block.parent).collect::<Vec<_>>();
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         let mut signing_context = context.child("signing");
@@ -1610,7 +1587,7 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
         let stateful_actor = stateful.start();
         let databases = stateful_mailbox.subscribe_databases().await;
 
-        for block in &blocks {
+        for block in blocks {
             assert!(
                 marshal
                     .verified(block.context.round, digested(block.clone()))
@@ -1646,11 +1623,11 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
             );
         }
 
-        // Start a proposal whose parent never arrives, then report the first three finalizations.
+        // Build on block 8 without access to block 7, then report the first three finalizations.
         let mut proposer = stateful_mailbox.clone();
         let mut proposal = Box::pin(proposer.propose(
-            (context.child("propose"), blocks[5].context.clone()),
-            PendingAncestry(PhantomData),
+            (context.child("propose"), chain[8].context.clone()),
+            fixtures::ancestry(digested(chain[7].clone())),
             (),
         ));
         assert!(futures::poll!(&mut proposal).is_pending());
@@ -1688,10 +1665,10 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
             acknowledgement.expect("finalized block should be durable");
         }
 
-        // The proposal still waits for its parent until its caller cancels it.
+        // The proposal still waits for history until its caller cancels it.
         assert!(
             futures::poll!(&mut proposal).is_pending(),
-            "proposal must keep waiting for its parent",
+            "proposal must keep waiting for history",
         );
         drop(proposal);
         let committed = ManagedDb::sync_target(&*databases.read().await.unwrap());
@@ -2034,7 +2011,8 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
         let mut verifier = stateful_mailbox.clone();
         let mut losing = Box::pin(verifier.verify(
             (context.child("sibling"), sibling.context.clone()),
-            ancestry::from_iter([digested(sibling), digested(genesis)]),
+            digested(sibling),
+            fixtures::ancestry(digested(genesis)),
         ));
         assert!(futures::poll!(&mut losing).is_pending());
         sibling_started
@@ -2256,14 +2234,11 @@ impl Application<deterministic::Context> for GatedSingleApp {
     async fn propose(
         &mut self,
         context: (deterministic::Context, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        ancestry: Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<deterministic::Context>>::Unmerkleized,
         _input: Input<Self::Input, Self::Provider>,
     ) -> Result<Option<Proposed<Self, deterministic::Context>>, ExecutionError> {
-        let mut ancestry = Box::pin(ancestry);
-        let Some(parent) = ancestry.next().await else {
-            return Ok(None);
-        };
+        let parent = ancestry.parent;
         if self.build.between_reads.lock().is_some() {
             // The first batch read. The execution reads the same key again once released.
             batches.get(&Sha256::hash(&[b"counter"])).await?;
@@ -2291,7 +2266,8 @@ impl Application<deterministic::Context> for GatedSingleApp {
     async fn process(
         &mut self,
         context: (deterministic::Context, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        block: Digested<Self::Block>,
+        blocks: Blocks<Self::Block>,
         batches: <Self::Databases as DatabaseSet<deterministic::Context>>::Unmerkleized,
         finality: Finality,
     ) -> Result<
@@ -2304,7 +2280,8 @@ impl Application<deterministic::Context> for GatedSingleApp {
         <App as Application<deterministic::Context>>::process(
             &mut self.inner,
             context,
-            ancestry,
+            block,
+            blocks,
             batches,
             finality,
         )
@@ -2541,7 +2518,7 @@ fn build_on_losing_branch_goes_stale_on_qmdb(#[case] step: BuildStep) {
                 context.child("propose"),
                 build_context((genesis.context.round.view(), genesis.digest()), 9),
             ),
-            ancestry::from_iter([digested(genesis)]),
+            fixtures::ancestry(digested(genesis)),
             (),
         ));
         assert!(futures::poll!(&mut proposal).is_pending());
@@ -2633,7 +2610,7 @@ fn build_completes_across_parent_finalization_on_qmdb() {
         let mut proposer = stateful_mailbox.clone();
         let mut proposal = Box::pin(proposer.propose(
             (context.child("propose"), blocks[2].context.clone()),
-            ancestry::from_iter([digested(blocks[1].clone())]),
+            fixtures::ancestry(digested(blocks[1].clone())),
             (),
         ));
         assert!(futures::poll!(&mut proposal).is_pending());
@@ -2760,7 +2737,7 @@ fn build_on_losing_branch_goes_stale_on_multi_qmdb(#[case] step: BuildStep) {
                 context.child("propose"),
                 build_context((blocks[0].context.round.view(), blocks[0].digest()), 9),
             ),
-            ancestry::from_iter([digested(blocks[0].clone())]),
+            fixtures::ancestry(digested(blocks[0].clone())),
             (),
         ));
         assert!(futures::poll!(&mut proposal).is_pending());
@@ -2855,7 +2832,7 @@ fn build_merkleized_before_losing_is_refused_by_the_cache_on_multi_qmdb() {
                 context.child("propose"),
                 build_context((blocks[0].context.round.view(), blocks[0].digest()), 9),
             ),
-            ancestry::from_iter([digested(blocks[0].clone())]),
+            fixtures::ancestry(digested(blocks[0].clone())),
             (),
         ));
         assert!(futures::poll!(&mut proposal).is_pending());
@@ -2957,7 +2934,7 @@ fn build_completes_across_parent_finalization_on_multi_qmdb() {
         let mut proposer = stateful_mailbox.clone();
         let mut proposal = Box::pin(proposer.propose(
             (context.child("propose"), blocks[3].context.clone()),
-            ancestry::from_iter([digested(blocks[2].clone())]),
+            fixtures::ancestry(digested(blocks[2].clone())),
             (),
         ));
         assert!(futures::poll!(&mut proposal).is_pending());
@@ -3085,7 +3062,7 @@ fn apply_waits_for_a_read_guard_held_by_a_build_on_multi_qmdb(#[case] parent_fin
         let mut proposer = stateful_mailbox.clone();
         let mut proposal = Box::pin(proposer.propose(
             (context.child("propose"), build_context),
-            ancestry::from_iter([digested(parent)]),
+            fixtures::ancestry(digested(parent)),
             (),
         ));
         assert!(futures::poll!(&mut proposal).is_pending());
@@ -3217,7 +3194,7 @@ fn build_completes_across_prune_on_multi_qmdb() {
         let mut proposer = stateful_mailbox.clone();
         let mut proposal = Box::pin(proposer.propose(
             (context.child("propose"), blocks[4].context.clone()),
-            ancestry::from_iter([digested(blocks[3].clone())]),
+            fixtures::ancestry(digested(blocks[3].clone())),
             (),
         ));
         assert!(futures::poll!(&mut proposal).is_pending());

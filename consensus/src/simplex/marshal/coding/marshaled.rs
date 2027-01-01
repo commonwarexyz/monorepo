@@ -96,7 +96,6 @@ use crate::{
     simplex::{
         Plan,
         marshal::{
-            ancestry::{AncestorStream, Ancestry},
             application::{
                 build::{self, Resolved},
                 gates::{self, GateOutcome, Gates},
@@ -147,8 +146,8 @@ use tracing::{Instrument as _, debug, info_span, warn};
 
 /// The outcome of the coding proposal checks. A build carries the coding configuration of the
 /// epoch's participants to the sealing step.
-type CodingResolved<B, C, H, A> =
-    Resolved<Commitment<B, C, H>, Arc<CodedBlock<B, C, H>>, A, CodingConfig>;
+type CodingResolved<B, C, H> =
+    Resolved<Commitment<B, C, H>, Arc<CodedBlock<B, C, H>>, B, CodingConfig>;
 
 /// Configuration for initializing [`Marshaled`].
 #[allow(clippy::type_complexity)]
@@ -205,7 +204,6 @@ where
     build_duration: Timed,
     verify_duration: Timed,
     proposal_parent_fetch_duration: Timed,
-    ancestor_fetch_duration: Timed,
     erasure_encode_duration: Timed,
 }
 
@@ -233,7 +231,6 @@ where
             build_duration: self.build_duration.clone(),
             verify_duration: self.verify_duration.clone(),
             proposal_parent_fetch_duration: self.proposal_parent_fetch_duration.clone(),
-            ancestor_fetch_duration: self.ancestor_fetch_duration.clone(),
             erasure_encode_duration: self.erasure_encode_duration.clone(),
         }
     }
@@ -292,13 +289,6 @@ where
         );
         let proposal_parent_fetch_duration = Timed::new(parent_fetch_histogram);
 
-        let ancestor_fetch_histogram = context.histogram(
-            "ancestor_fetch_duration",
-            "Histogram of time taken to fetch a block via the ancestry stream, in seconds",
-            Buckets::LOCAL,
-        );
-        let ancestor_fetch_duration = Timed::new(ancestor_fetch_histogram);
-
         let erasure_histogram = context.histogram(
             "erasure_encode_duration",
             "Histogram of time taken to erasure encode a built block on the strategy, in seconds",
@@ -319,7 +309,6 @@ where
             build_duration,
             verify_duration,
             proposal_parent_fetch_duration,
-            ancestor_fetch_duration,
             erasure_encode_duration,
         }
     }
@@ -347,13 +336,12 @@ where
         commitment: Commitment<B, C, H>,
         prefetched_block: Option<Arc<CodedBlock<B, C, H>>>,
         stage: Stage,
-        _history: History<Commitment<B, C, H>>,
+        history: History<Commitment<B, C, H>>,
     ) -> oneshot::Receiver<GateOutcome> {
         let marshal = self.marshal.clone();
         let mut application = self.application.clone();
         let epocher = self.epocher.clone();
         let verify_duration = self.verify_duration.clone();
-        let ancestor_fetch_duration = self.ancestor_fetch_duration.clone();
 
         // A validated proposal starts gathering its own shards. Its parent may already
         // be decoding. Certification with a prefetched block has already gathered it.
@@ -480,19 +468,14 @@ where
                         return Some(false);
                     }
 
-                    let ancestry_stream = AncestorStream::new(
-                        Arc::new(runtime_context.child("ancestor_stream")),
-                        marshal.clone(),
-                        [block.inner_digested(), parent.inner_digested()],
-                        ancestor_fetch_duration,
-                    );
                     let validity_request = application
                         .verify(
                             (
                                 runtime_context.child("app_verify"),
                                 consensus_context.clone(),
                             ),
-                            ancestry_stream,
+                            block.inner_digested(),
+                            marshal.ancestry(parent, history),
                         )
                         .instrument(info_span!(
                             "marshal.coding.application.verify",
@@ -686,16 +669,15 @@ where
     fn checks(
         &self,
         consensus_context: Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>,
-        _history: History<Commitment<B, C, H>>,
+        history: History<Commitment<B, C, H>>,
         fetch_parent: bool,
-    ) -> impl Future<Output = CodingResolved<B, C, H, impl Ancestry<B>>> + Send + 'static {
+    ) -> impl Future<Output = CodingResolved<B, C, H>> + Send + 'static {
         let verifier_provider = self.verifier_provider.clone();
         let context = self.context.clone();
         let marshal = self.marshal.clone();
         let gates = self.gates.clone();
         let epocher = self.epocher.clone();
         let proposal_parent_fetch_duration = self.proposal_parent_fetch_duration.clone();
-        let ancestor_fetch_duration = self.ancestor_fetch_duration.clone();
         let build_duration = self.build_duration.clone();
         async move {
             let Some(verifier) = verifier_provider.verifier(consensus_context.epoch()) else {
@@ -752,14 +734,8 @@ where
                 return Resolved::Reuse(parent.commitment(), parent);
             }
 
-            let ancestor_stream = AncestorStream::new(
-                context.clone(),
-                marshal,
-                [parent.inner_digested()],
-                ancestor_fetch_duration,
-            );
             Resolved::Build(
-                ancestor_stream,
+                marshal.ancestry(parent, history),
                 build_duration.timer(&*context),
                 coding_config,
             )
@@ -1247,31 +1223,28 @@ mod tests {
         simplex::marshal::{
             application::gates::Gates,
             coding::types::CodedBlock,
-            mocks::{
-                harness::{CodingB, P, S},
-                verifying::MockVerifyingApp,
-            },
+            mocks::harness::{CodingB, P},
         },
         types::{FixedEpocher, coding::Commitment},
     };
     use commonware_coding::ReedSolomon;
     use commonware_cryptography::sha256::Sha256;
-    use commonware_parallel::Sequential;
+    use commonware_parallel::Strategy;
     use commonware_runtime::deterministic;
     use std::sync::Arc;
 
     type TestCommitment = Commitment<CodingB, ReedSolomon<Sha256>, Sha256>;
     type TestCodedBlock = CodedBlock<CodingB, ReedSolomon<Sha256>, Sha256>;
 
-    impl
+    impl<A: crate::Application<deterministic::Context>, Z: Strategy>
         Marshaled<
             deterministic::Context,
-            MockVerifyingApp<CodingB, S>,
+            A,
             CodingB,
             ReedSolomon<Sha256>,
             Sha256,
             P,
-            Sequential,
+            Z,
             FixedEpocher,
         >
     {

@@ -6,7 +6,7 @@ use commonware_actor::Feedback;
 use commonware_consensus::{
     Application as ConsensusApplication, Heightable as _, Reporter,
     simplex::{
-        marshal::{Update, ancestry::Ancestry},
+        marshal::{Update, blocks::Ancestry},
         types::Context,
     },
     types::Height,
@@ -15,7 +15,6 @@ use commonware_cryptography::{Digested, Digestible as _};
 use commonware_parallel::Sequential;
 use commonware_runtime::Clock;
 use commonware_utils::{Acknowledgement as _, SystemTimeExt as _, sync::Mutex};
-use futures::StreamExt as _;
 use std::{
     fmt::Display,
     sync::Arc,
@@ -146,10 +145,9 @@ impl<E: Clock> ConsensusApplication<E> for Application {
     async fn propose(
         &mut self,
         (context, _): (E, Self::Context),
-        mut ancestry: impl Ancestry<Self::Block>,
+        Ancestry { parent, .. }: Ancestry<Self::Block>,
         (): Self::Input,
     ) -> Option<Digested<Self::Block>> {
-        let parent = ancestry.next().await?;
         let timestamp = next_timestamp(&context, parent.inner().timestamp).await?;
         let block = Block::new(parent.digest(), parent.height().next(), timestamp);
         Some(Digested::compute(block, &Sequential).await)
@@ -158,13 +156,11 @@ impl<E: Clock> ConsensusApplication<E> for Application {
     async fn verify(
         &mut self,
         (context, _): (E, Self::Context),
-        mut ancestry: impl Ancestry<Self::Block>,
+        block: Digested<Self::Block>,
+        Ancestry { parent, .. }: Ancestry<Self::Block>,
     ) -> bool {
         // Marshal checks that the block extends its parent, by digest and by height, before it
         // calls verify. Only the timestamp is left to check.
-        let (Some(block), Some(parent)) = (ancestry.next().await, ancestry.next().await) else {
-            return false;
-        };
         verify_timestamp(&context, parent.inner().timestamp, block.inner().timestamp).await
     }
 }
@@ -195,10 +191,9 @@ impl<E: Clock> ConsensusApplication<E> for CodingApplication {
     async fn propose(
         &mut self,
         (context, consensus_context): (E, Self::Context),
-        mut ancestry: impl Ancestry<Self::Block>,
+        Ancestry { parent, .. }: Ancestry<Self::Block>,
         (): Self::Input,
     ) -> Option<Digested<Self::Block>> {
-        let parent = ancestry.next().await?;
         let timestamp = next_timestamp(&context, parent.inner().timestamp).await?;
         let block = CodingBlock::new(
             consensus_context,
@@ -212,13 +207,11 @@ impl<E: Clock> ConsensusApplication<E> for CodingApplication {
     async fn verify(
         &mut self,
         (context, _): (E, Self::Context),
-        mut ancestry: impl Ancestry<Self::Block>,
+        block: Digested<Self::Block>,
+        Ancestry { parent, .. }: Ancestry<Self::Block>,
     ) -> bool {
         // Marshal checks that the block extends its parent, by digest and by height, before it
         // calls verify. Only the timestamp is left to check.
-        let (Some(block), Some(parent)) = (ancestry.next().await, ancestry.next().await) else {
-            return false;
-        };
         verify_timestamp(&context, parent.inner().timestamp, block.inner().timestamp).await
     }
 }
@@ -240,12 +233,22 @@ impl Reporter for CodingApplication {
 mod tests {
     use super::*;
     use commonware_consensus::{
-        simplex::marshal::ancestry,
+        simplex::marshal::blocks::Blocks,
         types::{Epoch, Round, View},
     };
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
     use rstest::rstest;
+
+    fn ancestry(parent: Digested<Block>) -> Ancestry<Block> {
+        let blocks = Blocks::new(
+            parent.height(),
+            commonware_utils::NZUsize!(1),
+            |_| None,
+            |_| async { panic!("timestamp validation needs only the parent") },
+        );
+        Ancestry { parent, blocks }
+    }
 
     /// Checks that verification succeeds immediately within [MAX_LEAD] and sleeps until the
     /// local clock enters the lead window when the block is farther ahead.
@@ -271,7 +274,8 @@ mod tests {
             let verified = application
                 .verify(
                     (context.child("verify"), consensus),
-                    ancestry::from_iter([block, parent]),
+                    block,
+                    ancestry(parent),
                 )
                 .await;
             assert!(verified);
@@ -303,7 +307,8 @@ mod tests {
             let verified = application
                 .verify(
                     (context.child("verify"), consensus),
-                    ancestry::from_iter([block, parent]),
+                    block,
+                    ancestry(parent),
                 )
                 .await;
             assert!(!verified);

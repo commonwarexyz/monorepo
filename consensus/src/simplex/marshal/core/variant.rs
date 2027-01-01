@@ -83,6 +83,13 @@ pub trait Variant: Clone + Send + Sync + 'static {
     /// Returns the parent commitment referenced by `block`.
     fn parent_commitment(block: &Self::Block) -> Self::Commitment;
 
+    /// Returns whether the block's parent references agree. Variants that carry a separate
+    /// parent commitment must compare its inner digest with [`Block::parent`].
+    #[commonware_macros::stability(ALPHA)]
+    fn has_consistent_parent(_block: &Self::ApplicationBlock) -> bool {
+        true
+    }
+
     /// Returns the parent commitment referenced by a stored block.
     ///
     /// The parent linkage is part of the stored bytes, so walking ancestry through storage does

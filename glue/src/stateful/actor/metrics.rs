@@ -36,10 +36,9 @@ pub(crate) struct Metrics {
     /// Time taken to fetch and replay missing ancestors, recorded on success.
     pub rebuild_pending_duration: Timed,
 
-    /// Time taken to fetch an ancestor for application processing.
-    pub ancestor_fetch_duration: Timed,
-
-    /// Missing ancestors walked by the most recent successful fetch and replay.
+    /// Blocks the most recent successful recovery handed out for processing, from above its
+    /// start through its target. A recovery that starts from the applied state can count blocks
+    /// whose state is already cached.
     pub rebuild_pending_depth: Registered<Gauge>,
 }
 
@@ -91,14 +90,8 @@ impl Metrics {
 
         let rebuild_pending_depth = context.register(
             "rebuild_pending_depth",
-            "Missing ancestors walked by the most recent successful fetch and replay",
+            "Blocks handed out for processing by the most recent successful recovery, including any whose state was already cached",
             Gauge::default(),
-        );
-
-        let ancestor_fetch_hist = context.register(
-            "ancestor_fetch_duration",
-            "Histogram of time taken to fetch an ancestor for application processing, in seconds",
-            Histogram::new(BUCKETS),
         );
 
         Self {
@@ -109,7 +102,6 @@ impl Metrics {
             verify_duration: Timed::new(verify_hist),
             finalize_duration: Timed::new(finalize_hist),
             rebuild_pending_duration: Timed::new(rebuild_hist),
-            ancestor_fetch_duration: Timed::new(ancestor_fetch_hist),
             rebuild_pending_depth,
         }
     }
