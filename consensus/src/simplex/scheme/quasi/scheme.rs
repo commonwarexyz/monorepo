@@ -1,12 +1,20 @@
 //! Signing, verification, quorum assembly, certificate shrinking, and replay.
 
 use super::{
-    Certificate, EngineOf, Error, Fallback, Keys, Namespaces, OneTime, Proof, Registration, Route,
-    SplitRegistrations, Suite, cert, fallback, namespaces, private::Engine, roster_commitment,
-    split_registrations,
+    Certificate, Error, Keys, Proof, Registration, Suite,
+    proof::OneTime,
+    roster_commitment,
+    route::{Namespaces, Route, SplitRegistrations, namespaces, split_registrations},
+    suite::{EngineOf, cert, private::Engine},
 };
 use crate::{
-    simplex::{scheme::Namespace, types::Subject},
+    simplex::{
+        scheme::{
+            Namespace,
+            fallback::{self, stateless::Scheme as Fallback},
+        },
+        types::Subject,
+    },
     types::Epoch,
 };
 use commonware_codec::types::lazy::Lazy;
@@ -57,8 +65,7 @@ type DecisionVote<S> =
 type OneTimeVotes<S> =
     OneTime<Vec<(Participant, <S as Suite>::NotarizeVote)>, Vec<(Participant, DecisionVote<S>)>>;
 
-/// Simplex consensus scheme for suite `S` with identity keys `P` and stateless
-/// fallback signer `K`.
+/// Simplex consensus scheme for suite `S` with identity keys `P` and stateless fallback signer `K`.
 #[derive(Clone)]
 pub struct Scheme<P: PublicKey, S: Suite, K: Signer> {
     epoch: Epoch,
@@ -124,6 +131,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
         participants: Map<P, Registration<S, K::PublicKey>>,
         local: Option<Keys<S, K>>,
     ) -> Result<Self, Error> {
+        // Split and validate registrations before deriving role namespaces.
         let SplitRegistrations {
             committee_size,
             registered_notarize,
@@ -141,13 +149,15 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
             fallback: fallback_ns,
         } = namespaces::<S>(base, epoch, &digest);
 
+        // Open both one-time verifiers. Suite soundness is already checked, so None means two
+        // validators share a root set.
         let notarize = EngineOf::<S>::new_verifier(notarize_ns.as_ref(), notarize_roots)
             .ok_or(Error::DuplicateRegistration)?;
         let decision = cert::QuorumVerifier::new(decision_ns.as_ref(), decision_roots)
             .ok_or(Error::DuplicateRegistration)?;
 
-        // Open the local keys. Each tree must be full and belong to the
-        // participant that registered the fallback key.
+        // Open the local keys. Each tree must be full and belong to the participant that
+        // registered the fallback key.
         let (notarize_signer, decision_signer, fallback_scheme) = if let Some(keys) = local {
             let fb = Fallback::signer(fallback_ns.as_ref(), fallback_keys, keys.fallback)
                 .ok_or(Error::InvalidKeys)?;
@@ -207,13 +217,14 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
 
     /// Packs validated, disjoint votes into an exact-quorum certificate.
     ///
-    /// One-time votes are preferred over fallback votes. Within each part, the
-    /// lowest signer indices are kept.
+    /// One-time votes are preferred over fallback votes. Within each part, the lowest signer
+    /// indices are kept.
     fn pack_quorum(
         &self,
         one_time: Option<OneTimeVotes<S>>,
         mut fallback: Vec<(Participant, Lazy<K::Signature>)>,
     ) -> Result<<Self as Verifier>::Certificate, AssemblyError> {
+        // Fail early when the votes cannot reach quorum.
         let quorum_u32 = N3f1::quorum(self.committee_size);
         let quorum: usize = Widen::widen(quorum_u32);
         let one_time_avail = match &one_time {
@@ -239,6 +250,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
             fallback.truncate(fallback_take);
         }
 
+        // Keep the lowest signer indices of the one-time part.
         let one_time = one_time.map(|votes| match votes {
             OneTime::Notarize(mut v) => {
                 v.sort_by_key(|(signer, _)| *signer);
@@ -339,8 +351,8 @@ impl<P: PublicKey, S: Suite, K: Signer> Verifier for Scheme<P, S, K> {
         let mut decision_indices = Vec::new();
         let mut decision_batch = Vec::new();
 
-        // Check each certificate's route, slots, quorum, and fallback part,
-        // and queue its one-time part by role.
+        // Check each certificate's route, slots, quorum, and fallback part, and queue its
+        // one-time part by role.
         for (i, (subject, certificate)) in certificates.iter().enumerate() {
             let Some(route) = Route::new::<S, _>(self.epoch, *subject) else {
                 continue;
@@ -374,8 +386,8 @@ impl<P: PublicKey, S: Suite, K: Signer> Verifier for Scheme<P, S, K> {
             }
         }
 
-        // Verify each one-time role as one batch. A certificate is valid only
-        // if every part verifies.
+        // Verify each one-time role as one batch. A certificate is valid only if every part
+        // verifies.
         if !notarize_batch.is_empty() {
             let results =
                 EngineOf::<S>::verify_certificates(&self.notarize, rng, &notarize_batch, strategy);
@@ -418,8 +430,8 @@ impl<P: PublicKey, S: Suite, K: Signer> StatefulSigner for Scheme<P, S, K> {
         let route = Route::new::<S, _>(self.epoch, subject)?;
         match route {
             Route::Notarize(slot) => {
-                // When a Notarize tree is held, signing uses it exclusively. A
-                // spent slot returns None instead of falling back.
+                // With a Notarize tree, signing uses it exclusively and returns None once the
+                // slot is spent.
                 if let Some(signer) = &self.notarize_signer {
                     let me = self.me()?.signer()?;
                     let mut signer = signer.lock();
@@ -432,9 +444,8 @@ impl<P: PublicKey, S: Suite, K: Signer> StatefulSigner for Scheme<P, S, K> {
                 self.sign_fallback(subject)
             }
             Route::Decision(slot) => {
-                // Finalize (2*(v - 1)) and Nullify (2*(v - 1) + 1) share a slot
-                // pair. When a QUASI tree is held, spending either slot returns
-                // None for the pair instead of falling back.
+                // Finalize (2*(v - 1)) and Nullify (2*(v - 1) + 1) share a slot pair. With a
+                // QUASI tree, signing returns None once either slot in the pair is spent.
                 if let Some(signer) = &self.decision_signer {
                     let exclude = slot ^ 1;
                     let mut signer = signer.lock();
@@ -451,6 +462,7 @@ impl<P: PublicKey, S: Suite, K: Signer> StatefulSigner for Scheme<P, S, K> {
     }
 
     fn apply_signature(&self, signature: &Lazy<Self::Signature>) -> Option<u64> {
+        // Verifiers have no local slots. Fallback votes spend nothing.
         self.me()?.signer()?;
         let proof = signature
             .get()
@@ -463,8 +475,8 @@ impl<P: PublicKey, S: Suite, K: Signer> StatefulSigner for Scheme<P, S, K> {
                 }
             }
             Proof::Decision(vote) => {
-                // Spend both slots of the pair so neither Finalize nor Nullify
-                // can be signed again with the local tree.
+                // Spend both slots of the pair so neither Finalize nor Nullify can be signed
+                // again with the local tree.
                 if let Some(signer) = &self.decision_signer {
                     let mut guard = signer.lock();
                     guard.mark_spent(vote.slot);
@@ -547,8 +559,8 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
         let mut verified = Vec::new();
         let route = Route::new::<S, _>(self.epoch, subject);
 
-        // Group votes by signing path. A vote with the wrong variant or slot
-        // for the subject is invalid.
+        // Group votes by signing path. A vote with the wrong variant or slot for the subject is
+        // invalid.
         for att in attestations {
             match (route, att.signature.get()) {
                 (Some(Route::Notarize(slot)), Some(Proof::Notarize(s)))
@@ -658,6 +670,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
     where
         I: Iterator<Item = Attestation<Self>>,
     {
+        // An odd layout leaves its last slot without a partner, so it is never assigned.
         let n: usize = Widen::widen(self.committee_size.get());
         let decision_bound = (S::DecisionLayout::SLOTS / 2) * 2;
         let mut seen = BTreeSet::new();
@@ -667,8 +680,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
         let mut notarize_slot: Option<u32> = None;
         let mut decision_slot: Option<u32> = None;
 
-        // Group votes by signing path. One-time votes must share one in-range
-        // slot.
+        // Group votes by signing path. One-time votes must share one in-range slot.
         for att in attestations {
             if usize::from(att.signer) >= n {
                 return Err(AssemblyError::UnknownSigner(att.signer));
@@ -723,6 +735,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
             return Err(AssemblyError::MalformedSignature(decision_votes[0].0));
         }
 
+        // Pack the active one-time role alongside any fallback votes.
         let one_time = if !notarize_votes.is_empty() {
             Some(OneTime::Notarize(notarize_votes))
         } else if !decision_votes.is_empty() {
@@ -747,6 +760,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
         subject: Subject<'_, D>,
         certificate: &Self::Certificate,
     ) -> bool {
+        // Reject out-of-epoch or view-0 subjects.
         let quorum: usize = Widen::widen(N3f1::quorum(self.committee_size));
         let Some(route) = Route::new::<S, _>(self.epoch, subject) else {
             return false;
@@ -757,12 +771,19 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
             Some(OneTime::Decision(c)) => c.signers().count(),
             None => 0,
         };
+
+        // Without a fallback part, only surplus one-time votes can be dropped.
         let Some(fb) = fb else {
             return one_time_count > quorum;
         };
+
+        // Any signature beyond an exact quorum can be dropped.
         if one_time_count + fb.signers().count() > quorum {
             return true;
         }
+
+        // An exact quorum can improve only by replacing a fallback vote with a one-time vote from
+        // a validator that registered this role and is not already in the one-time part.
         let registered = match (route, one_time) {
             (Route::Notarize(_), None | Some(OneTime::Notarize(_))) => self.registered_notarize,
             (Route::Decision(_), None | Some(OneTime::Decision(_))) => self.registered_decision,
@@ -811,6 +832,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
             _ => return (certificate, Vec::new()),
         }
 
+        // Record the original part sizes to decide whether the result is smaller.
         let old_one_time = match route {
             Route::Notarize(_) => notarize_map.len(),
             Route::Decision(_) => decision_map.len(),
@@ -841,8 +863,8 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
             }
         }
 
-        // Verify pending one-time votes only if they can still replace fallback
-        // votes. Pending fallback votes cannot improve the certificate.
+        // Verify pending one-time votes only if they can still replace fallback votes. Pending
+        // fallback votes cannot improve the certificate.
         let mut invalid = BTreeSet::new();
         let need_one_time = match route {
             Route::Notarize(_) => notarize_map.len() < quorum,
@@ -902,9 +924,8 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
             }
         }
 
-        // Select an exact quorum, preferring one-time votes over the
-        // certificate's fallback votes. When fallback is needed, every one-time
-        // map entry fits inside the quorum.
+        // Select an exact quorum, preferring one-time votes over the certificate's fallback votes.
+        // When fallback is needed, every one-time map entry fits inside the quorum.
         let one_time_count = match route {
             Route::Notarize(_) => notarize_map.len().min(quorum),
             Route::Decision(_) => decision_map.len().min(quorum),
@@ -927,8 +948,8 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
                 .collect()
         };
 
-        // Keep the original unless the result has fewer fallback signatures or
-        // fewer signatures in total.
+        // Keep the original unless the result has fewer fallback signatures or fewer signatures
+        // in total.
         let new_fb = fallback_entries.len();
         let new_total = one_time_count + new_fb;
         let strictly_better =
@@ -937,6 +958,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Attester for Scheme<P, S, K> {
             return (certificate, invalid.into_iter().collect());
         }
 
+        // Rebuild the certificate from the selected votes.
         let one_time = match route {
             Route::Notarize(_) if one_time_count > 0 => Some(OneTime::Notarize(
                 notarize_map.into_iter().take(quorum).collect(),

@@ -7,19 +7,24 @@
 //!                  4 B           32 B      32 B      32 B
 //! ```
 //!
-//! - One-time certificates open a chunk-major super-tree at one chunk because every
-//!   vote shares one slot. Unregistered validators hash to empty chunk leaves.
+//! - One-time certificates open a chunk-major super-tree at one chunk because every vote shares
+//!   one slot. Unregistered validators hash to empty chunk leaves.
 //! - Certificates with a fallback signature carry the full roster in a [fallback::Proof].
-//! - Authenticate a [Checkpoint] together with the epoch, application namespace, and suite and
-//!   fallback algorithms before calling [LightVerifier::new].
+//! - Authenticate a [Checkpoint] together with the epoch, application namespace, suite, and
+//!   fallback algorithm before calling [LightVerifier::new].
 
 use super::{
-    Certificate, EngineOf, Error, Namespaces, OneTime, ROSTER_DOMAIN, Registration, Route, Scheme,
-    SplitRegistrations, Suite, cert, fallback, namespaces, private::Engine, roster_commitment,
-    split_registrations,
+    Certificate, Error, ROSTER_DOMAIN, Registration, Scheme, Suite,
+    proof::OneTime,
+    roster_commitment,
+    route::{Namespaces, Route, SplitRegistrations, namespaces, split_registrations},
+    suite::{EngineOf, cert, private::Engine},
 };
 use crate::{
-    simplex::{scheme::Namespace, types::Subject},
+    simplex::{
+        scheme::{Namespace, fallback},
+        types::Subject,
+    },
     types::Epoch,
 };
 use bytes::BufMut;
@@ -37,7 +42,7 @@ use commonware_utils::{
 use rand_core::CryptoRng;
 use std::{marker::PhantomData, num::NonZeroU32};
 
-/// Full certificate type consumed by [Prover::prove].
+/// Full certificate for a Simplex QUASI [Suite] with fallback key `F`.
 pub type FullCertificate<S, F> = Certificate<
     <S as Suite>::NotarizeCertificate,
     quasi_consensus::Certificate<<S as Suite>::Decision, <S as Suite>::DecisionLayout>,
@@ -122,12 +127,16 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Prover<P, S, F> {
         participants: Map<P, Registration<S, F>>,
         strategy: &impl Strategy,
     ) -> Result<Self, Error> {
+        // Validate committee soundness and split registrations by role.
         let SplitRegistrations {
             notarize_roots,
             decision_roots,
             fallback_keys,
             ..
         } = split_registrations::<P, S, F>(participants)?;
+
+        // Committee soundness is already checked, so a failed build means duplicate roots or
+        // allocation limits.
         let notarize = EngineOf::<S>::build_super_tree(&notarize_roots, strategy)
             .ok_or(Error::DuplicateRegistration)?;
         let decision = quasi_consensus::EpochSuperTree::build(&decision_roots, strategy)
@@ -146,8 +155,8 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Prover<P, S, F> {
 
     /// Returns the 100-byte epoch-boundary [Checkpoint] for light clients.
     ///
-    /// Authenticate the checkpoint together with the epoch, application
-    /// namespace, and suite and fallback algorithms.
+    /// Authenticate the checkpoint together with the epoch, application namespace, suite, and
+    /// fallback algorithm.
     pub fn checkpoint(&self) -> Checkpoint<S::Digest> {
         let notarize = EngineOf::<S>::super_tree_commitment(&self.notarize);
         let decision = self.decision.commitment();
@@ -168,6 +177,7 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Prover<P, S, F> {
     /// Returns `None` if a one-time part cannot open the super-tree or a fallback part is
     /// empty, has the wrong committee width, or has a mismatched signature count.
     pub fn prove(&self, certificate: FullCertificate<S, F>) -> Option<LightCertificate<P, S, F>> {
+        // Open registered roots for the one-time part if present.
         let (one_time, fallback) = certificate.into_parts();
         let one_time = match one_time {
             Some(OneTime::Notarize(cert)) => Some(OneTime::Notarize(
@@ -178,6 +188,8 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Prover<P, S, F> {
             }
             None => None,
         };
+
+        // Include the fallback roster only when a fallback part is present.
         let fallback = match fallback {
             Some(cert) => Some(fallback::Proof::new(self.roster.clone(), cert)?),
             None => None,
@@ -210,15 +222,19 @@ impl<P: PublicKey, S: Suite, F: PublicKey> LightVerifier<P, S, F> {
         const {
             assert!(
                 S::DecisionLayout::SLOTS >= 2,
-                "decision layout requires at least two slots"
+                "decision layout must have at least two slots"
             );
         }
+
+        // Bind each role to the epoch, suite parameters, and fallback roster.
         let n = checkpoint.participants.get();
         let Namespaces {
             notarize: notarize_ns,
             decision: decision_ns,
             fallback: fallback_ns,
         } = namespaces::<S>(base, epoch, &checkpoint.roster);
+
+        // Open one light verifier per one-time role against its super-root.
         let notarize = EngineOf::<S>::new_light_verifier(
             notarize_ns.as_ref(),
             quasi_consensus::EpochCommitment {
@@ -296,8 +312,8 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Verifier for LightVerifier<P, S, F> {
         let mut decision_indices = Vec::new();
         let mut decision_batch = Vec::new();
 
-        // Check each certificate's route, slots, quorum, and fallback part,
-        // and queue its one-time part by role.
+        // Check each certificate's route, slots, quorum, and fallback part, and queue its
+        // one-time part by role.
         for (i, (subject, certificate)) in certificates.iter().enumerate() {
             let Some(route) = Route::new::<S, _>(self.epoch, *subject) else {
                 continue;
@@ -336,8 +352,8 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Verifier for LightVerifier<P, S, F> {
             }
         }
 
-        // Verify each one-time role as one batch. A certificate is valid only
-        // if every part verifies.
+        // Verify each one-time role as one batch. A certificate is valid only if every part
+        // verifies.
         if !notarize_batch.is_empty() {
             let results = EngineOf::<S>::verify_light_certificates(
                 &self.notarize,

@@ -13,9 +13,10 @@
 //! - **Non-Attributable schemes** ([`bls12381_threshold`], [`quasi`]): Individual signatures cannot
 //!   be presented to a third party as evidence of liveness or a fault. With [`bls12381_threshold`],
 //!   any `t` valid partial signatures can forge a partial signature for any other player. With
-//!   [`quasi`], an individual share opens too few codeword coordinates to bind a unique statement
-//!   outside a quorum. Peer connections are authenticated, so evidence received from a participant
-//!   can still be used locally.
+//!   [`quasi`], a Deterministic QUASI share opens too few codeword coordinates to bind a unique
+//!   statement outside a quorum, so the scheme reports every vote as non-attributable. Peer
+//!   connections are authenticated, so evidence received from a participant can still be used
+//!   locally.
 //!
 //! [`Attester::is_attributable`](commonware_cryptography::certificate::Attester::is_attributable)
 //! indicates whether a third party can verify evidence against a signer.

@@ -1,8 +1,16 @@
-use super::{mocks::Committee, *};
+use super::{
+    mocks::Committee,
+    route::namespaces,
+    suite::{EngineOf, cert, private::Engine as _},
+    *,
+};
 use crate::{
     Reporter,
     simplex::{
-        scheme::reporter::AttributableReporter,
+        scheme::{
+            fallback::{self, stateless::Scheme as Fallback},
+            reporter::AttributableReporter,
+        },
         types::{
             Activity, ConflictingNotarize, Notarization, Notarize, Nullify, Proposal, Subject, Vote,
         },
@@ -12,14 +20,14 @@ use crate::{
 use bytes::Bytes;
 use commonware_actor::Feedback;
 use commonware_codec::{
-    Decode, DecodeExt, Encode, Error as CodecError, FixedSize, MaxEncodeSize, ReadSize,
+    Decode, DecodeExt, Encode, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, ReadSize,
 };
 use commonware_cryptography::{
-    Blake3, Hasher, Sha3_256, Sha256,
+    Blake3, Digest, Hasher, Sha3_256, Sha256, Signer,
     blake3::Digest as Blake3Digest,
     certificate::{
-        AssemblyError, Attester, Signer as _, Signers, StatefulSigner as _, Verifier, individual,
-        mocks::Fixture,
+        AssemblyError, Attestation, Attester, Signer as _, Signers, StatefulSigner as _, Verifier,
+        individual, mocks::Fixture,
     },
     ed25519,
     sha256::Digest as Hash,
@@ -27,44 +35,65 @@ use commonware_cryptography::{
 use commonware_cryptography_quasi::{
     QuasiBlake3Q1, QuasiBlake3Q2, QuasiBlake3Q16, QuasiSha3Q16, QuasiSha256Q16, SugarBlake3S2W1024,
     SugarBlake3S2W1024Compact, SugarBlake3S3W512K1Compact, SugarBlake3S3W1024,
-    SugarSha3S3W512K1Compact, SugarSha256S3W512K1Compact, consensus::EpochTree as QuasiEpochTree,
+    SugarSha3S3W512K1Compact, SugarSha256S3W512K1Compact,
+    consensus::{self as quasi_consensus, EpochTree as QuasiEpochTree},
 };
 use commonware_cryptography_slh_dsa::{
     PrivateKey as SlhPrivateKey, PublicKey as SlhPublicKey, SlhDsaSha2_128s,
 };
 use commonware_cryptography_wots_c::{
     TreeLayout, WotsCBlake3W16, WotsCBlake3W512, WotsCSha3W16, WotsCSha256W16,
-    consensus::EpochTree as WotsEpochTree,
+    consensus::{self as wots_consensus, EpochTree as WotsEpochTree},
 };
 use commonware_parallel::Sequential;
 use commonware_utils::{
-    Faults as _, N3f1, NZU32, NZUsize, TestRng, TryFromIterator as _, Widen, iter::NonEmpty, max,
-    non_empty, ordered::Map, sync::Mutex,
+    Faults as _, N3f1, NZU32, NZUsize, Participant, TestRng, TryFromIterator as _, Widen,
+    iter::NonEmpty, max, non_empty, ordered::Map, sync::Mutex,
 };
 use core::{
     iter::{empty, once},
     marker::PhantomData,
+    num::NonZeroU32,
 };
 use rstest::rstest;
 use std::sync::Arc;
 
-/// Four-view `Notarize` tree layout used by unit tests.
+/// Four-view `Notarize` tree layout.
 type NotarizeLayout = TreeLayout<4, 0>;
 
-/// Four-view Deterministic QUASI layout (2 slots per view) used by unit tests.
+/// Four-view Deterministic QUASI layout (2 slots per view).
 type DecisionLayout = TreeLayout<8, 0>;
 
-/// WOTS+C `Notarize` and Deterministic QUASI `Finalize`/`Nullify` test suite.
+/// WOTS+C `Notarize` and Deterministic QUASI `Finalize`/`Nullify` suite over BLAKE3.
 type TestWots = Wots<WotsCBlake3W16, NotarizeLayout, QuasiBlake3Q16, DecisionLayout>;
 
-/// Salted Sugar-QUASI `Notarize` and Deterministic QUASI test suite.
+/// Salted Sugar-QUASI `Notarize` and Deterministic QUASI suite over BLAKE3.
 type TestSugar = Sugar<SugarBlake3S3W512K1Compact, NotarizeLayout, QuasiBlake3Q16, DecisionLayout>;
+
+/// Salted Sugar-QUASI `Notarize` and Deterministic QUASI suite over SHA-256.
+type SugarSha256Suite =
+    Sugar<SugarSha256S3W512K1Compact, NotarizeLayout, QuasiSha256Q16, DecisionLayout>;
+
+/// Salted Sugar-QUASI `Notarize` and Deterministic QUASI suite over SHA3-256.
+type SugarSha3Suite = Sugar<SugarSha3S3W512K1Compact, NotarizeLayout, QuasiSha3Q16, DecisionLayout>;
+
+/// Ed25519-fallback scheme for [TestWots].
+type WotsScheme = Scheme<ed25519::PublicKey, TestWots, ed25519::PrivateKey>;
+
+/// Full certificate type for [WotsScheme].
+type WotsCertificate = <WotsScheme as Verifier>::Certificate;
+
+/// Light verifier for [TestWots] with Ed25519 fallback keys.
+type WotsLight = LightVerifier<ed25519::PublicKey, TestWots, ed25519::PublicKey>;
 
 /// Sugar suite paired with SLH-DSA fallback for framing and size-bound tests.
 type SlhSuite = Sugar<SugarBlake3S2W1024Compact, NotarizeLayout, QuasiBlake3Q16, DecisionLayout>;
 
 /// SLH-DSA-backed scheme for framing and size-bound tests.
 type SlhScheme = Scheme<ed25519::PublicKey, SlhSuite, SlhPrivateKey<SlhDsaSha2_128s>>;
+
+/// Light verifier for [SlhSuite] with SLH-DSA fallback keys.
+type SlhLight = LightVerifier<ed25519::PublicKey, SlhSuite, SlhPublicKey<SlhDsaSha2_128s>>;
 
 /// Vote proof type for [SlhScheme].
 type SlhProof = <SlhScheme as Attester>::Signature;
@@ -151,23 +180,11 @@ fn fallback_attestation<S: Suite, K: Signer, D: Digest>(
     4u32,
 )]
 // Sugar over BLAKE3 (n = 6, q = 5).
-#[case::sugar_blake3(
-    PhantomData::<Sugar<SugarBlake3S3W512K1Compact, NotarizeLayout, QuasiBlake3Q16, DecisionLayout>>,
-    PhantomData::<Blake3>,
-    6u32,
-)]
+#[case::sugar_blake3(PhantomData::<TestSugar>, PhantomData::<Blake3>, 6u32)]
 // Sugar over SHA-256 (n = 6, q = 5).
-#[case::sugar_sha256(
-    PhantomData::<Sugar<SugarSha256S3W512K1Compact, NotarizeLayout, QuasiSha256Q16, DecisionLayout>>,
-    PhantomData::<Sha256>,
-    6u32,
-)]
+#[case::sugar_sha256(PhantomData::<SugarSha256Suite>, PhantomData::<Sha256>, 6u32)]
 // Sugar over SHA3-256 (n = 6, q = 5).
-#[case::sugar_sha3(
-    PhantomData::<Sugar<SugarSha3S3W512K1Compact, NotarizeLayout, QuasiSha3Q16, DecisionLayout>>,
-    PhantomData::<Sha3_256>,
-    6u32,
-)]
+#[case::sugar_sha3(PhantomData::<SugarSha3Suite>, PhantomData::<Sha3_256>, 6u32)]
 fn namespaces_and_checkpoint_match_selected_hash<S, H>(
     #[case] _suite: PhantomData<S>,
     #[case] _hasher: PhantomData<H>,
@@ -181,8 +198,7 @@ fn namespaces_and_checkpoint_match_selected_hash<S, H>(
         schemes, verifier, ..
     } = fixture::<S, ed25519::PrivateKey, _>(&mut rng, NS, EPOCH, n, n, n);
 
-    // Check the fixed 100-byte checkpoint layout, roster digest, and
-    // independently derived role namespaces.
+    // The checkpoint is 100 bytes and round-trips.
     let prover = verifier.prover(&Sequential).unwrap();
     let cp = prover.checkpoint();
     assert_eq!(cp.participants.get(), n);
@@ -190,9 +206,11 @@ fn namespaces_and_checkpoint_match_selected_hash<S, H>(
     assert_eq!(Checkpoint::<H::Digest>::SIZE, 100);
     assert_eq!(Checkpoint::<H::Digest>::decode(cp.encode()).unwrap(), cp);
 
+    // The roster digest uses the suite hasher.
     let expected_roster = H::hash(&[ROSTER_DOMAIN, &verifier.fallback.roster().encode()]);
     assert_eq!(cp.roster, expected_roster);
 
+    // Each role namespace matches an independent derivation.
     let notarize_params = EngineOf::<S>::parameters();
     let decision_params = quasi_consensus::parameters::<S::Decision, S::DecisionLayout>();
     let epoch_bytes = EPOCH.get().to_be_bytes();
@@ -215,11 +233,11 @@ fn namespaces_and_checkpoint_match_selected_hash<S, H>(
         assert_eq!(actual, expected);
     }
 
+    // Open a light verifier from the checkpoint.
     let light = LightVerifier::<ed25519::PublicKey, S, ed25519::PublicKey>::new(NS, EPOCH, cp)
         .expect("checkpoint must open");
 
-    // One-time Notarize and Finalize certificates verify on full and light
-    // verifiers.
+    // One-time Notarize certificates verify on full and light verifiers.
     let prop1 = proposal(1);
     let n_votes: Vec<_> = schemes
         .iter()
@@ -245,6 +263,7 @@ fn namespaces_and_checkpoint_match_selected_hash<S, H>(
         &Sequential
     ));
 
+    // One-time Finalize certificates verify on full and light verifiers.
     let f_votes: Vec<_> = schemes
         .iter()
         .map(|s| {
@@ -358,12 +377,14 @@ fn fallback_namespaces_separate_suites_and_layouts() {
     };
     assert!(wots_verifier.verify_attestation(&mut rng, subj, &att, &Sequential));
 
+    // Switching the suite engine tag must reject the fallback vote.
     let sugar_att = Attestation::<Scheme<ed25519::PublicKey, TestSugar, ed25519::PrivateKey>> {
         signer: att.signer,
         signature: Proof::Fallback(sig.clone()).into(),
     };
     assert!(!sugar_verifier.verify_attestation(&mut rng, subj, &sugar_att, &Sequential));
 
+    // Switching the one-time layout must also reject the fallback vote.
     let wide_att = Attestation::<Scheme<ed25519::PublicKey, WideWots, ed25519::PrivateKey>> {
         signer: att.signer,
         signature: Proof::Fallback(sig).into(),
@@ -389,8 +410,7 @@ fn per_role_slots_mutual_exclusion_and_crash_replay<S: Suite>(
     } = fixture::<S, ed25519::PrivateKey, _>(&mut rng, NS, EPOCH, n, n, n);
     let s0 = &schemes[0];
 
-    // In view 1, Notarize spends its slot 0. Finalize spends QUASI slot 0 and
-    // excludes Nullify slot 1.
+    // In view 1, Notarize spends its slot 0 once.
     let p1 = proposal(1);
     let n1 = s0
         .sign_after(Subject::Notarize { proposal: &p1 }, 0)
@@ -401,6 +421,7 @@ fn per_role_slots_mutual_exclusion_and_crash_replay<S: Suite>(
             .is_none()
     );
 
+    // Finalize in view 1 spends QUASI slot 0 and excludes Nullify slot 1.
     let f1 = s0
         .sign_after(Subject::Finalize { proposal: &p1 }, 0)
         .unwrap();
@@ -422,12 +443,10 @@ fn per_role_slots_mutual_exclusion_and_crash_replay<S: Suite>(
             .is_none()
     );
 
-    // Replaying the votes into a fresh scheme with the same keys blocks every
-    // spent slot.
+    // Replaying the votes into a fresh scheme with the same keys blocks every spent slot.
     let mut rng2 = TestRng::new(22);
     let fresh = fixture::<S, ed25519::PrivateKey, _>(&mut rng2, NS, EPOCH, n, n, n);
     let r0 = &fresh.schemes[0];
-
     assert_eq!(r0.apply_signature(&n1.signature), None);
     assert_eq!(r0.apply_signature(&f1.signature), None);
     assert_eq!(r0.apply_signature(&nu2.signature), None);
@@ -472,7 +491,7 @@ fn cross_role_cross_slot_and_cross_epoch_forgeries_rejected<S: Suite>(
     let verifier = Scheme::<ed25519::PublicKey, S, ed25519::PrivateKey>::verifier(
         NS,
         EPOCH,
-        committee.registrations.clone(),
+        committee.registrations,
     )
     .unwrap();
     let prover = verifier.prover(&Sequential).unwrap();
@@ -483,14 +502,12 @@ fn cross_role_cross_slot_and_cross_epoch_forgeries_rejected<S: Suite>(
     )
     .unwrap();
 
-    // Sign the same view-1 subject at wrong in-range slots directly with the
-    // underlying slot signers so the inner verifiers accept them while the
-    // outer assigned-slot guards must reject them.
+    // Sign the same view-1 subject at wrong in-range slots directly with the underlying slot
+    // signers so the inner verifiers accept them while the outer assigned-slot guards reject them.
     let p1 = proposal(1);
     let n1_subj = Subject::Notarize { proposal: &p1 };
     let f1_subj = Subject::Finalize { proposal: &p1 };
     let q: usize = Widen::widen(N3f1::quorum(NonZeroU32::new(n).unwrap()));
-
     let mut wrong_slot_n = Vec::new();
     let mut wrong_slot_q = Vec::new();
     for (idx, keys) in committee.keys.into_iter().enumerate() {
@@ -510,7 +527,6 @@ fn cross_role_cross_slot_and_cross_epoch_forgeries_rejected<S: Suite>(
             signer: p,
             signature: Proof::Notarize(n_sig).into(),
         });
-
         let mut qs = verifier
             .decision
             .slot_signer(keys.decision.unwrap())
@@ -571,6 +587,7 @@ fn cross_role_cross_slot_and_cross_epoch_forgeries_rejected<S: Suite>(
         .unwrap();
     let n_light = prover.prove(n_cert.clone()).unwrap();
 
+    // The certificate must fail for another role, view, or epoch.
     assert!(!verifier.verify_certificate(&mut rng, f1_subj, &n_cert, &Sequential));
     assert!(!verifier.verify_certificate(
         &mut rng,
@@ -688,8 +705,8 @@ fn layout_boundary_fallback_and_duplicate_signer_rejection<S: Suite>(
         Err(AssemblyError::DuplicateSigner(_))
     ));
 
-    // Asymmetric layouts route each role independently from its own slot count:
-    // Notarize covers views 1..=2 while QUASI covers views 1..=4.
+    // Asymmetric layouts route each role independently from its own slot count. Notarize covers
+    // views 1..=2 while QUASI covers views 1..=4.
     type AsymSuite = Wots<WotsCBlake3W16, TreeLayout<2, 0>, QuasiBlake3Q16, TreeLayout<8, 0>>;
     let asym = fixture::<AsymSuite, ed25519::PrivateKey, _>(&mut rng, NS, EPOCH, 4, 4, 4);
     let n3 = asym.schemes[0]
@@ -728,6 +745,7 @@ fn optional_registrations_zero_partial_hybrid_and_lost_keys<S: Suite>(
         LightVerifier::<ed25519::PublicKey, S, ed25519::PublicKey>::new(NS, EPOCH, zero_cp)
             .unwrap();
 
+    // A fallback quorum verifies on full and light verifiers.
     let p1 = proposal(1);
     let n1_subj = Subject::Notarize { proposal: &p1 };
     let zero_votes: Vec<_> = zero.schemes[..q]
@@ -897,6 +915,7 @@ fn optional_registrations_zero_partial_hybrid_and_lost_keys<S: Suite>(
     assert!(matches!(old_n.signature.get().unwrap(), Proof::Notarize(_)));
     assert!(matches!(old_f.signature.get().unwrap(), Proof::Decision(_)));
 
+    // Reopen without trees and replay the old votes.
     let lost_s0 = Scheme::signer(
         NS,
         EPOCH,
@@ -911,6 +930,7 @@ fn optional_registrations_zero_partial_hybrid_and_lost_keys<S: Suite>(
     assert_eq!(lost_s0.apply_signature(&old_n.signature), None);
     assert_eq!(lost_s0.apply_signature(&old_f.signature), None);
 
+    // View 2 votes use the fallback key.
     let lost_n2 = lost_s0.sign_after(n2_subj, 0).unwrap();
     let f2_subj = Subject::Finalize { proposal: &p2 };
     let lost_f2 = lost_s0.sign_after(f2_subj, 0).unwrap();
@@ -923,6 +943,7 @@ fn optional_registrations_zero_partial_hybrid_and_lost_keys<S: Suite>(
         Proof::Fallback(_)
     ));
 
+    // A fresh verifier accepts both fallback votes.
     let check_verifier =
         Scheme::<ed25519::PublicKey, S, ed25519::PrivateKey>::verifier(NS, EPOCH, regs).unwrap();
     assert!(check_verifier.verify_attestation(&mut rng, n2_subj, &lost_n2, &Sequential));
@@ -956,7 +977,6 @@ fn assembly_prefers_one_time_and_skips_fallback<S: Suite>(
         .map(|s| s.sign_after(subj, 0).unwrap())
         .collect();
     votes.push(fallback_attestation(&schemes[q], subj));
-
     let cert = verifier.assemble(non_empty![@votes], &Sequential).unwrap();
     let Certificate::Notarize(ref inner) = cert else {
         panic!("certificate must be pure Notarize");
@@ -1053,7 +1073,6 @@ fn shrink_replaces_fallback_strips_surplus_and_reports_invalid<S: Suite>(
     let verified_local = [one_time_votes[0].clone()];
     let mut pending_local = one_time_votes[1..].to_vec();
     pending_local.push(bad_vote.clone());
-
     let (shrunk, invalid) = verifier.shrink(
         &mut rng,
         subj1,
@@ -1084,6 +1103,7 @@ fn shrink_replaces_fallback_strips_surplus_and_reports_invalid<S: Suite>(
     assert!(matches!(fb_null, Certificate::Fallback(_)));
     assert!(verifier.is_shrinkable(null1, &fb_null));
 
+    // One verified Decision vote replaces one fallback vote to form HybridDecision.
     let dec_votes: Vec<_> = schemes[..q]
         .iter()
         .map(|s| s.sign_after(null1, 0).unwrap())
@@ -1111,34 +1131,13 @@ fn shrink_replaces_fallback_strips_surplus_and_reports_invalid<S: Suite>(
         partial_dec
     );
 
-    // Pending Decision votes finish shrinking to pure Decision while ignoring a
-    // pending fallback vote and reporting wrong-slot and corrupted pending signers.
+    // Pending Decision votes finish shrinking to pure Decision while ignoring a pending fallback
+    // vote and reporting a wrong-slot pending signer.
     let bad_slot_dec = schemes[q].sign_after(timeout(3), 0).unwrap();
-    let bad_sig_dec = schemes[q]
-        .sign_after(
-            Subject::Finalize {
-                proposal: &wrong_p1,
-            },
-            0,
-        )
-        .unwrap();
-    let Proof::Decision(mut forged_dec_vote) = dec_votes[0].signature.get().unwrap().clone() else {
-        panic!("vote must be Proof::Decision");
-    };
-    let mut forged_bytes = forged_dec_vote.encode_mut();
-    let last = forged_bytes.len() - 1;
-    forged_bytes[last] ^= 0x01;
-    forged_dec_vote = DecodeExt::decode(forged_bytes.freeze()).unwrap();
     let bad_dec_signer = bad_slot_dec.signer;
-    let forged_dec_att = Attestation::<Scheme<ed25519::PublicKey, S, ed25519::PrivateKey>> {
-        signer: bad_dec_signer,
-        signature: Proof::Decision(forged_dec_vote).into(),
-    };
     let mut pending_dec = dec_votes[1..].to_vec();
     pending_dec.push(fallback_attestation(&schemes[q], null1));
     pending_dec.push(bad_slot_dec);
-    pending_dec.push(bad_sig_dec);
-    pending_dec.push(forged_dec_att);
     let (shrunk_dec, dec_invalid) = verifier.shrink(
         &mut rng,
         null1,
@@ -1154,6 +1153,31 @@ fn shrink_replaces_fallback_strips_surplus_and_reports_invalid<S: Suite>(
     let shrunk_dec_light = prover.prove(shrunk_dec).unwrap();
     assert!(matches!(shrunk_dec_light, Certificate::Decision(_)));
     assert!(light.verify_certificate(&mut rng, null1, &shrunk_dec_light, &Sequential));
+
+    // A pending Decision vote with the right slot and corrupted bytes is also reported invalid.
+    let Proof::Decision(mut forged_dec_vote) = dec_votes[0].signature.get().unwrap().clone() else {
+        panic!("vote must be Proof::Decision");
+    };
+    let mut forged_bytes = forged_dec_vote.encode_mut();
+    let last = forged_bytes.len() - 1;
+    forged_bytes[last] ^= 0x01;
+    forged_dec_vote = DecodeExt::decode(forged_bytes.freeze()).unwrap();
+    let forged_dec_att = Attestation::<Scheme<ed25519::PublicKey, S, ed25519::PrivateKey>> {
+        signer: bad_dec_signer,
+        signature: Proof::Decision(forged_dec_vote).into(),
+    };
+    let mut pending_forged = dec_votes[1..].to_vec();
+    pending_forged.push(forged_dec_att);
+    let (shrunk_forged, forged_invalid) = verifier.shrink(
+        &mut rng,
+        null1,
+        fb_null.clone(),
+        pending_forged,
+        once(&dec_votes[0]),
+        &Sequential,
+    );
+    assert_eq!(forged_invalid, vec![bad_dec_signer]);
+    assert!(matches!(shrunk_forged, Certificate::Decision(_)));
 
     // Wrong-epoch subjects and mismatched certificate variants leave the
     // certificate untouched.
@@ -1309,8 +1333,7 @@ fn construction_rejects_unsound_committees_duplicates_and_bad_keys() {
     dup_fb_regs[1].1.fallback = dup_fb_regs[0].1.fallback.clone();
     let dup_map = Map::try_from_iter(dup_fb_regs).unwrap();
     assert_eq!(
-        Scheme::<ed25519::PublicKey, TestWots, ed25519::PrivateKey>::verifier(NS, EPOCH, dup_map,)
-            .unwrap_err(),
+        WotsScheme::verifier(NS, EPOCH, dup_map).unwrap_err(),
         Error::DuplicateRegistration
     );
 
@@ -1475,6 +1498,7 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
     let v3 = schemes[3].sign_after(s1, 0).unwrap();
     assert!(!verifier.verify_attestation(&mut rng, s0, &v0, &Sequential));
 
+    // A valid hybrid certificate is rejected for view 0 and fits the light size bound.
     let hybrid_notarize = verifier
         .assemble(non_empty![v0.clone(), v1.clone(), v2.clone()], &Sequential)
         .unwrap();
@@ -1482,29 +1506,14 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
     assert!(!verifier.verify_certificate(&mut rng, s0, &hybrid_notarize, &Sequential));
     let hybrid_notarize_light = prover.prove(hybrid_notarize.clone()).unwrap();
     assert!(!light.verify_certificate(&mut rng, s0, &hybrid_notarize_light, &Sequential));
-    assert!(
-        hybrid_notarize_light.encode_size()
-            <= LightVerifier::<ed25519::PublicKey, TestWots, ed25519::PublicKey>::max_certificate_size(4)
-    );
+    assert!(hybrid_notarize_light.encode_size() <= WotsLight::max_certificate_size(4));
 
     // An empty encoded Fallback certificate is rejected at decode time.
     let empty_fb =
         individual::Certificate::new(Signers::new(4, empty::<Participant>()).unwrap(), Vec::new());
-    let empty_fb_wire = <Scheme<
-        ed25519::PublicKey,
-        TestWots,
-        ed25519::PrivateKey,
-    > as Verifier>::Certificate::Fallback(empty_fb.clone())
-    .encode();
+    let empty_fb_wire = WotsCertificate::Fallback(empty_fb.clone()).encode();
     assert!(matches!(
-        <Scheme<
-            ed25519::PublicKey,
-            TestWots,
-            ed25519::PrivateKey,
-        > as Verifier>::Certificate::decode_cfg(
-            empty_fb_wire,
-            &verifier.certificate_codec_config(),
-        ),
+        WotsCertificate::decode_cfg(empty_fb_wire, &verifier.certificate_codec_config()),
         Err(CodecError::Invalid(_, _))
     ));
 
@@ -1517,18 +1526,20 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
     assert!(!verifier.verify_certificate(&mut rng, s1, &empty_fb_hybrid, &Sequential));
     assert!(prover.prove(empty_fb_hybrid).is_none());
 
-    // Overlapping signers are rejected even when the union reaches quorum (both
-    // HybridNotarize and HybridDecision).
-    let dup_fb_att = schemes[0].fallback.sign(s1).unwrap();
+    // Overlapping signers in HybridNotarize are rejected even when distinct signers reach quorum.
+    let dup_fb_0 = schemes[0].fallback.sign(s1).unwrap();
+    let dup_fb_2 = schemes[2].fallback.sign(s1).unwrap();
     let dup_fb_cert = individual::Certificate::new(
-        Signers::new(4, once(dup_fb_att.signer)).unwrap(),
-        vec![dup_fb_att.signature],
+        Signers::new(4, [dup_fb_0.signer, dup_fb_2.signer]).unwrap(),
+        vec![dup_fb_0.signature, dup_fb_2.signature],
     );
     let dup_hybrid = Certificate::HybridNotarize(n_part.clone(), dup_fb_cert);
     assert!(!verifier.verify_certificate(&mut rng, s1, &dup_hybrid, &Sequential));
     let dup_hybrid_light = prover.prove(dup_hybrid).unwrap();
     assert!(!light.verify_certificate(&mut rng, s1, &dup_hybrid_light, &Sequential));
 
+    // Overlapping signers in HybridDecision are also rejected even when distinct signers reach
+    // quorum.
     let f1 = Subject::Finalize { proposal: &p1 };
     let q0 = schemes[0].sign_after(f1, 0).unwrap();
     let q1 = schemes[1].sign_after(f1, 0).unwrap();
@@ -1591,8 +1602,8 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
         AssemblyError::MalformedSignature(v0.signer)
     );
 
-    // Decision assembly rejects mixed slots, out-of-range slots, undecodable
-    // signatures, unknown signers, and sub-quorum inputs.
+    // Assembly rejects mixed and out-of-range Decision slots, then unknown signers, undecodable
+    // signatures, and sub-quorum inputs.
     let p3 = proposal(3);
     let f3 = Subject::Finalize { proposal: &p3 };
     let d1_slot4 = schemes[1].sign_after(f3, 0).unwrap();
@@ -1606,7 +1617,7 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
         panic!("vote must be Proof::Decision");
     };
     oob_dec.slot = u32::try_from(DecisionLayout::SLOTS).unwrap();
-    let oob_dec_att = Attestation::<Scheme<ed25519::PublicKey, TestWots, ed25519::PrivateKey>> {
+    let oob_dec_att = Attestation::<WotsScheme> {
         signer: q0.signer,
         signature: Proof::Decision(oob_dec).into(),
     };
@@ -1616,7 +1627,7 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
             .unwrap_err(),
         AssemblyError::MalformedSignature(q0.signer)
     );
-    let unknown_att = Attestation::<Scheme<ed25519::PublicKey, TestWots, ed25519::PrivateKey>> {
+    let unknown_att = Attestation::<WotsScheme> {
         signer: Participant::new(4),
         signature: v0.signature.clone(),
     };
@@ -1626,14 +1637,12 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
             .unwrap_err(),
         AssemblyError::UnknownSigner(Participant::new(4))
     );
+
+    // Overwrite the slot, which follows the signer and the tag, so the vote no longer decodes.
     let mut bad_proof_wire = v0.encode_mut();
     let slot_offset = v0.signer.encode_size() + 1;
     bad_proof_wire[slot_offset..slot_offset + 4].copy_from_slice(&u32::MAX.to_be_bytes());
-    let undecodable_att =
-        Attestation::<Scheme<ed25519::PublicKey, TestWots, ed25519::PrivateKey>>::decode(
-            bad_proof_wire.freeze(),
-        )
-        .unwrap();
+    let undecodable_att = Attestation::<WotsScheme>::decode(bad_proof_wire.freeze()).unwrap();
     assert_eq!(
         verifier
             .assemble(non_empty![undecodable_att], &Sequential)
@@ -1664,6 +1673,7 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
     assert!(light.verify_certificate(&mut rng, s1, &fb_hybrid_light, &Sequential));
     assert!(!bad_light.verify_certificate(&mut rng, s1, &fb_hybrid_light, &Sequential));
 
+    // A roster from another committee fails against the unchanged checkpoint.
     let other_committee =
         fixture::<TestWots, ed25519::PrivateKey, _>(&mut TestRng::new(92), NS, EPOCH, 4, 0, 0);
     let swapped_roster_light = match fb_hybrid_light.clone() {
@@ -1740,6 +1750,7 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
     };
     let corrupted_fb_hybrid_light = prover.prove(corrupted_fb_hybrid.clone()).unwrap();
 
+    // Each verifier returns one independent verdict per entry.
     let full_results = verifier.verify_certificates(
         &mut rng,
         &[
@@ -1787,6 +1798,7 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
     assert_eq!(opt_err.verified.len(), 1);
     assert_eq!(opt_err.verified[0].signer, v3.signer);
 
+    // An out-of-epoch subject marks every pending signer invalid.
     let wrong_epoch = Subject::<Hash>::Nullify {
         round: Round::new(EPOCH.next(), View::new(1)),
     };
@@ -1884,17 +1896,13 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
         .map(|s| s.fallback.sign(s1).unwrap().signature)
         .collect();
     let all_signers = Signers::new(4, (0..4).map(Participant::new)).unwrap();
-    let max_hybrid: <Scheme<ed25519::PublicKey, TestWots, ed25519::PrivateKey> as Verifier>::Certificate =
-        Certificate::HybridNotarize(
-            wots_consensus::Certificate::new(all_signers.clone(), all_n),
-            individual::Certificate::new(all_signers, all_fb),
-        );
-    let max_wire = max_hybrid.encode();
-    assert!(
-        max_wire.len()
-            <= Scheme::<ed25519::PublicKey, TestWots, ed25519::PrivateKey>::max_certificate_size(4)
+    let max_hybrid: WotsCertificate = Certificate::HybridNotarize(
+        wots_consensus::Certificate::new(all_signers.clone(), all_n),
+        individual::Certificate::new(all_signers, all_fb),
     );
-    let decoded = <Scheme<ed25519::PublicKey, TestWots, ed25519::PrivateKey> as Verifier>::Certificate::decode_cfg(
+    let max_wire = max_hybrid.encode();
+    assert!(max_wire.len() <= WotsScheme::max_certificate_size(4));
+    let decoded = WotsCertificate::decode_cfg(
         max_wire.clone(),
         &full_fx.verifier.certificate_codec_config(),
     )
@@ -1904,13 +1912,7 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
             .verifier
             .verify_certificate(&mut rng, s1, &decoded, &Sequential)
     );
-    assert!(
-        <Scheme<ed25519::PublicKey, TestWots, ed25519::PrivateKey> as Verifier>::Certificate::decode_cfg(
-            max_wire,
-            &3,
-        )
-        .is_err()
-    );
+    assert!(WotsCertificate::decode_cfg(max_wire, &3).is_err());
 
     // Size bounds match their declared saturating sums at u32::MAX participants.
     let slh_notarize = EngineOf::<SlhSuite>::max_certificate_size::<ed25519::PublicKey>(u32::MAX);
@@ -1939,9 +1941,7 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
             u32::MAX,
         );
     assert_eq!(
-        LightVerifier::<ed25519::PublicKey, SlhSuite, SlhPublicKey<SlhDsaSha2_128s>>::max_certificate_size(
-            u32::MAX
-        ),
+        SlhLight::max_certificate_size(u32::MAX),
         1usize.saturating_add(max(slh_light_n, slh_light_q).saturating_add(slh_light_fb))
     );
     assert!(Notarization::<SlhScheme, Hash>::max_encode_size(u32::MAX) > 0);
@@ -1951,7 +1951,8 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
 /// from non-attributable QUASI schemes and forwards certificates.
 #[test]
 fn reporter_drops_votes_and_forwards_certificates() {
-    assert!(!Scheme::<ed25519::PublicKey, TestWots, ed25519::PrivateKey>::is_attributable());
+    // Both suites report non-attributable.
+    assert!(!WotsScheme::is_attributable());
     assert!(!Scheme::<ed25519::PublicKey, TestSugar, ed25519::PrivateKey>::is_attributable());
 
     // Build a committee and an attributable reporter wrapping a collecting sink.
@@ -1959,7 +1960,6 @@ fn reporter_drops_votes_and_forwards_certificates() {
     let Fixture {
         schemes, verifier, ..
     } = fixture::<TestWots, ed25519::PrivateKey, _>(&mut rng, NS, EPOCH, 4, 4, 4);
-
     let collector = Collector::default();
     let mut reporter = AttributableReporter::new(
         TestRng::new(67),
@@ -1969,8 +1969,7 @@ fn reporter_drops_votes_and_forwards_certificates() {
         true,
     );
 
-    // Build two cryptographically valid conflicting fallback votes from signer
-    // 0 so verification passes and only the non-attributable filter drops it.
+    // Sign a quorum of Notarize votes and assemble their certificate.
     let p1 = proposal(1);
     let alt_p1 = Proposal::new(p1.round, p1.parent, Hash::from([0xee; 32]));
     let votes: Vec<_> = schemes
@@ -1979,6 +1978,8 @@ fn reporter_drops_votes_and_forwards_certificates() {
         .collect();
     let cert = Notarization::from_notarizes(&verifier, non_empty![@&votes], &Sequential).unwrap();
 
+    // Build two cryptographically valid conflicting fallback votes from signer 0 so verification
+    // passes and only the non-attributable filter drops the fault proof.
     let fb_v0 = Notarize {
         proposal: p1.clone(),
         attestation: fallback_attestation(&schemes[0], Subject::Notarize { proposal: &p1 }),
@@ -2001,6 +2002,7 @@ fn reporter_drops_votes_and_forwards_certificates() {
 /// peek_size and decode reject unknown tags.
 #[test]
 fn lazy_framing_slh_dsa_fallback_and_unknown_tag_rejection() {
+    // The largest proof is the 1-byte tag plus one 7,856-byte SLH-DSA-SHA2-128s signature.
     assert_eq!(SlhProof::MAX_ENCODE_SIZE, 1 + 7_856);
 
     // Produce one sample proof for each tag using SLH-DSA as the stateless fallback.
@@ -2008,7 +2010,6 @@ fn lazy_framing_slh_dsa_fallback_and_unknown_tag_rejection() {
     let Fixture {
         schemes, verifier, ..
     } = fixture::<SlhSuite, SlhPrivateKey<SlhDsaSha2_128s>, _>(&mut rng, NS, EPOCH, 5, 5, 5);
-
     let notarize_sample = schemes[0]
         .sign_after(
             Subject::Notarize {
@@ -2041,10 +2042,7 @@ fn lazy_framing_slh_dsa_fallback_and_unknown_tag_rejection() {
     let samples = [notarize_sample, quasi_sample, fallback_sample];
     for proof in &samples {
         let encoded = proof.encode();
-        assert_eq!(
-            SlhProof::peek_size(&encoded.clone(), &()).unwrap(),
-            encoded.len()
-        );
+        assert_eq!(SlhProof::peek_size(&encoded, &()).unwrap(), encoded.len());
         assert_eq!(SlhProof::decode(encoded).unwrap(), *proof);
     }
 
@@ -2093,6 +2091,8 @@ fn large_committees_end_to_end_and_exact_sizes() {
         LightVerifier::<ed25519::PublicKey, Wots100, ed25519::PublicKey>::new(NS, EPOCH, wots_cp)
             .unwrap();
 
+    // A Notarize quorum of 67 costs 1 tag byte, a 21-byte bitmap, and 244 bytes per W512 vote.
+    // The light proof adds 3,442 bytes for signer metadata and the shared chunk path.
     let p1 = proposal(1);
     let n_atts: Vec<_> = wots_fix.schemes[..67]
         .iter()
@@ -2115,6 +2115,7 @@ fn large_committees_end_to_end_and_exact_sizes() {
         &Sequential
     ));
 
+    // A Finalize quorum of 67 costs 1 tag byte, a 21-byte bitmap, and 36 bytes per Q1 vote.
     let f_atts: Vec<_> = wots_fix.schemes[..67]
         .iter()
         .map(|s| {
@@ -2151,6 +2152,8 @@ fn large_committees_end_to_end_and_exact_sizes() {
     )
     .unwrap();
 
+    // A Sugar Notarize quorum of 65 costs 1 tag byte, a 20-byte bitmap, and 148 bytes per
+    // S3W1024 vote, plus 3,378 bytes for the light proof.
     let s_atts: Vec<_> = sugar_fix.schemes[..65]
         .iter()
         .map(|s| {
@@ -2172,7 +2175,8 @@ fn large_committees_end_to_end_and_exact_sizes() {
         &Sequential
     ));
 
-    // Production 4,096/8,192-slot layouts validate at n = 100, 96, 63, and 62.
+    // Layouts with 4,096 Notarize slots and 8,192 Decision slots validate at n = 100, 96, 63,
+    // and 62.
     assert!(
         Wots::<WotsCBlake3W512, TreeLayout<4096, 0>, QuasiBlake3Q1, TreeLayout<8192, 0>>::validate(
             NZU32!(100)
@@ -2234,7 +2238,8 @@ fn standalone_prover_and_light_helpers<S: Suite>(#[case] _suite: PhantomData<S>,
         roster_commitment::<S>(prover.roster())
     );
 
-    // Open a full verifier and check that its epoch and checkpoint match the standalone prover.
+    // Open a full verifier, check its epoch, and compare its prover checkpoint with the
+    // standalone prover.
     let verifier = Scheme::<ed25519::PublicKey, S, ed25519::PrivateKey>::verifier(
         NS,
         EPOCH,
@@ -2281,7 +2286,7 @@ fn standalone_prover_and_light_helpers<S: Suite>(#[case] _suite: PhantomData<S>,
         .map(|s| s.sign_after(notarize_sub, 0).unwrap())
         .collect();
     let n_cert: FullCertificate<S, ed25519::PublicKey> = verifier
-        .assemble(non_empty![@n_votes.into_iter()], &Sequential)
+        .assemble(non_empty![@n_votes], &Sequential)
         .unwrap();
     assert!(
         n_cert.notarize().is_some() && n_cert.decision().is_none() && n_cert.fallback().is_none()
@@ -2300,7 +2305,7 @@ fn standalone_prover_and_light_helpers<S: Suite>(#[case] _suite: PhantomData<S>,
         .map(|s| s.sign_after(decision_sub, 0).unwrap())
         .collect();
     let d_cert: FullCertificate<S, ed25519::PublicKey> = verifier
-        .assemble(non_empty![@d_votes.into_iter()], &Sequential)
+        .assemble(non_empty![@d_votes], &Sequential)
         .unwrap();
     assert!(
         d_cert.notarize().is_none() && d_cert.decision().is_some() && d_cert.fallback().is_none()
@@ -2319,7 +2324,7 @@ fn standalone_prover_and_light_helpers<S: Suite>(#[case] _suite: PhantomData<S>,
         .map(|s| s.sign_after(fb_sub, 0).unwrap())
         .collect();
     let fb_cert: FullCertificate<S, ed25519::PublicKey> = verifier
-        .assemble(non_empty![@fb_votes.into_iter()], &Sequential)
+        .assemble(non_empty![@fb_votes], &Sequential)
         .unwrap();
     assert!(
         fb_cert.notarize().is_none()

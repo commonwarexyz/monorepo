@@ -597,10 +597,10 @@
 //! ### [scheme::quasi]
 //!
 //! [scheme::quasi] pairs view-assigned one-time keys with a mandatory stateless fallback key (such
-//! as SLH-DSA). Within each tree layout's slot capacity, [Wots](scheme::quasi::Wots)
-//! signs `Notarize` with WOTS+C and [Sugar](scheme::quasi::Sugar) signs `Notarize` with
-//! Salted Sugar-QUASI, while both sign `Finalize` and `Nullify` with Deterministic QUASI. Later
-//! views use the stateless fallback key.
+//! as SLH-DSA). Within each tree layout's slot capacity, [Wots](scheme::quasi::Wots) signs
+//! `Notarize` with WOTS+C and [Sugar](scheme::quasi::Sugar) signs `Notarize` with Salted
+//! Sugar-QUASI, while both sign `Finalize` and `Nullify` with Deterministic QUASI. Later views use
+//! the stateless fallback key.
 //!
 //! Validators may omit either one-time tree at registration or after losing its state.
 //! Certificates prefer one-time votes over fallback votes. Votes are not attributable. Use
@@ -1782,8 +1782,8 @@ mod tests {
         TreeLayout<64, 0>,
     >;
 
-    /// Checks that an online `quasi::Wots` committee reaches consensus across
-    /// one-time and fallback views.
+    /// Checks that an online `quasi::Wots` committee reaches consensus across one-time and
+    /// fallback views.
     #[test_group("slow")]
     #[test_traced]
     fn test_all_online_quasi_wots() {
@@ -1796,8 +1796,8 @@ mod tests {
         );
     }
 
-    /// Checks recovery from a crash after nullifying view 1. The 10-view run
-    /// spends the 8 one-time views and finishes on fallback keys.
+    /// Checks recovery from a crash after nullifying view 1 using `quasi::Wots`. The run outlasts
+    /// the 8 one-time views and finishes on fallback keys.
     #[test_group("slow")]
     #[test_traced]
     fn test_all_crash_after_nullify_quasi_wots() {
@@ -1809,8 +1809,8 @@ mod tests {
         );
     }
 
-    /// Checks that an online `quasi::Sugar` committee reaches consensus across
-    /// one-time and fallback views.
+    /// Checks that an online `quasi::Sugar` committee reaches consensus across one-time and
+    /// fallback views.
     #[test_group("slow")]
     #[test_traced]
     fn test_all_online_quasi_sugar() {
@@ -1823,8 +1823,8 @@ mod tests {
         );
     }
 
-    /// Checks progress with one validator offline across one-time and fallback
-    /// views with `quasi::Sugar` (100 views, n = 5, 32 one-time views).
+    /// Checks progress with one validator offline using `quasi::Sugar`, across one-time and
+    /// fallback views.
     #[test_group("slow")]
     #[test_traced]
     fn test_one_offline_quasi_sugar() {

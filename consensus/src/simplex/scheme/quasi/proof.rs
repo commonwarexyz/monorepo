@@ -36,7 +36,7 @@ pub enum Proof<N, D, F> {
     Notarize(N),
     /// One-time Deterministic QUASI `Finalize` or `Nullify` vote.
     Decision(D),
-    /// Stateless fallback vote (valid at any view).
+    /// Stateless fallback vote (valid at any nonzero view in the configured epoch).
     Fallback(F),
 }
 
@@ -119,15 +119,15 @@ impl<'a, N: arbitrary::Arbitrary<'a>, D: arbitrary::Arbitrary<'a>, F: arbitrary:
 
 /// A quorum certificate grouped by signing path.
 ///
-/// Hybrid variants combine one-time votes with fallback votes from distinct
-/// signers.
+/// Hybrid variants combine one-time votes with fallback votes from distinct signers.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Certificate<N, D, F> {
     /// Pure one-time `Notarize` quorum certificate (WOTS+C or Salted Sugar-QUASI).
     Notarize(N),
     /// Pure one-time Deterministic QUASI `Finalize` or `Nullify` certificate.
     Decision(D),
-    /// Pure stateless fallback quorum certificate (valid at any view).
+    /// Pure stateless fallback quorum certificate (valid at any nonzero view in the configured
+    /// epoch).
     Fallback(F),
     /// Mixed one-time `Notarize` and stateless fallback certificate.
     HybridNotarize(N, F),

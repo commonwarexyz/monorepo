@@ -96,7 +96,8 @@ mod tests {
     type StandardVariant = Standard<CodingB>;
     type CodingVariant = Coding<CodingB, RS, Sha256Hasher, PublicKey>;
 
-    /// WOTS+C / Deterministic QUASI suite with 4-view notarize and decision layouts for bound checks.
+    /// WOTS+C / Deterministic QUASI suite with 4-view notarize and decision layouts for bound
+    /// checks.
     type QuasiWots =
         quasi::Wots<WotsCBlake3W16, TreeLayout<4, 0>, QuasiBlake3Q16, TreeLayout<8, 0>>;
 
@@ -145,9 +146,8 @@ mod tests {
         }
         assert!(block + MAX_RESPONSE_OVERHEAD <= backfill);
 
-        // Sign each round's Notarize and Finalize once per validator so stateful
-        // schemes cover both roles at quorum and full committee size without
-        // reusing a slot.
+        // Sign each round's Notarize and Finalize once per validator so stateful schemes cover
+        // both roles at quorum and full committee size without reusing a slot.
         for &(epoch, view) in rounds {
             let proposal = Proposal::new(
                 Round::new(epoch, View::new(view)),
@@ -180,6 +180,10 @@ mod tests {
                         .unwrap()
                 })
                 .collect();
+
+            // Certificates from a quorum or every signer fit `max_certificate_size` and decode. A
+            // notarized response adds the backfill block to a notarization and a finalized
+            // response the application block to a finalization. Each fits the limit.
             for count in [
                 Widen::widen(schemes[0].participants().quorum::<S::Faults>()),
                 schemes.len(),
@@ -457,15 +461,15 @@ mod tests {
         }
     }
 
-    /// Checks that certificates from the WOTS+C fallback scheme and the QUASI
-    /// suites, including hybrid ones, fit their declared bounds.
+    /// Checks that certificates from the WOTS+C fallback scheme and the QUASI suites, including
+    /// hybrid ones, fit their declared bounds.
     #[test]
     fn epoch_bound_fallback_certificate_overhead() {
         let mut rng = test_rng();
         let epoch = Epoch::new(7);
 
-        // View 1 uses one-time keys. Views 5 and 20 are past both 4-view
-        // layouts and use fallback keys.
+        // View 1 uses one-time keys. Views 5 and 20 are past the 4-view layouts and use fallback
+        // keys.
         let rounds = [(epoch, 1), (epoch, 5), (epoch, 20)];
 
         // Every validator registers one-time roots and a fallback key.
@@ -474,7 +478,7 @@ mod tests {
                 &mut rng,
                 NAMESPACE,
                 epoch,
-                wots_c::fallback::Policy::Counter,
+                wots_c::fallback::Policy::Assigned,
                 4,
                 4,
             ),
@@ -492,10 +496,10 @@ mod tests {
             &rounds,
         );
 
-        // Partial registrations produce both HybridNotarize and HybridDecision
-        // certificates.
+        // Partial registrations (2 of 4 per role, quorum = 3) produce both HybridNotarize and
+        // HybridDecision certificates.
         check_encoding_rounds::<StandardVariant, _>(
-            quasi::fixture::<QuasiWots, PrivateKey, _>(&mut rng, NAMESPACE, epoch, 4, 2, 3),
+            quasi::fixture::<QuasiWots, PrivateKey, _>(&mut rng, NAMESPACE, epoch, 4, 2, 2),
             0,
             &rounds,
         );

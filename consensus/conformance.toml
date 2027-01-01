@@ -424,7 +424,7 @@ hash = "ab0a2b4da301f303b81e25c2c6bf3acfe3560106230c6e1ba591fe64971dce5b"
 
 ["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<SugarLightCertificate>"]
 n_cases = 65536
-hash = "0092318353882fb245c5f57bdbc2418c2560102afc53caae4a6c2ea9e752fa60"
+hash = "5b2371f4615cdb0169399b4327478c3f1fa133b51d216bbf165f6e466aebd16a"
 
 ["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<WotsCertificate>"]
 n_cases = 65536
@@ -432,7 +432,7 @@ hash = "788553e49d1b43ef5c15d16804b8cdb5132f22c79e4242182684064a52eee2cc"
 
 ["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<WotsLightCertificate>"]
 n_cases = 65536
-hash = "caa7c4b034eff201a64a1581266433e5dc9f49fa01c64288797ce35cd9ac6b4e"
+hash = "e7cbce31bc774664b9d7347b13b33c4a70b5b8eda7e7bc984c1ed2de574ede45"
 
 ["commonware_consensus::simplex::scheme::wots_c::fallback::tests::conformance::CodecConformance<Artifact<TestScheme,Hash>>"]
 n_cases = 64
