@@ -23,7 +23,7 @@ use commonware_consensus::{
     simplex::marshal::{
         self,
         coding::{Marshaled, MarshaledConfig, shards},
-        core::Actor as MarshalActor,
+        core::{Actor as MarshalActor, Interrupted},
         resolver::p2p as marshal_resolver,
         standard::{Inline, Standard},
     },
@@ -40,13 +40,17 @@ use commonware_runtime::{
     Clock, Handle, Metrics, Network as RNetwork, Resolver, Storage, Strategizer,
     buffer::paged::CacheRef,
 };
-use commonware_storage::{archive::prunable, translator::TwoCap};
+use commonware_storage::{
+    Error as _,
+    archive::{self, prunable},
+    translator::TwoCap,
+};
 use commonware_utils::{
     NZDuration, NZUsize,
     channel::{fallible::OneshotExt as _, oneshot},
     union,
 };
-use futures::{FutureExt as _, future::Shared};
+use futures::{FutureExt as _, TryFutureExt as _, future::Shared};
 use rand_core::CryptoRng;
 use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 use tracing::{info, warn};
@@ -96,8 +100,19 @@ where
     E: Strategizer + Clock + CryptoRng + RNetwork + Resolver + Metrics + Storage,
 {
     let (started, receiver) = oneshot::channel();
-    let handle = context.spawn(move |context| run(context, config, started));
+    let handle = context
+        .spawn(move |context| run(context, config, started).unwrap_or_else(|Interrupted| ()));
     (handle, receiver)
+}
+
+/// Opening an archive can be interrupted before marshal takes ownership.
+fn archive_error(name: &'static str) -> impl FnOnce(archive::Error) -> Interrupted {
+    move |error| {
+        if error.is_closed_or_aborted() {
+            return Interrupted;
+        }
+        panic!("{name} archive must open: {error}");
+    }
 }
 
 /// Returns the largest payload a node sends when at most `participants` validators vote.
@@ -161,7 +176,11 @@ fn archive_config<C>(
 ///            backfill, shards
 /// ```
 #[boxed]
-async fn run<E>(context: E, config: Config, started: oneshot::Sender<Started>)
+async fn run<E>(
+    context: E,
+    config: Config,
+    started: oneshot::Sender<Started>,
+) -> Result<(), Interrupted>
 where
     E: Strategizer + Clock + CryptoRng + RNetwork + Resolver + Metrics + Storage,
 {
@@ -287,13 +306,13 @@ where
         ),
     )
     .await
-    .expect("standard finalizations archive must open");
+    .map_err(archive_error("standard finalizations"))?;
     let std_blocks = prunable::Archive::init(
         context.child("finalized_blocks"),
         archive_config(&partition_prefix, "blocks", page_cache.clone(), ()),
     )
     .await
-    .expect("standard blocks archive must open");
+    .map_err(archive_error("standard blocks"))?;
     let genesis = Digested::compute(Block::genesis(), &Sequential).await;
     let (standard_actor, standard_marshal, _) = MarshalActor::init(
         context.child("standard_marshal"),
@@ -317,7 +336,7 @@ where
             strategy: strategy.clone(),
         },
     )
-    .await;
+    .await?;
 
     // Start the orchestrator and standard application at genesis or their durable position.
     let application = Application::new();
@@ -365,13 +384,13 @@ where
             ),
         )
         .await
-        .expect("coding finalizations archive must open");
+        .map_err(archive_error("coding finalizations"))?;
         let coding_blocks = prunable::Archive::init(
             context.child("coding_finalized_blocks"),
             archive_config(&partition_prefix, "coding-blocks", page_cache.clone(), ()),
         )
         .await
-        .expect("coding blocks archive must open");
+        .map_err(archive_error("coding blocks"))?;
         let (coding_actor, coding_marshal, _) = MarshalActor::init(
             context.child("coding_marshal"),
             coding_finalizations,
@@ -394,7 +413,7 @@ where
                 strategy: strategy.clone(),
             },
         )
-        .await;
+        .await?;
 
         // Publish the mailbox once the coding marshal can answer requests.
         let coding_application = Marshaled::new(
@@ -411,7 +430,7 @@ where
         let reporters = Reporters::from((coding_app, coding_orchestrator));
         let handle = coding_actor.start(reporters, shards_mailbox, coding_resolver);
         ready.send_lossy(coding_marshal.clone());
-        (coding_marshal, coding_application, handle)
+        Ok((coding_marshal, coding_application, handle))
     };
     let orchestrator_handle = orchestrator_actor.start(
         vote_network,
@@ -439,4 +458,5 @@ where
     ])
     .await;
     warn!(?stopped, "node stopped");
+    Ok(())
 }

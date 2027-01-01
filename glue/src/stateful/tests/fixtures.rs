@@ -581,7 +581,8 @@ where
             strategy: Sequential,
         },
     )
-    .await;
+    .await
+    .unwrap();
     let Some(reporter) = options.reporter else {
         return MarshalFixture {
             mailbox,

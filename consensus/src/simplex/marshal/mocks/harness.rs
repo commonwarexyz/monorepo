@@ -2198,7 +2198,8 @@ impl TestHarness for StandardHarness {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let actor_handle = actor.start(application.clone(), buffer.clone(), resolver);
 
         ValidatorSetup {
@@ -2378,7 +2379,8 @@ impl TestHarness for StandardHarness {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let application = Application::<B>::default();
         actor.start(application.clone(), buffer.clone(), resolver);
 
@@ -2949,7 +2951,8 @@ impl TestHarness for CodingHarness {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let actor_handle = actor.start(application.clone(), shard_mailbox.clone(), resolver);
 
         ValidatorSetup {
@@ -3152,7 +3155,8 @@ impl TestHarness for CodingHarness {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let application = Application::<CodingB>::default();
         actor.start(application.clone(), shard_mailbox.clone(), resolver);
 
@@ -6029,7 +6033,8 @@ where
         blocks,
         config,
     )
-    .await;
+    .await
+    .unwrap();
     let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
     let handle = match buffer {
         Some(buffer) => actor.start(application, buffer, (resolver_rx, resolver.clone())),

@@ -445,7 +445,8 @@ impl Node {
                 strategy: Sequential,
             },
         )
-        .await;
+        .await
+        .unwrap();
         let (delivered, deliveries) = mpsc::unbounded_channel();
         let buffer = Buffered::default();
         let (requests, peers) = handler::init(context.child("handler"), NZUsize!(MAILBOX));

@@ -228,39 +228,16 @@ where
     ///  crash    finalization 9 is lost, and block 9 was processed without one on disk
     /// ```
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if storage fails or interrupts startup. Use `try_init` if the caller can
-    /// stop when storage closes.
-    pub async fn init(
-        context: E,
-        finalizations_by_height: FC,
-        finalized_blocks: FB,
-        config: Config<P, ES, T, V::ApplicationBlock, V::Block, V::Commitment>,
-    ) -> (Self, Mailbox<P::Verifier, V, N>, Floor) {
-        Self::open(context, finalizations_by_height, finalized_blocks, config)
-            .await
-            .expect("marshal initialization interrupted")
-    }
-
-    /// Opens the same synced stores as [Self::init], returning [Interrupted] if storage
-    /// closes or a wait is aborted. No mailbox or floor is published in that case.
+    /// Returns [Interrupted] if storage closes or a wait is aborted. The caller must stop
+    /// without publishing a mailbox or floor.
     ///
     /// # Panics
     ///
     /// Panics on a storage failure or an inconsistent anchor.
-    #[commonware_macros::stability(ALPHA)]
-    pub async fn try_init(
-        context: E,
-        finalizations_by_height: FC,
-        finalized_blocks: FB,
-        config: Config<P, ES, T, V::ApplicationBlock, V::Block, V::Commitment>,
-    ) -> Result<(Self, Mailbox<P::Verifier, V, N>, Floor), Interrupted> {
-        Self::open(context, finalizations_by_height, finalized_blocks, config).await
-    }
-
     #[boxed]
-    async fn open(
+    pub async fn init(
         context: E,
         finalizations_by_height: FC,
         mut finalized_blocks: FB,

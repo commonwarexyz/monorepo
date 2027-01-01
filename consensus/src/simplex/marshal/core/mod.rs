@@ -22,12 +22,12 @@
 //!
 //! ```rust,ignore
 //! // Initialize with storage
-//! let (actor, mailbox, floor) = Actor::<S, Standard<B>>::init(
+//! let Ok((actor, mailbox, floor)) = Actor::<_, Standard<B>, _, _, _, _, _>::init(
 //!     context,
 //!     finalizations_archive,
 //!     blocks_archive,
 //!     config,
-//! ).await;
+//! ).await else { return };
 //! // `floor.processed()` records durable progress from acknowledgements or an installed floor.
 //!
 //! // Start with application and buffer
@@ -50,7 +50,6 @@ pub(crate) mod cache;
 mod certified;
 mod delivery;
 pub(crate) mod durability;
-#[commonware_macros::stability(ALPHA)]
 pub use durability::Interrupted;
 mod floor;
 pub use floor::{Cutoff, Floor, Processed};
