@@ -171,6 +171,12 @@ impl<const RATE: usize> Sponge<RATE> {
     ///
     /// Panics after [Self::finish].
     pub fn update(&mut self, input: &[u8]) {
+        self.assert_open();
+        self.update_open(input);
+    }
+
+    /// Works like [Self::update] for a sponge that is known to be unfinished.
+    pub(super) fn update_open(&mut self, input: &[u8]) {
         if input.len() < RATE - self.absorbed {
             add_bytes(&mut self.state, self.absorbed, input);
             self.absorbed += input.len();
@@ -189,6 +195,13 @@ impl<const RATE: usize> Sponge<RATE> {
     /// Panics after [Self::finish].
     #[inline]
     pub fn absorb<S: Simd>(&mut self, simd: S, input: &[u8]) {
+        self.assert_open();
+        self.absorb_open(simd, input);
+    }
+
+    /// Works like [Self::absorb] for a sponge that is known to be unfinished.
+    #[inline]
+    pub(super) fn absorb_open<S: Simd>(&mut self, simd: S, input: &[u8]) {
         simd.execute(Absorb {
             sponge: self,
             input,
@@ -206,6 +219,12 @@ impl<const RATE: usize> Sponge<RATE> {
     #[inline]
     pub fn absorb_block(&mut self, input: &mut &[u8]) -> Option<&mut [u64; WORDS]> {
         self.assert_open();
+        self.absorb_block_open(input)
+    }
+
+    /// Works like [Self::absorb_block] for a sponge that is known to be unfinished.
+    #[inline]
+    pub(super) fn absorb_block_open(&mut self, input: &mut &[u8]) -> Option<&mut [u64; WORDS]> {
         let (block, rest) = input.split_at(input.len().min(RATE - self.absorbed));
         add_bytes(&mut self.state, self.absorbed, block);
         self.absorbed += block.len();
@@ -323,13 +342,13 @@ impl<const RATE: usize> Shake<RATE> {
     /// Absorbs another part of the input.
     #[inline]
     pub fn update(&mut self, input: &[u8]) {
-        self.0.update(input);
+        self.0.update_open(input);
     }
 
     /// Absorbs another part of the input on the caller's SIMD backend.
     #[inline]
     pub fn absorb<S: Simd>(&mut self, simd: S, input: &[u8]) {
-        self.0.absorb(simd, input);
+        self.0.absorb_open(simd, input);
     }
 
     /// Absorbs through the next block boundary for batching with other states.
@@ -338,7 +357,7 @@ impl<const RATE: usize> Shake<RATE> {
     /// permute the returned state exactly once before absorbing more or finishing.
     #[inline]
     pub fn absorb_block(&mut self, input: &mut &[u8]) -> Option<&mut [u64; WORDS]> {
-        self.0.absorb_block(input)
+        self.0.absorb_block_open(input)
     }
 
     /// Ends the input and returns the state that squeezes the output.
@@ -398,7 +417,7 @@ impl<S: Simd, const RATE: usize> Operation<S> for Absorb<'_, RATE> {
 
         // Complete any block left by the preceding input.
         if sponge.absorbed != 0 {
-            let Some(state) = sponge.absorb_block(&mut input) else {
+            let Some(state) = sponge.absorb_block_open(&mut input) else {
                 return;
             };
             simd.execute(Permute(state));
@@ -537,7 +556,7 @@ fn hash_in<S: Simd, const RATE: usize, const N: usize>(
     output: &mut [u8; N],
 ) {
     for part in parts {
-        sponge.absorb(simd, part);
+        sponge.absorb_open(simd, part);
     }
     sponge.digest(
         SHA3_SUFFIX,

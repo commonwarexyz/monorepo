@@ -2,8 +2,8 @@
 use alloc::sync::Arc;
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Copying, DecodeExt as _, DecodeFixed as _, Encode as _, EncodeFixed as _,
-    Error as CodecError, FixedSize, Read, ReadExt, Write,
+    Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, EncodeSize as _,
+    Error as CodecError, FixedSize, Read, ReadExt, Write, varint::MAX_U32_VARINT_SIZE,
 };
 use commonware_cryptography::Secret;
 use commonware_formatting::Hex;
@@ -55,7 +55,7 @@ pub(super) mod private {
 
         /// Verifies `signature` over the concatenation of the parts in `message` under `context`,
         /// of at most 255 bytes, with pure `ML-DSA.Verify`. `public_key` and `signature` are
-        /// encodings of the sizes of `V`. The inputs are public, so nothing is wiped.
+        /// encodings of the sizes of `V`. This treats its inputs as public, so nothing is wiped.
         fn verify(public_key: &[u8], context: &[u8], message: &[&[u8]], signature: &[u8]) -> bool;
 
         /// Decodes the FIPS 204 private key `sk`.
@@ -108,6 +108,21 @@ impl<V: Variant> PrivateKey<V> {
 
 impl<V: Variant> commonware_cryptography::PrivateKey for PrivateKey<V> {}
 
+/// Calls `f` with the parts of [union_unique](commonware_utils::union_unique).
+///
+/// A backend that hashes the parts one by one makes no copy of the message, and the prefix needs no
+/// allocation.
+///
+/// # Panics
+///
+/// Panics if `namespace` is longer than `u32::MAX` bytes.
+fn with_parts<R>(namespace: &[u8], message: &[u8], f: impl FnOnce(&[&[u8]]) -> R) -> R {
+    let mut length = [0; MAX_U32_VARINT_SIZE];
+    namespace.len().write(&mut &mut length[..]);
+    let length = &length[..namespace.len().encode_size()];
+    f(&[length, namespace, message])
+}
+
 impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
     type Signature = Signature<V>;
     type PublicKey = PublicKey<V>;
@@ -115,10 +130,10 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
     fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
         // FIPS 204 caps the context string at 255 bytes and permits an empty default (`0x00 ||
         // 0x00` still separates pure ML-DSA from HashML-DSA). Because `namespace` is unbounded,
-        // domain separation lives in `union_unique(namespace, msg)` under an empty context. The
-        // backend takes its parts, so that no copy of the message is made here.
-        let message: &[&[u8]] = &[&namespace.len().encode(), namespace, msg];
-        let signature = V::Backend::sign(&self.keys.signing_key, &[], message);
+        // domain separation lives in `union_unique(namespace, msg)` under an empty context.
+        let signature = with_parts(namespace, msg, |message| {
+            V::Backend::sign(&self.keys.signing_key, &[], message)
+        });
         assert_eq!(signature.len(), Signature::<V>::SIZE);
         Signature {
             raw: signature.into(),
@@ -210,10 +225,11 @@ impl<V: Variant> commonware_cryptography::Verifier for PublicKey<V> {
     type Signature = Signature<V>;
 
     fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Self::Signature) -> bool {
-        // Match `Signer::sign`: domain-separate unbounded `namespace` with the parts of
-        // `union_unique` under an empty FIPS 204 context.
-        let message: &[&[u8]] = &[&namespace.len().encode(), namespace, msg];
-        V::Backend::verify(self.raw.as_ref(), &[], message, sig.raw.as_ref())
+        // Match `Signer::sign`: domain-separate unbounded `namespace` via `union_unique` under an
+        // empty FIPS 204 context.
+        with_parts(namespace, msg, |message| {
+            V::Backend::verify(self.raw.as_ref(), &[], message, sig.raw.as_ref())
+        })
     }
 }
 
@@ -535,6 +551,16 @@ mod tests {
 
     const NAMESPACE: &[u8] = b"test-namespace";
     const MESSAGE: &[u8] = b"test-message";
+
+    #[test]
+    fn parts_equal_union_unique() {
+        // The length of a namespace takes one, two or three bytes.
+        for len in [0, 127, 128, 16_384] {
+            let namespace = vec![7; len];
+            let joined = with_parts(&namespace, MESSAGE, |parts| parts.concat());
+            assert_eq!(joined, commonware_utils::union_unique(&namespace, MESSAGE));
+        }
+    }
 
     /// Test vectors and layout of a parameter set. Every variant of the parameter set must pass
     /// the vectors.

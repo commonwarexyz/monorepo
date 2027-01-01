@@ -662,6 +662,8 @@ pub mod fuzz {
         fn portable(self, simd: S) -> Self::Output {
             let (key, public_key) = generate::<S, P, K, L>(simd, &self.seed);
             let signature = sign::<S, P, K, L>(simd, &key, &self.context, &self.parts());
+            let joined = sign::<S, P, K, L>(simd, &key, &self.context, &[&self.message]);
+            assert_eq!(signature, joined, "the parts must sign as one message");
             let verify = |signature: &[u8]| {
                 verify::<S, P, K, L>(simd, &public_key, &self.context, &self.parts(), signature)
             };

@@ -65,10 +65,10 @@
 //! the secret parts of the expansion. The `ml-dsa` crate does not wipe the intermediate values
 //! of key generation and signing from the stack.
 //!
-//! A message can be secret, for example the summary of a transcript. Signing in the implementation
-//! of this crate makes no copy of the message, and signing in the others zeroizes the copy that
-//! they need. Verification treats the message as public. It leaves hashes of the message on the
-//! stack, and with aws-lc and the `ml-dsa` crate also a freed copy of the message.
+//! A message can be secret, for example the summary of a transcript. The implementation of this
+//! crate and the `ml-dsa` crate hash the message without a copy of it. aws-lc needs a copy, which
+//! signing zeroizes. Verification treats the message as public, so it frees that copy as it is, and
+//! every implementation can leave hashes of the message on the stack.
 //!
 //! In the implementation of this crate, key generation and signing also zeroize the buffers that
 //! hold seeds, hash states, masks, and values computed from a mask, on every way out. A kernel does

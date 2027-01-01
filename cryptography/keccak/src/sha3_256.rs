@@ -54,7 +54,7 @@ impl Hasher {
 
     /// Appends bytes to the current message.
     pub fn update(&mut self, bytes: &[u8]) -> &mut Self {
-        self.0.update(bytes);
+        self.0.update_open(bytes);
         self
     }
 
@@ -254,7 +254,7 @@ impl Pair<'_> {
         let mut states = [const { Sponge::<RATE>::new() }; 2];
         for (state, parts) in states.iter_mut().zip([self.left, self.right]) {
             for part in parts {
-                state.absorb(simd, part);
+                state.absorb_open(simd, part);
             }
         }
 
@@ -370,7 +370,7 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
         for (inputs, out) in self.inputs.chunks(width).zip(self.out.chunks_mut(width)) {
             if let [input] = inputs {
                 let mut state = Sponge::<RATE>::new();
-                state.absorb(simd, input.as_ref());
+                state.absorb_open(simd, input.as_ref());
                 state.digest(
                     self.suffix,
                     &mut out[0],
@@ -391,7 +391,7 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
             while sources.iter().all(|input| input.len() >= RATE) {
                 for (state, input) in states.iter_mut().zip(sources.iter_mut()) {
                     state
-                        .absorb_block(input)
+                        .absorb_block_open(input)
                         .expect("each input has a full block");
                 }
                 PermuteGroup(states).run(simd);
@@ -399,7 +399,7 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
 
             // Finish longer messages individually before sharing the padded permutation.
             for (state, input) in states.iter_mut().zip(sources) {
-                state.absorb(simd, input);
+                state.absorb_open(simd, input);
             }
             for state in states.iter_mut() {
                 state.pad_block(self.suffix);

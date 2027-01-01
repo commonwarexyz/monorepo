@@ -7,15 +7,19 @@
 use crate::{
     owners::{assert_clean, case},
     recorder::freed,
-    residue::{Residue, Seed, bytes, nothing, residue, residue_beside},
+    residue::{Public, Residue, Seed, bytes, nothing, residue, residue_beside},
 };
 use commonware_codec::{Copying, DecodeExt, Encode, FixedSize as _, Write as _};
-use commonware_cryptography::{Kem, Signer as _, Verifier as _};
+use commonware_cryptography::{
+    Kem, Signer as _, Verifier as _,
+    transcript::{Transcript, Version},
+};
+use commonware_cryptography_blake3::Blake3;
 use commonware_cryptography_keccak::shake256;
-use commonware_cryptography_ml_dsa::{self as ml_dsa, PrivateKey, Signature, Variant};
+use commonware_cryptography_ml_dsa::{self as ml_dsa, PrivateKey, PublicKey, Signature, Variant};
 use commonware_cryptography_ml_kem::{self as ml_kem};
 use commonware_math::algebra::Random as _;
-use commonware_utils::TestRng;
+use commonware_utils::{TestRng, union_unique};
 use std::hint::black_box;
 use zeroize::Zeroizing;
 
@@ -170,6 +174,80 @@ fn dsa<V: Variant>(name: &'static str) {
             ),
         ),
     ]);
+}
+
+/// Returns a transcript that commits to a secret and its signature under a fixed key.
+fn transcript<V: Variant>(seed: Seed) -> (Transcript<Blake3>, PublicKey<V>, Signature<V>) {
+    let key = PrivateKey::<V>::random(TestRng::new(0));
+    let mut transcript = Transcript::new(NAMESPACE, Version::V1);
+    transcript.commit(&bytes(seed)[..]);
+    let signature = transcript.sign(&key);
+    (transcript, key.public_key(), signature)
+}
+
+/// Checks that signing and verifying a transcript leaves the `beside` blocks and the signature, and
+/// nothing else that depends on what the transcript commits to.
+fn verify_transcript<V: Variant>(name: &'static str, beside: Public) {
+    let found = residue_beside(beside, nothing, |seed| {
+        let (transcript, public_key, signature) = transcript::<V>(seed);
+        assert!(transcript.verify(&public_key, &signature));
+    });
+    assert_clean([(name, found)]);
+}
+
+/// Returns the signature of a transcript.
+fn transcript_signature<V: Variant>(seed: Seed) -> Vec<Vec<u8>> {
+    vec![transcript::<V>(seed).2.to_vec()]
+}
+
+/// aws-lc verifies one slice, and verification treats the message as public. It therefore frees the
+/// joined message with the summary of the transcript as it is.
+fn transcript_signature_and_message<V: Variant>(seed: Seed) -> Vec<Vec<u8>> {
+    let (transcript, _, signature) = transcript::<V>(seed);
+    let summary = transcript.summarize();
+    vec![signature.to_vec(), union_unique(&[], &summary)]
+}
+
+#[test]
+fn ml_dsa_transcripts() {
+    use ml_dsa::{MlDsa44, MlDsa65, MlDsa87, native};
+    verify_transcript::<MlDsa44>("MlDsa44", transcript_signature_and_message::<MlDsa44>);
+    verify_transcript::<MlDsa65>("MlDsa65", transcript_signature_and_message::<MlDsa65>);
+    verify_transcript::<MlDsa87>("MlDsa87", transcript_signature_and_message::<MlDsa87>);
+    verify_transcript::<native::MlDsa44>(
+        "native::MlDsa44",
+        transcript_signature::<native::MlDsa44>,
+    );
+    verify_transcript::<native::MlDsa65>(
+        "native::MlDsa65",
+        transcript_signature::<native::MlDsa65>,
+    );
+    verify_transcript::<native::MlDsa87>(
+        "native::MlDsa87",
+        transcript_signature::<native::MlDsa87>,
+    );
+}
+
+/// Verification allocates the matrix in the native implementation and the joined message for
+/// aws-lc, and nothing else.
+#[test]
+fn ml_dsa_verification_allocates_one_block() {
+    fn blocks<V: Variant>() -> Vec<Vec<u8>> {
+        let key = PrivateKey::<V>::random(TestRng::new(0));
+        let (public_key, signature) = (key.public_key(), key.sign(NAMESPACE, MESSAGE));
+        freed(|| assert!(public_key.verify(NAMESPACE, MESSAGE, &signature)))
+    }
+
+    let message = union_unique(NAMESPACE, MESSAGE);
+    assert_eq!(blocks::<ml_dsa::MlDsa44>(), [&message[..]]);
+    assert_eq!(blocks::<ml_dsa::MlDsa65>(), [&message[..]]);
+    assert_eq!(blocks::<ml_dsa::MlDsa87>(), [&message[..]]);
+
+    // The matrix has four bytes per coefficient.
+    let sizes = |blocks: Vec<Vec<u8>>| blocks.iter().map(Vec::len).collect::<Vec<_>>();
+    assert_eq!(sizes(blocks::<ml_dsa::native::MlDsa44>()), [4 * 4 * 4 * N]);
+    assert_eq!(sizes(blocks::<ml_dsa::native::MlDsa65>()), [6 * 5 * 4 * N]);
+    assert_eq!(sizes(blocks::<ml_dsa::native::MlDsa87>()), [8 * 7 * 4 * N]);
 }
 
 #[test]

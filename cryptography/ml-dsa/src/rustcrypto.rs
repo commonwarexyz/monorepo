@@ -12,6 +12,7 @@ use crate::{MlDsa44, MlDsa65, MlDsa87};
 use ::ml_dsa::{
     EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, MlDsaParams, Seed, Signature,
     VerifyingKey,
+    signature::{MultipartSigner as _, MultipartVerifier as _},
 };
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
@@ -31,19 +32,28 @@ fn expand<P: MlDsaParams>(seed: &[u8; SEED_LENGTH]) -> (ExpandedSigningKey<P>, V
     (key, public_key)
 }
 
-/// Signs `message` under `context` with the deterministic variant of pure FIPS 204 `ML-DSA.Sign`.
-fn sign<P: MlDsaParams>(key: &ExpandedSigningKey<P>, context: &[u8], message: &[u8]) -> Vec<u8> {
-    key.sign_deterministic(message, context)
+/// Signs the concatenation of the parts in `message` under `context` with the deterministic variant
+/// of pure FIPS 204 `ML-DSA.Sign`.
+fn sign<P: MlDsaParams>(key: &ExpandedSigningKey<P>, context: &[u8], message: &[&[u8]]) -> Vec<u8> {
+    // Only the functions for an empty context take parts. Every key of this crate signs with an
+    // empty context. The message can be secret, so the copy for another context is wiped.
+    let signature = if context.is_empty() {
+        key.try_multipart_sign(message)
+    } else {
+        key.sign_deterministic(&Zeroizing::new(message.concat()), context)
+    };
+    signature
         .expect("ml-dsa must find a signature under a context of at most 255 bytes")
         .encode()
         .to_vec()
 }
 
-/// Verifies `signature` over `message` under `context` with pure FIPS 204 `ML-DSA.Verify`.
+/// Verifies `signature` over the concatenation of the parts in `message` under `context` with pure
+/// FIPS 204 `ML-DSA.Verify`.
 fn verify<P: MlDsaParams>(
     public_key: &[u8],
     context: &[u8],
-    message: &[u8],
+    message: &[&[u8]],
     signature: &[u8],
 ) -> bool {
     let public_key = EncodedVerifyingKey::<P>::try_from(public_key)
@@ -55,7 +65,13 @@ fn verify<P: MlDsaParams>(
     let Some(signature) = Signature::<P>::decode(&signature) else {
         return false;
     };
-    VerifyingKey::<P>::decode(&public_key).verify_with_context(message, context, &signature)
+    let public_key = VerifyingKey::<P>::decode(&public_key);
+    if context.is_empty() {
+        public_key.multipart_verify(message, &signature).is_ok()
+    } else {
+        // Only tests pass a context, so this copy of the message is not wiped.
+        public_key.verify_with_context(&message.concat(), context, &signature)
+    }
 }
 
 /// Implements [Backend] for [RustCrypto] and the parameter set `$variant` with the `ml-dsa`
@@ -70,9 +86,7 @@ macro_rules! impl_backend {
             }
 
             fn sign(key: &Self::SigningKey, context: &[u8], message: &[&[u8]]) -> Vec<u8> {
-                // The crate reads one slice. The message can be secret, so its copy is wiped.
-                let message = Zeroizing::new(message.concat());
-                sign::<$params>(key, context, &message)
+                sign::<$params>(key, context, message)
             }
 
             fn verify(
@@ -81,7 +95,7 @@ macro_rules! impl_backend {
                 message: &[&[u8]],
                 signature: &[u8],
             ) -> bool {
-                verify::<$params>(public_key, context, &message.concat(), signature)
+                verify::<$params>(public_key, context, message, signature)
             }
 
             #[cfg(test)]
