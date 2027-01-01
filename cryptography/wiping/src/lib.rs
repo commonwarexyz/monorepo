@@ -59,18 +59,21 @@
 //! the check above would call the case inconclusive. `residue::residue_in_noise` accepts it and has
 //! further limits:
 //!
-//! - It leaves out a word that differs between runs with one secret if each value of it is an
-//!   address or a small number, or has a half that is public or the same for all secrets. It does
-//!   not check what such a word holds. A secret goes unseen there if it is a number of at most
-//!   26 bits, takes the place of the low five bytes of an address, or fills only the other half. A
-//!   case bounds the number of words of each kind.
+//! - It skips a word that differs between runs with one secret if each value of it is an address or a
+//!   small number, if one of its halves never changes, or if each other value has a half that is
+//!   public for its secret.
+//! - What a skipped word holds is not checked. A case bounds the number of such words, and not what
+//!   they hold. The check finds regressions in the owners of a secret. It is no proof that the skipped
+//!   words hold none.
+//! - By accident, one skipped word can hide a number of at most 26 bits, six bytes beside the upper
+//!   bytes of an address, or the four bytes beside the other half. Bytes that are laid out for it can
+//!   carry a whole key.
 //! - Four bytes in a row excuse each other if a position of a public value has them for all eight
 //!   secrets, and if they have at least five different values.
 //!
 //! A stable word is compared byte by byte, so a copy of eight aligned bytes and a key with gaps
-//! between its words are found. A key that comes and goes, trades places with another block, or
-//! belongs to an earlier run makes the case inconclusive. The tests of `src/residue.rs` have a control
-//! for each.
+//! between its words are found. The tests of `src/residue.rs` have controls for a key that comes and
+//! goes, that trades places with another block, and that an earlier run or a whole pass left behind.
 //!
 //! For a field with few values, assert the exact contents of its block, as `src/secret.rs` does.
 //!

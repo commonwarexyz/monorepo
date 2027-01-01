@@ -28,11 +28,11 @@
 //! what the same poll left, and in the frames below a draw only what came after the last one.
 //! Production code does neither. An unwritten part can then also hold working values of an earlier
 //! poll, such as those of a key agreement or a signature. The cases do not see that. They show that no
-//! owner of a secret leaves a copy of it, except in the words that `residue_in_noise` leaves out.
+//! owner of a secret leaves a copy of it in a word that `residue_in_noise` checks.
 
 use crate::{
     recorder::{freed, read},
-    residue::{Noisy, Residue, SECRETS, Seed, nothing, residue, residue_in_noise},
+    residue::{Kind, Residue, SECRETS, Seed, nothing, residue, residue_in_noise},
 };
 use commonware_codec::{
     Copying, Decode as _, DecodeExt as _, Encode, Error as CodecError, FixedSize, Read,
@@ -60,8 +60,10 @@ use commonware_stream::{
 use commonware_utils::{TestRng, sync::Mutex};
 use rand_core::{CryptoRng, Rng as _, TryCryptoRng, TryRng};
 use std::{
+    any::type_name,
     collections::VecDeque,
     convert::Infallible,
+    fmt::Debug,
     future::{self, Future, poll_fn},
     hint::black_box,
     marker::PhantomData,
@@ -835,31 +837,36 @@ fn public<S: Setup>(seed: Seed, fault: Fault, limit: usize) -> Vec<Vec<u8>> {
     public
 }
 
-/// Most words that a case may leave out because all their values are addresses or small numbers. Their
-/// number depends on the state of the heap.
+/// Most words with addresses or small numbers that a case may skip. Their number depends on the state
+/// of the heap.
 const ADDRESSES: usize = 40;
 
-/// Most other words that a case may leave out. They have half of an address beside a field of four
-/// bytes.
+/// Most other words that a case may skip.
 const HALVES: usize = 4;
 
-/// Returns the blocks that hold part of the secret of a case.
-fn dependent(public: impl Fn(Seed) -> Vec<Vec<u8>>, run: impl Fn(Seed) + Sync) -> Vec<Residue> {
-    let Noisy {
-        found,
-        addresses,
-        halves,
-    } = residue_in_noise(public, run).unwrap();
+/// Returns the blocks that hold part of the secret of a case. A failure prints the `case` and the words
+/// that were skipped.
+fn dependent(
+    case: impl Debug,
+    public: impl Fn(Seed) -> Vec<Vec<u8>>,
+    run: impl Fn(Seed) + Sync,
+) -> Vec<Residue> {
+    let noisy = residue_in_noise(public, run).unwrap_or_else(|error| panic!("{case:?}: {error:?}"));
+    let words = noisy.skipped.iter();
+    let addresses = words.filter(|word| word.kind == Kind::Address).count();
+    let halves = noisy.skipped.len() - addresses;
     assert!(
         addresses <= ADDRESSES && halves <= HALVES,
-        "left out {addresses} words with addresses and {halves} with a half of one"
+        "{case:?}: skipped {addresses} words with addresses and {halves} others: {:#?}",
+        noisy.skipped
     );
-    found
+    noisy.found
 }
 
 /// Checks a connection that ends by itself.
 fn completed<S: Setup>(fault: Fault) {
     let found = dependent(
+        (type_name::<S>(), fault),
         |seed| public::<S>(seed, fault, ALL),
         |seed| {
             let outcome = connect::<S>(number(seed), fault, ALL);
@@ -873,6 +880,7 @@ fn completed<S: Setup>(fault: Fault) {
 /// Checks a connection of which both sides are dropped after `limit` polls.
 fn dropped<S: Setup>(limit: usize) {
     let found = dependent(
+        (type_name::<S>(), "dropped after poll", limit),
         |seed| public::<S>(seed, HONEST, limit),
         |seed| assert_eq!(connect::<S>(number(seed), HONEST, limit).polls, limit),
     );
@@ -947,6 +955,7 @@ fn signed_connections() {
 #[test]
 fn check_finds_a_leaking_signer() {
     let found = dependent(
+        "leaking signer",
         |seed| public::<Signed<true>>(seed, HONEST, ALL),
         |seed| {
             connect::<Signed<true>>(number(seed), HONEST, ALL);
@@ -985,6 +994,7 @@ fn check_finds_an_ack_that_was_not_sent() {
         })
         .collect();
     let found = dependent(
+        "unsent Ack",
         |seed| public::<Peers>(seed, HONEST, limit),
         |seed| {
             let seed = number(seed);
@@ -1090,6 +1100,7 @@ fn rejected_ephemeral_keys() {
     fn rejected<const SIDE: usize>() {
         type Rejected<const SIDE: usize> = Named<LowOrder<SIDE>, Blake3>;
         let found = dependent(
+            ("rejected key", SIDE),
             |seed| public::<Rejected<SIDE>>(seed, HONEST, ALL),
             |seed| {
                 let outcome = connect::<Rejected<SIDE>>(number(seed), HONEST, ALL);
@@ -1134,6 +1145,7 @@ impl Kem for Leaky {
 fn check_finds_a_copy_in_a_connection() {
     type Leaks = Named<Leaky, Blake3>;
     let found = dependent(
+        "copy of a shared secret",
         |seed| public::<Leaks>(seed, HONEST, ALL),
         |seed| {
             connect::<Leaks>(number(seed), HONEST, ALL);
@@ -1217,7 +1229,7 @@ fn handshake_steps() {
             }
             public
         }
-        let found = dependent(public::<K>, |seed| {
+        let found = dependent(type_name::<K>(), public::<K>, |seed| {
             black_box(steps::<K>(seed));
         });
         assert_eq!(found, []);

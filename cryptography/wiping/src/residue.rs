@@ -1,11 +1,11 @@
 //! Finds the bytes of freed blocks that depend on a secret.
 
-use crate::recorder::{CAPACITY, FILL, STACK, freed};
+use crate::recorder::{FILL, STACK, freed};
 use commonware_utils::{TestRng, sync::Mutex};
 use rand_core::Rng as _;
 use std::{
     array,
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     hash::Hash,
     hint::black_box,
     panic::{catch_unwind, resume_unwind},
@@ -33,12 +33,12 @@ const PART: usize = 4;
 /// Size of an aligned word that can hold an address.
 const WORD: usize = 2 * PART;
 
-/// Number of low bits in which the addresses of one region of memory differ.
+/// Number of low bits in which the addresses of one region of memory differ. Their upper bits are equal
+/// or differ by one, because a region can lie on both sides of a boundary.
 const REGION: u32 = 40;
 
-/// Bound of the numbers that count as small. It is above the numbers of threads and the sizes that the
-/// allocator works with, of which the log of a run is the largest.
-const SMALL: usize = 2 * CAPACITY;
+/// Bound of the numbers that count as small. It is empirical, and above every one that the cases showed.
+const SMALL: usize = 1 << 26;
 
 /// The secret of one run. A case draws every secret value from it.
 pub type Seed = TestRng;
@@ -232,40 +232,62 @@ fn part(bytes: &[u8], at: usize) -> Option<[u8; PART]> {
     bytes.get(at..)?.first_chunk().copied()
 }
 
+/// Why [residue_in_noise] skips a word.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Each value is an address or a small number.
+    Address,
+    /// One half of each other value is public or never changes. Holds the values.
+    Half(BTreeSet<String>),
+}
+
+/// A word that [residue_in_noise] does not check.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Skipped {
+    /// Size of the block.
+    pub size: usize,
+    /// Position of the word in the block.
+    pub offset: usize,
+    /// Why the check skips it.
+    pub kind: Kind,
+}
+
 /// What [residue_in_noise] found.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Noisy {
     /// The blocks that hold part of the secret.
     pub found: Vec<Residue>,
-    /// Number of words left out because each of their values is an address or a small number.
-    pub addresses: usize,
-    /// Number of other words left out, in which one half is public or the same for all secrets.
-    pub halves: usize,
+    /// The words that were not checked.
+    pub skipped: Vec<Skipped>,
 }
 
 /// Works like [residue] for a case that frees blocks with parts that nothing wrote.
 ///
 /// A future has a place for each of its states, and an enum has the size of its largest variant. A
 /// move to the heap also copies what the stack held in the unused rest. That can be an address or
-/// part of one, and which one it is depends on earlier runs. The check can leave out such a word:
+/// part of one, and which one it is depends on earlier runs. The check skips such a word:
 ///
 /// ```text
 ///     the same in all runs with one secret            compared byte by byte
-///     every value is plain                            left out, counts in addresses
-///     every value is plain, or one half of it is      left out, counts in halves
-///       public or the same for all secrets of
-///       the pass
+///     every value is plain                            skipped, Kind::Address
+///     one half has one value in all runs of the       skipped, Kind::Half
+///       case, or every value is plain or has a
+///       half that is public for its own secret
 ///     anything else                                   inconclusive
 /// ```
 ///
-/// See [plain] for what counts as an address or a small number. What a left-out word holds is not
-/// checked. A secret can be in it if it is a number below [SMALL], takes the place of the low five
-/// bytes of an address, or fills only the other half. A case therefore bounds both counts.
+/// See [plain] for what counts as an address or a small number.
+///
+/// What a skipped word holds is not checked. The check finds regressions in the owners of a secret. It
+/// does not show that the skipped words hold no secret, and bytes that are laid out for it can carry a
+/// whole key through them. One word can hide a number below [SMALL], six bytes beside the upper bytes
+/// of an address, or four bytes beside the other half. A case therefore bounds the number of skipped
+/// words.
 ///
 /// Four bytes in a row of a compared word do not count if a position of a public value has them for
 /// every secret, and if they have at least [PUBLIC_VALUES] different values. Single bytes of a public
 /// point can have fewer. A part that is public at another position counts, because the choice of the
-/// position can be the secret.
+/// position can be the secret. Four bytes that are missing for one of the secrets excuse nothing.
 pub fn residue_in_noise(
     public: impl Fn(Seed) -> Vec<Vec<u8>>,
     run: impl Fn(Seed) + Sync,
@@ -275,11 +297,12 @@ pub fn residue_in_noise(
     let values: Blocks = array::from_fn(|index| public(TestRng::new(index as u64)));
     let bytes = columns(&values, |value, at| value.get(at).copied());
     let parts = columns(&values, part);
-    let known: HashSet<_> = values
-        .iter()
-        .flatten()
-        .flat_map(|value| value.windows(PART))
-        .collect();
+    let known: [HashSet<_>; SECRETS] = values.each_ref().map(|values| {
+        values
+            .iter()
+            .flat_map(|value| value.windows(PART))
+            .collect()
+    });
 
     let secret = |block: usize, at: usize| {
         let column = column(first, block, at);
@@ -287,14 +310,13 @@ pub fn residue_in_noise(
         depends(column)
             && !bytes.contains(&column)
             && !starts.any(|start| {
-                let part = |index: usize| part(first[index].get(block)?, start);
-                parts.contains(&array::from_fn(part))
+                let column = array::from_fn(|index| part(first[index].get(block)?, start));
+                column.iter().all(Option::is_some) && parts.contains(&column)
             })
     };
     let mut noisy = Noisy {
         found: Vec::new(),
-        addresses: 0,
-        halves: 0,
+        skipped: Vec::new(),
     };
     for block in 0..count(&passes) {
         let size = sizes(first, block).into_iter().flatten().max().unwrap();
@@ -309,13 +331,23 @@ pub fn residue_in_noise(
             if words.iter().all(|word| *word == words[0]) {
                 let word = start..size.min(start + WORD);
                 bytes += word.filter(|&at| secret(block, at)).count();
-            } else if words.iter().flatten().all(|word| plain(word)) {
-                noisy.addresses += 1;
-            } else if words.iter().all(|pass| half_is_shared(pass, &known)) {
-                noisy.halves += 1;
-            } else {
-                return Err(Inconclusive::Contents { block, size });
+                continue;
             }
+            let kind = if words.iter().flatten().all(|word| plain(word)) {
+                Kind::Address
+            } else if half_is_known(&words, &known) {
+                Kind::Half(words.iter().flatten().map(|word| hex(word)).collect())
+            } else {
+                // The values tell an address of a new form from a leak. Only a failed test shows them.
+                let values = words.map(|pass| pass.map(hex));
+                eprintln!("the word at {start} of block {block}, by pass and secret: {values:?}");
+                return Err(Inconclusive::Contents { block, size });
+            };
+            noisy.skipped.push(Skipped {
+                size,
+                offset: start,
+                kind,
+            });
         }
         if bytes > 0 {
             noisy.found.push(Residue { size, bytes });
@@ -324,56 +356,71 @@ pub fn residue_in_noise(
     Ok(noisy)
 }
 
-/// Returns whether a word is an address or a number below [SMALL]. An address can take these forms:
+/// Returns a word as the number that it holds, in hex.
+fn hex(word: &[u8]) -> String {
+    word.iter()
+        .rev()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Returns whether a word is an address or a number below [SMALL].
+fn plain(word: &[u8]) -> bool {
+    // The binary, the heap and the stack each have their own region.
+    static BINARY: u8 = 0;
+    let known = [
+        (&raw const BINARY).addr(),
+        (&raw const *Box::new(0u8)).addr(),
+        (&raw const word).addr(),
+    ];
+    word.try_into()
+        .is_ok_and(|word| is_plain(usize::from_ne_bytes(word), &known))
+}
+
+/// Works like [plain] for a process with these addresses. Only the upper bits of an address are compared.
+/// It can take these forms:
 ///
 /// ```text
 ///     00007f5a6c004b40    as it is
+///     00007f026c004b40    with a tag in place of its fifth byte
 ///     007f5a6c004b4001    behind the tag of an enum
 ///     02007f5a6c004b40    before such a tag
 ///     00000007f5a6c004    without its low 12 bits, as glibc stores the end of a list of free blocks
 ///     aaaaaaaaaaaaae9b    as a distance that the recorder marked
 /// ```
-fn plain(word: &[u8]) -> bool {
-    // The binary, the heap and the stack each have their own upper bits.
-    static BINARY: u8 = 0;
-    let regions = [
-        (&raw const BINARY).addr(),
-        (&raw const *Box::new(0u8)).addr(),
-        (&raw const word).addr(),
-    ]
-    .map(|address| address >> REGION);
-    word.try_into().is_ok_and(|word| {
-        let word = usize::from_ne_bytes(word);
-        let distance = word ^ usize::from_ne_bytes([FILL; WORD]);
-        word.cast_signed().unsigned_abs() < SMALL
-            || distance <= STACK
-            || [
-                word >> REGION,
-                word >> 8 >> REGION,
-                word << 8 >> 8 >> REGION,
-                word >> (REGION - 12),
-            ]
-            .iter()
-            .any(|region| regions.contains(region))
-    })
+fn is_plain(word: usize, known: &[usize]) -> bool {
+    word.cast_signed().unsigned_abs() < SMALL
+        || word ^ usize::from_ne_bytes([FILL; WORD]) <= STACK
+        || [
+            word >> REGION,
+            word >> 8 >> REGION,
+            word << 8 >> 8 >> REGION,
+            word >> (REGION - 12),
+        ]
+        .iter()
+        .any(|region| {
+            let mut known = known.iter();
+            known.any(|address| (address >> REGION).abs_diff(*region) <= 1)
+        })
 }
 
-/// Returns whether each word of a pass is [plain], or one half of it is in `known` or the same for all
-/// secrets.
+/// Returns whether one half of a word is the same in all runs, or each value of the word is [plain] or
+/// has a half in the public values of its secret.
 ///
-/// It is not enough that some secrets share a half. A run can leave its key to the run after it, and
-/// the key then shows up under another secret.
-fn half_is_shared(pass: &[&[u8]; SECRETS], known: &HashSet<&[u8]>) -> bool {
-    let half = |word: usize, half: usize| pass[word].chunks(PART).nth(half);
-    (0..SECRETS).all(|index| {
-        plain(pass[index])
-            || (0..2).any(|at| {
-                half(index, at).is_some_and(|value| {
-                    known.contains(value)
-                        || (0..SECRETS).all(|other| half(other, at) == Some(value))
-                })
+/// It is not enough that the runs of one pass share a half. A run can leave its key to the runs after
+/// it, and the key then shows up under other secrets.
+fn half_is_known(words: &[[&[u8]; SECRETS]; PASSES], known: &[HashSet<&[u8]>; SECRETS]) -> bool {
+    let fixed = (0..WORD / PART).any(|at| {
+        let first = part(words[0][0], at * PART);
+        let mut words = words.iter().flatten();
+        first.is_some() && words.all(|word| part(word, at * PART) == first)
+    });
+    fixed
+        || words.iter().all(|pass| {
+            pass.iter().zip(known).all(|(word, known)| {
+                plain(word) || word.chunks(PART).any(|half| known.contains(half))
             })
-    })
+        })
 }
 
 /// Returns 64 secret bytes.
@@ -388,8 +435,7 @@ fn check(public: Public, expected: Result<Vec<Residue>, Inconclusive>, run: impl
     assert_eq!(residue(public, &run), expected);
     let expected = expected.map(|found| Noisy {
         found,
-        addresses: 0,
-        halves: 0,
+        skipped: vec![],
     });
     assert_eq!(residue_in_noise(public, &run), expected);
 }
@@ -627,8 +673,7 @@ fn check_does_not_pass_a_secret_in_part_of_an_address() {
     assert_ne!(residue(nothing, run), Ok(vec![]));
     let clean = Noisy {
         found: vec![],
-        addresses: 0,
-        halves: 0,
+        skipped: vec![],
     };
     assert_ne!(residue_in_noise(nothing, run), Ok(clean));
 }
@@ -659,8 +704,11 @@ fn noise_leaves_out_words_with_an_address() {
     };
     let expected = Ok(Noisy {
         found: vec![Residue { size: 16, bytes: 8 }],
-        addresses: 1,
-        halves: 0,
+        skipped: vec![Skipped {
+            size: 16,
+            offset: 8,
+            kind: Kind::Address,
+        }],
     });
     for inside in [false, true] {
         assert_eq!(
@@ -686,12 +734,15 @@ fn noise_rejects_a_word_that_comes_and_goes() {
         })
     };
     assert_eq!(find(8), Err(Inconclusive::Contents { block: 0, size: 8 }));
-    let missed = Noisy {
-        found: vec![],
-        addresses: 0,
-        halves: 1,
+    let [skipped] = &find(4).unwrap().skipped[..] else {
+        panic!("the check must skip one word");
     };
-    assert_eq!(find(4), Ok(missed));
+    let Kind::Half(values) = &skipped.kind else {
+        panic!("{skipped:?}");
+    };
+    assert_eq!((skipped.size, skipped.offset), (8, 0));
+    assert_eq!(values.len(), SECRETS + 1);
+    assert!(values.iter().all(|value| value.starts_with("00000000")));
 }
 
 #[test]
@@ -723,6 +774,24 @@ fn plain_words_are_addresses_and_small_numbers() {
     }
 }
 
+/// The addresses of a region can lie on both sides of a boundary of their upper bits.
+#[test]
+fn addresses_of_a_region_can_have_other_upper_bits() {
+    let known = [0x7f00_0400_0030];
+    for word in [
+        0x7eff_b800_0030,
+        0x7e02_b800_0030,
+        0x7eff_b800_0030 << 8 | 1,
+        2 << 56 | 0x7eff_b800_0030,
+        0x7eff_b800_0030 >> 12,
+    ] {
+        assert!(is_plain(word, &known), "{word:x}");
+    }
+    for word in [0x7dff_b800_0030, 0x8100_0400_0030] {
+        assert!(!is_plain(word, &known), "{word:x}");
+    }
+}
+
 /// Each run frees the key of the run before it. The order of the runs differs between passes, so a key
 /// shows up under several secrets.
 #[test]
@@ -732,6 +801,43 @@ fn noise_rejects_the_key_of_an_earlier_run() {
         let mut last = LAST.lock();
         black_box(last.to_vec());
         last.copy_from_slice(&bytes(seed)[..32]);
+    });
+    assert!(found.is_err(), "{found:?}");
+}
+
+/// Every run frees the key of the first run of its pass, or zeros in every other pass.
+#[test]
+fn noise_rejects_a_key_that_a_whole_pass_shares() {
+    for cleared in [usize::MAX, 2] {
+        static FIRST: Mutex<[u8; 32]> = Mutex::new([0; 32]);
+        let runs = AtomicUsize::new(0);
+        let found = residue_in_noise(nothing, |seed| {
+            let run = runs.fetch_add(1, Ordering::Relaxed);
+            let mut first = FIRST.lock();
+            if run.is_multiple_of(SECRETS) {
+                first.copy_from_slice(&bytes(seed)[..32]);
+                if (run / SECRETS + 1).is_multiple_of(cleared) {
+                    first.fill(0);
+                }
+            }
+            black_box(first.to_vec());
+        });
+        assert!(found.is_err(), "{found:?}");
+    }
+}
+
+/// Each word has four bytes that only another secret makes public, which one depends on the pass.
+#[test]
+fn noise_rejects_a_half_that_another_secret_makes_public() {
+    fn public(seed: Seed) -> Vec<Vec<u8>> {
+        vec![bytes(seed)[32..36].to_vec()]
+    }
+    let runs = AtomicUsize::new(0);
+    let found = residue_in_noise(public, |seed| {
+        let secret = bytes(seed);
+        let other = (index(&secret) + 1 + earlier_passes(&runs)) % SECRETS;
+        let other = public(TestRng::new(other as u64));
+        black_box([&secret[..4], &other[0]].concat());
     });
     assert!(found.is_err(), "{found:?}");
 }
@@ -786,6 +892,22 @@ fn check_finds_short_secrets_among_public_values() {
     });
 }
 
+/// The secrets with a single byte in the block have no public value, and no four bytes to compare. The
+/// other bytes of the block are public.
+#[test]
+fn check_finds_short_secrets_beside_missing_public_values() {
+    fn pattern(seed: Seed) -> Vec<Vec<u8>> {
+        let secret = bytes(seed);
+        let values = (index(&secret) < 5).then(|| secret[..4].to_vec());
+        values.into_iter().collect()
+    }
+    check(pattern, one(4, 1), |seed| {
+        let secret = bytes(seed);
+        let part = if index(&secret) < 5 { 0..4 } else { 32..33 };
+        black_box(secret[part].to_vec());
+    });
+}
+
 /// The top byte of a coordinate can have few values. It is public with the bytes beside it.
 #[test]
 fn noise_excuses_a_public_byte_with_few_values() {
@@ -800,8 +922,7 @@ fn noise_excuses_a_public_byte_with_few_values() {
     assert_eq!(residue(coordinate, run), one(8, 1));
     let expected = Noisy {
         found: vec![],
-        addresses: 0,
-        halves: 0,
+        skipped: vec![],
     };
     assert_eq!(residue_in_noise(coordinate, run), Ok(expected));
 }

@@ -16,7 +16,7 @@ use std::{
 pub const FILL: u8 = 0xaa;
 
 /// Bytes that the log of one run can hold.
-pub const CAPACITY: usize = 32 << 20;
+const CAPACITY: usize = 32 << 20;
 
 /// Size of the stack of a run.
 pub const STACK: usize = 8 << 20;
