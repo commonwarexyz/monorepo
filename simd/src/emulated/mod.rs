@@ -2,8 +2,9 @@
 //!
 //! These tokens select their corresponding operation paths without using native SIMD
 //! instructions. Vectors preserve lane order and wrapping arithmetic at each profile's
-//! width. That width is 64 bits for [`EmulatedScalar`], 128 bits for [`EmulatedNeon`] and
-//! [`EmulatedArmV9`], 256 bits for [`EmulatedX86V3`], and 512 bits for [`EmulatedX86V4C`].
+//! width. That width is 64 bits for [`EmulatedScalar`], 128 bits for [`EmulatedNeon`],
+//! [`EmulatedArmV9`], and [`EmulatedWasmSimd128`], 256 bits for [`EmulatedX86V3`], and
+//! 512 bits for [`EmulatedX86V4C`].
 //! [`EmulatedScalar`] and [`EmulatedX86V3`] execute the portable path.
 //!
 //! # Examples
@@ -22,12 +23,14 @@ mod arm_v9;
 mod common;
 mod neon;
 mod scalar;
+mod wasm_simd128;
 mod x86_v3;
 mod x86_v4c;
 
 pub use arm_v9::EmulatedArmV9;
 pub use neon::EmulatedNeon;
 pub use scalar::EmulatedScalar;
+pub use wasm_simd128::EmulatedWasmSimd128;
 pub use x86_v3::EmulatedX86V3;
 pub use x86_v4c::EmulatedX86V4C;
 
@@ -1139,7 +1142,10 @@ mod test_utils {
 
 #[cfg(test)]
 mod fixed4_tests {
-    use super::{EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C};
+    use super::{
+        EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedWasmSimd128, EmulatedX86V3,
+        EmulatedX86V4C,
+    };
     use crate::Simd;
     #[cfg(panic = "unwind")]
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1353,6 +1359,7 @@ mod fixed4_tests {
         contracts(EmulatedX86V4C);
         contracts(EmulatedNeon);
         contracts(EmulatedArmV9);
+        contracts(EmulatedWasmSimd128);
     }
 
     #[cfg(any(

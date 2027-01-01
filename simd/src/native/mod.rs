@@ -9,9 +9,7 @@
 //! portable scalar backend instead of failing to build.
 //!
 //! On `wasm32` with `simd128` enabled at compile time, `NativeWasmSimd128` implements
-//! the common instructions with 128-bit `v128` vectors and executes the portable
-//! operation path. Its constructor checks nothing because the type exists only in
-//! those builds.
+//! the common instructions with 128-bit `v128` vectors and executes [`crate::Operation::wasm`].
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),

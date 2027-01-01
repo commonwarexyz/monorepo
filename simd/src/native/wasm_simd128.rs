@@ -7,7 +7,7 @@ use core::arch::wasm32::*;
 /// Native WebAssembly SIMD128 execution token for 128-bit vectors.
 ///
 /// Implements [`Simd`] with 128-bit `v128` vectors. [`Simd::execute`] runs
-/// [`Operation::portable`] with 16 byte lanes, eight `u16` lanes, four `u32` lanes,
+/// [`Operation::wasm`] with 16 byte lanes, eight `u16` lanes, four `u32` lanes,
 /// or two `u64` lanes.
 ///
 /// Exists only on `wasm32` builds that enable `simd128`, where
@@ -837,6 +837,6 @@ impl Simd for NativeWasmSimd128 {
 
     #[inline]
     fn execute<O: Operation<Self>>(self, operation: O) -> O::Output {
-        operation.portable(self)
+        operation.wasm(self)
     }
 }

@@ -643,6 +643,12 @@ impl<S: Simd, P: PRNG> Operation<S> for SignOp<'_, P> {
             self.scratch,
         )
     }
+
+    // Sampling is scalar. Vectorizing reconstruction alone adds packing overhead.
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -839,7 +845,7 @@ macro_rules! sign_key_impl {
                 let mut hm = Zeroizing::new([0u16; 1 << $logn]);
                 let mut s2 = Zeroizing::new([0i16; 1 << $logn]);
                 let mut scratch = Zeroizing::new(vec![0u64; scratch_size($logn)]);
-                let op = SignOp::<SHAKE256_PRNG> {
+                let ok = dispatch(SignOp::<SHAKE256_PRNG> {
                     logn: $logn,
                     seed: &seed,
                     mu: &mu,
@@ -851,15 +857,7 @@ macro_rules! sign_key_impl {
                     s2: &mut *s2,
                     scratch: &mut scratch,
                     _prng: core::marker::PhantomData,
-                };
-
-                // Wasm samples coefficients with scalar arithmetic. Widening only
-                // the reconstruction transforms does not reliably speed up signing.
-                let ok = if cfg!(target_arch = "wasm32") {
-                    EmulatedScalar.execute(op)
-                } else {
-                    dispatch(op)
-                };
+                });
                 ok.then_some(())
             }
 

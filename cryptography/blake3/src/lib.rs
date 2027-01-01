@@ -69,8 +69,6 @@ commonware_macros::stability_scope!(ALPHA {
     use subtle::ConstantTimeEq;
     use zeroize::Zeroize;
 
-    const WASM_SIMD128: bool = cfg!(all(target_arch = "wasm32", target_feature = "simd128"));
-
     /// The default BLAKE3 digest length in bytes (32).
     pub const OUT_LEN: usize = 32;
 
@@ -157,8 +155,7 @@ commonware_macros::stability_scope!(ALPHA {
     /// Computes the BLAKE3 hash of input.
     #[inline]
     pub fn hash(input: &[u8]) -> Hash {
-        // SIMD128 shares the scalar chunk kernel across full and partial blocks.
-        if !WASM_SIMD128 && input.len() <= CHUNK_LEN {
+        if input.len() <= CHUNK_LEN {
             if input.len() == BLOCK_LEN {
                 let block: &[u8; BLOCK_LEN] = input.try_into().unwrap();
                 return Hash(commonware_simd::dispatch(

@@ -686,11 +686,10 @@ pub trait Simd: Copy + Send + Sync + 'static {
 
     /// Executes an operation using this backend's algorithm path.
     ///
-    /// Scalar, WebAssembly SIMD128, and x86-64-v3 backends invoke [`Operation::portable`],
-    /// x86v4c backends invoke [`Operation::x86_v4c`], Armv9 backends invoke
-    /// [`Operation::arm_v9`], and NEON backends invoke [`Operation::neon`]. Native
-    /// implementations establish the required target-feature scope. Emulated
-    /// implementations require no corresponding hardware features.
+    /// Scalar and x86-64-v3 invoke [`Operation::portable`]. The other backends invoke
+    /// [`Operation::x86_v4c`], [`Operation::arm_v9`], [`Operation::neon`], or
+    /// [`Operation::wasm`]. Native implementations establish the required target-feature
+    /// scope. Emulated implementations require no corresponding hardware features.
     ///
     /// Enter a whole SIMD kernel with `simd.execute(#[inline(always)] |simd: S| ...)`.
     /// A kernel is a substantial SIMD computation that keeps intermediates in registers.
@@ -1174,6 +1173,12 @@ pub trait Operation<S: Simd>: Sized {
 
     /// Executes using only common vector instructions and child operations.
     fn portable(self, simd: S) -> Self::Output;
+
+    /// Executes the WebAssembly SIMD128 algorithm, defaulting to the portable algorithm.
+    #[inline(always)]
+    fn wasm(self, simd: S) -> Self::Output {
+        self.portable(simd)
+    }
 
     /// Executes the x86v4c algorithm, defaulting to the portable algorithm.
     #[inline(always)]

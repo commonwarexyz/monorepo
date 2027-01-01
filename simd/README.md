@@ -66,7 +66,7 @@ alone selects the scalar backend. If the CPU also supports PCLMULQDQ, pass
 Rust enables SSE4.2 with AVX2.
 
 On `wasm32`, `-C target-feature=+simd128` selects **WebAssembly SIMD128**.
-This backend runs `Operation::portable` with 128-bit `v128` vectors.
+This backend runs `Operation::wasm` with 128-bit `v128` vectors.
 For engines without SIMD support, use `-C target-feature=-simd128` to select
 scalar emulation and prevent the compiler from emitting SIMD instructions.
 
@@ -237,11 +237,12 @@ x86v4c, NEON, and Armv9, `ClMul` works on 128-bit blocks. It multiplies one
 ### Operations
 
 An `Operation` can define equivalent algorithms for different backends.
-Implement `portable` using the common instructions, then optionally override
-`x86_v4c`, `neon`, or `arm_v9` to use that profile's extra instructions.
-`arm_v9` defaults to `neon`, and every other specialized path defaults to
-`portable`. Each path must produce the same result. Scalar emulation,
-WebAssembly SIMD128, and x86-64-v3 always run `portable`.
+Implement `portable` using the common instructions. Override `x86_v4c`, `neon`,
+or `arm_v9` to use extra instructions, or `wasm` to choose a different algorithm
+for WebAssembly SIMD128 using the common instructions.
+
+`arm_v9` defaults to `neon`. All other overrides default to `portable`, which
+scalar emulation and x86-64-v3 run directly. Each path must produce the same result.
 
 Our addition example needs only common instructions. A function returning
 `impl Operation<S>` can capture vector values such as `S::U64`:

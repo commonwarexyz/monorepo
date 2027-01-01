@@ -654,6 +654,16 @@ impl<S: Simd> Operation<S> for Blake3GrindOp<'_> {
             _ => unreachable!("unsupported WOTS+C node length"),
         }
     }
+
+    // The four-lane kernel checks 32 salts at once. W16 often succeeds in the first few.
+    #[inline(always)]
+    fn wasm(self, simd: S) -> Self::Output {
+        if self.0.w == 16 {
+            EmulatedScalar.execute(self)
+        } else {
+            self.portable(simd)
+        }
+    }
 }
 
 /// Advances BLAKE3 chains, optionally retaining intermediate nodes for signing.
@@ -2852,6 +2862,16 @@ impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
         self.run(simd)
     }
 
+    // For W16, check each candidate before computing the next permutation.
+    #[inline(always)]
+    fn wasm(self, simd: S) -> Self::Output {
+        if self.0.w == 16 {
+            self.run(EmulatedScalar)
+        } else {
+            self.run(simd)
+        }
+    }
+
     #[inline(always)]
     fn x86_v4c(self, simd: S) -> Self::Output
     where
@@ -3111,6 +3131,23 @@ impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
     }
 
     #[inline(always)]
+    fn wasm(mut self, simd: S) {
+        // Each chain owns a column. Offset the last column but keep the full row stride.
+        if !self.jobs.len().is_multiple_of(2)
+            && let Some((table, stride)) = &mut self.table
+        {
+            let (pairs, tail) = self.jobs.split_at_mut(self.jobs.len() - 1);
+            EmulatedScalar.execute(Sha3ChainsOp {
+                jobs: tail,
+                n: self.n,
+                table: Some((&mut table[pairs.len()..], *stride)),
+            });
+            self.jobs = pairs;
+        }
+        self.portable(simd);
+    }
+
+    #[inline(always)]
     fn arm_v9(self, simd: S)
     where
         S: ArmV9,
@@ -3342,19 +3379,6 @@ impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
         match self.n {
             16 => {
                 let mut gear = Sha3PortableGear::<S, 2>::new(simd);
-
-                // W2048 has eleven chains. Hand the last live chain to the scalar
-                // kernel when no other job can fill the second Wasm lane.
-                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                if S::U64_LANES == 2 {
-                    let left = run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 2);
-                    if left > 0 {
-                        let mut tail = Sha3PortableGear::<_, 2>::new(EmulatedScalar);
-                        run_gear_lpt(&mut tail, self.jobs, self.active, left, 1);
-                    }
-                    return;
-                }
-
                 run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
             }
             24 => {
@@ -3366,6 +3390,21 @@ impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
                 run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
             }
             _ => unreachable!("unsupported WOTS+C node length"),
+        }
+    }
+
+    #[inline(always)]
+    fn wasm(self, simd: S) {
+        if self.n != 16 {
+            return self.portable(simd);
+        }
+
+        // W2048 has eleven chains. Finish the last live chain on its own.
+        let mut gear = Sha3PortableGear::<S, 2>::new(simd);
+        let left = run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 2);
+        if left > 0 {
+            let mut tail = Sha3PortableGear::<_, 2>::new(EmulatedScalar);
+            run_gear_lpt(&mut tail, self.jobs, self.active, left, 1);
         }
     }
 
@@ -3396,31 +3435,10 @@ pub(crate) fn sha3_run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&m
     if jobs.is_empty() {
         return;
     }
-
-    // Each chain owns one column. Keep the full row stride when writing the
-    // unpaired column with the scalar kernel.
-    if let Some((table, stride)) = table {
-        let mut jobs = jobs;
-        if cfg!(all(target_arch = "wasm32", target_feature = "simd128"))
-            && !jobs.len().is_multiple_of(2)
-        {
-            let (pairs, tail) = jobs.split_at_mut(jobs.len() - 1);
-            EmulatedScalar.execute(Sha3ChainsOp {
-                jobs: tail,
-                n,
-                table: Some((&mut table[pairs.len()..], stride)),
-            });
-            jobs = pairs;
-        }
-        dispatch(Sha3ChainsOp {
-            jobs,
-            n,
-            table: Some((table, stride)),
-        });
+    if table.is_some() {
+        dispatch(Sha3ChainsOp { jobs, n, table });
         return;
     }
-
-    // Without a table, a lane can take another job as soon as its chain ends.
     with_lpt_schedule(jobs, |jobs, active, n_active| {
         dispatch(Sha3GearOp {
             jobs,

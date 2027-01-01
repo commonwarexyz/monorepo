@@ -62,7 +62,7 @@ macro_rules! dispatch {
         /// It requires AVX2, SSE4.2, and PCLMULQDQ.
         ///
         /// On `wasm32`, enabling `simd128` at compile time selects the SIMD128 backend,
-        /// which runs [`Operation::portable`] with 128-bit vectors.
+        /// which runs [`Operation::wasm`] with 128-bit vectors.
         ///
         /// With `std`, x86-64 and AArch64 check CPU features at runtime. Otherwise they
         /// use the features enabled at compile time. Child operations that use the same

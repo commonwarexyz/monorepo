@@ -12,7 +12,6 @@ use commonware_cryptography_blake3::Hasher as Blake3Hasher;
 use commonware_cryptography_keccak::shake256;
 use commonware_cryptography_sha2::sha256;
 use commonware_formatting::Hex;
-use commonware_simd::{Simd as _, emulated::EmulatedScalar};
 use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{
     fmt::{Debug, Display},
@@ -238,11 +237,6 @@ impl private::HashSuite for Blake3 {
     }
 
     fn grind_salt(input: simd::Grind<'_>) -> (u32, [u8; MAX_N]) {
-        // W16 often finds a salt in the first few candidates. The four-lane
-        // kernel computes 32 digests before checking for a match.
-        if cfg!(all(target_arch = "wasm32", target_feature = "simd128")) && input.w == 16 {
-            return EmulatedScalar.execute(simd::Blake3GrindOp(input));
-        }
         commonware_simd::dispatch(simd::Blake3GrindOp(input))
     }
 
@@ -326,11 +320,6 @@ impl private::HashSuite for Sha3 {
     }
 
     fn grind_salt(input: simd::Grind<'_>) -> (u32, [u8; MAX_N]) {
-        // Check W16 candidates one at a time on Wasm so an early match can
-        // skip the second permutation.
-        if cfg!(all(target_arch = "wasm32", target_feature = "simd128")) && input.w == 16 {
-            return EmulatedScalar.execute(simd::Sha3GrindOp(input));
-        }
         commonware_simd::dispatch(simd::Sha3GrindOp(input))
     }
 

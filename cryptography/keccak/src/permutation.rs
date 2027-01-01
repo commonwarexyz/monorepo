@@ -422,11 +422,9 @@ fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
     a[0] = words.xor(a[0], words.constant(constant));
 }
 
-// Wasm uses the canonical layout. Running two rounds at a time on a local
-// copy lets LLVM keep the state in Wasm locals across loop iterations.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+// A pair of rounds keeps the canonical state in Wasm locals across iterations.
 #[inline(always)]
-fn rounds<W: Words>(words: W, state: &mut [W::Word; WORDS]) {
+fn round_pairs<W: Words>(words: W, state: &mut [W::Word; WORDS]) {
     let mut a = *state;
     for &[first, second] in ROUND_CONSTANTS.as_chunks::<2>().0 {
         round(words, &mut a, first);
@@ -436,7 +434,6 @@ fn rounds<W: Words>(words: W, state: &mut [W::Word; WORDS]) {
 }
 
 /// Applies all 24 rounds in order.
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn rounds<W: Words>(words: W, a: &mut [W::Word; WORDS]) {
     // Enter the register layout once for the whole permutation.
@@ -576,7 +573,12 @@ fn arm_round<S: Neon>(simd: S, a: &mut [u64; WORDS], constant: u64) {
 /// Permutes one state in place.
 #[inline]
 pub fn permute(state: &mut [u64; WORDS]) {
-    rounds(Registers, state);
+    // The scalar permutation has no backend token. Wasm uses the canonical layout.
+    if cfg!(target_arch = "wasm32") {
+        round_pairs(Registers, state);
+    } else {
+        rounds(Registers, state);
+    }
 }
 
 /// Permutes one independent state per SIMD lane in the caller's backend.
@@ -595,6 +597,11 @@ impl<S: Simd> Operation<S> for PermuteMany<'_, S> {
     #[inline(always)]
     fn portable(self, simd: S) {
         rounds(Vectors(simd), self.0);
+    }
+
+    #[inline(always)]
+    fn wasm(self, simd: S) {
+        round_pairs(Vectors(simd), self.0);
     }
 
     // Keep the rounds outside the SVE2 dispatch function. Inlining can let LLVM combine plain logic

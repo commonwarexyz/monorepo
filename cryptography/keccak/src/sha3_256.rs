@@ -208,6 +208,15 @@ impl<S: Simd> Operation<S> for Pair<'_> {
     }
 
     #[inline(always)]
+    fn wasm(self, simd: S) {
+        self.run(
+            simd,
+            #[inline(always)]
+            |[a, b]| permute_pair(simd, a, b),
+        );
+    }
+
+    #[inline(always)]
     fn x86_v4c(self, simd: S)
     where
         S: X86V4C,
@@ -265,6 +274,14 @@ impl<S: Simd> Operation<S> for PermuteGroup<'_> {
     }
 
     #[inline(always)]
+    fn wasm(self, simd: S) {
+        let [a, b] = self.0 else {
+            unreachable!("Wasm handles a lone message before grouping");
+        };
+        permute_pair(simd, a, b);
+    }
+
+    #[inline(always)]
     fn x86_v4c(self, simd: S)
     where
         S: X86V4C,
@@ -310,12 +327,13 @@ impl<S: Simd, M: AsRef<[u8]>> Operation<S> for Many<'_, M> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        // Initialize and wipe only the two states that fit in a Wasm vector.
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if S::U64_LANES == 2 {
-            return self.run::<S, 2>(simd, 2);
-        }
         self.run::<S, LANES>(simd, S::U64_LANES);
+    }
+
+    // Initialize and wipe only the two states that fit in a Wasm vector.
+    #[inline(always)]
+    fn wasm(self, simd: S) {
+        self.run::<S, 2>(simd, 2);
     }
 
     #[inline(always)]
@@ -393,7 +411,6 @@ fn gather_word<S: Simd>(
 
 // Keep the two-state permutation separate from the caller's sponge buffers so
 // the round loop can use Wasm locals for every word.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
 fn permute_pair<S: Simd>(simd: S, a: &mut Shake<RATE>, b: &mut Shake<RATE>) {
     let mut pair = core::array::from_fn(|i| simd.u64_load(&[a.state[i], b.state[i]]));
@@ -408,13 +425,6 @@ fn permute_pair<S: Simd>(simd: S, a: &mut Shake<RATE>, b: &mut Shake<RATE>) {
 #[inline(always)]
 fn permute_group<S: Simd>(simd: S, states: &mut [Shake<RATE>]) {
     const { assert!(S::U64_LANES <= LANES) };
-
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if S::U64_LANES == 2
-        && let [a, b] = states
-    {
-        return permute_pair(simd, a, b);
-    }
 
     // Gather the same word from each state directly into the array without zeroing it first or
     // going through core::array::try_from_fn (which can stay out of line on aarch64).

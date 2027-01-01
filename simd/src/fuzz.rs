@@ -2,7 +2,7 @@
 
 use crate::{
     ArmV9, Neon, Operation, Simd, X86V4C, dispatch,
-    emulated::{EmulatedArmV9, EmulatedNeon, EmulatedX86V4C},
+    emulated::{EmulatedArmV9, EmulatedNeon, EmulatedWasmSimd128, EmulatedX86V4C},
     native::fuzz as differential,
 };
 use arbitrary::{Arbitrary, Unstructured};
@@ -39,6 +39,17 @@ impl<S: Simd> Operation<S> for Instructions<'_, '_> {
     // Portable execution does not validate native instructions or consume their inputs.
     fn portable(self, _: S) -> Self::Output {
         Ok(())
+    }
+
+    fn wasm(self, simd: S) -> Self::Output {
+        match self.0 {
+            #[cfg(not(miri))]
+            Plan::Common => differential::common(simd, EmulatedWasmSimd128, self.1),
+            // WebAssembly SIMD128 uses only the common instructions.
+            #[cfg(not(miri))]
+            Plan::Profile => Ok(()),
+            plan => memory(plan, simd, EmulatedWasmSimd128, self.1),
+        }
     }
 
     fn neon(self, simd: S) -> Self::Output
@@ -192,6 +203,7 @@ enum Path {
     X86V4C,
     ArmV9,
     Neon,
+    Wasm,
 }
 
 /// The portable path with one u64 lane, selected when no native backend is available.
@@ -219,6 +231,11 @@ impl<S: Simd> Operation<S> for Child<'_> {
     fn portable(self, simd: S) -> Self::Output {
         simd.execute(Leaf(self.0));
         (Path::Portable, S::U64_LANES)
+    }
+
+    fn wasm(self, simd: S) -> Self::Output {
+        simd.execute(Leaf(self.0));
+        (Path::Wasm, S::U64_LANES)
     }
 
     fn neon(self, simd: S) -> Self::Output
@@ -282,7 +299,7 @@ fn expected_backend() -> (Path, usize) {
         return (Path::Neon, 2);
     }
     if cfg!(all(target_arch = "wasm32", target_feature = "simd128")) {
-        return (Path::Portable, 2);
+        return (Path::Wasm, 2);
     }
     SCALAR
 }
@@ -305,30 +322,12 @@ fn x86_v3(plan: Plan, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     })
 }
 
-/// Check WebAssembly SIMD128 directly. Dispatch selects it but runs the portable
-/// path, which skips instruction checks.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn wasm_simd128(plan: Plan, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
-    use crate::native::NativeWasmSimd128;
-    // EmulatedNeon shares the 128-bit common-instruction semantics, and these checks
-    // do not call execute.
-    NativeWasmSimd128::new().execute(|simd: NativeWasmSimd128| match plan {
-        #[cfg(not(miri))]
-        Plan::Common => differential::common(simd, EmulatedNeon, u),
-        // WebAssembly SIMD128 has no additional instructions.
-        #[cfg(not(miri))]
-        Plan::Profile => Ok(()),
-        plan => memory(plan, simd, EmulatedNeon, u),
-    })
-}
-
 impl Plan {
     /// Runs the selected check on the dispatched backend.
     ///
     /// Instruction checks compare the selected native backend with its emulator. The
     /// portable path skips them without consuming input. Separate checks cover
-    /// x86-64-v3 whenever it is available, even if dispatch selects x86v4c, and
-    /// WebAssembly SIMD128, which dispatch runs on the portable path.
+    /// x86-64-v3 whenever it is available, even if dispatch selects x86v4c.
     pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
         match self {
             Self::Execute => {
@@ -352,8 +351,6 @@ impl Plan {
                 dispatch(Instructions(plan, &mut *u))?;
                 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                 x86_v3(plan, u)?;
-                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                wasm_simd128(plan, u)?;
             }
         }
         Ok(())
@@ -420,7 +417,7 @@ fn test_selected_profile() {
             "x86_v4c" => (Path::X86V4C, 8),
             "neon" => (Path::Neon, 2),
             "arm_v9" => (Path::ArmV9, 2),
-            "wasm_simd128" => (Path::Portable, 2),
+            "wasm_simd128" => (Path::Wasm, 2),
             _ => panic!("unknown expected SIMD backend: {expected}"),
         };
         assert_eq!(selected, backend, "unexpected SIMD dispatch backend");

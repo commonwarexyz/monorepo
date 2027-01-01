@@ -1,21 +1,9 @@
 //! Keep chaining words in the selected instruction layout for the life of a message.
 
 use super::{IV, check_length, compress, stream::hash_general};
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-pub(super) use commonware_simd::dispatch;
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use commonware_simd::emulated::EmulatedScalar;
-use commonware_simd::{Neon, Operation, Simd, X86V4C};
+use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch, emulated::EmulatedScalar};
 #[cfg(test)]
 use core::array;
-
-// A single SHA-256 stream has no vector rounds on Wasm. Keep the chaining
-// words in the same scalar layout as the compressor.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn dispatch<O: Operation<EmulatedScalar>>(op: O) -> O::Output {
-    EmulatedScalar.execute(op)
-}
 
 pub(super) type State<S> = [<S as Simd>::U32x4; 2];
 pub(super) type Block<S> = [<S as Simd>::U32x4; 4];
@@ -303,6 +291,12 @@ impl<S: Simd> Operation<S> for Bytes<'_> {
     fn portable(self, simd: S) -> [u8; 32] {
         equal::<_, 1>(simd, [self.0])[0]
     }
+
+    // Keep the chaining words in the scalar layout used by the Wasm compressor.
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
+    }
 }
 
 struct Leaf<'a>(&'a [u8], &'a [u8; 32]);
@@ -338,6 +332,11 @@ impl<S: Simd> Operation<S> for Leaf<'_> {
         };
         let state = compress_blocks::<_, 1, false>(simd, &[init(simd, &IV)], [block]);
         digest(simd, state[0])
+    }
+
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
     }
 }
 
@@ -377,6 +376,11 @@ impl<S: Simd, M: AsRef<[u8]> + ?Sized> Operation<S> for Positioned<'_, M> {
 
         // Only the bytes after the first block remain. The suffix counts the position too.
         finish_inputs::<_, 1>(simd, mid, [&op[56..]], op.len() + 8)[0]
+    }
+
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
     }
 }
 
@@ -456,6 +460,11 @@ impl<S: Simd, const L: usize, const P: usize> Operation<S> for Nodes<'_, L, P> {
             compress_blocks::<_, L, true>(simd, &mid, [padding(simd, 64); L])
         };
         digests::<_, L>(simd, state)
+    }
+
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
     }
 }
 
