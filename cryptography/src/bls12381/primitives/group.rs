@@ -1401,8 +1401,11 @@ impl<'a> Mul<&'a SmallScalar> for G1 {
 
 impl Space<Scalar> for G1 {
     fn msm(points: &[Self], scalars: &[Scalar], strategy: &impl Strategy) -> Self {
-        assert_eq!(points.len(), scalars.len(), "mismatched lengths");
-        let scalar_bytes: Vec<_> = scalars.iter().map(|s| s.as_blst_scalar()).collect();
+        let scalar_bytes: Vec<_> = scalars
+            .iter()
+            .take(points.len())
+            .map(Scalar::as_blst_scalar)
+            .collect();
         Self::msm_inner(
             points
                 .iter()
@@ -1415,7 +1418,6 @@ impl Space<Scalar> for G1 {
 
 impl Space<SmallScalar> for G1 {
     fn msm(points: &[Self], scalars: &[SmallScalar], strategy: &impl Strategy) -> Self {
-        assert_eq!(points.len(), scalars.len(), "mismatched lengths");
         Self::msm_inner(
             points.iter().zip(scalars.iter().map(|s| s.as_bytes())),
             SMALL_SCALAR_BITS,
@@ -1831,8 +1833,11 @@ impl<'a> Mul<&'a SmallScalar> for G2 {
 
 impl Space<Scalar> for G2 {
     fn msm(points: &[Self], scalars: &[Scalar], strategy: &impl Strategy) -> Self {
-        assert_eq!(points.len(), scalars.len(), "mismatched lengths");
-        let scalar_bytes: Vec<_> = scalars.iter().map(|s| s.as_blst_scalar()).collect();
+        let scalar_bytes: Vec<_> = scalars
+            .iter()
+            .take(points.len())
+            .map(Scalar::as_blst_scalar)
+            .collect();
         Self::msm_inner(
             points
                 .iter()
@@ -1845,7 +1850,6 @@ impl Space<Scalar> for G2 {
 
 impl Space<SmallScalar> for G2 {
     fn msm(points: &[Self], scalars: &[SmallScalar], strategy: &impl Strategy) -> Self {
-        assert_eq!(points.len(), scalars.len(), "mismatched lengths");
         Self::msm_inner(
             points.iter().zip(scalars.iter().map(|s| s.as_bytes())),
             SMALL_SCALAR_BITS,
@@ -1893,7 +1897,7 @@ mod tests {
     use commonware_codec::{Copying, Decode, DecodeExt, Encode, EncodeFixed};
     use commonware_invariants::minifuzz;
     use commonware_macros::test_group;
-    use commonware_math::algebra::{Random, test_suites};
+    use commonware_math::algebra::{Random, msm_naive, test_suites};
     use commonware_parallel::{
         Rayon, Sequential,
         mocks::{Explorer, explore, pooled},
@@ -2081,19 +2085,28 @@ mod tests {
         assert!(G2::decode(G2::zero().encode()).is_err());
     }
 
-    /// Naive calculation of Multi-Scalar Multiplication: sum(scalar * point)
-    fn naive_msm<P: Space<Scalar>>(points: &[P], scalars: &[Scalar]) -> P {
-        assert_eq!(points.len(), scalars.len());
-        let mut total = P::zero();
-        for (point, scalar) in points.iter().zip(scalars.iter()) {
-            // Skip identity points or zero scalars, similar to the optimized MSM
-            if *point == P::zero() || *scalar == Scalar::zero() {
-                continue;
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/959.
+    /// Both groups treat unmatched points and scalars as zero terms.
+    #[test]
+    fn issue_959_regression() {
+        fn check<R, G: Space<R>>(points: &[G], scalars: &[R]) {
+            for n in 0..points.len() {
+                for (p, s) in [(points, &scalars[..n]), (&points[..n], scalars)] {
+                    assert_eq!(G::msm(p, s, &Sequential), msm_naive(p, s));
+                }
             }
-            let term = point.clone() * scalar;
-            total += &term;
         }
-        total
+
+        // Check both scalar widths in each group.
+        let mut rng = test_rng();
+        let small = [(); 3].map(|_| SmallScalar::random(&mut rng));
+        let full = [2, 3, 5].map(Scalar::from_u64);
+        let g1 = [G1::generator(); 3];
+        let g2 = [G2::generator(); 3];
+        check(&g1, &full);
+        check(&g1, &small);
+        check(&g2, &full);
+        check(&g2, &small);
     }
 
     #[test]
@@ -2106,14 +2119,14 @@ mod tests {
             .map(|_| G1::generator() * &Scalar::random(&mut rng))
             .collect();
         let scalars: Vec<Scalar> = (0..n).map(|_| Scalar::random(&mut rng)).collect();
-        let expected_g1 = naive_msm(&points_g1, &scalars);
+        let expected_g1 = msm_naive(&points_g1, &scalars);
         let result_g1 = G1::msm(&points_g1, &scalars, &Sequential);
         assert_eq!(expected_g1, result_g1, "G1 MSM basic case failed");
 
         // Case 2: Include identity point
         let mut points_with_zero_g1 = points_g1.clone();
         points_with_zero_g1[n / 2] = G1::zero();
-        let expected_zero_pt_g1 = naive_msm(&points_with_zero_g1, &scalars);
+        let expected_zero_pt_g1 = msm_naive(&points_with_zero_g1, &scalars);
         let result_zero_pt_g1 = G1::msm(&points_with_zero_g1, &scalars, &Sequential);
         assert_eq!(
             expected_zero_pt_g1, result_zero_pt_g1,
@@ -2123,7 +2136,7 @@ mod tests {
         // Case 3: Include zero scalar
         let mut scalars_with_zero = scalars.clone();
         scalars_with_zero[n / 2] = Scalar::zero();
-        let expected_zero_sc_g1 = naive_msm(&points_g1, &scalars_with_zero);
+        let expected_zero_sc_g1 = msm_naive(&points_g1, &scalars_with_zero);
         let result_zero_sc_g1 = G1::msm(&points_g1, &scalars_with_zero, &Sequential);
         assert_eq!(
             expected_zero_sc_g1, result_zero_sc_g1,
@@ -2132,7 +2145,7 @@ mod tests {
 
         // Case 4: All points identity
         let zero_points_g1 = vec![G1::zero(); n];
-        let expected_all_zero_pt_g1 = naive_msm(&zero_points_g1, &scalars);
+        let expected_all_zero_pt_g1 = msm_naive(&zero_points_g1, &scalars);
         let result_all_zero_pt_g1 = G1::msm(&zero_points_g1, &scalars, &Sequential);
         assert_eq!(
             expected_all_zero_pt_g1,
@@ -2147,7 +2160,7 @@ mod tests {
 
         // Case 5: All scalars zero
         let zero_scalars = vec![Scalar::zero(); n];
-        let expected_all_zero_sc_g1 = naive_msm(&points_g1, &zero_scalars);
+        let expected_all_zero_sc_g1 = msm_naive(&points_g1, &zero_scalars);
         let result_all_zero_sc_g1 = G1::msm(&points_g1, &zero_scalars, &Sequential);
         assert_eq!(
             expected_all_zero_sc_g1,
@@ -2163,7 +2176,7 @@ mod tests {
         // Case 6: Single element
         let single_point_g1 = [points_g1[0]];
         let single_scalar = [scalars[0].clone()];
-        let expected_single_g1 = naive_msm(&single_point_g1, &single_scalar);
+        let expected_single_g1 = msm_naive(&single_point_g1, &single_scalar);
         let result_single_g1 = G1::msm(&single_point_g1, &single_scalar, &Sequential);
         assert_eq!(
             expected_single_g1, result_single_g1,
@@ -2173,7 +2186,7 @@ mod tests {
         // Case 7: Empty input
         let empty_points_g1: [G1; 0] = [];
         let empty_scalars: [Scalar; 0] = [];
-        let expected_empty_g1 = naive_msm(&empty_points_g1, &empty_scalars);
+        let expected_empty_g1 = msm_naive(&empty_points_g1, &empty_scalars);
         let result_empty_g1 = G1::msm(&empty_points_g1, &empty_scalars, &Sequential);
         assert_eq!(expected_empty_g1, G1::zero(), "G1 MSM empty (naive) failed");
         assert_eq!(result_empty_g1, G1::zero(), "G1 MSM empty failed");
@@ -2183,7 +2196,7 @@ mod tests {
             .map(|_| G1::generator() * &Scalar::random(&mut rng))
             .collect();
         let scalars: Vec<Scalar> = (0..50_000).map(|_| Scalar::random(&mut rng)).collect();
-        let expected_g1 = naive_msm(&points_g1, &scalars);
+        let expected_g1 = msm_naive(&points_g1, &scalars);
         let result_g1 = G1::msm(&points_g1, &scalars, &Sequential);
         assert_eq!(expected_g1, result_g1, "G1 MSM basic case failed");
     }
@@ -2199,14 +2212,14 @@ mod tests {
             .map(|_| G2::generator() * &Scalar::random(&mut rng))
             .collect();
         let scalars: Vec<Scalar> = (0..n).map(|_| Scalar::random(&mut rng)).collect();
-        let expected_g2 = naive_msm(&points_g2, &scalars);
+        let expected_g2 = msm_naive(&points_g2, &scalars);
         let result_g2 = G2::msm(&points_g2, &scalars, &Sequential);
         assert_eq!(expected_g2, result_g2, "G2 MSM basic case failed");
 
         // Case 2: Include identity point
         let mut points_with_zero_g2 = points_g2.clone();
         points_with_zero_g2[n / 2] = G2::zero();
-        let expected_zero_pt_g2 = naive_msm(&points_with_zero_g2, &scalars);
+        let expected_zero_pt_g2 = msm_naive(&points_with_zero_g2, &scalars);
         let result_zero_pt_g2 = G2::msm(&points_with_zero_g2, &scalars, &Sequential);
         assert_eq!(
             expected_zero_pt_g2, result_zero_pt_g2,
@@ -2216,7 +2229,7 @@ mod tests {
         // Case 3: Include zero scalar
         let mut scalars_with_zero = scalars.clone();
         scalars_with_zero[n / 2] = Scalar::zero();
-        let expected_zero_sc_g2 = naive_msm(&points_g2, &scalars_with_zero);
+        let expected_zero_sc_g2 = msm_naive(&points_g2, &scalars_with_zero);
         let result_zero_sc_g2 = G2::msm(&points_g2, &scalars_with_zero, &Sequential);
         assert_eq!(
             expected_zero_sc_g2, result_zero_sc_g2,
@@ -2225,7 +2238,7 @@ mod tests {
 
         // Case 4: All points identity
         let zero_points_g2 = vec![G2::zero(); n];
-        let expected_all_zero_pt_g2 = naive_msm(&zero_points_g2, &scalars);
+        let expected_all_zero_pt_g2 = msm_naive(&zero_points_g2, &scalars);
         let result_all_zero_pt_g2 = G2::msm(&zero_points_g2, &scalars, &Sequential);
         assert_eq!(
             expected_all_zero_pt_g2,
@@ -2240,7 +2253,7 @@ mod tests {
 
         // Case 5: All scalars zero
         let zero_scalars = vec![Scalar::zero(); n];
-        let expected_all_zero_sc_g2 = naive_msm(&points_g2, &zero_scalars);
+        let expected_all_zero_sc_g2 = msm_naive(&points_g2, &zero_scalars);
         let result_all_zero_sc_g2 = G2::msm(&points_g2, &zero_scalars, &Sequential);
         assert_eq!(
             expected_all_zero_sc_g2,
@@ -2256,7 +2269,7 @@ mod tests {
         // Case 6: Single element
         let single_point_g2 = [points_g2[0]];
         let single_scalar = [scalars[0].clone()];
-        let expected_single_g2 = naive_msm(&single_point_g2, &single_scalar);
+        let expected_single_g2 = msm_naive(&single_point_g2, &single_scalar);
         let result_single_g2 = G2::msm(&single_point_g2, &single_scalar, &Sequential);
         assert_eq!(
             expected_single_g2, result_single_g2,
@@ -2266,7 +2279,7 @@ mod tests {
         // Case 7: Empty input
         let empty_points_g2: [G2; 0] = [];
         let empty_scalars: [Scalar; 0] = [];
-        let expected_empty_g2 = naive_msm(&empty_points_g2, &empty_scalars);
+        let expected_empty_g2 = msm_naive(&empty_points_g2, &empty_scalars);
         let result_empty_g2 = G2::msm(&empty_points_g2, &empty_scalars, &Sequential);
         assert_eq!(expected_empty_g2, G2::zero(), "G2 MSM empty (naive) failed");
         assert_eq!(result_empty_g2, G2::zero(), "G2 MSM empty failed");
@@ -2276,7 +2289,7 @@ mod tests {
             .map(|_| G2::generator() * &Scalar::random(&mut rng))
             .collect();
         let scalars: Vec<Scalar> = (0..50_000).map(|_| Scalar::random(&mut rng)).collect();
-        let expected_g2 = naive_msm(&points_g2, &scalars);
+        let expected_g2 = msm_naive(&points_g2, &scalars);
         let result_g2 = G2::msm(&points_g2, &scalars, &Sequential);
         assert_eq!(expected_g2, result_g2, "G2 MSM basic case failed");
     }

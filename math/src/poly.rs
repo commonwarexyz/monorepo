@@ -356,11 +356,11 @@ impl<'a, R, K: Space<R>> Mul<&'a R> for Poly<K> {
 
 impl<R: Sync, K: Space<R>> Space<R> for Poly<K> {
     fn msm(polys: &[Self], scalars: &[R], strategy: &impl Strategy) -> Self {
-        if polys.len() < MIN_POINTS_FOR_MSM {
+        let cols = polys.len().min(scalars.len());
+        if cols < MIN_POINTS_FOR_MSM {
             return msm_naive(polys, scalars);
         }
 
-        let cols = polys.len().min(scalars.len());
         let polys = &polys[..cols];
         let scalars = &scalars[..cols];
 
@@ -736,6 +736,27 @@ mod test {
     use super::{fuzz::Plan, *};
     use crate::test::F;
     use arbitrary::Unstructured;
+    use commonware_parallel::Sequential;
+
+    #[test]
+    fn msm_unequal_lengths() {
+        let polys = [
+            Poly::from_iter_unchecked([F::from(2u8), F::from(3u8)]),
+            Poly::from_iter_unchecked([F::from(5u8)]),
+            Poly::from_iter_unchecked([F::from(7u8)]),
+        ];
+        let scalars = [11u8, 13, 17].map(F::from);
+
+        // Exercise both sides of the cutoff with either input shorter.
+        for n in 0..polys.len() {
+            for (points, weights) in [(&polys[..], &scalars[..n]), (&polys[..n], &scalars[..])] {
+                assert_eq!(
+                    Poly::msm(points, weights, &Sequential),
+                    msm_naive(points, weights)
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_eq() {
