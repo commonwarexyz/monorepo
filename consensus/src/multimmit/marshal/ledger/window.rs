@@ -68,9 +68,13 @@ impl<D: Digest> DeliveryWindow<D> {
     }
 
     /// Waits for the oldest outstanding acknowledgement and applies it to the acknowledged cut.
+    /// While `fenced`, it applies none, so the acknowledged cut stands still.
     ///
     /// The waiter stays queued until it completes, so a canceled select loses nothing.
-    pub(super) async fn acknowledge(&mut self) -> Result<(), Fatal> {
+    pub(super) async fn acknowledge(&mut self, fenced: bool) -> Result<(), Fatal> {
+        if fenced {
+            return pending().await;
+        }
         let Some((_, waiter)) = self.pending.front_mut() else {
             return pending().await;
         };
@@ -131,16 +135,46 @@ mod tests {
             let first = window.boundary(boundary(b"first"));
             let second = window.boundary(boundary(b"second"));
             second.acknowledge();
-            assert!(futures::poll!(Box::pin(window.acknowledge())).is_pending());
+            assert!(futures::poll!(Box::pin(window.acknowledge(false))).is_pending());
             assert_eq!(window.outstanding(), 2);
 
             // The first acknowledgement lets both apply, in order.
             first.acknowledge();
-            window.acknowledge().await.unwrap();
+            window.acknowledge(false).await.unwrap();
             assert_eq!(window.acknowledged().history, boundary(b"first").record);
             assert_eq!(window.outstanding(), 1);
-            window.acknowledge().await.unwrap();
+            window.acknowledge(false).await.unwrap();
             assert_eq!(window.acknowledged().history, boundary(b"second").record);
+            assert_eq!(window.outstanding(), 0);
+        });
+    }
+
+    #[test]
+    fn a_fence_holds_a_completed_acknowledgement_back() {
+        deterministic::Runner::default().start(|_| async {
+            let base = Sha256::hash(&[b"base"]);
+            let mut window = DeliveryWindow::new(Ack {
+                history: base,
+                emitted: vec![],
+                ordered: vec![],
+                closed: true,
+            });
+            let record = Sha256::hash(&[b"first"]);
+            let first = window.boundary(Boundary {
+                record,
+                tips: [].into(),
+                through: 0,
+            });
+            first.acknowledge();
+
+            // The acknowledged cut stands still behind the fence.
+            assert!(futures::poll!(Box::pin(window.acknowledge(true))).is_pending());
+            assert_eq!(window.acknowledged().history, base);
+            assert_eq!(window.outstanding(), 1);
+
+            // The acknowledgement applies once the fence is gone.
+            window.acknowledge(false).await.unwrap();
+            assert_eq!(window.acknowledged().history, record);
             assert_eq!(window.outstanding(), 0);
         });
     }

@@ -16,7 +16,10 @@ use crate::{
 use commonware_codec::{Encode, EncodeSize as _};
 use commonware_cryptography::{Digestible as _, Sha256};
 use commonware_parallel::Sequential;
-use commonware_runtime::{Metrics as _, Runner as _, Spawner as _, Supervisor as _};
+use commonware_runtime::{
+    Metrics as _, Runner as _, Spawner as _, Supervisor as _,
+    mocks::{PendingSyncs, drive_pending_syncs, next_pending_sync, release_pending_syncs},
+};
 use commonware_utils::{NZU64, NZUsize, test_rng};
 use std::{
     sync::{
@@ -666,6 +669,125 @@ fn a_floor_overtaken_during_verification_cannot_rewind_delivery() {
         let progress = harness.mailbox(0).progress().await.unwrap();
         assert_eq!(progress.acknowledged, through);
         assert_eq!(progress.floor, None);
+    });
+}
+
+#[test]
+fn a_queued_prune_does_not_block_acks_during_unfenced_floor_install() {
+    runner(21).start(|context| async move {
+        let mut harness = Harness::new(context, 21, 1).await;
+        harness.start(0).await;
+        let first = harness.script.certify([2, 1]).clone();
+        harness.script.certify([1, 1]);
+        let node = harness.mailbox(0);
+        for view in 0..2 {
+            harness.script.stage(&node, view).await;
+        }
+
+        // Pause verification of a floor at index 3, then queue a concurrent prune.
+        let gate = harness.nodes[0].as_ref().unwrap().verifier.clone();
+        let id = first.lqc.id::<Sha256>();
+        let release = gate.pause(id);
+        let floor = first.floor(harness.script.tips[1].clone());
+        let mut install = Box::pin(node.install_floor(floor));
+        assert!(futures::poll!(&mut install).is_pending());
+        while gate.started(id) == 0 {
+            harness.settle(Duration::from_millis(5)).await;
+        }
+        let mut prune = Box::pin(node.prune(OutputIndex::new(5)));
+        assert!(futures::poll!(&mut prune).is_pending());
+
+        // Normal delivery and durable acks must still advance to index 5 despite the queued prune.
+        for view in 0..2 {
+            harness.script.prove(&node, view);
+        }
+        let through = OutputIndex::new(5);
+        harness
+            .wait_progress(0, |progress| progress.acknowledged == through)
+            .await;
+
+        // Releasing verification rejects the now-stale floor at 3 and lets the queued prune run.
+        release.send(Ok(())).unwrap();
+        assert!(matches!(
+            install.await,
+            Err(Error::Rejected(
+                "the floor is behind the acknowledged output"
+            ))
+        ));
+        prune.await.unwrap();
+        assert_eq!(node.progress().await.unwrap().acknowledged, through);
+        assert_eq!(node.progress().await.unwrap().floor, None);
+    });
+}
+
+#[test]
+fn an_acknowledgement_behind_the_fence_of_a_floor_install_is_superseded() {
+    runner(22).start(|context| async move {
+        let mut harness = Harness::new(context, 22, 1).await;
+        let syncs = PendingSyncs::default();
+        harness.syncs = syncs.clone();
+        drive_pending_syncs(&syncs, harness.start(0)).await;
+        let app = harness.applications[0].clone();
+        app.set_auto(false);
+        harness.script.certify([2, 1]);
+        harness.script.certify([1, 1]);
+        let node = harness.mailbox(0);
+        for view in 0..2 {
+            drive_pending_syncs(&syncs, harness.script.stage(&node, view)).await;
+            harness.script.prove(&node, view);
+        }
+
+        // Every output is dispatched and none is acknowledged.
+        let delivered = drive_pending_syncs(&syncs, harness.wait_delivered(0, 5)).await;
+        assert_eq!(delivered.len(), 5);
+        for _ in 0..8 {
+            harness.settle(Duration::from_millis(1)).await;
+            release_pending_syncs(&syncs);
+        }
+
+        // The floor through index three is fresh, and its L-QC is one the node does not hold.
+        // Its install fences the order and then waits for that L-QC to become durable.
+        syncs.arm();
+        let mut stalled = next_pending_sync(&syncs);
+        let first = harness.script.recertify(0, [2, 1], 0);
+        let floor = first.floor(harness.script.tips[1].clone());
+        let mut install = Box::pin(node.install_floor(floor));
+        assert!(futures::poll!(&mut install).is_pending());
+        let settle = async |harness: &Harness| {
+            for _ in 0..16 {
+                harness.settle(Duration::from_millis(1)).await;
+                release_pending_syncs(&syncs);
+            }
+        };
+        let mut blocked = false;
+        for _ in 0..64 {
+            settle(&harness).await;
+            blocked = stalled.blocked.try_recv().is_ok();
+            if blocked {
+                break;
+            }
+        }
+        assert!(blocked);
+
+        // The application acknowledges every output, also those past the floor.
+        app.set_auto(true);
+        settle(&harness).await;
+        assert!(futures::poll!(&mut install).is_pending());
+        assert_eq!(app.delivered().len(), 5);
+
+        // The floor is published, and delivery resumes after it.
+        stalled.release.send(Ok(())).unwrap();
+        drive_pending_syncs(&syncs, &mut install).await.unwrap();
+        let through = OutputIndex::new(5);
+        let progress = drive_pending_syncs(
+            &syncs,
+            harness.wait_progress(0, |progress| progress.acknowledged == through),
+        )
+        .await;
+        assert!(progress.floor.is_some());
+        let delivered = stream(&app.delivered());
+        assert_eq!(delivered.len(), 7);
+        assert_eq!(delivered[5..], delivered[3..5]);
     });
 }
 
@@ -1936,7 +2058,18 @@ fn a_floor_resumes_boundaries_after_the_records_it_covers() {
             harness.script.certify(counts);
         }
         let holder = harness.mailbox(0);
-        for view in 0..3 {
+        let first = harness.script.views[0].ordered().len() as u64;
+        harness.script.stage(&holder, 0).await;
+        harness.script.prove(&holder, 0);
+        let (index, floor) = loop {
+            if let Some(found) = holder.floor_at(OutputIndex::new(first)).await.unwrap() {
+                break found;
+            }
+            harness.settle(Duration::from_millis(10)).await;
+        };
+        assert_eq!(index.get(), first);
+
+        for view in 1..3 {
             harness.script.stage(&holder, view).await;
             harness.script.prove(&holder, view);
         }
@@ -1947,14 +2080,6 @@ fn a_floor_resumes_boundaries_after_the_records_it_covers() {
                 progress.acknowledged.get() == expected.len() as u64
             })
             .await;
-        let first = harness.script.views[0].ordered().len() as u64;
-        let (index, floor) = loop {
-            if let Some(found) = holder.floor_at(OutputIndex::new(first)).await.unwrap() {
-                break found;
-            }
-            harness.settle(Duration::from_millis(10)).await;
-        };
-        assert_eq!(index.get(), first);
 
         // The floor covers the first view's record. The follower reports every later record's
         // boundary at the same index as the holder.
