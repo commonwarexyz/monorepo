@@ -10118,7 +10118,7 @@ mod tests {
     use commonware_invariants::minifuzz;
     use commonware_simd::{
         check_dispatch,
-        emulated::{EmulatedWasmSimd128, EmulatedX86V4C},
+        emulated::{EmulatedArmV9, EmulatedWasmSimd128, EmulatedX86V4C},
     };
     use core::array;
 
@@ -10368,8 +10368,10 @@ mod tests {
             }
         }
 
-        // Interrupt a run of 64-byte inputs with a shorter message.
-        for (count, mismatch_at) in [(32usize, None), (64, None), (64, Some(41))] {
+        // First short input    Full blocks on Wasm    Full blocks on Armv9
+        // 40                   10 * 4                 4 * 9 + 4
+        // 41                   10 * 4 + 1             4 * 9 + 5
+        for (count, mismatch_at) in [(32usize, None), (64, None), (64, Some(40)), (64, Some(41))] {
             let mut msgs: Vec<Vec<u8>> = (0..count)
                 .map(|i| (0..64).map(|j| ((i * 19 + j * 5) & 0xff) as u8).collect())
                 .collect();
@@ -10389,26 +10391,24 @@ mod tests {
                 }
             }
 
-            // A backend can stop before the mismatched input to avoid a partial group. Check the
-            // returned prefix on that path. A uniform batch must agree across all backends.
-            if let Some(mismatch) = mismatch_at {
-                let (done, out) = dispatch(&RunMany64(&msgs));
-                assert!(done <= mismatch);
-                for i in 0..done {
-                    assert_eq!(out[i], *blake3::hash(&msgs[i]).as_bytes());
-                }
+            // Hash the full blocks before the first short message and leave the suffix untouched.
+            let run = &RunMany64(&msgs);
+            let mut expected = vec![[0; 32]; count];
+            for i in 0..mismatch_at.unwrap_or(count) {
+                expected[i] = *blake3::hash(&msgs[i]).as_bytes();
+            }
 
-                // Wasm finishes the lone block after ten full vectors.
-                let (done, out) = EmulatedWasmSimd128.execute(&RunMany64(&msgs));
-                assert_eq!(done, mismatch);
-                assert_eq!(out[done - 1], *blake3::hash(&msgs[done - 1]).as_bytes());
-                assert!(out[done..].iter().all(|x| *x == [0; 32]));
+            // Some backends stop before a partial group. Armv9 and Wasm finish the entire prefix.
+            if let Some(mismatch) = mismatch_at {
+                let (done, out) = dispatch(run);
+                assert!(done <= mismatch);
+                assert_eq!(out[..done], expected[..done]);
+
+                let expected = (mismatch, expected);
+                assert_eq!(EmulatedArmV9.execute(run), expected);
+                assert_eq!(EmulatedWasmSimd128.execute(run), expected);
             } else {
-                let (done, out) = check_dispatch(&RunMany64(&msgs));
-                assert_eq!(done, count);
-                for (m, got) in msgs.iter().zip(&out) {
-                    assert_eq!(*got, *blake3::hash(m).as_bytes());
-                }
+                assert_eq!(check_dispatch(run), (count, expected));
             }
         }
 

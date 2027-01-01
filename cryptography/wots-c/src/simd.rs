@@ -405,8 +405,8 @@ impl Grind<'_> {
         }
         let offsets = simd.u32_load(&LANE_OFFSETS);
 
-        // Interleave two independent compression groups on NEON/Armv9 (8 blocks = 32 digests)
-        // for 16-byte nodes. AVX-512 16-byte grinds use Blake3GrindOp::x86_v4c_16 directly.
+        // For 16-byte nodes, two four-lane groups produce 32 digests from eight blocks.
+        // AVX-512 handles these nodes in Blake3GrindOp::x86_v4c_16.
         if SLOTS == 4 && PREFIX == 3 && S::U32_LANES == 4 {
             return self.blake3_x2::<S, PREFIX>(simd, key, prefix, offsets);
         }
@@ -655,7 +655,7 @@ impl<S: Simd> Operation<S> for Blake3GrindOp<'_> {
         }
     }
 
-    // The four-lane kernel checks 32 salts at once. W16 often succeeds in the first few.
+    // For W16, reducing the batch from 32 salts to eight limits work past the first match.
     #[inline(always)]
     fn wasm(self, simd: S) -> Self::Output {
         if self.0.w == 16 {
@@ -914,7 +914,7 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
 
     #[inline(always)]
     fn portable(mut self, simd: S) {
-        // Two independent groups can share the same AVX-512 or NEON instruction schedule.
+        // Interleave two independent groups on four- and sixteen-lane backends.
         let lanes = S::U32_LANES;
         let mut rest = self.jobs;
         let mut base = 0;
@@ -973,7 +973,8 @@ const _: () = assert!(UNIFORM_GROUP_JOBS <= STACK_SCHEDULE_JOBS);
 /// Minimum steps on the `min_live`-th longest job to use a wide gear with a short queue.
 const MIN_WIDE_BURST: u32 = 8;
 
-/// Marginal-cost crossover for 8-lane vs 4-lane NEON BLAKE3 (`ceil(4 * t8 / t4)`).
+/// Minimum live chains for two four-lane BLAKE3 groups, based on the NEON cost ratio
+/// `ceil(4 * t8 / t4)`.
 const BLAKE3_X8_MIN_LIVE: usize = 6;
 
 /// Marginal-cost crossover for 32-lane vs 16-lane AVX-512 BLAKE3 (`ceil(16 * t32 / t16)`).
@@ -2165,8 +2166,7 @@ impl<T: Copy> Sha256MidCache<T> {
     }
 }
 
-/// Word-parallel SHA-256 across `GROUPS` SIMD groups (32 or 16 lanes on AVX-512, eight on AVX2,
-/// and two on scalar).
+/// Word-parallel SHA-256 across `GROUPS` groups of `S::U32_LANES` chains each.
 struct Sha256WordGear<'c, S: Simd, const WORDS: usize, const GROUPS: usize, C> {
     simd: S,
     compress: C,
@@ -3399,7 +3399,8 @@ impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
             return self.portable(simd);
         }
 
-        // W2048 has eleven chains. Finish the last live chain on its own.
+        // Process 16-byte nodes in pairs while both lanes have enough work.
+        // Finish any remaining chains on the scalar backend.
         let mut gear = Sha3PortableGear::<S, 2>::new(simd);
         let left = run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 2);
         if left > 0 {

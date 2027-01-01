@@ -43,11 +43,12 @@ where
 }
 
 macro_rules! dispatch {
-    (@fn [$($mode:tt)*] ($($native:ident),*)) => {
+    ($($native:ident),* $(,)?) => {
         /// Executes an operation using the best available backend.
         ///
-        /// The operation must implement each candidate backend with the same output type.
-        /// Normalize backend-specific registers inside the operation before dispatching.
+        /// The operation must support scalar emulation and every native candidate for this
+        /// target with the same output type. Normalize backend-specific registers inside the
+        /// operation before dispatching.
         ///
         /// Dispatch tries the backends from left to right.
         ///
@@ -61,8 +62,8 @@ macro_rules! dispatch {
         /// The x86-64-v3 backend runs [`Operation::portable`] with 256-bit vectors.
         /// It requires AVX2, SSE4.2, and PCLMULQDQ.
         ///
-        /// On `wasm32`, enabling `simd128` at compile time selects the SIMD128 backend,
-        /// which runs [`Operation::wasm`] with 128-bit vectors.
+        /// On `wasm32`, enabling `simd128` at compile time selects the SIMD128 backend.
+        /// It runs [`Operation::wasm`] with 128-bit vectors.
         ///
         /// With `std`, x86-64 and AArch64 check CPU features at runtime. Otherwise they
         /// use the features enabled at compile time. Child operations that use the same
@@ -94,14 +95,15 @@ macro_rules! dispatch {
             O: Operation<EmulatedScalar, Output = R>
                 $(+ Operation<$native, Output = R>)*,
         {
-            dispatch!(@body $($mode)*, operation)
+            dispatch!(@execute operation $(, $native)*)
         }
     };
-    // The body receives `operation` from `@fn` so it names the function parameter.
-    (@body compile_time $native:ident, $operation:ident) => {
-        $native::new().execute($operation)
+
+    // The entire Wasm module requires SIMD128, so there is no runtime probe.
+    (@execute $operation:ident, NativeWasmSimd128) => {
+        NativeWasmSimd128::new().execute($operation)
     };
-    (@body runtime [$($native:ident),*], $operation:ident) => {{
+    (@execute $operation:ident $(, $native:ident)*) => {{
         $(
             // Cache both outcomes so later calls can skip the individual feature checks.
             #[cfg(feature = "std")]
@@ -118,12 +120,6 @@ macro_rules! dispatch {
         )*
         EmulatedScalar.execute($operation)
     }};
-    (compile_time $native:ident) => {
-        dispatch!(@fn [compile_time $native] ($native));
-    };
-    ($($native:ident),* $(,)?) => {
-        dispatch!(@fn [runtime [$($native),*]] ($($native),*));
-    };
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -131,7 +127,7 @@ dispatch!(NativeX86V4C, NativeX86V3);
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 dispatch!(NativeArmV9, NativeNeon);
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-dispatch!(compile_time NativeWasmSimd128);
+dispatch!(NativeWasmSimd128);
 #[cfg(not(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
     all(target_arch = "aarch64", target_feature = "neon"),

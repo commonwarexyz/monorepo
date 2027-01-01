@@ -1014,6 +1014,12 @@ jobs:
         kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
         kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
         kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+    - name: Build commonware-simd with SIMD128
+      run: |
+        cargo build -p commonware-simd --lib --release --target wasm32-unknown-unknown
+        cargo build -p commonware-simd --lib --release --target wasm32-unknown-unknown --no-default-features
+      env:
+        CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: -C target-feature=+simd128
     - name: Build coding-reed-solomon
       run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path coding/reed-solomon/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_coding_reed_solomon.wasm"
     - name: Build cryptography

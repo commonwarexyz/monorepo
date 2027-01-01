@@ -1,4 +1,4 @@
-//! Native execution tokens obtained after checking their CPU feature requirements.
+//! Native execution tokens for features detected at runtime or enabled at compile time.
 //!
 //! On x86-64 with SSE2 enabled, `NativeX86V4C` implements the x86v4c profile.
 //! `NativeX86V3` implements only the common instructions with AVX2 and executes the
@@ -8,8 +8,8 @@
 //! it cannot enable NEON per function or name vector registers, so they fall back to the
 //! portable scalar backend instead of failing to build.
 //!
-//! On `wasm32` with `simd128` enabled at compile time, `NativeWasmSimd128` implements
-//! the common instructions with 128-bit `v128` vectors and executes [`crate::Operation::wasm`].
+//! On `wasm32` with `simd128` enabled, `NativeWasmSimd128` runs [`crate::Operation::wasm`]
+//! using the common instructions on 128-bit `v128` vectors.
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),

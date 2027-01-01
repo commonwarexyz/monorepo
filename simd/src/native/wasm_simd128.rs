@@ -44,6 +44,22 @@ fn word_bytes(words: v128) -> v128 {
     )
 }
 
+/// One shuffle rotates both lanes by a whole number of bytes.
+#[inline(always)]
+fn rotate_left_u64x2(value: v128, n: u32) -> v128 {
+    match n {
+        0 => value,
+        8 => u8x16_shuffle::<7, 0, 1, 2, 3, 4, 5, 6, 15, 8, 9, 10, 11, 12, 13, 14>(value, value),
+        16 => u8x16_shuffle::<6, 7, 0, 1, 2, 3, 4, 5, 14, 15, 8, 9, 10, 11, 12, 13>(value, value),
+        24 => u8x16_shuffle::<5, 6, 7, 0, 1, 2, 3, 4, 13, 14, 15, 8, 9, 10, 11, 12>(value, value),
+        32 => u32x4_shuffle::<1, 0, 3, 2>(value, value),
+        40 => u8x16_shuffle::<3, 4, 5, 6, 7, 0, 1, 2, 11, 12, 13, 14, 15, 8, 9, 10>(value, value),
+        48 => u8x16_shuffle::<2, 3, 4, 5, 6, 7, 0, 1, 10, 11, 12, 13, 14, 15, 8, 9>(value, value),
+        56 => u8x16_shuffle::<1, 2, 3, 4, 5, 6, 7, 0, 9, 10, 11, 12, 13, 14, 15, 8>(value, value),
+        _ => v128_or(u64x2_shl(value, n), u64x2_shr(value, 64 - n)),
+    }
+}
+
 impl Simd for NativeWasmSimd128 {
     #[inline]
     fn clmul_u64(self, a: u64, b: u64) -> u128 {
@@ -90,8 +106,9 @@ impl Simd for NativeWasmSimd128 {
     #[inline]
     fn u32x4_shuffle<const MASK: i32>(self, value: v128) -> v128 {
         assert!((0..256).contains(&MASK));
-        let w = |lane: i32| ((MASK >> (2 * lane)) & 3) as u32 * 0x0404_0404 + 0x0302_0100;
+
         // LLVM folds a constant swizzle mask into a single i8x16.shuffle instruction.
+        let w = |lane: i32| ((MASK >> (2 * lane)) & 3) as u32 * 0x0404_0404 + 0x0302_0100;
         u8x16_swizzle(value, u32x4(w(0), w(1), w(2), w(3)))
     }
 
@@ -242,11 +259,12 @@ impl Simd for NativeWasmSimd128 {
         if let Some(full) = input.first_chunk::<16>() {
             return self.u8_load(full);
         }
+
+        // Little-endian packing preserves the input byte order across both lanes.
         let (low, high) = match input.split_first_chunk::<8>() {
             Some((low, high)) => (u64::from_le_bytes(*low), load_below_8(high)),
             None => (load_below_8(input), 0),
         };
-        // WebAssembly memory is little-endian, so byte k of each u64 occupies byte lane k.
         u64x2(low, high)
     }
 
@@ -696,57 +714,13 @@ impl Simd for NativeWasmSimd128 {
     #[inline]
     fn u64_rotate_left<const N: u32>(self, value: v128) -> v128 {
         assert!(N < 64);
-        match N {
-            0 => value,
-            8 => {
-                u8x16_shuffle::<7, 0, 1, 2, 3, 4, 5, 6, 15, 8, 9, 10, 11, 12, 13, 14>(value, value)
-            }
-            16 => {
-                u8x16_shuffle::<6, 7, 0, 1, 2, 3, 4, 5, 14, 15, 8, 9, 10, 11, 12, 13>(value, value)
-            }
-            24 => {
-                u8x16_shuffle::<5, 6, 7, 0, 1, 2, 3, 4, 13, 14, 15, 8, 9, 10, 11, 12>(value, value)
-            }
-            32 => u32x4_shuffle::<1, 0, 3, 2>(value, value),
-            40 => {
-                u8x16_shuffle::<3, 4, 5, 6, 7, 0, 1, 2, 11, 12, 13, 14, 15, 8, 9, 10>(value, value)
-            }
-            48 => {
-                u8x16_shuffle::<2, 3, 4, 5, 6, 7, 0, 1, 10, 11, 12, 13, 14, 15, 8, 9>(value, value)
-            }
-            56 => {
-                u8x16_shuffle::<1, 2, 3, 4, 5, 6, 7, 0, 9, 10, 11, 12, 13, 14, 15, 8>(value, value)
-            }
-            _ => v128_or(u64x2_shl(value, N), u64x2_shr(value, 64 - N)),
-        }
+        rotate_left_u64x2(value, N)
     }
 
     #[inline]
     fn u64_rotate_right<const N: u32>(self, value: v128) -> v128 {
         assert!(N < 64);
-        match N {
-            0 => value,
-            8 => {
-                u8x16_shuffle::<1, 2, 3, 4, 5, 6, 7, 0, 9, 10, 11, 12, 13, 14, 15, 8>(value, value)
-            }
-            16 => {
-                u8x16_shuffle::<2, 3, 4, 5, 6, 7, 0, 1, 10, 11, 12, 13, 14, 15, 8, 9>(value, value)
-            }
-            24 => {
-                u8x16_shuffle::<3, 4, 5, 6, 7, 0, 1, 2, 11, 12, 13, 14, 15, 8, 9, 10>(value, value)
-            }
-            32 => u32x4_shuffle::<1, 0, 3, 2>(value, value),
-            40 => {
-                u8x16_shuffle::<5, 6, 7, 0, 1, 2, 3, 4, 13, 14, 15, 8, 9, 10, 11, 12>(value, value)
-            }
-            48 => {
-                u8x16_shuffle::<6, 7, 0, 1, 2, 3, 4, 5, 14, 15, 8, 9, 10, 11, 12, 13>(value, value)
-            }
-            56 => {
-                u8x16_shuffle::<7, 0, 1, 2, 3, 4, 5, 6, 15, 8, 9, 10, 11, 12, 13, 14>(value, value)
-            }
-            _ => v128_or(u64x2_shr(value, N), u64x2_shl(value, 64 - N)),
-        }
+        rotate_left_u64x2(value, (64 - N) % 64)
     }
 
     #[inline]

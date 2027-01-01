@@ -66,9 +66,9 @@ alone selects the scalar backend. If the CPU also supports PCLMULQDQ, pass
 Rust enables SSE4.2 with AVX2.
 
 On `wasm32`, `-C target-feature=+simd128` selects **WebAssembly SIMD128**.
-This backend runs `Operation::wasm` with 128-bit `v128` vectors.
-For engines without SIMD support, use `-C target-feature=-simd128` to select
-scalar emulation and prevent the compiler from emitting SIMD instructions.
+This backend runs `Operation::wasm` with 128-bit `v128` vectors. Engines
+without SIMD support cannot load a module containing SIMD instructions.
+Build with `-C target-feature=-simd128` to select scalar emulation for them.
 
 ## Usage
 
@@ -241,8 +241,9 @@ Implement `portable` using the common instructions. Override `x86_v4c`, `neon`,
 or `arm_v9` to use extra instructions, or `wasm` to choose a different algorithm
 for WebAssembly SIMD128 using the common instructions.
 
-`arm_v9` defaults to `neon`. All other overrides default to `portable`, which
-scalar emulation and x86-64-v3 run directly. Each path must produce the same result.
+`arm_v9` defaults to `neon`. All other overrides default to `portable`.
+Scalar emulation and x86-64-v3 run `portable` directly. Each path must produce
+the same result.
 
 Our addition example needs only common instructions. A function returning
 `impl Operation<S>` can capture vector values such as `S::U64`:
@@ -317,19 +318,16 @@ fn add_scalar<S: Simd>(simd: S, a: u64, b: u64) -> u64 {
 }
 ```
 
-Such a closure implements `Operation` for that particular backend; use the
-struct adapter above when runtime dispatch requires several backend
-implementations.
-Closures that only implement `FnOnce` are not supported.
+Such a closure implements `Operation` for one backend. Use the struct adapter
+above when `dispatch` requires several backend implementations. Closures that
+only implement `FnOnce` are not supported.
 
 ### Composing Specialized Operations
 
-When most of an algorithm uses common `Simd` instructions and only a small step
-differs by profile, avoid defining a bespoke `Kernel` or `Backend` trait.
-Instead, isolate each profile-specific step in a child `Operation<S>` and call
-it through `simd.execute`. Because `Operation::portable` keeps the concrete
-token `S`, the outer operation implements only `portable` while child
-operations still take `x86_v4c`, `neon`, or `arm_v9`:
+When only one step differs by backend, put it in a child `Operation<S>` and
+call it through `simd.execute`. The parent can implement just `portable`.
+It keeps the concrete token `S`, so the child can still select `x86_v4c`,
+`neon`, `arm_v9`, or `wasm` without a separate `Kernel` or `Backend` trait.
 
 ```rust
 use commonware_simd::{Operation, Simd, X86V4C, dispatch};
@@ -375,18 +373,15 @@ assert_eq!(dispatch(Combine(1, 2, 4)), 7);
 
 Two cases sit outside plain stateless child operations:
 
-- **Profile-dependent `const` widths**: `simd.execute` returns a value, not a
-  `const usize`, so it cannot size a stack array such as `[State<S>; L]`. When
-  only a compile-time width differs across profiles (for example, interleaved
-  stream count `L` or extra scalar lanes on Armv9), override `x86_v4c`, `neon`,
-  or `arm_v9` on the outer `Operation` only to forward that `const` into one
-  shared `fn run<S: Simd, const L: usize>(...)`. If the width is only a loop
-  bound inside a fixed buffer, a child `Operation` returning `usize`
-  constant-folds away and needs no outer override. Because that width helper
-  returns a backend-specific count, test the enclosing operation with
-  `check_consistent` rather than the helper; the enclosing operation must
-  produce the same result at every width.
-- **Profile-specific live register state**: If profiles keep different lane
+- **Compile-time widths.** The result of `simd.execute` cannot size a stack
+  array such as `[State<S>; L]`. When only `L` varies, pass it from the outer
+  operation's backend override to a shared `fn run<S: Simd, const L: usize>(...)`.
+  For example, `wasm` can supply two states and `arm_v9` can add a third
+  scalar state. For a loop over a fixed buffer, a child operation can return
+  the width as a `usize` that the compiler can fold into a constant. Test
+  the enclosing operation with `check_consistent` because its result must
+  agree across widths.
+- **Profile-specific live register state.** If profiles keep different lane
   orders in the same `Simd` register type (such as SHA-NI's permuted chaining
   words in `[S::U32x4; 2]`), wrap that type in a private newtype and convert at
   the boundary with `Enter` and `Leave` child operations. If the live register
@@ -525,9 +520,11 @@ Enter a whole SIMD kernel through `dispatch` or
 `#[inline(always)]` function returning `impl Operation<S>` and pass its result
 to `simd.execute`. Annotate the returned operation's methods with
 `#[inline(always)]` as well, as in the `add` and `Xor3` examples above.
-Native execution establishes the required CPU target features at this boundary.
-Passing a backend token to an ordinary helper does not give that helper the same
-target features.
+
+On x86-64 and AArch64, native kernels enter a function with the required
+`#[target_feature]` attributes. Passing the token to an ordinary helper does
+not enable those features there. On `wasm32`, `+simd128` enables SIMD for the
+whole module.
 
 Annotate hot shared SIMD helpers and every closure invoked inside a kernel with
 `#[inline(always)]` so they inline into that target-feature scope. Closures
@@ -539,13 +536,11 @@ initialization, or child `Operation`s in hot paths and verify in release
 assembly. Scalar helpers and independently scoped kernels can remain function
 calls.
 
-Nested `simd.execute` calls re-enter the backend's `#[target_feature]` entry
-point, which is marked `#[inline]`. Because the enclosing `Operation` already
-runs with the same target features, LLVM can inline small child operations
-directly into the caller when their `Operation` methods are `#[inline(always)]`,
-while larger child kernels (such as a full permutation) may stay a single shared
-call. For hot loops inside large kernels, check release assembly to confirm
-that tiny child operations stay inline.
+On x86-64 and AArch64, nested `simd.execute` calls re-enter the native
+backend's `#[inline]` entry point with the same target features as the parent.
+LLVM can inline small child operations marked `#[inline(always)]` and keep
+larger kernels, such as a full permutation, in a shared function. Check
+release assembly to confirm that small operations stay inline in hot loops.
 
 When an operation's `portable` path runs a large scalar fallback (such as a full
 hash compression), keep the scalar helper `#[inline(never)]` so `dispatch`
