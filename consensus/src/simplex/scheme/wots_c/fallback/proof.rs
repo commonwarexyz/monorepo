@@ -1,19 +1,19 @@
 //! A vote carries one signature. A quorum may include both kinds of vote.
 
-use super::Route;
+use super::{Route, shared};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, ReadSize, Write,
 };
-use commonware_cryptography::certificate::{AssemblyError, Signers};
+use commonware_cryptography::certificate::Signers;
 use commonware_cryptography_wots_c::{
     Variant,
     consensus::{self, EpochConfig},
 };
-use commonware_utils::{Faults, N3f1, max};
+use commonware_utils::max;
 use core::num::NonZeroU32;
 
-/// The tag selects a decoder. The signed view determines whether the tag is valid.
+/// The tag selects a decoder. Assigned verification checks WOTS+C slots against the signed view.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Proof<W, F> {
     /// A vote signed under the registered WOTS+C roots.
@@ -89,27 +89,96 @@ impl<'a, W: arbitrary::Arbitrary<'a>, F: arbitrary::Arbitrary<'a>> arbitrary::Ar
     }
 }
 
-/// One quorum grouped by signature type. Each part lists signatures in ascending
-/// signer order. The two signer bitmaps must be disjoint.
+/// A quorum certificate grouped by signing path.
+///
+/// [Self::Hybrid] combines WOTS+C and fallback votes from distinct signers.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub struct Certificate<W, F> {
-    /// Signatures and optional membership evidence under the registered roots.
-    pub wots: Option<W>,
-    /// Signatures and optional membership evidence under the fallback keys.
-    pub fallback: Option<F>,
+pub enum Certificate<W, F> {
+    /// Pure WOTS+C quorum certificate.
+    Wots(W),
+    /// Pure stateless fallback quorum certificate.
+    Fallback(F),
+    /// Mixed WOTS+C and stateless fallback quorum certificate.
+    Hybrid(W, F),
+}
+
+impl<W, F> Certificate<W, F> {
+    /// Returns the WOTS+C part if present.
+    pub const fn wots(&self) -> Option<&W> {
+        match self {
+            Self::Wots(w) | Self::Hybrid(w, _) => Some(w),
+            Self::Fallback(_) => None,
+        }
+    }
+
+    /// Returns the fallback part if present.
+    pub const fn fallback(&self) -> Option<&F> {
+        match self {
+            Self::Fallback(f) | Self::Hybrid(_, f) => Some(f),
+            Self::Wots(_) => None,
+        }
+    }
+
+    /// Splits this certificate into its optional WOTS+C and fallback parts.
+    pub const fn parts(&self) -> (Option<&W>, Option<&F>) {
+        match self {
+            Self::Wots(w) => (Some(w), None),
+            Self::Fallback(f) => (None, Some(f)),
+            Self::Hybrid(w, f) => (Some(w), Some(f)),
+        }
+    }
+
+    /// Consumes this certificate into its optional WOTS+C and fallback parts.
+    pub fn into_parts(self) -> (Option<W>, Option<F>) {
+        match self {
+            Self::Wots(w) => (Some(w), None),
+            Self::Fallback(f) => (None, Some(f)),
+            Self::Hybrid(w, f) => (Some(w), Some(f)),
+        }
+    }
+
+    /// Combines optional WOTS+C and fallback parts into a certificate.
+    ///
+    /// # Panics
+    ///
+    /// Panics if both parts are `None`.
+    pub fn from_parts(wots: Option<W>, fallback: Option<F>) -> Self {
+        match (wots, fallback) {
+            (Some(w), None) => Self::Wots(w),
+            (None, Some(f)) => Self::Fallback(f),
+            (Some(w), Some(f)) => Self::Hybrid(w, f),
+            (None, None) => panic!("certificate must have at least one part"),
+        }
+    }
 }
 
 impl<W: Write, F: Write> Write for Certificate<W, F> {
     fn write(&self, buf: &mut impl BufMut) {
-        self.wots.write(buf);
-        self.fallback.write(buf);
+        match self {
+            Self::Wots(w) => {
+                0u8.write(buf);
+                w.write(buf);
+            }
+            Self::Fallback(f) => {
+                1u8.write(buf);
+                f.write(buf);
+            }
+            Self::Hybrid(w, f) => {
+                2u8.write(buf);
+                w.write(buf);
+                f.write(buf);
+            }
+        }
     }
 }
 
 impl<W: EncodeSize, F: EncodeSize> EncodeSize for Certificate<W, F> {
     fn encode_size(&self) -> usize {
-        self.wots.encode_size() + self.fallback.encode_size()
+        1 + match self {
+            Self::Wots(w) => w.encode_size(),
+            Self::Fallback(f) => f.encode_size(),
+            Self::Hybrid(w, f) => w.encode_size() + f.encode_size(),
+        }
     }
 }
 
@@ -117,53 +186,45 @@ impl<W: Read<Cfg = usize>, F: Read<Cfg = usize>> Read for Certificate<W, F> {
     type Cfg = usize;
 
     fn read_cfg(buf: &mut impl Buf, max: &usize) -> Result<Self, Error> {
-        Ok(Self {
-            wots: Option::<W>::read_cfg(buf, max)?,
-            fallback: Option::<F>::read_cfg(buf, max)?,
-        })
+        match u8::read(buf)? {
+            0 => W::read_cfg(buf, max).map(Self::Wots),
+            1 => F::read_cfg(buf, max).map(Self::Fallback),
+            2 => Ok(Self::Hybrid(W::read_cfg(buf, max)?, F::read_cfg(buf, max)?)),
+            tag => Err(Error::InvalidEnum(tag)),
+        }
     }
 }
 
-// The same membership check applies to full and light proofs. A duplicate
-// across bitmaps must fail even if the remaining signers still form a quorum.
-pub(super) fn quorum(
-    participants: NonZeroU32,
-    wots: Option<&Signers>,
-    fallback: Option<&Signers>,
-) -> Result<(), AssemblyError> {
-    let required = N3f1::quorum(participants);
-    let found = match (wots, fallback) {
-        (Some(a), Some(b)) => Signers::new(participants.get(), a.iter().chain(b.iter()))?.count(),
-        (Some(s), None) | (None, Some(s)) => s.count(),
-        (None, None) => 0,
-    };
-    if found < required as usize {
-        return Err(AssemblyError::InsufficientAttestations(
-            required,
-            found as u32,
-        ));
+#[cfg(feature = "arbitrary")]
+impl<'a, W: arbitrary::Arbitrary<'a>, F: arbitrary::Arbitrary<'a>> arbitrary::Arbitrary<'a>
+    for Certificate<W, F>
+{
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        match u.int_in_range(0u8..=2u8)? {
+            0 => u.arbitrary().map(Self::Wots),
+            1 => u.arbitrary().map(Self::Fallback),
+            _ => Ok(Self::Hybrid(u.arbitrary()?, u.arbitrary()?)),
+        }
     }
-    Ok(())
 }
 
 impl Route {
+    /// Returns whether a certificate's slots and signer bitmaps satisfy this route.
     pub(super) fn accepts_certificate<V: Variant, E: EpochConfig>(
         self,
         participants: NonZeroU32,
         wots: Option<&consensus::Certificate<V, E>>,
         fallback: Option<&Signers>,
     ) -> bool {
-        let n = participants.get() as usize;
         if let Some(c) = wots
-            && (c.signers.len() != n || !c.signatures.iter().all(|s| self.accepts_wots(s.slot)))
+            && !c.signatures().iter().all(|s| self.accepts_wots(s.slot))
         {
             return false;
         }
-        if let Some(s) = fallback
-            && (s.len() != n || !self.accepts_fallback())
-        {
-            return false;
-        }
-        quorum(participants, wots.map(|c| &c.signers), fallback).is_ok()
+        shared::has_quorum(
+            participants,
+            wots.map(consensus::Certificate::signers),
+            fallback,
+        )
     }
 }

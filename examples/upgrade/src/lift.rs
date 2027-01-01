@@ -104,11 +104,13 @@ where
                 let proposal = finalization.proposal;
                 let certificate = (self.wrap)(finalization.certificate);
                 if let Certificate::WotsC(proof) = &certificate {
+                    let votes = proof.wots().map_or(0, |part| part.signatures().len());
+                    let fallback = proof.fallback().is_some();
                     debug!(
                         epoch = %proposal.round.epoch(),
                         view = %proposal.round.view(),
-                        votes = proof.wots.as_ref().map_or(0, |part| part.signatures.len()),
-                        fallback = proof.fallback.is_some(),
+                        votes,
+                        fallback,
                         "WOTS+C finalization"
                     );
                 }
