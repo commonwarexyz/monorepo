@@ -1974,6 +1974,8 @@ mod test {
         releaser: Mutex<Option<oneshot::Sender<()>>>,
         /// Positions whose reads succeeded, in completion order.
         completed: Mutex<Vec<u64>>,
+        /// Positions passed to dense prefetch.
+        dense: Mutex<Vec<u64>>,
         /// Set when the blocked read starts.
         blocked_started: AtomicBool,
         /// Set when the blocked read stops waiting, whether released or dropped.
@@ -2063,6 +2065,14 @@ mod test {
         ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<C> {
             self.state.prefetched.lock().push(positions.to_vec());
             self.inner.prefetch(positions)
+        }
+
+        fn prefetch_dense(
+            &self,
+            positions: &[u64],
+        ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<C> {
+            self.state.dense.lock().extend_from_slice(positions);
+            self.inner.prefetch_dense(positions)
         }
 
         async fn replay(
@@ -2183,6 +2193,18 @@ mod test {
             locs,
             state,
         )
+    }
+
+    #[test]
+    fn test_floor_prefetch_passes_the_requested_window_to_dense_prefetch() {
+        deterministic::Runner::default().start(|context| async move {
+            let keys: Vec<_> = (0..6).map(|suffix| bucket_key(0, suffix)).collect();
+            let (db, locs, state) = make_db(context, &keys, Mode::Error).await;
+            db.prefetch_floor(locs[1], 2).await.unwrap();
+            assert_eq!(*state.dense.lock(), [*locs[1], *locs[2]]);
+            assert!(state.completed.lock().is_empty());
+            assert!(!state.error_seen.load(Ordering::SeqCst));
+        });
     }
 
     /// Checks the read outcome for `mode` and returns the updates of a successful read.
