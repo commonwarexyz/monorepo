@@ -606,6 +606,9 @@ fn computed(change: impl FnOnce(&mut Computed)) {
 }
 
 /// Runs a computation that anyone can do, and tells [watch] what it leaves on the stack.
+///
+/// `run` must read public values only. All that it leaves becomes public, so a computation on a secret
+/// would excuse its working values.
 fn openly<T>(run: impl Fn() -> T) -> T {
     computed(|computed| {
         let left = below(1 << 15, || {

@@ -65,7 +65,7 @@ impl ChainJob {
 /// Says if the nodes of a batch are secret.
 ///
 /// This is a value and not a type parameter, so that each gear has one copy with its step inlined.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Visibility {
     /// The nodes come from a signature.
     Public,
@@ -74,12 +74,12 @@ pub enum Visibility {
 }
 
 /// Borrows a kernel for one batch. Secret nodes are wiped on return and on unwind.
-struct Borrowed<'a, K: Zeroize> {
+struct Borrowed<'a, K: GearKernel> {
     kernel: &'a mut K,
     visibility: Visibility,
 }
 
-impl<K: Zeroize> Deref for Borrowed<'_, K> {
+impl<K: GearKernel> Deref for Borrowed<'_, K> {
     type Target = K;
 
     #[inline(always)]
@@ -88,21 +88,21 @@ impl<K: Zeroize> Deref for Borrowed<'_, K> {
     }
 }
 
-impl<K: Zeroize> DerefMut for Borrowed<'_, K> {
+impl<K: GearKernel> DerefMut for Borrowed<'_, K> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut K {
         self.kernel
     }
 }
 
-impl<K: Zeroize> Drop for Borrowed<'_, K> {
+impl<K: GearKernel> Drop for Borrowed<'_, K> {
     #[inline(always)]
     fn drop(&mut self) {
         if self.visibility == Visibility::Secret {
             self.kernel.zeroize();
         }
         #[cfg(test)]
-        tests::record(self.visibility);
+        tests::record(self.kernel.lanes(), self.visibility);
     }
 }
 
@@ -3700,7 +3700,8 @@ mod tests {
     use sha2::{Digest as _, Sha256 as ReferenceSha256};
     use sha3::Sha3_256;
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
+        iter,
         panic::{AssertUnwindSafe, catch_unwind},
     };
 
@@ -3909,36 +3910,62 @@ mod tests {
     }
 
     std::thread_local! {
-        /// The flags of the gears that this thread ran.
-        static GEARS: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
+        /// The width and the flag of each gear that this thread ran.
+        static GEARS: RefCell<Vec<(usize, Visibility)>> = const { RefCell::new(Vec::new()) };
     }
 
-    pub(super) fn record(visibility: Visibility) {
-        let mut gears = GEARS.get();
-        gears[usize::from(visibility == Visibility::Secret)] = true;
-        GEARS.set(gears);
+    pub(super) fn record(lanes: usize, visibility: Visibility) {
+        GEARS.with_borrow_mut(|gears| gears.push((lanes, visibility)));
     }
 
-    /// Returns whether `run` ran a gear with public nodes, and whether it ran one with secret
-    /// nodes.
-    pub(crate) fn gears(run: impl FnOnce()) -> [bool; 2] {
-        GEARS.set([false; 2]);
+    /// Returns the width and the flag of each gear that `run` ran.
+    fn gears(run: impl FnOnce()) -> Vec<(usize, Visibility)> {
+        GEARS.take();
         run();
-        GEARS.get()
+        GEARS.take()
     }
 
     /// Every gear of a batch gets the flag that the caller gives.
+    ///
+    /// The chains keep each width busy until only the next one is worth it:
+    ///
+    /// ```text
+    ///     lanes    chains at the start    steps left at the start
+    ///     32       32                     160, 144, 14 x 136, 16 x 117
+    ///     16       16                     43, 27, 14 x 19
+    ///     2        2                      24, 8
+    ///     1        1                      16
+    /// ```
     #[test]
     fn gears_get_the_flag_of_the_batch() {
-        for run in [blake3_run_chains, sha256_run_chains, sha3_run_chains] {
-            for n in [16, 24, 32] {
-                for (visibility, expected) in [
-                    (Visibility::Public, [true, false]),
-                    (Visibility::Secret, [false, true]),
-                ] {
-                    // Chains of different lengths run on every width.
-                    let mut jobs = make_jobs(MAX_GEAR_LANES + 5, n, false);
-                    assert_eq!(gears(|| run(&mut jobs, n, visibility)), expected);
+        let simd = EmulatedX86V4C;
+        let steps = [160, 144].into_iter();
+        let steps = steps.chain(iter::repeat_n(136, 14)).chain([117; 16]);
+        let mut init = make_jobs(32, 32, false);
+        for (job, steps) in init.iter_mut().zip(steps) {
+            job.steps = steps;
+        }
+        for visibility in [Visibility::Public, Visibility::Secret] {
+            let blake3 = gears(|| {
+                with_lpt_schedule(&mut init.clone(), visibility, |queue| {
+                    simd.execute(Blake3GearOp { queue, n: 16 });
+                });
+            });
+            assert_eq!(blake3, [32, 16].map(|lanes| (lanes, visibility)));
+            let sha256 = gears(|| {
+                with_lpt_schedule(&mut init.clone(), visibility, |queue| {
+                    simd.execute(Sha256WideGearOp { queue, n: 32 });
+                    simd.execute(Sha256NarrowGearOp { queue, n: 32 });
+                });
+            });
+            assert_eq!(sha256, [32, 16, 2, 1].map(|lanes| (lanes, visibility)));
+
+            // The backend of this machine, for each family and size of a node.
+            for run in [blake3_run_chains, sha256_run_chains, sha3_run_chains] {
+                for n in [16, 24, 32] {
+                    let gears = gears(|| run(&mut init.clone(), n, visibility));
+                    assert!(!gears.is_empty());
+                    assert!(gears.iter().all(|(_, flag)| *flag == visibility));
                 }
             }
         }

@@ -728,8 +728,8 @@ commonware_macros::stability_scope!(ALPHA {
         /// outside the compression function that they were computed in. This holds for an output of
         /// any length. The caller wipes the hasher itself.
         ///
-        /// This computes one block at a time. [OutputReader::fill] can be faster for 8 or more
-        /// blocks, but its kernels for them keep the output in buffers that nothing wipes.
+        /// This computes one block at a time. [OutputReader::fill] can be faster for several blocks,
+        /// but its kernels for them keep the output in buffers that nothing wipes.
         ///
         /// # Panics
         ///

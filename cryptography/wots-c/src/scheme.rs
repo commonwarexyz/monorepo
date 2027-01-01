@@ -159,8 +159,9 @@ pub(crate) mod private {
             out
         }
 
-        /// Writes the hash of concatenated parts that hold a secret to `digest`, and clears every
-        /// buffer that they go through.
+        /// Writes the hash of concatenated parts that hold a secret to `digest`, and clears the
+        /// buffers that they go through. BLAKE3 leaves a block and chaining values of an input that is
+        /// longer than one chunk.
         fn hash_secret(parts: &[&[u8]], digest: &mut DigestOf<Self::Hasher>) {
             let mut returned = Self::Hasher::hash_secret(parts);
             *digest = *WipeOnDrop::new(&mut returned);
