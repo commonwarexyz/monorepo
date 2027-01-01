@@ -35,7 +35,7 @@ Apply these rules when writing or reviewing QMDB batch code. The `qmdb` module d
 - **A batch is used only with the database it was created from.** Do not add checks or tests for a batch passed to another database.
 - **Only recovery rewinds a database.** A database is never reopened at an earlier commit while batches are alive. Pruning still moves forward. Do not add guards for a rewind under live batches.
 - **A batch is stale once the database leaves its chain.** After a sibling or a descendant is applied, reads, merkleize and apply must reject the batch as stale.
-- **Hold every unapplied ancestor until its descendant is merkleized.** Merkleize rejects a batch as stale once an unapplied ancestor has been dropped.
+- **Dropping a batch never affects its descendants.** Each batch takes what it needs from its parent when it is merkleized.
 - **Applying a tip with unapplied ancestors is a common shape.** Keep one-call apply with one or two pending ancestors correct and fast.
 
 ## Public API and compatibility

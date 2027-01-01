@@ -672,8 +672,7 @@ pub mod tests {
                     let db = db.apply_batch(seed).await.unwrap().commit().await.unwrap();
 
                     for depth in [0u8, 1u8, 2u8] {
-                        // Hold every unapplied ancestor until the child is merkleized, which
-                        // captures their operations and Merkle records.
+                        // The unapplied ancestors the batches below build on, oldest first.
                         let mut stack = Vec::new();
                         match depth {
                             0 => {}
@@ -4695,55 +4694,71 @@ pub mod tests {
         child_merkleize_on_same_size_fork_is_stale::<mmb::Family>();
     }
 
-    /// Regression: applying a batch after its ancestor Arc is dropped (without
-    /// committing) must still apply the ancestor's bitmap pushes/clears and
-    /// index diffs.
+    /// A child merkleizes after the handles of its unapplied ancestors are dropped, to the root
+    /// it reaches while they are held, and applying it applies the whole chain.
     #[test_traced("WARN")]
-    fn test_current_apply_after_ancestor_dropped() {
+    fn test_current_merkleize_after_ancestor_dropped() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let ctx = context.child("db");
             let db: UnorderedVariableDb = UnorderedVariableDb::init(
                 ctx.child("storage"),
-                variable_config::<OneCap>("adrop"),
+                variable_config::<OneCap>("mdrop"),
                 None,
             )
             .await
             .unwrap();
 
-            // Chain: DB <- A <- B <- C
-            let mut a = db.new_batch();
-            for i in 0..3 {
-                a = a.write(key(i), Some(val(i)));
-            }
-            let a_m = a.merkleize(&db).await.unwrap();
+            // Chain: DB <- A <- B <- C, each overwriting a key of its parent.
+            let a = db
+                .new_batch()
+                .write(key(0), Some(val(0)))
+                .write(key(1), Some(val(1)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let b = a
+                .new_batch()
+                .write(key(1), Some(val(11)))
+                .write(key(2), Some(val(2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let c = b
+                .new_batch()
+                .write(key(2), Some(val(12)))
+                .write(key(3), Some(val(3)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let held_root = c
+                .new_batch()
+                .write(key(0), Some(val(10)))
+                .write(key(4), Some(val(4)))
+                .merkleize(&db)
+                .await
+                .unwrap()
+                .root();
 
-            let mut b = a_m.new_batch();
-            for i in 3..6 {
-                b = b.write(key(i), Some(val(i)));
-            }
-            let b_m = b.merkleize(&db).await.unwrap();
+            // Drop A and B without committing, then build the same child.
+            drop(a);
+            drop(b);
+            let d = c
+                .new_batch()
+                .write(key(0), Some(val(10)))
+                .write(key(4), Some(val(4)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            assert_eq!(d.root(), held_root);
+            drop(c);
 
-            let mut c = b_m.new_batch();
-            for i in 6..9 {
-                c = c.write(key(i), Some(val(i)));
-            }
-            let c_m = c.merkleize(&db).await.unwrap();
-
-            // Drop A and B without committing. Their Weak refs in C are now dead.
-            drop(a_m);
-            drop(b_m);
-
-            // Apply only the tip. This is !skip_ancestors (DB hasn't changed).
-            let db = db.apply_batch(c_m).await.unwrap().commit().await.unwrap();
-
-            // All nine keys must be accessible.
-            for i in 0..9 {
-                assert_eq!(
-                    db.get(&key(i)).await.unwrap(),
-                    Some(val(i)),
-                    "key({i}) missing after apply_batch with dropped ancestors"
-                );
+            // Applying the child applies all four batches.
+            let db = db.apply_batch(d).await.unwrap().commit().await.unwrap();
+            assert_eq!(db.root(), held_root);
+            let expected = [val(10), val(11), val(12), val(3), val(4)];
+            for (i, value) in expected.into_iter().enumerate() {
+                assert_eq!(db.get(&key(i as u64)).await.unwrap(), Some(value));
             }
 
             db.destroy().await.unwrap();

@@ -195,6 +195,7 @@ impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
     where
         Self: 'a;
 
+    #[inline]
     fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a V> + 'a {
         let k = self.table.translator.transform(key);
         Values::new(self.table.map.get(&k), &self.table.overflow, k)

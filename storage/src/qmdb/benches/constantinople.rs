@@ -315,9 +315,7 @@ macro_rules! run_pipeline {
         let mut rng = TestRng::new(99);
         let mut times_ms: Vec<f64> = Vec::with_capacity(args.iters);
         for iter in 0..args.iters {
-            // Pending ancestors are rebuilt per iteration and never applied (untimed). The
-            // whole chain is held alive: dropping an uncommitted ancestor before merkleize
-            // loses its diff (the parent link is a Weak ref).
+            // Pending ancestors are rebuilt per iteration and never applied (untimed).
             let mut chain: Vec<$merkleized> = Vec::with_capacity(args.depth as usize);
             for _ in 0..args.depth {
                 let mut b = chain
