@@ -21,7 +21,7 @@ use crate::{
 };
 use commonware_cryptography::{Sha256, Signer as _, ed25519, sha256::Digest as Sha256Digest};
 use commonware_parallel::Sequential;
-use commonware_utils::{Participant, TestRng, test_rng};
+use commonware_utils::{Participant, test_rng};
 use std::{marker::PhantomData, sync::Arc};
 
 /// One complete epoch committee dealt for a [`Fixture`] suite.
@@ -129,11 +129,8 @@ impl<S: Fixture> CommitteeBuilder<S> {
             .iter()
             .map(|key| key.public_key())
             .collect::<Vec<_>>();
-        let (signers, verifier) = S::committee(
-            &mut TestRng::new(self.seed),
-            config.parameters(),
-            &network_keys,
-        );
+        let (signers, verifier) =
+            S::seeded_committee(self.seed, config.parameters(), &network_keys);
 
         let committee = Committee {
             config,
