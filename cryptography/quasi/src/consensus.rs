@@ -251,16 +251,22 @@ pub struct EpochRoots<V: QuorumVariant, E: EpochConfig> {
 }
 
 impl<V: QuorumVariant, E: EpochConfig> EpochRoots<V, E> {
-    /// Returns `None` unless `roots` holds exactly `E::NUM_ROOTS` roots.
-    pub fn new(label: Label, roots: Vec<V::PublicKey>) -> Option<Self> {
-        if roots.len() != E::NUM_ROOTS {
-            return None;
-        }
-        Some(Self {
+    /// Constructs `EpochRoots` from `label` and `E::NUM_ROOTS` subtree roots.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `roots.len() != E::NUM_ROOTS`.
+    pub fn new(label: Label, roots: Vec<V::PublicKey>) -> Self {
+        assert_eq!(
+            roots.len(),
+            E::NUM_ROOTS,
+            "roots length must equal E::NUM_ROOTS"
+        );
+        Self {
             label,
             roots,
             _epoch: PhantomData,
-        })
+        }
     }
 
     /// Returns the `E::NUM_ROOTS` Merkle subtree roots.
@@ -460,9 +466,12 @@ impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
 
     /// Restores a tree with signing limited to the first `active_roots` subtrees.
     ///
-    /// Returns `None` if `active_roots` exceeds `E::NUM_ROOTS`, an active root is an empty
-    /// commitment or the seed does not derive the first root. The remaining roots are checked as
-    /// their slots are signed.
+    /// Returns `None` if an active root is an empty commitment or the seed does not derive the
+    /// first root. The remaining roots are checked as their slots are signed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn from_roots_prefix(
         seed: [u8; SEED_LEN],
         roots: EpochRoots<V, E>,
@@ -578,13 +587,21 @@ pub struct Certificate<V: QuorumVariant, E: EpochConfig> {
 impl<V: QuorumVariant, E: EpochConfig> Certificate<V, E> {
     /// Pairs one vote signature per set bit in `signers` in ascending participant order.
     ///
-    /// Returns `None` if `signers` is empty or `signatures.len() != signers.count()`.
-    pub fn new(signers: Signers, signatures: Vec<VoteSignature<V, E>>) -> Option<Self> {
+    /// # Panics
+    ///
+    /// Panics if `signers` is empty or `signatures.len() != signers.count()`.
+    pub fn new(signers: Signers, signatures: Vec<VoteSignature<V, E>>) -> Self {
         let count = signers.count();
-        (count != 0 && signatures.len() == count).then_some(Self {
+        assert!(count != 0, "certificate must have at least one signer");
+        assert_eq!(
+            signatures.len(),
+            count,
+            "signature count must match signer count"
+        );
+        Self {
             signers,
             signatures,
-        })
+        }
     }
 
     /// Returns the bitmap of participants who signed this certificate.
@@ -630,11 +647,15 @@ impl<V: QuorumVariant, E: EpochConfig> Read for Certificate<V, E> {
 
     fn read_cfg(buf: &mut impl Buf, max_participants: &usize) -> Result<Self, CodecError> {
         let signers = Signers::read_cfg(buf, max_participants)?;
-        let signatures = read_fixed_vec(buf, signers.count(), &())?;
-        Self::new(signers, signatures).ok_or(CodecError::Invalid(
-            "quasi::consensus::Certificate",
-            "empty signers",
-        ))
+        let count = signers.count();
+        if count == 0 {
+            return Err(CodecError::Invalid(
+                "quasi::consensus::Certificate",
+                "empty signers",
+            ));
+        }
+        let signatures = read_fixed_vec(buf, count, &())?;
+        Ok(Self::new(signers, signatures))
     }
 }
 
@@ -1439,9 +1460,11 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> EpochSuperTree<P, V
         roots: &[Option<EpochRoots<V, E>>],
         strategy: &impl Strategy,
     ) -> Option<Self> {
-        if participants.len() != roots.len() {
-            return None;
-        }
+        assert_eq!(
+            participants.len(),
+            roots.len(),
+            "roots length must match participant count"
+        );
         let _ = check_committee_size::<V, E>(participants.len())?;
         let identities: Vec<P> = participants.iter().cloned().collect();
         let registrations: Vec<_> = roots
@@ -2981,14 +3004,10 @@ mod tests {
             .map(|r| r.clone().unwrap())
             .collect();
 
-        // EpochRoots::new must enforce the configured root count, and EpochRegistration must
+        // EpochRoots::new must preserve the configured roots, and EpochRegistration must
         // round-trip through the codec.
-        assert!(
-            EpochRoots::<QuasiBlake3Q16, SlotMajor64>::new(roots[0].label, Vec::new()).is_none()
-        );
         let rebuilt =
-            EpochRoots::<QuasiBlake3Q16, SlotMajor64>::new(roots[0].label, roots[0].roots.clone())
-                .expect("matching root count must construct EpochRoots");
+            EpochRoots::<QuasiBlake3Q16, SlotMajor64>::new(roots[0].label, roots[0].roots.clone());
         assert_eq!(rebuilt, roots[0]);
         let reg_sk = EdPrivateKey::from_seed(505);
         let reg = EpochRegistration::<EdPublicKey, QuasiBlake3Q16, SlotMajor64>::sign(
@@ -3308,10 +3327,10 @@ mod tests {
         type Cert = Certificate<QuasiBlake3Q16, SlotMajor64>;
 
         let empty_signers = Signers::new(4, []).unwrap();
-        assert!(Cert::new(empty_signers.clone(), Vec::new()).is_none());
+        assert!(std::panic::catch_unwind(|| Cert::new(empty_signers.clone(), Vec::new())).is_err());
 
         let one_signer = Signers::new(4, [Participant::new(0)]).unwrap();
-        assert!(Cert::new(one_signer, Vec::new()).is_none());
+        assert!(std::panic::catch_unwind(|| Cert::new(one_signer, Vec::new())).is_err());
 
         // Decoding must also reject an empty signer bitmap.
         let encoded_empty = empty_signers.encode();

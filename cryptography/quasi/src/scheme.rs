@@ -30,7 +30,6 @@ use core::{
 };
 #[cfg(feature = "std")]
 use std::{vec, vec::Vec};
-use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Maximum number of codeword symbols per signer (`Q16`).
@@ -64,14 +63,6 @@ const CONSENSUS_DOMAINS: Domains = Domains {
     },
 };
 
-/// Errors returned by QUASI operations.
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum Error {
-    /// The provided symbol slice length did not match the variant's symbol width `V::D`.
-    #[error("expected {expected} symbols, got {actual}")]
-    InvalidSymbolCount { expected: usize, actual: usize },
-}
-
 /// QOTS symbol width and chain layout profile.
 ///
 /// Sealed to [Q1], [Q2], [Q3], [Q4], [Q6], [Q8] and [Q16].
@@ -89,6 +80,19 @@ pub trait Parameters:
 
     /// Maximum number of positions in any chain (`max_pos + 1`: `256` or `511`).
     const MAX_CHAIN_LEN: usize;
+
+    /// Fixed-width codeword symbol vector (`[u8; D]`).
+    type Symbols: AsRef<[u8]>
+        + AsMut<[u8]>
+        + Copy
+        + Debug
+        + Default
+        + Eq
+        + Hash
+        + Ord
+        + Send
+        + Sync
+        + 'static;
 
     /// Encoded public key (`N` bytes).
     type RawPublicKey: Array;
@@ -115,6 +119,19 @@ pub trait Variant: QuorumVariant + private::SealedVariant {
 
     /// Maximum positions per chain (`max_pos + 1`).
     const MAX_CHAIN_LEN: usize = Self::Params::MAX_CHAIN_LEN;
+
+    /// Fixed-width codeword symbol vector (`[u8; D]`).
+    type Symbols: AsRef<[u8]>
+        + AsMut<[u8]>
+        + Copy
+        + Debug
+        + Default
+        + Eq
+        + Hash
+        + Ord
+        + Send
+        + Sync
+        + 'static;
 
     /// Encoded public key (`N` bytes).
     type RawPublicKey: Array;
@@ -201,12 +218,21 @@ macro_rules! define_profile {
         #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
         pub struct $name;
 
+        // Check profile bounds and encoded signature width at compile time.
+        const _: () = {
+            assert!($d >= 1 && $d <= MAX_D);
+            assert!($l >= 2 && $l <= MAX_L);
+            assert!($max_len >= 256);
+            assert!($sig_bytes == $l * 16);
+        };
+
         impl private::SealedParams for $name {}
         impl Parameters for $name {
             const N: usize = 16;
             const D: usize = $d;
             const L: usize = $l;
             const MAX_CHAIN_LEN: usize = $max_len;
+            type Symbols = [u8; $d];
             type RawPublicKey = FixedBytes<16>;
             type RawSignature = FixedBytes<$sig_bytes>;
         }
@@ -323,13 +349,14 @@ impl<H: HashFamily, P: Parameters> QuorumVariant for Quasi<H, P> {
     fn supports_committee(participants: NonZeroU32, _slots: NonZeroUsize) -> bool {
         rs::is_sound(
             participants,
-            NonZeroUsize::new(P::D).expect("symbol width must be at least one"),
+            const { NonZeroUsize::new(P::D).expect("symbol width must be at least one") },
         )
     }
 }
 
 impl<H: HashFamily, P: Parameters> Variant for Quasi<H, P> {
     type Params = P;
+    type Symbols = P::Symbols;
     type RawPublicKey = P::RawPublicKey;
     type RawSignature = P::RawSignature;
 }
@@ -373,7 +400,7 @@ impl<H: HashFamily, P: Parameters> engine_private::Engine for Quasi<H, P> {
         participant: u32,
     ) -> [u8; DIGEST_LEN] {
         let mut symbols = [0u8; DIGEST_LEN];
-        let d = NonZeroUsize::new(P::D).expect("symbol width must be at least one");
+        let d = const { NonZeroUsize::new(P::D).expect("symbol width must be at least one") };
         rs::encode_participant(digest, participants, participant, d, &mut symbols[..P::D]);
         symbols
     }
@@ -383,7 +410,7 @@ impl<H: HashFamily, P: Parameters> engine_private::Engine for Quasi<H, P> {
         digest: &[u8; DIGEST_LEN],
         participants: NonZeroU32,
     ) -> Self::PreparedSubject {
-        let d = NonZeroUsize::new(P::D).expect("symbol width must be at least one");
+        let d = const { NonZeroUsize::new(P::D).expect("symbol width must be at least one") };
         rs::Codeword::encode(digest, participants, d)
     }
 
@@ -401,8 +428,9 @@ impl<H: HashFamily, P: Parameters> engine_private::Engine for Quasi<H, P> {
         counter: u64,
         payload: &[u8; DIGEST_LEN],
     ) -> Self::Signature {
-        PreparedKey::<Self>::sign_stateless(seed, label, counter, &payload[..P::D])
-            .expect("symbol width must match P::D")
+        let mut symbols = P::Symbols::default();
+        symbols.as_mut().copy_from_slice(&payload[..P::D]);
+        PreparedKey::<Self>::sign_stateless(seed, label, counter, &symbols)
     }
 
     #[inline]
@@ -412,8 +440,9 @@ impl<H: HashFamily, P: Parameters> engine_private::Engine for Quasi<H, P> {
         payload: &[u8; DIGEST_LEN],
         sig: &Self::Signature,
     ) -> Self::PublicKey {
-        recover_public_key::<Self>(label, counter, &payload[..P::D], sig)
-            .expect("symbol width must match P::D")
+        let mut symbols = P::Symbols::default();
+        symbols.as_mut().copy_from_slice(&payload[..P::D]);
+        recover_public_key::<Self>(label, counter, &symbols, sig)
     }
 
     #[inline]
@@ -542,10 +571,14 @@ pub struct PublicKey<V: Variant> {
 
 impl<V: Variant> PublicKey<V> {
     /// Verifies a QOTS signature over `symbols` for `(label, counter)`.
-    ///
-    /// Returns `false` if `symbols.len() != V::D`.
-    pub fn verify(&self, label: Label, counter: u64, symbols: &[u8], sig: &Signature<V>) -> bool {
-        recover_public_key::<V>(label, counter, symbols, sig).is_some_and(|pk| pk == *self)
+    pub fn verify(
+        &self,
+        label: Label,
+        counter: u64,
+        symbols: &V::Symbols,
+        sig: &Signature<V>,
+    ) -> bool {
+        recover_public_key::<V>(label, counter, symbols, sig) == *self
     }
 }
 
@@ -559,14 +592,12 @@ pub struct Signature<V: Variant> {
 
 impl<V: Variant> Signature<V> {
     /// Recovers the candidate public key for `(label, counter, symbols)`.
-    ///
-    /// Returns `None` if `symbols.len() != V::D`.
     pub fn recover_public_key(
         &self,
         label: Label,
         counter: u64,
-        symbols: &[u8],
-    ) -> Option<PublicKey<V>> {
+        symbols: &V::Symbols,
+    ) -> PublicKey<V> {
         recover_public_key::<V>(label, counter, symbols, self)
     }
 }
@@ -705,26 +736,19 @@ impl<V: Variant> PreparedKey<V> {
         out
     }
 
-    /// Signs `symbols` (length `V::D`) directly from `(seed, label, counter)`.
+    /// Signs `symbols` directly from `(seed, label, counter)`.
     ///
-    /// Use each `(seed, label, counter)` for only one symbol vector. Returns
-    /// [Error::InvalidSymbolCount] if `symbols.len() != V::D`.
+    /// Use each `(seed, label, counter)` for only one symbol vector.
     pub fn sign_stateless(
         seed: &[u8; SEED_LEN],
         label: Label,
         counter: u64,
-        symbols: &[u8],
-    ) -> Result<Signature<V>, Error> {
-        if symbols.len() != V::D {
-            return Err(Error::InvalidSymbolCount {
-                expected: V::D,
-                actual: symbols.len(),
-            });
-        }
+        symbols: &V::Symbols,
+    ) -> Signature<V> {
         let n = V::N;
         let l = V::L;
         let mut positions = [0u16; MAX_L];
-        encode_positions(V::D, symbols, &mut positions[..l]);
+        encode_positions(V::D, symbols.as_ref(), &mut positions[..l]);
 
         let key = derive_key_tweak::<V::Hasher>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
@@ -754,7 +778,7 @@ impl<V: Variant> PreparedKey<V> {
         let sig = Signature::decode(Copying(&raw[..l * n]))
             .expect("encoded QOTS signature must match variant size");
         raw.zeroize();
-        Ok(sig)
+        sig
     }
 
     /// Returns the public key committed to by this prepared key.
@@ -772,21 +796,13 @@ impl<V: Variant> PreparedKey<V> {
         self.counter
     }
 
-    /// Consumes this one-time key and signs `symbols` (length `V::D`) from the precomputed table.
-    ///
-    /// Returns [Error::InvalidSymbolCount] if `symbols.len() != V::D`.
-    pub fn sign(self, symbols: &[u8]) -> Result<Signature<V>, Error> {
-        if symbols.len() != V::D {
-            return Err(Error::InvalidSymbolCount {
-                expected: V::D,
-                actual: symbols.len(),
-            });
-        }
+    /// Consumes this one-time key and signs `symbols` from the precomputed table.
+    pub fn sign(self, symbols: &V::Symbols) -> Signature<V> {
         let n = V::N;
         let l = V::L;
         let words = n / 4;
         let mut positions = [0u16; MAX_L];
-        encode_positions(V::D, symbols, &mut positions[..l]);
+        encode_positions(V::D, symbols.as_ref(), &mut positions[..l]);
 
         // Copy each chain's node at its signing position out of the table.
         let mut raw = [0u8; MAX_L * MAX_N];
@@ -800,7 +816,7 @@ impl<V: Variant> PreparedKey<V> {
         let sig = Signature::decode(Copying(&raw[..l * n]))
             .expect("encoded QOTS signature must match variant size");
         raw.zeroize();
-        Ok(sig)
+        sig
     }
 }
 
@@ -813,28 +829,23 @@ pub struct BatchItem<'a, V: Variant> {
     pub label: Label,
     /// One-time key counter.
     pub counter: u64,
-    /// Target codeword symbols (must have length `V::D`).
-    pub symbols: &'a [u8],
+    /// Target codeword symbols.
+    pub symbols: &'a V::Symbols,
     /// Candidate signature.
     pub signature: &'a Signature<V>,
 }
 
 /// Recovers the candidate [PublicKey] from a single QOTS signature.
-///
-/// Returns `None` if `symbols.len() != V::D`.
 pub fn recover_public_key<V: Variant>(
     label: Label,
     counter: u64,
-    symbols: &[u8],
+    symbols: &V::Symbols,
     signature: &Signature<V>,
-) -> Option<PublicKey<V>> {
-    if symbols.len() != V::D {
-        return None;
-    }
+) -> PublicKey<V> {
     let n = V::N;
     let l = V::L;
     let mut positions = [0u16; MAX_L];
-    encode_positions(V::D, symbols, &mut positions[..l]);
+    encode_positions(V::D, symbols.as_ref(), &mut positions[..l]);
 
     // Finish each chain from its revealed node to its tip.
     let key = derive_key_tweak::<V::Hasher>(&label, counter);
@@ -857,7 +868,7 @@ pub fn recover_public_key<V: Variant>(
     for i in 0..l {
         tips[i] = jobs[i].val;
     }
-    Some(hash_pk_from_tips::<V>(&label, counter, &tips[..l]))
+    hash_pk_from_tips::<V>(&label, counter, &tips[..l])
 }
 
 /// Recovers one candidate key per item in input order. Every symbol slice must have length `V::D`.
@@ -902,28 +913,17 @@ fn recover_keys_impl<'a, V: Variant>(
 }
 
 /// Recovers candidate public keys for a batch of QOTS signatures in input order.
-///
-/// Entries whose `symbols.len() != V::D` yield `None`.
 pub fn recover_public_keys_batch<V: Variant>(
-    items: &[(Label, u64, &[u8], &Signature<V>)],
-) -> Vec<Option<PublicKey<V>>> {
-    // Recover only well-formed entries, then restore their input positions.
-    let valid_indices: Vec<usize> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &(_, _, symbols, _))| (symbols.len() == V::D).then_some(idx))
-        .collect();
-    let recovered = recover_keys_impl::<V>(valid_indices.iter().map(|&idx| items[idx]));
-    let mut out = vec![None; items.len()];
-    for (orig_idx, pk) in valid_indices.into_iter().zip(recovered) {
-        out[orig_idx] = Some(pk);
-    }
-    out
+    items: &[(Label, u64, &V::Symbols, &Signature<V>)],
+) -> Vec<PublicKey<V>> {
+    recover_keys_impl::<V>(
+        items
+            .iter()
+            .map(|&(label, counter, symbols, sig)| (label, counter, symbols.as_ref(), sig)),
+    )
 }
 
 /// Verifies a batch of QOTS signatures and returns one verdict per item in input order.
-///
-/// Items whose `symbols.len() != V::D` fail.
 pub fn verify_batch<V: Variant>(items: &[BatchItem<'_, V>]) -> Vec<bool> {
     let rec_inputs: Vec<_> = items
         .iter()
@@ -933,7 +933,7 @@ pub fn verify_batch<V: Variant>(items: &[BatchItem<'_, V>]) -> Vec<bool> {
     items
         .iter()
         .zip(recovered)
-        .map(|(item, pk)| pk.is_some_and(|pk| pk == *item.public_key))
+        .map(|(item, pk)| pk == *item.public_key)
         .collect()
 }
 
@@ -992,9 +992,12 @@ mod tests {
         rng.fill_bytes(&mut label);
 
         // Cover both extreme symbol values and a random vector.
-        let mut rand_syms = vec![0u8; V::D];
-        rng.fill_bytes(&mut rand_syms);
-        let symbol_cases = [vec![0u8; V::D], vec![0xffu8; V::D], rand_syms];
+        let zero_syms = V::Symbols::default();
+        let mut max_syms = V::Symbols::default();
+        max_syms.as_mut().fill(0xff);
+        let mut rand_syms = V::Symbols::default();
+        rng.fill_bytes(rand_syms.as_mut());
+        let symbol_cases = [zero_syms, max_syms, rand_syms];
 
         // All key generation and signing paths must agree.
         let batch_pks = PreparedKey::<V>::public_keys_batch(&seed, label, 10, symbol_cases.len());
@@ -1009,9 +1012,8 @@ mod tests {
             assert_eq!(prepared.label(), label);
             assert_eq!(prepared.counter(), counter);
 
-            let sig_table = prepared.sign(syms).unwrap();
-            let sig_stateless =
-                PreparedKey::<V>::sign_stateless(&seed, label, counter, syms).unwrap();
+            let sig_table = prepared.sign(syms);
+            let sig_stateless = PreparedKey::<V>::sign_stateless(&seed, label, counter, syms);
             assert_eq!(sig_table, sig_stateless);
             assert_eq!(sig_table.encode().len(), expected_sig_size);
             assert_eq!(
@@ -1019,12 +1021,9 @@ mod tests {
                 sig_table
             );
             assert!(pk_only.verify(label, counter, syms, &sig_table));
-            assert_eq!(
-                sig_table.recover_public_key(label, counter, syms),
-                Some(pk_only.clone())
-            );
+            assert_eq!(sig_table.recover_public_key(label, counter, syms), pk_only);
 
-            // A wrong counter, label, node or symbol length must fail.
+            // A wrong counter, label or signature byte must fail.
             assert!(!pk_only.verify(label, counter + 1, syms, &sig_table));
             let mut bad_label = label;
             bad_label[0] ^= 1;
@@ -1033,29 +1032,13 @@ mod tests {
             bad_sig_bytes[0] ^= 1;
             let bad_sig = Signature::<V>::decode(Copying(bad_sig_bytes.as_slice())).unwrap();
             assert!(!pk_only.verify(label, counter, syms, &bad_sig));
-            let mut wrong_len = syms.clone();
-            wrong_len.push(0);
-            assert!(!pk_only.verify(label, counter, &wrong_len, &sig_table));
-            assert!(
-                sig_table
-                    .recover_public_key(label, counter, &wrong_len)
-                    .is_none()
-            );
-            assert_eq!(
-                PreparedKey::<V>::generate(&seed, label, counter).sign(&wrong_len),
-                Err(Error::InvalidSymbolCount {
-                    expected: V::D,
-                    actual: wrong_len.len(),
-                })
-            );
-            assert!(PreparedKey::<V>::sign_stateless(&seed, label, counter, &wrong_len).is_err());
 
             // Raising the first symbol or lowering the last must fail.
-            let mut flipped = syms.clone();
-            flipped[0] = flipped[0].wrapping_add(1);
+            let mut flipped = *syms;
+            flipped.as_mut()[0] = flipped.as_ref()[0].wrapping_add(1);
             assert!(!pk_only.verify(label, counter, &flipped, &sig_table));
-            let mut flipped_dec = syms.clone();
-            flipped_dec[V::D - 1] = flipped_dec[V::D - 1].wrapping_sub(1);
+            let mut flipped_dec = *syms;
+            flipped_dec.as_mut()[V::D - 1] = flipped_dec.as_ref()[V::D - 1].wrapping_sub(1);
             assert!(!pk_only.verify(label, counter, &flipped_dec, &sig_table));
             sigs.push(sig_table);
         }
@@ -1073,7 +1056,7 @@ mod tests {
                     public_key: &batch_pks[i],
                     label,
                     counter: 10 + offset,
-                    symbols: syms.as_slice(),
+                    symbols: syms,
                     signature: &sigs[i],
                 }
             })

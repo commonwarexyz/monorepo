@@ -19,22 +19,19 @@ fn bench_variant<V: Variant>(c: &mut Criterion, family: &str, profile: &str, sig
     let digest = [0x77u8; DIGEST_LEN];
     let n = NonZeroU32::new((signers * 3 / 2).max(100) as u32)
         .expect("committee size must be non-zero");
-    let d = NonZeroUsize::new(V::D).expect("symbol count must be non-zero");
+    let d = const { NonZeroUsize::new(V::D).expect("symbol count must be non-zero") };
     let cw = rs::Codeword::encode(&digest, n, d);
 
     let pks = PreparedKey::<V>::public_keys_batch(&seed, label, 0, signers);
-    let syms: Vec<Vec<u8>> = (0..signers)
+    let syms: Vec<V::Symbols> = (0..signers)
         .map(|i| {
-            let mut s = vec![0u8; V::D];
-            cw.copy_participant(i as u32, &mut s);
+            let mut s = V::Symbols::default();
+            cw.copy_participant(i as u32, s.as_mut());
             s
         })
         .collect();
     let sigs: Vec<_> = (0..signers)
-        .map(|i| {
-            PreparedKey::<V>::sign_stateless(&seed, label, Widen::widen(i), &syms[i])
-                .expect("symbol length must match variant")
-        })
+        .map(|i| PreparedKey::<V>::sign_stateless(&seed, label, Widen::widen(i), &syms[i]))
         .collect();
     let items: Vec<BatchItem<'_, V>> = (0..signers)
         .map(|i| BatchItem {

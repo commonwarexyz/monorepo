@@ -13,19 +13,21 @@ fn bench_variant<V: Variant>(c: &mut Criterion, family: &str, profile: &str) {
     let seed = [0x42u8; SEED_LEN];
     let label = [0x24u8; LABEL_LEN];
     let digest = [0x77u8; DIGEST_LEN];
-    let d = NonZeroUsize::new(V::D).expect("symbol count must be non-zero");
+    let d = const { NonZeroUsize::new(V::D).expect("symbol count must be non-zero") };
     let cw = rs::Codeword::encode(&digest, NZU32!(100), d);
-    let mut sym0 = vec![0u8; V::D];
-    cw.copy_participant(0, &mut sym0);
+    let mut sym0 = V::Symbols::default();
+    cw.copy_participant(0, sym0.as_mut());
 
     c.bench_function(
         &format!("{}/family={family} profile={profile}", module_path!()),
         |b| {
             b.iter(|| {
-                black_box(
-                    PreparedKey::<V>::sign_stateless(&seed, label, 0, black_box(&sym0))
-                        .expect("symbol length must match variant"),
-                )
+                black_box(PreparedKey::<V>::sign_stateless(
+                    &seed,
+                    label,
+                    0,
+                    black_box(&sym0),
+                ))
             });
         },
     );

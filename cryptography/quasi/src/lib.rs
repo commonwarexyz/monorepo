@@ -63,7 +63,7 @@ commonware_macros::stability_scope!(ALPHA {
 
     pub use engine::QuorumVariant;
     pub use scheme::{
-        BatchItem, Error, Parameters, PreparedKey, PublicKey, Q1, Q2, Q3, Q4, Q6, Q8, Q16, Quasi,
+        BatchItem, Parameters, PreparedKey, PublicKey, Q1, Q2, Q3, Q4, Q6, Q8, Q16, Quasi,
         QuasiBlake3Q1, QuasiBlake3Q2, QuasiBlake3Q3, QuasiBlake3Q4, QuasiBlake3Q6, QuasiBlake3Q8,
         QuasiBlake3Q16, QuasiSha3Q1, QuasiSha3Q2, QuasiSha3Q3, QuasiSha3Q4, QuasiSha3Q6,
         QuasiSha3Q8, QuasiSha3Q16, QuasiSha256Q1, QuasiSha256Q2, QuasiSha256Q3, QuasiSha256Q4,

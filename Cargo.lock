@@ -2392,7 +2392,6 @@ dependencies = [
  "criterion",
  "rand_core 0.10.1",
  "rstest",
- "thiserror 2.0.18",
  "zeroize",
 ]
 

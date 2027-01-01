@@ -26,7 +26,6 @@ commonware-parallel.workspace = true
 commonware-simd.workspace = true
 commonware-utils.workspace = true
 rand_core.workspace = true
-thiserror.workspace = true
 zeroize = { workspace = true, features = [ "zeroize_derive" ] }
 
 [dev-dependencies]
@@ -67,6 +66,5 @@ std = [
 	"commonware-parallel/std",
 	"commonware-simd/std",
 	"commonware-utils/std",
-	"thiserror/std",
 	"zeroize/std",
 ]

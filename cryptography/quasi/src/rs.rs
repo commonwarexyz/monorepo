@@ -78,7 +78,7 @@ pub const fn min_symbols(participants: NonZeroU32) -> NonZeroUsize {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Codeword {
     /// Number of stripes and of symbols per participant.
-    symbols: NonZeroUsize,
+    symbols: usize,
 
     /// Number of evaluation points.
     domain: NonZeroUsize,
@@ -106,7 +106,7 @@ impl Codeword {
         let mut data = vec![0u8; d * domain.get()];
         gf256::encode_all(digest, d, domain.get(), &mut data);
         Self {
-            symbols,
+            symbols: d,
             domain,
             data,
         }
@@ -114,7 +114,7 @@ impl Codeword {
 
     /// Returns the number of symbols per participant.
     #[inline(always)]
-    pub const fn symbols(&self) -> NonZeroUsize {
+    pub const fn symbols(&self) -> usize {
         self.symbols
     }
 
@@ -128,11 +128,11 @@ impl Codeword {
     ///
     /// # Panics
     ///
-    /// Panics if `out.len() != self.symbols().get()` or
+    /// Panics if `out.len() != self.symbols()` or
     /// `usize::from(coord) >= self.domain().get()`.
     #[inline]
     pub fn copy_coordinate(&self, coord: u8, out: &mut [u8]) {
-        let d = self.symbols.get();
+        let d = self.symbols;
         let domain = self.domain.get();
         assert_eq!(out.len(), d);
         let c = usize::from(coord);
@@ -150,7 +150,7 @@ impl Codeword {
     ///
     /// # Panics
     ///
-    /// Panics if `out.len() != self.symbols().get()`.
+    /// Panics if `out.len() != self.symbols()`.
     #[inline]
     pub fn copy_participant(&self, index: u32, out: &mut [u8]) {
         let idx: usize = Widen::widen(index);
@@ -317,7 +317,7 @@ mod tests {
         let d_nz = NonZeroUsize::new(symbols).unwrap();
         assert!(is_sound(n_nz, d_nz));
         let cw = Codeword::encode(&digest, n_nz, d_nz);
-        assert_eq!(cw.symbols(), d_nz);
+        assert_eq!(cw.symbols(), symbols);
         assert_eq!(cw.domain(), domain_size(n_nz));
 
         // The slice-writing encoder must match the owned codeword buffer byte for byte.
