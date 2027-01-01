@@ -3477,6 +3477,7 @@ mod tests {
     use commonware_utils::{N3f1, NZU32, TestRng, non_empty};
     use rand_core::Rng as _;
     use rstest::rstest;
+    use std::panic::catch_unwind;
 
     #[derive(Clone, Debug)]
     pub struct TestNs {
@@ -4193,12 +4194,8 @@ mod tests {
         let identity = ed25519::PrivateKey::random(TestRng::new(9)).public_key();
         let label = [7; LABEL_LEN];
         assert!(
-            std::panic::catch_unwind(|| Opening::<V>::new(
-                identity.clone(),
-                label,
-                vec![PublicKey::zero()]
-            ))
-            .is_err()
+            catch_unwind(|| Opening::<V>::new(identity.clone(), label, vec![PublicKey::zero()]))
+                .is_err()
         );
         let opening =
             Opening::<V>::new(identity, label, vec![PublicKey::zero(), PublicKey::zero()]);
@@ -4853,9 +4850,9 @@ mod tests {
 
         // A certificate must have signers and one signature for each.
         let empty_signers = Signers::new(4, []).unwrap();
-        assert!(std::panic::catch_unwind(|| Cert::new(empty_signers.clone(), Vec::new())).is_err());
+        assert!(catch_unwind(|| Cert::new(empty_signers.clone(), Vec::new())).is_err());
         let one_signer = Signers::new(4, [Participant::new(0)]).unwrap();
-        assert!(std::panic::catch_unwind(|| Cert::new(one_signer, Vec::new())).is_err());
+        assert!(catch_unwind(|| Cert::new(one_signer, Vec::new())).is_err());
         assert!(Cert::decode_cfg(empty_signers.encode(), &4).is_err());
 
         // Assembly must reject an out-of-range slot in a decoded vote.

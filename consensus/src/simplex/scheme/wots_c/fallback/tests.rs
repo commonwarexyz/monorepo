@@ -1144,8 +1144,13 @@ fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
     );
 }
 
+/// Checks that [Prover::new] works from public registrations alone, that [LightVerifier] and
+/// [Scheme] expose matching metadata and checkpoints, that batched light verification accepts
+/// pure WOTS+C, pure fallback and hybrid certificates while rejecting mismatched subjects, and
+/// that unbundled proof batches verify against [wots_c::LightVerifier].
 #[test]
 fn standalone_prover_and_batched_light_verification() {
+    // Build deterministic registrations, WOTS+C trees and fallback keys for four validators.
     let mut rng = test_rng();
     let mut participants = Vec::new();
     let mut trees = Vec::new();
@@ -1167,7 +1172,7 @@ fn standalone_prover_and_batched_light_verification() {
     }
     let registrations = Map::try_from(participants).unwrap();
 
-    // Build a prover from public registrations alone (no private signing key type K needed).
+    // Build a prover from public registrations alone, without naming a signing key type.
     let prover = Prover::new(registrations.clone(), &Sequential).unwrap();
     let cloned_prover = prover.clone();
     assert_eq!(prover.checkpoint(), cloned_prover.checkpoint());
@@ -1176,6 +1181,7 @@ fn standalone_prover_and_batched_light_verification() {
         roster_commitment::<WotsCBlake3W16>(prover.roster())
     );
 
+    // Open a full verifier and check that its metadata and checkpoint match the prover.
     let verifier =
         TestScheme::verifier(NS, EPOCH, Policy::Assigned, registrations.clone()).unwrap();
     assert_eq!(verifier.epoch(), EPOCH);
@@ -1185,12 +1191,13 @@ fn standalone_prover_and_batched_light_verification() {
         prover.checkpoint()
     );
 
+    // Open the light verifier from the checkpoint and check its stored metadata.
     let light = Light::new(NS, EPOCH, Policy::Assigned, prover.checkpoint());
     assert_eq!(light.epoch(), EPOCH);
     assert_eq!(light.policy(), Policy::Assigned);
     assert_eq!(light.checkpoint(), prover.checkpoint());
 
-    // Build pure WOTS+C (view 1), pure fallback (view 9), and hybrid (view 2) certificates.
+    // Open per-validator signers to assemble certificates across all three signing paths.
     let signers: Vec<_> = trees
         .into_iter()
         .zip(keys)
@@ -1206,6 +1213,8 @@ fn standalone_prover_and_batched_light_verification() {
             .unwrap()
         })
         .collect();
+
+    // Assemble and prove a pure WOTS+C quorum certificate at view 1.
     let pure_wots_sub = timeout(1);
     let pure_wots_votes: Vec<_> = signers[..3]
         .iter()
@@ -1217,6 +1226,7 @@ fn standalone_prover_and_batched_light_verification() {
     assert!(pure_wots_cert.wots().is_some() && pure_wots_cert.fallback().is_none());
     let pure_wots_light = prover.prove(pure_wots_cert).unwrap();
 
+    // Assemble and prove a pure fallback certificate past the assigned window at view 9.
     let pure_fb_sub = timeout(9);
     let pure_fb_votes: Vec<_> = signers[..3]
         .iter()
@@ -1228,6 +1238,7 @@ fn standalone_prover_and_batched_light_verification() {
     assert!(pure_fb_cert.wots().is_none() && pure_fb_cert.fallback().is_some());
     let pure_fb_light = prover.prove(pure_fb_cert).unwrap();
 
+    // Assemble and prove a hybrid certificate at view 2 by dropping one validator's WOTS+C tree.
     let no_wots_signer = TestScheme::signer(
         NS,
         EPOCH,
@@ -1263,7 +1274,7 @@ fn standalone_prover_and_batched_light_verification() {
     );
     assert_eq!(verdicts, [true, true, true, false, false]);
 
-    // Check unbundled batch proof verification on the underlying WOTS+C LightVerifier.
+    // Rebuild a vote and proof, then batch-verify unbundled proofs against the WOTS+C verifier.
     let (wots_ns, _) =
         namespaces::<WotsCBlake3W16, Layout>(NS, EPOCH, Policy::Assigned, &prover.checkpoint().1);
     let bare_light = wots_c::LightVerifier::<ed25519::PublicKey, WotsCBlake3W16, Layout>::new(
