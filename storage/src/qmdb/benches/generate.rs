@@ -43,15 +43,17 @@ fn store_cases() -> &'static [(u64, u64)] {
 /// Benchmark a populated database: generate data, prune, sync. Returns elapsed time (excluding
 /// destroy).
 #[boxed]
-async fn bench_db<F: Family, C: DbAny<Family = F, Key = Digest>>(
+async fn bench_db<F: Family, C: DbAny<Family = F, Key = Digest, Merkleized: Clone>>(
+    ctx: &Context,
     db: C,
     elements: u64,
     operations: u64,
-    commit_frequency: u32,
     make_value: impl Fn(&mut TestRng) -> C::Value,
 ) -> Duration {
+    let commit_frequency = (operations / COMMITS_PER_ITERATION) as u32;
     let start = Instant::now();
     let db = gen_random_kv::<F, _>(
+        ctx,
         db,
         elements,
         operations,
@@ -91,12 +93,10 @@ fn bench_fixed_value_generate(c: &mut Criterion) {
                 |b| {
                     b.to_async(&runner).iter_custom(|iters| async move {
                         let ctx = context::get::<Context>();
-                        let commit_freq = (operations / COMMITS_PER_ITERATION) as u32;
                         let mut total = Duration::ZERO;
                         for _ in 0..iters {
                             total += dispatch_fixed!(ctx.child("storage"), variant, |db| {
-                                bench_db(db, elements, operations, commit_freq, make_fixed_value)
-                                    .await
+                                bench_db(&ctx, db, elements, operations, make_fixed_value).await
                             });
                         }
                         total
@@ -127,12 +127,10 @@ fn bench_var_value_generate(c: &mut Criterion) {
                 |b| {
                     b.to_async(&runner).iter_custom(|iters| async move {
                         let ctx = context::get::<Context>();
-                        let commit_freq = (operations / COMMITS_PER_ITERATION) as u32;
                         let mut total = Duration::ZERO;
                         for _ in 0..iters {
                             total += dispatch_var!(ctx.child("storage"), variant, |db| {
-                                bench_db(db, elements, operations, commit_freq, make_var_value)
-                                    .await
+                                bench_db(&ctx, db, elements, operations, make_var_value).await
                             });
                         }
                         total

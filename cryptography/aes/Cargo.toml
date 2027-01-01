@@ -19,6 +19,9 @@ commonware-macros.workspace = true
 commonware-simd.workspace = true
 zeroize = { workspace = true, features = [ "zeroize_derive" ] }
 
+[dev-dependencies]
+commonware-simd = { workspace = true, features = [ "test-utils" ] }
+
 [lib]
 bench = false
 

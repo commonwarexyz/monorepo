@@ -22,6 +22,7 @@ use super::{Unlinked, open::Files};
 use crate::{
     Error,
     iouring::slab::{Id, Slab},
+    utils::thread::ThreadStartHook,
 };
 use commonware_utils::{
     bitmap::BitMap,
@@ -71,6 +72,8 @@ struct Queue {
     close_limit: usize,
     /// How long a surplus worker waits for work before it can retire.
     keep_alive: Duration,
+    /// Hook that each worker runs before it takes work.
+    thread_start_hook: ThreadStartHook,
     #[cfg(test)]
     fail_growth: AtomicBool,
 }
@@ -324,10 +327,15 @@ impl Drop for Turn {
 impl Pool {
     /// Start one resident filesystem worker. The pool grows to at most `limit`
     /// workers and retires surplus workers after `keep_alive` of idle time.
+    /// Each worker runs `thread_start_hook` once as it starts.
     ///
     /// The resident's thread always exists by the time this returns, before any
     /// job is submitted. Panics if the thread cannot be created.
-    pub(super) fn start(limit: usize, keep_alive: Duration) -> Arc<Self> {
+    pub(super) fn start(
+        limit: usize,
+        keep_alive: Duration,
+        thread_start_hook: ThreadStartHook,
+    ) -> Arc<Self> {
         assert!(limit > 0);
         let mut state = State::default();
         let resident = state.reserve();
@@ -338,6 +346,7 @@ impl Pool {
             limit,
             close_limit: limit.saturating_sub(1).clamp(1, CLOSE_LIMIT),
             keep_alive,
+            thread_start_hook,
             #[cfg(test)]
             fail_growth: AtomicBool::new(false),
         });
@@ -662,6 +671,9 @@ impl Queue {
     /// Run jobs until shutdown or idle retirement. Worker zero stays until
     /// the pool is closed, all jobs finish, and no file can queue another close.
     fn run(self: Arc<Self>, number: u64) {
+        // Run the hook before the thread takes its first job.
+        self.thread_start_hook.run();
+
         let resident = number == 0;
         let me = thread::current();
         let mut state = self.state.lock();
@@ -765,7 +777,7 @@ mod tests {
     impl Pool {
         /// A small pool for opens constructed directly by tests.
         pub(crate) fn new() -> Arc<Self> {
-            Self::start(2, TIMEOUT)
+            Self::start(2, TIMEOUT, ThreadStartHook::default())
         }
 
         /// Queue a file that pauses its worker before closing the descriptor.
@@ -864,7 +876,7 @@ mod tests {
         #[case] expected: usize,
     ) {
         // Leave all queued descriptors for the opener to reclaim.
-        let pool = Pool::start(1, TIMEOUT);
+        let pool = Pool::start(1, TIMEOUT, ThreadStartHook::default());
         let release = futures::executor::block_on(pool.pause());
         let queue = || {
             let (files, hold) = test_files();
@@ -903,7 +915,7 @@ mod tests {
     #[case::background(false)]
     #[case::removal(true)]
     fn test_descriptor_pressure_during_close(#[case] removal: bool) {
-        let pool = Pool::start(2, TIMEOUT);
+        let pool = Pool::start(2, TIMEOUT, ThreadStartHook::default());
 
         // A removal keeps its own descriptor. A background worker picks
         // up the file and directory hold from the queue.
@@ -971,7 +983,7 @@ mod tests {
     /// to workers short of descriptors until the file actually closes.
     #[test]
     fn test_opened_tracks_close_until_file_drops() {
-        let pool = Pool::start(1, TIMEOUT);
+        let pool = Pool::start(1, TIMEOUT, ThreadStartHook::default());
         let resume = futures::executor::block_on(pool.pause());
 
         // One queued file fits in the background slot. The second creates
@@ -1007,7 +1019,7 @@ mod tests {
     /// must promote its own successors without another submission.
     #[test]
     fn test_partition_handoff_and_retirement() {
-        let pool = Pool::start(2, TIMEOUT);
+        let pool = Pool::start(2, TIMEOUT, ThreadStartHook::default());
         let (release, gate) = mpsc::channel();
         let (send, receive) = mpsc::channel();
         pool.submit_ordered("a", move |_turn| {
@@ -1043,7 +1055,7 @@ mod tests {
     /// Keep a real successor queued throughout to check its position survives.
     #[test]
     fn test_batch_cancellation_removes_waiters() {
-        let pool = Pool::start(1, TIMEOUT);
+        let pool = Pool::start(1, TIMEOUT, ThreadStartHook::default());
         let items = [("busy".to_owned(), vec![1]), ("free".to_owned(), vec![2])];
         let owner = pool.reserve_removals(&items[..1]).unwrap();
 
@@ -1068,7 +1080,7 @@ mod tests {
     /// Reusing the slot for another batch must not redirect the first job.
     #[test]
     fn test_batch_grant_before_dependency() {
-        let pool = Pool::start(1, TIMEOUT);
+        let pool = Pool::start(1, TIMEOUT, ThreadStartHook::default());
         let items = [("a".to_owned(), vec![1]), ("b".to_owned(), vec![2])];
         let a = pool.reserve_removals(&items[..1]).unwrap();
         let first = pool.reserve_removals(&items[..1]).unwrap();
@@ -1095,7 +1107,7 @@ mod tests {
     /// when every file worker was idle when shutdown began.
     #[test]
     fn test_shutdown_while_reserving_batch() {
-        let pool = Pool::start(2, TIMEOUT);
+        let pool = Pool::start(2, TIMEOUT, ThreadStartHook::default());
         let items = [("a".to_owned(), vec![1]), ("b".to_owned(), vec![2])];
         let reservation = pool.reserve_removals(&items).unwrap();
 
@@ -1121,7 +1133,7 @@ mod tests {
     #[test]
     fn test_failed_growth_preserves_queued_work() {
         // Fail the first spare thread and block the resident in its job.
-        let pool = Pool::start(2, TIMEOUT);
+        let pool = Pool::start(2, TIMEOUT, ThreadStartHook::default());
         pool.0.fail_growth.store(true, Ordering::Relaxed);
 
         let (started, entered) = mpsc::channel();
@@ -1150,7 +1162,7 @@ mod tests {
     #[test]
     fn test_growth_and_retirement() {
         // Block one more job than there are worker slots.
-        let pool = Pool::start(3, Duration::from_millis(20));
+        let pool = Pool::start(3, Duration::from_millis(20), ThreadStartHook::default());
         let (send, receive) = mpsc::channel();
         let mut gates = Vec::new();
 
@@ -1205,7 +1217,7 @@ mod tests {
     #[test]
     fn test_reclamation_leaves_room_for_the_directory() {
         // Fill the two background slots and queue a third close.
-        let pool = Pool::start(3, TIMEOUT);
+        let pool = Pool::start(3, TIMEOUT, ThreadStartHook::default());
         let (first, release_first) = pool.pause_close();
         let (second, release_second) = pool.pause_close();
         let (third, release_third) = pool.pause_close();
@@ -1254,7 +1266,7 @@ mod tests {
     /// and its final close must still run before shutdown returns.
     #[test]
     fn test_shutdown_drains_pending_turn_and_close() {
-        let pool = Pool::start(1, TIMEOUT);
+        let pool = Pool::start(1, TIMEOUT, ThreadStartHook::default());
         let (send, receive) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let (done, result) = mpsc::channel();

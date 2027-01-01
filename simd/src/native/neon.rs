@@ -2,8 +2,6 @@
 
 use super::partial::{load_below_8, store_below_8};
 use crate::{ClMul, Neon, Operation, Simd};
-#[commonware_macros::stability(ALPHA)]
-use core::arch::aarch64::vextq_u64;
 use core::arch::aarch64::{
     __crc32cb, __crc32cd, __crc32ch, __crc32cw, uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x2_t,
     uint32x4_t, uint64x2_t, vadd_u32, vaddq_u8, vaddq_u16, vaddq_u32, vaddq_u64, vaddv_u8,
@@ -11,22 +9,22 @@ use core::arch::aarch64::{
     vbslq_u64, vceqq_u8, vceqq_u32, vceqq_u64, vcgtq_u8, vcleq_u64, vcombine_u8, vcombine_u64,
     vcreate_u64, vdup_n_s32, vdup_n_u8, vdup_n_u32, vdupq_n_s8, vdupq_n_s16, vdupq_n_s32,
     vdupq_n_s64, vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vdupq_n_u64, veorq_u8, veorq_u16, veorq_u32,
-    veorq_u64, vextq_u8, vextq_u32, vget_high_u8, vget_low_s16, vget_low_u8, vget_low_u16,
-    vget_low_u32, vgetq_lane_u8, vgetq_lane_u64, vld1_u8, vld1q_s8, vld1q_u8, vld1q_u16, vld1q_u32,
-    vld1q_u64, vmaxq_u8, vmaxq_u32, vmaxvq_u8, vminq_u8, vminq_u16, vminq_u32, vminvq_u8,
-    vmlal_high_u16, vmlal_high_u32, vmlal_u16, vmlal_u32, vmovn_u16, vmovn_u64, vmull_high_s16,
-    vmull_high_u16, vmull_p8, vmull_p64, vmull_s16, vmull_u16, vmull_u32, vmulq_u16, vmulq_u32,
-    vnegq_s64, vorrq_u8, vorrq_u32, vorrq_u64, vpaddq_s32, vqaddq_u8, vqdmulhq_s16, vqdmulhq_s32,
-    vqsubq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_p8_u8, vreinterpretq_s16_u16,
-    vreinterpretq_s32_u32, vreinterpretq_s64_u64, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
-    vreinterpretq_u8_u64, vreinterpretq_u16_p16, vreinterpretq_u16_s16, vreinterpretq_u16_u8,
-    vreinterpretq_u16_u32, vreinterpretq_u32_s32, vreinterpretq_u32_u8, vreinterpretq_u32_u16,
-    vreinterpretq_u32_u64, vreinterpretq_u64_u8, vreinterpretq_u64_u32, vrev32q_u8, vrev32q_u16,
-    vsetq_lane_u64, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vshl_u32,
-    vshlq_n_u32, vshlq_u8, vshlq_u16, vshlq_u32, vshlq_u64, vshrn_n_u64, vshrq_n_u8, vsriq_n_u32,
-    vst1q_u8, vst1q_u16, vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u16, vsubq_u32, vsubq_u64,
-    vuzp1q_u8, vuzp1q_u32, vuzp2q_u8, vuzp2q_u16, vuzp2q_u32, vzip1q_u8, vzip1q_u32, vzip1q_u64,
-    vzip2q_u8, vzip2q_u32, vzip2q_u64,
+    veorq_u64, vextq_u8, vextq_u32, vextq_u64, vget_high_u8, vget_low_s16, vget_low_u8,
+    vget_low_u16, vget_low_u32, vgetq_lane_u8, vgetq_lane_u64, vld1_u8, vld1q_s8, vld1q_u8,
+    vld1q_u16, vld1q_u32, vld1q_u64, vmaxq_u8, vmaxq_u32, vmaxvq_u8, vminq_u8, vminq_u16,
+    vminq_u32, vminvq_u8, vmlal_high_u16, vmlal_high_u32, vmlal_u16, vmlal_u32, vmovn_u16,
+    vmovn_u64, vmull_high_s16, vmull_high_u16, vmull_p8, vmull_p64, vmull_s16, vmull_u16,
+    vmull_u32, vmulq_u16, vmulq_u32, vnegq_s64, vorrq_u8, vorrq_u32, vorrq_u64, vpaddq_s32,
+    vqaddq_u8, vqdmulhq_s16, vqdmulhq_s32, vqsubq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_p8_u8,
+    vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_s64_u64, vreinterpretq_u8_u16,
+    vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_p16, vreinterpretq_u16_s16,
+    vreinterpretq_u16_u8, vreinterpretq_u16_u32, vreinterpretq_u32_s32, vreinterpretq_u32_u8,
+    vreinterpretq_u32_u16, vreinterpretq_u32_u64, vreinterpretq_u64_u8, vreinterpretq_u64_u32,
+    vrev32q_u8, vrev32q_u16, vsetq_lane_u64, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32,
+    vsha256su1q_u32, vshl_u32, vshlq_n_u32, vshlq_u8, vshlq_u16, vshlq_u32, vshlq_u64, vshrn_n_u64,
+    vshrq_n_u8, vsriq_n_u32, vst1q_u8, vst1q_u16, vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u16,
+    vsubq_u32, vsubq_u64, vuzp1q_u8, vuzp1q_u32, vuzp2q_u8, vuzp2q_u16, vuzp2q_u32, vzip1q_u8,
+    vzip1q_u32, vzip1q_u64, vzip2q_u8, vzip2q_u32, vzip2q_u64,
 };
 
 /// Native NEON execution token for 128-bit vectors.
@@ -1085,7 +1083,46 @@ impl ClMul for NativeNeon {
 }
 
 impl Neon for NativeNeon {
-    #[commonware_macros::stability(ALPHA)]
+    #[inline(always)]
+    fn xor_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
+        assert!(N < 64);
+        let result;
+
+        // SAFETY: AArch64 EOR reads two integer registers and writes only
+        // its destination. The rotation is a six-bit immediate.
+        unsafe {
+            core::arch::asm!(
+                "eor {out}, {a}, {b}, ror #{n}",
+                a = in(reg) a,
+                b = in(reg) b,
+                n = const N % 64,
+                out = lateout(reg) result,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        result
+    }
+
+    #[inline(always)]
+    fn andnot_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
+        assert!(N < 64);
+        let result;
+
+        // SAFETY: AArch64 BIC reads two integer registers and writes only
+        // its destination. The rotation is a six-bit immediate.
+        unsafe {
+            core::arch::asm!(
+                "bic {out}, {a}, {b}, ror #{n}",
+                a = in(reg) a,
+                b = in(reg) b,
+                n = const N % 64,
+                out = lateout(reg) result,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        result
+    }
+
     #[inline]
     fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         // SAFETY: The token guarantees NEON. One lane is half of a register.
