@@ -88,8 +88,9 @@
 //!
 //! - registers, and copies that the compiler makes on the stack
 //! - the input and the output of a single chain step
-//! - the chaining values of BLAKE3 when it hashes the chain tips of a [W256_256] key, which are
-//!   longer than one chunk, and the last block of the first chunk, which holds 64 bytes of the tips
+//! - the chaining values of BLAKE3 when it hashes the chain tips of a [W256_256] key, which cross a
+//!   chunk boundary together with the prefix of 58 bytes, and the last block of the first chunk,
+//!   which holds 64 bytes of the tips
 //! - the caller's copy of a seed that it passes by value
 
 #![doc(
