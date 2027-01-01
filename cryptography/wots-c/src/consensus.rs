@@ -5243,7 +5243,7 @@ mod tests {
         let two_roots = [[0u8; 16]; 2];
         let short_roots = [[0u8; 8]; 2];
         assert!(
-            AlignedSuperTreeCore::<ed25519::PublicKey, H>::build(
+            catch_unwind(|| AlignedSuperTreeCore::<ed25519::PublicKey, H>::build(
                 vec![id0.clone()],
                 &[Some((label0, &three_roots[..]))],
                 3,
@@ -5251,11 +5251,11 @@ mod tests {
                 &params,
                 WOTS_ALIGNED_SUPER_DOMAINS,
                 &Sequential,
-            )
-            .is_none()
+            ))
+            .is_err()
         );
         assert!(
-            AlignedSuperTreeCore::<ed25519::PublicKey, H>::build(
+            catch_unwind(|| AlignedSuperTreeCore::<ed25519::PublicKey, H>::build(
                 vec![id0.clone()],
                 &[Some((label0, &two_roots[..0]))],
                 0,
@@ -5263,11 +5263,11 @@ mod tests {
                 &params,
                 WOTS_ALIGNED_SUPER_DOMAINS,
                 &Sequential,
-            )
-            .is_none()
+            ))
+            .is_err()
         );
         assert!(
-            AlignedSuperTreeCore::<ed25519::PublicKey, H>::build(
+            catch_unwind(|| AlignedSuperTreeCore::<ed25519::PublicKey, H>::build(
                 vec![id0.clone()],
                 &[Some((label0, &short_roots[..]))],
                 2,
@@ -5275,8 +5275,8 @@ mod tests {
                 &params,
                 WOTS_ALIGNED_SUPER_DOMAINS,
                 &Sequential,
-            )
-            .is_none()
+            ))
+            .is_err()
         );
         assert!(
             AlignedSuperTreeCore::<ed25519::PublicKey, H>::build(
