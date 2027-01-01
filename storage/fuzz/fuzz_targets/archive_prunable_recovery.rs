@@ -23,6 +23,7 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     archive::{Archive as _, Identifier, MultiArchive as _, prunable},
+    journal::segmented::value_cache::ValueCache,
     rmap::RMap,
     translator::EightCap,
 };
@@ -101,8 +102,9 @@ impl FixedSize for IndexRecord {
 }
 
 /// Build the prunable archive configuration used by this target.
-fn config(items_per_section: NonZeroU64) -> prunable::Config<EightCap, ()> {
+fn config(items_per_section: NonZeroU64) -> prunable::Config<EightCap, (), Value> {
     prunable::Config {
+        value_cache: Some(ValueCache::new(NZUsize!(1024))),
         translator: EightCap,
         metadata_partition: "archive-recovery-metadata".into(),
         key_partition: "archive-recovery-index".into(),
@@ -238,7 +240,7 @@ async fn read_index_sections(
 /// Reconstruct retained entries and repaired section sizes from the raw crash image.
 async fn recover_expected(
     context: &deterministic::Context,
-    cfg: &prunable::Config<EightCap, ()>,
+    cfg: &prunable::Config<EightCap, (), Value>,
     intended: &[Entry],
 ) -> (Vec<Entry>, BTreeMap<u64, u64>, BTreeMap<u64, u64>) {
     let sections = read_index_sections(context, &cfg.key_partition).await;

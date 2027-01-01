@@ -18,7 +18,7 @@ use crate::multimmit::types::{
     BlockRef, Body, CertificateId, CodecConfig, Lqc, TipRecord, TransactionBlock,
 };
 use bytes::{BufMut, Bytes};
-use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write};
+use commonware_codec::{Buf, Copying, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_utils::Span;
 use core::{fmt, num::NonZeroU16};
@@ -186,25 +186,28 @@ pub(crate) fn encode_blocks<H: Hasher, B: Body<H>>(blocks: &[Block<H, B>]) -> By
 
 /// Decodes and authenticates blocks answering a request for `len` blocks from `head`.
 ///
-/// Returns the blocks newest first: a non-empty, parent-linked prefix ending at `head`.
+/// Returns the blocks newest first: a non-empty, parent-linked prefix ending at `head`. The blocks
+/// hold copies of the bytes they keep rather than views of `bytes`, so retaining one does not
+/// retain the whole response.
 pub(crate) fn decode_blocks<H: Hasher, B: Body<H>>(
-    mut bytes: Bytes,
+    bytes: Bytes,
     head: BlockRef<H::Digest>,
     len: NonZeroU16,
     codec: &B::Cfg,
 ) -> Option<Vec<Block<H, B>>> {
-    let count = usize::read_cfg(&mut bytes, &RangeCfg::from(1..=usize::from(len.get()))).ok()?;
+    let mut input = Copying(bytes.as_ref());
+    let count = usize::read_cfg(&mut input, &RangeCfg::from(1..=usize::from(len.get()))).ok()?;
     let mut blocks: Vec<Block<H, B>> = Vec::with_capacity(count);
     let mut expected = head;
     for _ in 0..count {
-        let block = Arc::new(TransactionBlock::<H, B>::read_cfg(&mut bytes, codec).ok()?);
+        let block = Arc::new(TransactionBlock::<H, B>::read_cfg(&mut input, codec).ok()?);
         if block.reference() != expected {
             return None;
         }
         expected = block.header().parent_ref();
         blocks.push(block);
     }
-    bytes.is_empty().then_some(blocks)
+    input.0.is_empty().then_some(blocks)
 }
 
 /// A response to a [`Key::Records`] request.
@@ -349,7 +352,7 @@ pub(crate) mod fuzz {
 
     /// A small opaque body.
     #[derive(Clone, Debug, PartialEq, Eq)]
-    struct Body(Vec<u8>);
+    struct Body(Bytes);
 
     impl Write for Body {
         fn write(&self, buf: &mut impl BufMut) {
@@ -367,7 +370,7 @@ pub(crate) mod fuzz {
         type Cfg = ();
 
         fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
-            Vec::<u8>::read_cfg(buf, &(RangeCfg::from(..=64), ())).map(Self)
+            Bytes::read_cfg(buf, &RangeCfg::from(..=64)).map(Self)
         }
     }
 
@@ -411,7 +414,7 @@ pub(crate) mod fuzz {
         let mut blocks = Vec::with_capacity(count);
         let mut records = Vec::with_capacity(count);
         for i in 1..=count {
-            let body = Body(schedule.take::<8>().to_vec());
+            let body = Body(Bytes::copy_from_slice(&schedule.take::<8>()));
             let height = Height::new(i as u64);
             let header = TransactionBlockHeader::new(
                 Epoch::new(7),
@@ -496,15 +499,47 @@ pub(crate) mod fuzz {
 
     #[cfg(test)]
     mod tests {
-        use super::{CodecConfig, D, PathLimits, Records, exercise};
+        use super::{
+            super::{decode_blocks, encode_blocks},
+            Body, CodecConfig, D, PathLimits, Records, TransactionBlock, TransactionBlockHeader,
+            exercise,
+        };
         use crate::{
             multimmit::types::{BlockRef, ChainId, TipRecord},
-            types::Height,
+            types::{Epoch, Height},
         };
+        use bytes::Bytes;
         use commonware_codec::{Decode as _, Encode as _};
-        use commonware_cryptography::{Hasher as _, Sha256};
+        use commonware_cryptography::{Digestible as _, Hasher as _, Sha256};
         use commonware_invariants::minifuzz;
+        use core::num::NonZeroU16;
         use std::sync::Arc;
+
+        #[test]
+        fn decoded_blocks_do_not_retain_the_response() {
+            let body = Body(Bytes::from_static(&[7; 64]));
+            let header = TransactionBlockHeader::new(
+                Epoch::new(1),
+                ChainId::new(2),
+                Height::new(1),
+                Sha256::hash(&[b"parent"]),
+                body.digest(),
+            )
+            .unwrap();
+            let block = Arc::new(TransactionBlock::<Sha256, _>::new(header, body).unwrap());
+            let response = encode_blocks(std::slice::from_ref(&block));
+
+            let decoded = decode_blocks::<Sha256, Body>(
+                response.clone(),
+                block.reference(),
+                NonZeroU16::MIN,
+                &(),
+            )
+            .unwrap();
+            assert_eq!(decoded, [block]);
+            let kept = decoded[0].body().0.as_ptr();
+            assert!(!response.as_ptr_range().contains(&kept));
+        }
 
         #[test]
         fn records_that_do_not_chain_are_rejected() {

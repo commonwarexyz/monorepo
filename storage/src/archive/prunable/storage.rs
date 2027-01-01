@@ -479,7 +479,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
     }
 
     /// See [Archive::init].
-    async fn init(context: E, cfg: Config<T, V::Cfg>) -> Result<Self, Error> {
+    async fn init(context: E, cfg: Config<T, V::Cfg, V>) -> Result<Self, Error> {
         let items_per_section = cfg.items_per_section.get();
         let oversized_cfg = OversizedConfig {
             index_partition: cfg.key_partition,
@@ -490,6 +490,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             replay_buffer: cfg.replay_buffer,
             compression: cfg.compression,
             codec_config: cfg.codec_config,
+            value_cache: cfg.value_cache,
         };
         let mut replay = Oversized::<E, Record<K>, V>::init_with_markers(
             context.child("oversized"),
@@ -1031,7 +1032,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
     ///
     /// Replays the index journal to rebuild the in-memory index, CRC-validating every value
     /// above its section's durable marker.
-    pub async fn init(context: E, cfg: Config<T, V::Cfg>) -> Result<Self, Error> {
+    pub async fn init(context: E, cfg: Config<T, V::Cfg, V>) -> Result<Self, Error> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
     }
 

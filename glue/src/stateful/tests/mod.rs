@@ -58,6 +58,7 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     archive::prunable,
+    journal::segmented::value_cache::ValueCache,
     mmr,
     qmdb::{
         self,
@@ -1421,6 +1422,9 @@ fn out_of_order_certifications_complete_on_qmdb() {
                 finalizations_by_height,
                 finalized_blocks,
                 marshal::Config {
+                    block_cache: Some(ValueCache::new(NZUsize!(64))),
+                    notarization_cache: Some(ValueCache::new(NZUsize!(64))),
+                    finalization_cache: Some(ValueCache::new(NZUsize!(64))),
                     provider,
                     epocher: FixedEpocher::new(EPOCH_LENGTH),
                     start: marshal::Start::Genesis(digested(genesis.clone())),
@@ -1547,6 +1551,9 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
                 finalizations_by_height,
                 finalized_blocks,
                 marshal::Config {
+                    block_cache: Some(ValueCache::new(NZUsize!(64))),
+                    notarization_cache: Some(ValueCache::new(NZUsize!(64))),
+                    finalization_cache: Some(ValueCache::new(NZUsize!(64))),
                     provider,
                     epocher: FixedEpocher::new(EPOCH_LENGTH),
                     start: marshal::Start::Genesis(digested(genesis.clone())),
@@ -1744,6 +1751,9 @@ fn stable_leader_finalizations_outpace_slow_qmdb_sync() {
                 finalizations_by_height,
                 finalized_blocks,
                 marshal::Config {
+                    block_cache: Some(ValueCache::new(NZUsize!(64))),
+                    notarization_cache: Some(ValueCache::new(NZUsize!(64))),
+                    finalization_cache: Some(ValueCache::new(NZUsize!(64))),
                     provider,
                     epocher: FixedEpocher::new(EPOCH_LENGTH),
                     start: marshal::Start::Genesis(digested(genesis.clone())),
@@ -1925,6 +1935,9 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
                 finalizations_by_height,
                 finalized_blocks,
                 marshal::Config {
+                    block_cache: Some(ValueCache::new(NZUsize!(64))),
+                    notarization_cache: Some(ValueCache::new(NZUsize!(64))),
+                    finalization_cache: Some(ValueCache::new(NZUsize!(64))),
                     provider,
                     epocher: FixedEpocher::new(EPOCH_LENGTH),
                     start: marshal::Start::Genesis(digested(genesis.clone())),
@@ -2415,6 +2428,9 @@ macro_rules! start_qmdb_node {
                 finalizations_by_height,
                 finalized_blocks,
                 marshal::Config {
+                    block_cache: Some(ValueCache::new(NZUsize!(64))),
+                    notarization_cache: Some(ValueCache::new(NZUsize!(64))),
+                    finalization_cache: Some(ValueCache::new(NZUsize!(64))),
                     provider,
                     epocher: FixedEpocher::new(EPOCH_LENGTH),
                     start: marshal::Start::Genesis(digested($genesis)),
@@ -3259,6 +3275,9 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
                 finalizations_by_height,
                 finalized_blocks,
                 marshal::Config {
+                    block_cache: Some(ValueCache::new(NZUsize!(64))),
+                    notarization_cache: Some(ValueCache::new(NZUsize!(64))),
+                    finalization_cache: Some(ValueCache::new(NZUsize!(64))),
                     provider,
                     epocher: FixedEpocher::new(EPOCH_LENGTH),
                     start: marshal::Start::Genesis(digested(genesis.clone())),

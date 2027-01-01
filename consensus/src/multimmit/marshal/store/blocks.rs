@@ -25,7 +25,10 @@ use commonware_codec::{
 };
 use commonware_cryptography::{Digest, Hasher};
 use commonware_cryptography_crc as crc32;
-use commonware_storage::{Context, journal::segmented::oversized::Record};
+use commonware_storage::{
+    Context,
+    journal::segmented::{oversized::Record, value_cache::ValueCache},
+};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     num::{NonZeroU64, NonZeroUsize},
@@ -244,6 +247,8 @@ pub(crate) struct Config<C> {
     pub(crate) buffers: Buffers,
     /// Decoding bounds for block bodies.
     pub(crate) body_codec: C,
+    /// Most blocks cached across both streams, or `None` to read every block from storage.
+    pub(crate) cached_blocks: Option<NonZeroUsize>,
     /// Epoch every held block belongs to.
     pub(crate) epoch: Epoch,
     /// Blocks in each segment. It is fixed when the stores are created.
@@ -301,6 +306,7 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
         floors: Vec<Height>,
     ) -> Result<Self, Error> {
         let mut index = Index::new(config.epoch, floors);
+        let value_cache = config.cached_blocks.map(ValueCache::new);
         let open = |stream: Stream| {
             StreamLog::<E, H, B>::open(
                 context.child(stream.name()),
@@ -308,6 +314,7 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
                     prefix: format!("{}_{}", config.prefix, stream.name()),
                     buffers: config.buffers.clone(),
                     codec: config.body_codec.clone(),
+                    value_cache: value_cache.clone(),
                     segment_capacity: config.segment_capacity,
                     max_segments: config.max_segments,
                 },
@@ -577,6 +584,7 @@ mod tests {
                 replay_buffer: NZUsize!(1024),
             },
             body_codec: (),
+            cached_blocks: None,
             epoch: EPOCH,
             segment_capacity: NZU64!(2),
             max_segments: NZUsize!(1024),

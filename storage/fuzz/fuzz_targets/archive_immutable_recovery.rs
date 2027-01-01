@@ -19,6 +19,7 @@ use commonware_storage::{
         Archive as ArchiveTrait, Identifier,
         immutable::{Archive, Config},
     },
+    journal::segmented::value_cache::ValueCache,
     rmap::RMap,
 };
 use commonware_storage_fuzz::faulted_recovery;
@@ -77,8 +78,9 @@ struct Entry {
 }
 
 /// Build the immutable archive configuration used by the recovery scenario.
-fn config() -> Config<()> {
+fn config() -> Config<(), Value> {
     Config {
+        value_cache: Some(ValueCache::new(NZUsize!(1024))),
         metadata_partition: "immutable-recovery-metadata".into(),
         freezer_table_partition: "immutable-recovery-table".into(),
         freezer_table_initial_size: 4,

@@ -120,7 +120,8 @@ mod tests {
         Blob as _, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, Runner, Storage,
         WriteOptions, deterministic,
         mocks::{
-            DelayedSyncBlob, MigratingReadBlob, WriteFaultContext, WriteFaults, next_pending_sync,
+            DelayedSyncBlob, MigratingReadBlob, RecordingContext, WriteFaultContext, WriteFaults,
+            next_pending_sync,
         },
     };
     use commonware_macros::test_traced;
@@ -913,6 +914,55 @@ mod tests {
             // Reading from resized blob should fail
             let result = new_reader.read(1).await;
             assert!(matches!(result, Err(Error::BlobInsufficientLength)));
+        });
+    }
+
+    /// Every read and write a [Write] issues to its blob, whether it flushes buffered bytes or
+    /// bypasses the buffer, carries `DONT_CACHE` exactly when the writer bypasses the OS cache.
+    #[rstest::rstest]
+    fn test_bypass_os_cache_reaches_every_read_and_write(#[values(false, true)] bypass: bool) {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (context, recordings) = RecordingContext::new(context);
+            let (blob, size) = context.open("partition", b"bypass").await.unwrap();
+            let mut writer = Write::new(blob, size, NZUsize!(4));
+            if bypass {
+                writer.bypass_os_cache();
+            }
+
+            // An overlapping write flushes the buffer, then bypasses it because it exceeds the
+            // capacity.
+            let writer = writer.write_at(0, b"ab").await.unwrap();
+            let writer = writer.write_at(0, b"0123456789").await.unwrap();
+
+            // Growing the blob flushes the buffer.
+            let writer = writer.write_at(10, b"cd").await.unwrap();
+            let writer = writer.resize(16).await.unwrap();
+
+            // Starting a sync flushes the buffer.
+            let writer = writer.write_at(16, b"ef").await.unwrap();
+            let (writer, handle) = writer.start_sync().await.unwrap();
+            handle.await.unwrap();
+
+            // A sync writes the buffered bytes durably.
+            let writer = writer.write_at(18, b"gh").await.unwrap();
+            let writer = writer.sync().await.unwrap();
+
+            // A read of flushed bytes reaches the blob.
+            let read = writer.read_at(0, 4).await.unwrap().coalesce();
+            assert_eq!(read.as_ref(), b"0123");
+
+            let (read, write) = if bypass {
+                (ReadOptions::DONT_CACHE, WriteOptions::DONT_CACHE)
+            } else {
+                (ReadOptions::default(), WriteOptions::default())
+            };
+            let snapshot = recordings.snapshot();
+            assert_eq!(
+                snapshot.writes,
+                [write, write, write, write, write | WriteOptions::SYNC]
+            );
+            assert_eq!(snapshot.reads, [read]);
         });
     }
 

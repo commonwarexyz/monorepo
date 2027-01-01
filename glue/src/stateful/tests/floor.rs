@@ -27,7 +27,7 @@ use commonware_consensus::{
 use commonware_cryptography::{Digestible as _, certificate::ConstantProvider};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Supervisor as _, buffer::paged::CacheRef, deterministic};
-use commonware_storage::archive::prunable;
+use commonware_storage::{archive::prunable, journal::segmented::value_cache::ValueCache};
 use commonware_utils::{NZU64, NZUsize, channel::ring};
 use std::time::Duration;
 
@@ -127,6 +127,9 @@ fn live_floor_preserves_application_recovery(#[case] floor_height: u64) {
                     finalizations_by_height,
                     finalized_blocks,
                     marshal::Config {
+                        block_cache: Some(ValueCache::new(NZUsize!(64))),
+                        notarization_cache: Some(ValueCache::new(NZUsize!(64))),
+                        finalization_cache: Some(ValueCache::new(NZUsize!(64))),
                         provider: ConstantProvider::new(fixture.schemes[0].clone()),
                         epocher: FixedEpocher::new(EPOCH_LENGTH),
                         start: plan.marshal_start(digested(genesis.clone())),

@@ -8,6 +8,7 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     archive::{Archive as ArchiveTrait, Identifier, immutable, prunable},
+    journal::segmented::value_cache::ValueCache,
     translator::TwoCap,
 };
 use commonware_utils::{NZU8, NZU32, NZU64, NZUsize, sequence::FixedBytes, sync::Mutex, test_rng};
@@ -32,6 +33,9 @@ const PAGE_SIZE: NonZeroU16 = page_size(BLOB_PAGE_SIZE);
 
 /// The number of pages to cache in the page cache (8,192 * 4KB = 32MB).
 const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(8_192);
+
+/// The number of values to cache (1,024 * 64KB = 64MB).
+pub const VALUE_CACHE_SIZE: NonZeroUsize = NZUsize!(1_024);
 
 /// Key type (fixed-length) and value type (variable-length for large values).
 pub type Key = FixedBytes<64>;
@@ -60,13 +64,15 @@ impl Variant {
 pub const PREFIX: &str = "archive-bench";
 
 /// Prunable archive configuration with the given section size, stored in partitions that start
-/// with `prefix`.
-pub fn prunable_config(
+/// with `prefix`, that caches its values in `value_cache`.
+pub fn prunable_config<V>(
     prefix: &str,
     items_per_section: NonZeroU64,
     compression: Option<u8>,
-) -> prunable::Config<TwoCap, (RangeCfg<usize>, ())> {
+    value_cache: Option<ValueCache<V>>,
+) -> prunable::Config<TwoCap, (RangeCfg<usize>, ()), V> {
     prunable::Config {
+        value_cache,
         translator: TwoCap,
         metadata_partition: format!("{prefix}-metadata"),
         key_partition: format!("{prefix}-key"),
@@ -103,6 +109,7 @@ impl Archive {
         match variant {
             Variant::Immutable => {
                 let cfg = immutable::Config {
+                    value_cache: Some(ValueCache::new(VALUE_CACHE_SIZE)),
                     metadata_partition: format!("{prefix}-metadata"),
                     freezer_table_partition: format!("{prefix}-freezer-table"),
                     freezer_table_initial_size: 131_072,
@@ -124,7 +131,12 @@ impl Archive {
                 Self::Immutable(immutable::Archive::init(ctx, cfg).await.unwrap())
             }
             Variant::Prunable => {
-                let cfg = prunable_config(prefix, NZU64!(ITEMS_PER_SECTION), compression);
+                let cfg = prunable_config(
+                    prefix,
+                    NZU64!(ITEMS_PER_SECTION),
+                    compression,
+                    Some(ValueCache::new(VALUE_CACHE_SIZE)),
+                );
                 Self::Prunable(prunable::Archive::init(ctx, cfg).await.unwrap())
             }
         }
