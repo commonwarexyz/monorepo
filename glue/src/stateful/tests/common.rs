@@ -118,8 +118,9 @@ impl Handoff {
         let mailbox = mailbox.clone();
         let progress = self.0.clone();
         context.child("handoff").spawn(move |_| async move {
-            mailbox.subscribe_databases().await;
-            *progress.lock() = Some(Height::zero());
+            if mailbox.subscribe_databases().await.is_ok() {
+                *progress.lock() = Some(Height::zero());
+            }
         });
     }
 

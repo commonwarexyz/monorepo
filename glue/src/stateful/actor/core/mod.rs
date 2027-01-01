@@ -374,7 +374,7 @@ mod tests {
     use super::{Config, Mailbox, Stateful};
     use crate::stateful::{
         actor::syncer::SyncPlan,
-        db::{Publisher, StateSyncDb, SyncEngineConfig},
+        db::{Closed, Publisher, StateSyncDb, SyncEngineConfig},
         tests::{
             fixtures,
             mocks::{DbCall, TestApp, TestBlock, TestDb, TestScheme, TestVariant, digested},
@@ -562,7 +562,7 @@ mod tests {
             };
             let publication_context = context.child("publication");
             let (snapshot_publisher, snapshot_subscriber) = Publisher::new(&publication_context);
-            let (stateful, _mailbox) = Stateful::new(
+            let (stateful, mailbox) = Stateful::new(
                 context.child("stateful"),
                 Config {
                     application: TestApp::default(),
@@ -583,10 +583,16 @@ mod tests {
                 },
             );
 
+            // Subscribe before startup so the caller observes the actor stopping.
+            let mut readers = Box::pin(mailbox.subscribe_databases());
+            assert!(poll!(&mut readers).is_pending());
+
             // Neither startup path may publish a snapshot after an interruption.
             if let Some(error) = fault {
                 TestDb::fail_next(call, error);
                 stateful.start().await.unwrap();
+                assert!(matches!(readers.await, Err(Closed)));
+                assert!(matches!(mailbox.subscribe_databases().await, Err(Closed)));
                 assert!(has_metric_value(&context.encode(), "publications_total", 0));
 
                 // The next start must repeat the same recovery or sync.
@@ -602,6 +608,7 @@ mod tests {
                 return;
             }
             let handle = stateful.start();
+            readers.await.unwrap();
 
             // No block is ever reported, so the recovered state alone must
             // publish and begin serving.

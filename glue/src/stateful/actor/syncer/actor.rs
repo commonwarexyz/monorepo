@@ -1134,7 +1134,7 @@ mod tests {
 
             // State sync resumes and converges at the installed floor. The handoff publishes its
             // snapshot and records completion before it answers database subscribers.
-            mailbox.subscribe_databases().await;
+            mailbox.subscribe_databases().await.unwrap();
             assert_eq!(snapshot_subscriber.latest(), Some(block.height().get()));
             actor.abort();
             let _ = actor.await;

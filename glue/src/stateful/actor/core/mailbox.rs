@@ -1,7 +1,9 @@
 //! Mailbox for the [`super::Stateful`] actor.
 
 use crate::stateful::{
-    Application, actor::core::verifications::VerificationRequest, db::ReadersOf,
+    Application,
+    actor::core::verifications::VerificationRequest,
+    db::{Closed, ReadersOf},
 };
 use commonware_actor::{
     Feedback,
@@ -266,19 +268,17 @@ where
     ///
     /// Hold a read guard for one storage call. A mutation waits for existing guards, and later
     /// reads queue behind the mutation. Idle readers keep no database open. New reads return
-    /// [`Closed`](crate::stateful::db::Closed) once the actor stops.
+    /// [`Closed`] once the actor stops.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the actor stops before replying.
-    pub async fn subscribe_databases(&self) -> ReadersOf<A::Databases, E> {
+    /// Returns [`Closed`] if the actor stops before replying.
+    pub async fn subscribe_databases(&self) -> Result<ReadersOf<A::Databases, E>, Closed> {
         let (response, receiver) = oneshot::channel();
         let _ = self
             .sender
             .enqueue(Message::SubscribeDatabases { response });
-        receiver
-            .await
-            .expect("stateful actor dropped during subscribe_databases")
+        receiver.await.map_err(|_| Closed)
     }
 }
 

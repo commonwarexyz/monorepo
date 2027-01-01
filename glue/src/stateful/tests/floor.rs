@@ -182,7 +182,7 @@ fn live_floor_preserves_application_recovery(#[case] floor_height: u64) {
                 (resolver, fixtures::IgnoreResolver),
             );
             let _stateful_actor = stateful.start();
-            let databases = application.subscribe_databases().await;
+            let databases = application.subscribe_databases().await.unwrap();
 
             // The first boot waits for genesis and finalizes blocks 1 through F.
             if boot == 0 {
