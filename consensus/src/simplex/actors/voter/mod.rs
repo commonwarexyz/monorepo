@@ -102,8 +102,8 @@ mod tests {
         Clock, Error, Handle, Metrics, Quota, ReadOptions, Runner, Spawner, Storage,
         Supervisor as _, deterministic,
         mocks::{
-            DelayedSyncContext, MutationFaultContext, PendingSyncs, RecordingContext,
-            next_pending_sync,
+            DelayedOpenContext, DelayedReadContext, DelayedSyncContext, MutationFaultContext,
+            PendingSyncs, RecordingContext, next_pending_sync,
         },
         reschedule,
         telemetry::traces::collector::{RecordedEvents, TraceStorage},
@@ -7288,8 +7288,11 @@ mod tests {
         });
     }
 
+    #[rstest]
+    #[case::read(false)]
+    #[case::closed(true)]
     #[test_traced]
-    fn replay_serves_notarized_proposal_after_equivocation() {
+    fn replay_serves_notarized_proposal_after_equivocation(#[case] closed: bool) {
         let Fixture {
             participants,
             schemes,
@@ -7311,7 +7314,11 @@ mod tests {
             let oracle =
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
-            let (storage, recordings) = RecordingContext::new(context.child("voter"));
+            let storage = DelayedReadContext {
+                inner: context.child("voter"),
+                pending: Default::default(),
+            };
+            let handle = Arc::new(Mutex::new(None));
             let page_cache = new_cache();
             let (requests, mut certifications) = mpsc::unbounded_channel();
             let (mut mailbox, mut batcher, mut resolver, relay, reporter) = setup_voter(
@@ -7321,6 +7328,7 @@ mod tests {
                 &schemes,
                 RoundRobin::<Sha256>::default(),
                 VoterOptions {
+                    actor_handle: Some(handle.clone()),
                     page_cache: page_cache.clone(),
                     certifier: Certifier::Controlled(Box::new(move |round, payload, reply| {
                         requests.send((round, payload, reply)).unwrap();
@@ -7362,18 +7370,31 @@ mod tests {
 
             // Certification reloads B from storage. Equivocation rules out a local finalize.
             page_cache.clear();
-            recordings.clear();
+            let gate = storage.pending.arm();
             verdict.send(true).unwrap();
+            gate.blocked.await.unwrap();
+            if closed {
+                drop(gate.release);
+                let task = handle.lock().take().unwrap();
+                task.await.unwrap();
+                assert!(!reporter.certifications.lock().contains_key(&view));
+                while let Some(message) = resolver.recv().await {
+                    assert!(!matches!(message, MailboxMessage::Certified { .. }));
+                }
+                return;
+            }
+
+            // A successful read publishes the proof despite the conflicting local vote.
+            gate.release.send(()).unwrap();
             assert!(matches!(
                 batcher.recv().await.unwrap(),
                 batcher::Message::Update { current, forwardable_proposal, .. }
                     if current == view.next() && forwardable_proposal.as_ref() == Some(&b)
             ));
-            assert!(!recordings.snapshot().reads.is_empty());
             assert_eq!(reporter.certifications.lock().get(&view), Some(&proof));
         });
 
-        // Replay keeps the vote for A and gives the resolver the exact proof for B.
+        // Replay always keeps the vote for A. Only the completed read certified B.
         deterministic::Runner::from(checkpoint).start(async |context| {
             let oracle =
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
@@ -7394,6 +7415,20 @@ mod tests {
                 },
             )
             .await;
+            if closed {
+                loop {
+                    match resolver.recv().await.unwrap() {
+                        MailboxMessage::Replayed { .. } => break,
+                        MailboxMessage::Certified { .. } => {
+                            panic!("interrupted certification replayed")
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(!reporter.certifications.lock().contains_key(&view));
+                assert!(reporter.notarizes.lock()[&view][&a.payload].contains(&participants[0]));
+                return;
+            }
             expect_replayed_notarization(&mut resolver, &proof).await;
             assert!(reporter.notarizes.lock()[&view][&a.payload].contains(&participants[0]));
             assert_eq!(reporter.certifications.lock().get(&view), Some(&proof));
@@ -14183,6 +14218,83 @@ mod tests {
         failed_certification_replayed_after_restart(bls12381_multisig::fixture::<MinSig, _>);
         failed_certification_replayed_after_restart(ed25519::fixture);
         failed_certification_replayed_after_restart(secp256r1::fixture);
+    }
+
+    /// The first section opens during replay or when the first vote is appended.
+    #[rstest]
+    #[case::replay(true, false)]
+    #[case::append(false, false)]
+    #[should_panic(expected = "injected storage fault")]
+    #[case::failure(false, true)]
+    fn interrupted_journal_open(#[case] replay: bool, #[case] fail: bool) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // A recovered vote must not be reported until the section is readable.
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519::fixture(&mut context, b"journal_open", 5);
+            let round = Round::new(Epoch::new(333), View::new(1));
+            if replay {
+                let vote = Nullify::sign::<Sha256Digest>(&schemes[0], round).unwrap();
+                seed_voter_journal_artifacts(
+                    context.child("seed"),
+                    format!("voter_test_{}", participants[0]),
+                    CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                    &schemes[0],
+                    round.view(),
+                    VIEWS_PER_SECTION,
+                    vec![Artifact::Nullify(vote)],
+                )
+                .await;
+            }
+
+            // Hold the section open while the voter still owns all its output channels.
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let voter = DelayedOpenContext {
+                inner: context.child("voter"),
+                pending: Default::default(),
+            };
+            let gate = voter.pending.arm();
+            let handle = Arc::new(Mutex::new(None));
+            let (mut mailbox, mut batcher, mut resolver, _, reporter) = setup_voter(
+                &voter,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    stall_proposals: true,
+                    actor_handle: Some(handle.clone()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            if !replay {
+                expect_replayed(&mut resolver).await;
+                assert!(matches!(
+                    batcher.recv().await,
+                    Some(batcher::Message::Update { .. })
+                ));
+                mailbox.timeout(round, TimeoutReason::LeaderTimeout);
+            }
+
+            // A closed gate interrupts the open. A failed open must still be fatal.
+            gate.blocked.await.unwrap();
+            if fail {
+                context.storage().set_open_rate(Some(probability!(1.0)));
+                gate.release.send(()).unwrap();
+            } else {
+                drop(gate.release);
+            }
+            let task = handle.lock().take().unwrap();
+            task.await.unwrap();
+            assert!(batcher.recv().await.is_none());
+            assert!(resolver.recv().await.is_none());
+            assert!(reporter.nullifies.lock().is_empty());
+        });
     }
 
     /// Only a durable timeout vote can reach the batcher, even when shutdown races the sync.
