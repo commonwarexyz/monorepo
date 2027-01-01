@@ -376,6 +376,18 @@ impl Consumer for Handler {
         value: Self::Value,
     ) -> oneshot::Receiver<Self::Outcome> {
         let (response, receiver) = oneshot::channel();
+        crate::repair::Repairable::deliver_to(self, delivery, value, response);
+        receiver
+    }
+}
+
+impl crate::repair::Repairable for Handler {
+    fn deliver_to(
+        &mut self,
+        delivery: Delivery<Self::Key, Self::Subscriber>,
+        value: Bytes,
+        response: oneshot::Sender<Self::Outcome>,
+    ) {
         let (_, span) = delivery.subscribers.first().clone();
         let asks = delivery.subscribers.map_into(|(ask, _)| ask);
         let _ = self.sender.enqueue(HandlerMessage::Deliver {
@@ -385,7 +397,6 @@ impl Consumer for Handler {
             asks,
             response,
         });
-        receiver
     }
 }
 

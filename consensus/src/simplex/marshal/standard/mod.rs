@@ -120,6 +120,7 @@ mod tests {
         types::{
             Epoch, EpochInfo, Epocher, FixedEpocher, Height, Round, TermLength, View, ViewDelta,
         },
+        wots_c::{Protocol, tests::cold},
     };
     use bytes::{BufMut, Bytes};
     use commonware_actor::Feedback;
@@ -12107,8 +12108,8 @@ mod tests {
         });
     }
 
-    type Finalizations<E = deterministic::Context> =
-        prunable::Archive<EightCap, E, D, Finalization<S, D>>;
+    type Finalizations<E = deterministic::Context, C = S> =
+        prunable::Archive<EightCap, E, D, Finalization<C, D>>;
     type FinalizedBlocks<T = Arc<B>> = prunable::Archive<EightCap, deterministic::Context, D, T>;
 
     /// Initialize prunable finalized stores for direct actor tests.
@@ -12126,15 +12127,16 @@ mod tests {
     }
 
     /// The certificate store can use a separate storage worker and section size.
-    async fn with_certificate_storage<T, E>(
+    async fn with_certificate_storage<T, E, C>(
         context: &deterministic::Context,
         partition_prefix: &str,
         certificates: E,
         items_per_section: NonZeroU64,
-    ) -> (Finalizations<E>, FinalizedBlocks<T>)
+    ) -> (Finalizations<E, C>, FinalizedBlocks<T>)
     where
         T: crate::Block<Digest = D> + Read<Cfg = ()>,
         E: commonware_storage::Context,
+        C: UnboundedCodec<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     {
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         let finalizations_by_height = prunable::Archive::init(
@@ -12146,7 +12148,7 @@ mod tests {
                 key_page_cache: page_cache.clone(),
                 value_partition: format!("{partition_prefix}-fbh-value"),
                 compression: None,
-                codec_config: S::certificate_codec_config_unbounded(),
+                codec_config: C::certificate_codec_config_unbounded(),
                 items_per_section,
                 key_write_buffer: NZUsize!(1024),
                 value_write_buffer: NZUsize!(1024),
@@ -12443,6 +12445,95 @@ mod tests {
                 Outcome::Resolved(Resolution::Complete)
             );
             assert!(DECODES.load(Ordering::Relaxed) > before);
+        });
+    }
+
+    /// A notarization under a forest this node lacks is no evidence against its supplier. The
+    /// same response resolves once the forest arrives.
+    #[test_traced("WARN")]
+    fn test_standard_notarized_delivery_without_forest_stays_unresolved() {
+        const PREFIX: &str = "notarized-cold";
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|context| async move {
+            let cold::Peers {
+                session, reader, ..
+            } = cold::setup(context.child("forests"), Protocol::Simplex).await;
+            let epoch = cold::EPOCH;
+            let signer = cold::Simplex::signer(session).unwrap();
+            let verifier = cold::Simplex::verifier(Arc::clone(reader.catalog())).unwrap();
+            let genesis = make_raw_block(Sha256::hash(&[b""]), Height::zero(), 0);
+            let block = make_raw_block(genesis.digest(), Height::new(1), 1);
+            let round = Round::new(epoch, View::new(1));
+            let proposal = Proposal::new(round, View::zero(), block.digest());
+            let notarization =
+                StandardHarness::make_notarization(proposal, std::slice::from_ref(&signer), 1);
+            let (finalizations, blocks) = with_certificate_storage(
+                &context,
+                PREFIX,
+                context.child("finalizations_by_height"),
+                NZU64!(10),
+            )
+            .await;
+            let (actor, mailbox, _) = Actor::<_, Standard<B>, _, _, _, _, _>::init(
+                context.child("actor"),
+                finalizations,
+                blocks,
+                Config {
+                    provider: ConstantProvider::new(verifier),
+                    epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
+                    start: Start::Genesis(ready(genesis)),
+                    mailbox_size: NZUsize!(100),
+                    view_retention: ViewDelta::new(10),
+                    max_repair: NZUsize!(10),
+                    max_pending_acks: NZUsize!(1),
+                    block_codec_config: (),
+                    partition_prefix: PREFIX.to_string(),
+                    prunable_items_per_section: NZU64!(10),
+                    replay_buffer: NZUsize!(1024),
+                    key_write_buffer: NZUsize!(1024),
+                    value_write_buffer: NZUsize!(1024),
+                    page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                    strategy: Sequential,
+                },
+            )
+            .await;
+            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+            let _actor_handle = actor
+                .start_unbuffered(Application::<B>::default(), (resolver_rx, resolver.clone()));
+            mailbox.get_processed().await;
+            let deliver = || {
+                let (response, verdict) = oneshot::channel();
+                assert!(
+                    resolver
+                        .enqueue(handler::Message::Deliver {
+                            delivery: Delivery {
+                                key: handler::Key::Notarized { round },
+                                subscribers: NonEmptyVec::new((
+                                    handler::Annotation::Notarization { round },
+                                    tracing::Span::none(),
+                                )),
+                            },
+                            value: (notarization.clone(), block.clone()).encode(),
+                            response,
+                        })
+                        .accepted()
+                );
+                verdict
+            };
+            assert_eq!(deliver().await.unwrap(), Outcome::Unresolved);
+
+            // The verdict stands even if the forest arrives right after the miss.
+            let forest = notarization.certificate.signatures()[0]
+                .get()
+                .unwrap()
+                .forest;
+            let manifest = signer.catalog().manifest(forest).unwrap();
+            *reader.catalog().late.lock() = Some(manifest.as_ref().clone());
+            assert_eq!(deliver().await.unwrap(), Outcome::Unresolved);
+            assert_eq!(
+                deliver().await.unwrap(),
+                Outcome::Resolved(Resolution::Complete)
+            );
         });
     }
 

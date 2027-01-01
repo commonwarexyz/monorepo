@@ -55,7 +55,8 @@ use crate::{
     multimmit::{
         faults::MultimmitFaults as _,
         types::{
-            ChainId, DaCertificate, LeaderBlock, NoVote, TransactionBlockHeader, Vote, VoteBody,
+            Artifact, ChainId, DaCertificate, LeaderBlock, NoVote, TransactionBlockHeader, Vote,
+            VoteBody,
         },
     },
     types::{Epoch, Height, Round},
@@ -63,7 +64,7 @@ use crate::{
 use bytes::Bytes;
 use commonware_codec::{Encode, FixedSize, Read};
 use commonware_cryptography::{
-    Digest,
+    Digest, Hasher,
     certificate::{
         self, Bundler, Namespace as CertificateNamespace, Subject as CertificateSubject, Verifier,
     },
@@ -80,6 +81,8 @@ mod individual;
 pub mod ml_dsa;
 #[cfg(test)]
 mod tests;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod wots_c;
 
 #[cfg(any(test, feature = "mocks"))]
 pub use generic::SignatureVerification;
@@ -380,6 +383,13 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
             Subject<'a, RoleDigest> = &'a NullifySubject,
         >;
 
+    /// Check any additional relationships required between the three role
+    /// handles, their epoch parameters and their key commitment. Called by
+    /// [Generic::new] after validating committee size and local membership.
+    fn validate_roles(_scheme: &Generic<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Returns the decoding configuration of a DA certificate in a committee of `participants`.
     fn da_certificate_config(participants: usize) -> <DaCertificateOf<Self> as Read>::Cfg;
 
@@ -392,10 +402,42 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// The count is read without verifying the certificate.
     fn da_signers(da: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize>;
 
+    /// Returns whether judging `artifact` needs public material this verifier lacks, such as a
+    /// signing forest from an earlier epoch.
+    ///
+    /// Ask before verifying, since the material can arrive meanwhile. Return `false` if the artifact
+    /// is invalid whatever the missing material holds.
+    fn lacks_evidence<H: Hasher>(
+        _scheme: &Generic<Self>,
+        _artifact: &Artifact<Self, H::Digest>,
+    ) -> bool {
+        false
+    }
+
     /// Writes a stable, domain-unique identifier for this signature suite into `hasher`.
     ///
     /// Use fixed protocol constants so the commitment is stable across compilers and builds.
     fn write_suite_id(hasher: &mut sha256::Sha256);
+
+    /// Reserves signing capacity for `count` requests authorized together.
+    ///
+    /// A suite with one-time keys may wait for fresh keys before the voter assigns
+    /// workers. The reserved handle and its clones share the reservation.
+    /// They must never reuse a key, including after a canceled wait or a
+    /// partially completed batch. A suite whose signers never run out returns
+    /// `None`, and callers sign with `scheme` directly.
+    ///
+    /// `control` permits use of capacity reserved for view progress or for
+    /// completing outstanding producer signatures when sealing the epoch.
+    /// Returns [Error::Exhausted] once the epoch cannot supply the rest.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reserve(
+        _scheme: &Generic<Self>,
+        _count: usize,
+        _control: bool,
+    ) -> Option<impl Future<Output = Result<Generic<Self>, Error>> + Send + use<Self>> {
+        None::<core::future::Ready<Result<Generic<Self>, Error>>>
+    }
 }
 
 /// A message the caller has already verified under this epoch's namespaces and keys.

@@ -124,7 +124,7 @@ impl<S: Scheme> Generic<S> {
             .collect()
     }
 
-    fn artifact_checks<'k, H: Hasher<Digest = D>, D: Digest>(
+    pub(super) fn artifact_checks<'k, H: Hasher<Digest = D>, D: Digest>(
         &self,
         artifact: &'k Artifact<S, D>,
         known: &[Verified<'k, S, D>],

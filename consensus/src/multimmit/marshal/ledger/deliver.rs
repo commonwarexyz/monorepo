@@ -460,15 +460,15 @@ where
                 record,
                 verdict,
             } => {
-                if !self.asked.in_flight(&Key::Proofs { after }) {
+                let key = Key::Proofs { after };
+                if !self.asked.in_flight(&key) {
                     let _ = verdict.send(Outcome::Ignored);
                     return Ok(());
                 }
 
-                // One proof is verified at a time. Without `after`, a peer still running the
-                // epoch may offer an L-QC that does not close it, so reject that before it takes
-                // the verification slot.
-                if self.verifying_proof || (after.is_none() && !self.codec.closing(lqc.view())) {
+                // One proof is verified at a time. A peer still running the epoch may offer an
+                // L-QC that does not close it, so reject that before it takes the slot.
+                if self.verifying_proof || !key.admits(lqc.view(), self.codec) {
                     let _ = verdict.send(Outcome::Unresolved);
                     return Ok(());
                 }

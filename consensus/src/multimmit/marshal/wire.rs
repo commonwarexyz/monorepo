@@ -14,8 +14,12 @@
 //! - [`Key::Lqc`]: the L-QC with exactly that identifier.
 
 use super::store::blocks::Block;
-use crate::multimmit::types::{
-    BlockRef, Body, CertificateId, CodecConfig, Lqc, TipRecord, TransactionBlock,
+use crate::{
+    multimmit::types::{
+        ArtifactKind, BlockRef, Body, CertificateId, CodecConfig, Lqc, TipRecord, TransactionBlock,
+        artifact_digest,
+    },
+    types::View,
 };
 use bytes::{BufMut, Bytes};
 use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write};
@@ -63,6 +67,14 @@ pub enum Key<D: Digest> {
         /// The certificate's identifier.
         id: CertificateId<D>,
     },
+}
+
+impl<D: Digest> Key<D> {
+    /// Returns whether an L-QC of `view` can answer this key. A request for proofs that names no
+    /// history wants an L-QC that closes the epoch.
+    pub(super) fn admits(&self, view: View, codec: CodecConfig) -> bool {
+        !matches!(self, Self::Proofs { after: None }) || codec.closing(view)
+    }
 }
 
 impl<D: Digest> Write for Key<D> {
@@ -290,6 +302,17 @@ pub(crate) fn authenticate_records<H: Hasher>(
 pub(crate) struct Proof<S: crate::multimmit::scheme::Scheme, D: Digest> {
     pub(crate) lqc: Arc<Lqc<S, D>>,
     pub(crate) record: Arc<TipRecord<D>>,
+}
+
+/// Identify the canonical L-QC bytes before resolving any external evidence.
+pub(super) fn lqc_id<H: Hasher>(value: &[u8]) -> CertificateId<H::Digest> {
+    CertificateId::new(artifact_digest::<H>(ArtifactKind::Lqc, value))
+}
+
+impl<S: crate::multimmit::scheme::Scheme, D: Digest> Proof<S, D> {
+    pub(super) fn matches_history<H: Hasher<Digest = D>>(&self) -> bool {
+        self.record.commitment::<H>() == self.lqc.leader().history()
+    }
 }
 
 impl<S: crate::multimmit::scheme::Scheme, D: Digest> Write for Proof<S, D> {

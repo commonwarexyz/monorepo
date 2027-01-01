@@ -18,7 +18,7 @@ use commonware_actor::mailbox;
 use commonware_codec::{Decode, Encode, Read};
 use commonware_cryptography::{
     Digest,
-    certificate::{Attester, ScopeCfg},
+    certificate::{Attester, ScopeCfg, Verifier},
 };
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Sender, utils::StaticProvider};
@@ -37,6 +37,21 @@ use rand_core::CryptoRng;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use tracing::{Instrument as _, Span, debug, info_span};
 
+pub(crate) fn answers<S: Verifier, D: Digest>(
+    incoming: &Certificate<S, D>,
+    view: View,
+    terms: crate::types::TermLength,
+) -> bool {
+    // A nullification covers the rest of its term. A notarization or
+    // finalization is servable from a peer's floor, which may sit above the
+    // requested view.
+    match incoming {
+        Certificate::Nullification(nullification) => nullification.view().covers(view, terms),
+        Certificate::Notarization(notarization) => notarization.view() >= view,
+        Certificate::Finalization(finalization) => finalization.view() >= view,
+    }
+}
+
 /// Requests are made concurrently to multiple peers.
 pub struct Actor<
     E: Clock + CryptoRng + Metrics + Spawner + Storage,
@@ -47,6 +62,7 @@ pub struct Actor<
 > {
     context: ContextCell<E>,
     scheme: Arc<S>,
+    pub(crate) preflight: Option<crate::repair::Preflight<S::Name, U64>>,
     blocker: Option<B>,
     strategy: T,
 
@@ -79,6 +95,7 @@ impl<
             Self {
                 context: ContextCell::new(context),
                 scheme: Arc::new(cfg.scheme),
+                preflight: None,
                 blocker: Some(cfg.blocker),
                 strategy: cfg.strategy,
 
@@ -95,6 +112,11 @@ impl<
             },
             Mailbox::new(sender),
         )
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    pub(crate) const fn term_length(&self) -> crate::types::TermLength {
+        self.state.term_length()
     }
 
     pub fn start(
@@ -125,7 +147,7 @@ impl<
             mailbox::new(self.context.as_ref().child("handler"), receiver.capacity());
         let handler = Handler::new(handler_tx);
 
-        let (resolver_engine, mut resolver) = p2p::Engine::new(
+        let (mut resolver_task, mut resolver) = crate::repair::start(
             self.context.child("resolver"),
             p2p::Config {
                 peer_provider: StaticProvider::new(self.epoch.get(), participants),
@@ -139,8 +161,9 @@ impl<
                 priority_requests: true,
                 priority_responses: false,
             },
+            (sender, receiver),
+            self.preflight.take(),
         );
-        let mut resolver_task = resolver_engine.start((sender, receiver));
 
         select_loop! {
             self.context,
@@ -356,17 +379,7 @@ impl<
         let incoming =
             Certificate::<S, D>::decode_cfg(data, &self.scheme.certificate_codec_config()).ok()?;
 
-        // A nullification covers the rest of its term. A notarization or
-        // finalization is servable from a peer's floor, which may sit above the
-        // requested view.
-        let servable = match &incoming {
-            Certificate::Nullification(nullification) => {
-                nullification.view().covers(view, self.state.term_length())
-            }
-            Certificate::Notarization(notarization) => notarization.view() >= view,
-            Certificate::Finalization(finalization) => finalization.view() >= view,
-        };
-        if !servable {
+        if !answers(&incoming, view, self.state.term_length()) {
             debug!(%view, received = %incoming.view(), "certificate below requested view");
             return None;
         }
@@ -579,6 +592,17 @@ mod tests {
         sync::Mutex,
     };
     use std::{collections::BTreeSet, num::NonZeroU32, sync::Arc, time::SystemTime};
+
+    commonware_macros::stability_scope!(ALPHA {
+        use crate::{
+            multimmit::mocks::cluster::BOUNDED_QUOTA,
+            simplex::types::{Nullification, Nullify},
+            wots_c::{
+                Protocol,
+                tests::cold::{self, Simplex},
+            },
+        };
+    });
 
     const NAMESPACE: &[u8] = b"resolver-actor";
     const EPOCH: Epoch = Epoch::new(9);
@@ -1419,6 +1443,72 @@ mod tests {
     async fn receive(receiver: &mut simulated::Receiver<PublicKey>) -> Wire {
         let (_, bytes) = receiver.recv().await.unwrap();
         Wire::decode_cfg(bytes, &()).unwrap()
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[test]
+    fn cold_nullification_fetch_repairs_before_verification() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut ctx| async move {
+            let cold::Peers {
+                network,
+                source,
+                observer,
+                session,
+                reader,
+                ..
+            } = cold::setup(ctx.child("forests"), Protocol::Simplex).await;
+            let epoch = reader.catalog().epoch;
+            let view = View::new(1);
+            let signer = Simplex::signer(session).unwrap();
+            assert!(signer.signing_ready().await);
+            let vote = Nullify::sign::<Sha256Digest>(&signer, Round::new(epoch, view)).unwrap();
+            let proof = Certificate::<Simplex, Sha256Digest>::Nullification(
+                Nullification::from_owned_nullifies(&signer, non_empty![vote], &Sequential)
+                    .unwrap(),
+            );
+            let verifier = Simplex::verifier(reader.catalog().clone()).unwrap();
+            assert!(!proof.verify(&mut ctx, &verifier, &Sequential));
+
+            let control = network.control(observer.clone());
+            let (tx, rx) = control.register(1, BOUNDED_QUOTA).await.unwrap();
+            let (mut peer, mut requests) = network
+                .control(source.clone())
+                .register(1, BOUNDED_QUOTA)
+                .await
+                .unwrap();
+            let (mut actor, mut inbox) = Actor::<_, _, _, Sha256Digest, _>::new(
+                ctx.child("resolver"),
+                Config {
+                    scheme: verifier.clone(),
+                    blocker: control,
+                    strategy: Sequential,
+                    epoch,
+                    mailbox_size: NZUsize!(8),
+                    fetch_timeout: NZDuration!(Duration::from_millis(200)),
+                    fetch_retry_delay: Duration::from_millis(50),
+                    term_length: TermLength::ONE,
+                },
+            );
+            actor.preflight = Some(Simplex::resolver::<Sha256Digest>(
+                &reader,
+                actor.term_length(),
+            ));
+            let (voter, mut delivered) = mailbox::new(ctx.child("voter"), NZUsize!(2));
+            actor.start(voter::Mailbox::new(voter), tx, rx);
+            inbox.resolve(view.next(), view, Kind::Nullification, Some(source));
+            let fetch = receive(&mut requests).await;
+            assert_eq!(fetch.payload, Payload::Request(view.into()));
+            let response = Wire {
+                id: fetch.id,
+                payload: Payload::Response(proof.encode()),
+            };
+            peer.send(Recipients::One(observer), response.encode(), true);
+            assert!(matches!(delivered.recv().await,
+                Some(voter::Message::Verified { certificate, .. }) if certificate == proof
+            ));
+            assert!(proof.verify(&mut ctx, &verifier, &Sequential));
+            assert!(network.blocked().await.unwrap().is_empty());
+        });
     }
 
     /// A peer reading a cold section must leave incoming repair and other peers free to progress.

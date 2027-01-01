@@ -235,6 +235,10 @@ impl<R: certificate::Attester> certificate::Attester for Counted<R> {
         )
     }
 
+    fn requires_external_evidence() -> bool {
+        R::requires_external_evidence()
+    }
+
     fn is_attributable() -> bool {
         R::is_attributable()
     }

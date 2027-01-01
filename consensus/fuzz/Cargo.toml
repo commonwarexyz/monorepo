@@ -224,3 +224,10 @@ path = "fuzz_targets/simplex_secp256r1.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "wots_refresh"
+path = "fuzz_targets/wots_refresh.rs"
+test = false
+doc = false
+bench = false

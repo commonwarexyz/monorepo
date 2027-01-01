@@ -183,6 +183,9 @@ impl TaskReservations {
             {
                 return Err(TaskError::ClassFull);
             }
+            TaskClass::LocalSigning if units > crypto_tasks - RESERVED_AGGREGATION => {
+                return Err(TaskError::InvalidLimits);
+            }
             TaskClass::LocalSigning
                 if crypto_used.saturating_add(units) > crypto_tasks
                     || (used(TaskClass::CriticalAggregation) == 0
@@ -369,6 +372,10 @@ mod tests {
     fn task_saturation_preserves_named_critical_capacity() {
         let mut tasks =
             TaskReservations::new(Generation::new(7), TaskLimits::new(3, 5, 7)).unwrap();
+        assert_eq!(
+            tasks.reserve_units(TaskClass::LocalSigning, 5),
+            Err(TaskError::InvalidLimits)
+        );
 
         // Bulk work fills every crypto slot outside the two reserved ones.
         let bulk = (0..3)

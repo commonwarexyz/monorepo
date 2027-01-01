@@ -2204,8 +2204,8 @@ where
 
         // Verify each epoch group under the scope captured at admission, so a
         // provider that has since retired the epoch cannot fail the delivery.
-        // The job owns the deliveries and hands them back with the results.
-        let mut verified = vec![false; delivers.len()];
+        // The job owns the deliveries and hands them back with the refusal outcomes.
+        let mut refusals = vec![None; delivers.len()];
         for (epoch, indices) in by_epoch {
             let strategy = self
                 .certificate_strategies
@@ -2217,28 +2217,33 @@ where
                     let group: Vec<_> =
                         indices.iter().map(|&i| delivers[i].certificate()).collect();
                     let scoped = delivers[indices[0]].scoped();
+                    for (&index, &(_, cert)) in indices.iter().zip(&group) {
+                        refusals[index] = Some(crate::repair::refusal(scoped, cert));
+                    }
                     let results = verify_certificates(&mut rng, scoped, &group, &strategy);
                     let valid = results.iter().all(|valid| *valid);
                     for (index, result) in indices.into_iter().zip(results) {
-                        verified[index] = result;
+                        if result {
+                            refusals[index] = None;
+                        }
                     }
                     if valid {
-                        Ok((delivers, verified))
+                        Ok((delivers, refusals))
                     } else {
-                        Err((delivers, verified))
+                        Err((delivers, refusals))
                     }
                 })
                 .await;
-            (delivers, verified) = outcome.unwrap_or_else(|failed| failed);
+            (delivers, refusals) = outcome.unwrap_or_else(|failed| failed);
         }
 
-        // Process each verified item, rejecting unverified ones.
+        // Process each verified item, refusing unverified ones.
         for (index, item) in delivers.drain(..).enumerate() {
-            if !verified[index] {
+            if let Some(outcome) = refusals[index] {
                 match item {
                     PendingVerification::Finalized { response, .. }
                     | PendingVerification::Notarized { response, .. } => {
-                        response.send_lossy(Outcome::Invalid);
+                        response.send_lossy(outcome);
                     }
                 }
                 continue;

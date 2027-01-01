@@ -413,6 +413,13 @@ fn check_export_size<S: Scheme, D: Digest>(
 /// Stop and join the engine before calling this. Reopening a fenced or sealed partition fails
 /// closed with [`OpenError::Sealed`].
 ///
+/// With refreshable WOTS+C keys, keep the signing service running until sealing completes.
+/// Sealing returns [`OpenError::Signing`] before it fences if the service stops, or if the epoch's
+/// keys are spent and a lost signature cannot be completed. After a stop, reopen the service with
+/// [`crate::wots_c::Actor::start_local`] and retry. Export the
+/// [manifests](crate::multimmit::scheme::Generic::sealed_manifests) named by the carried blocks
+/// while their origin catalogs are still available.
+///
 /// Sealing permanently fences the partition before completing any lost native producer
 /// signature. Carried headers keep their original signed envelopes and are never re-signed under
 /// a later epoch's key. The cumulative [`Sealed`] export is persisted so [`Sealed::load`] can
@@ -595,6 +602,14 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     }
     check_export_size::<S, _>(&sealed, &missing, me, limits)?;
 
+    // Hold every key before fencing. A fenced partition never reopens for live signing, so it must
+    // not wait for keys that may never come.
+    let reservation = match S::reserve(scheme, missing.len(), true) {
+        Some(keys) if !missing.is_empty() => Some(keys.await.map_err(OpenError::Signing)?),
+        _ => None,
+    };
+    let completer = reservation.as_ref().unwrap_or(scheme);
+
     // Phase 1: permanently fence the old partition before completing any lost producer signature.
     let store = if !missing.is_empty() && fenced_cursor.is_none() {
         let fenced = AuthorityRecord {
@@ -611,9 +626,8 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
         store
     };
 
-    // Complete lost native producer signatures only after the partition is durably fenced.
     for header in missing {
-        let block = scheme
+        let block = completer
             .sign_transaction_block(header.clone())
             .map_err(|_| OpenError::InvalidArtifact)?;
         sealed

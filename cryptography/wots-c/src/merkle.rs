@@ -235,10 +235,10 @@ fn fill_leaves<K: EpochKeyEngine>(
 ///   leaves      first parents             root
 ///   0 .. B   |  B .. B + B/2  |  ...  |  2*B - 2
 /// ```
-struct FlatSubtree<K: EpochKeyEngine, E: EpochConfig> {
+pub(crate) struct FlatSubtree<K: EpochKeyEngine, E: EpochConfig> {
     #[cfg(feature = "std")]
-    root_idx: usize,
-    nodes: Vec<u8>,
+    pub(crate) root_idx: usize,
+    pub(crate) nodes: Vec<u8>,
     _marker: PhantomData<(K, E)>,
 }
 
@@ -253,7 +253,7 @@ fn alloc_leaf_buffer<K: EpochKeyEngine, E: EpochConfig>() -> Vec<u8> {
 
 impl<K: EpochKeyEngine, E: EpochConfig> FlatSubtree<K, E> {
     /// Builds a flattened Merkle subtree from packed leaf bytes.
-    fn from_leaves(label: &Label, root_idx: usize, mut nodes: Vec<u8>) -> Self {
+    pub(crate) fn from_leaves(label: &Label, root_idx: usize, mut nodes: Vec<u8>) -> Self {
         // Leaves occupy the prefix in slot order, and each parent level follows its children.
         let n = K::PublicKey::SIZE;
         let per_root = slots_per_root::<E>();
@@ -293,7 +293,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> FlatSubtree<K, E> {
     }
 
     /// Derives every leaf in `root_idx` from `seed` and builds its flattened subtree.
-    fn build(seed: &[u8; SEED_LEN], label: Label, root_idx: usize) -> Self {
+    pub(crate) fn build(seed: &[u8; SEED_LEN], label: Label, root_idx: usize) -> Self {
         // Derive the subtree's leaves in bounded batches, then hash upward.
         let per_root = slots_per_root::<E>();
         let base_slot: u64 = Widen::widen(root_idx * per_root);
@@ -303,14 +303,14 @@ impl<K: EpochKeyEngine, E: EpochConfig> FlatSubtree<K, E> {
     }
 
     /// Returns the root commitment of this subtree.
-    fn root(&self) -> K::PublicKey {
+    pub(crate) fn root(&self) -> K::PublicKey {
         let n = K::PublicKey::SIZE;
         let start = self.nodes.len() - n;
         decode_key::<K>(&self.nodes[start..])
     }
 
     /// Extracts the Merkle authentication path for `leaf_idx`.
-    fn path(&self, leaf_idx: usize) -> E::Path<K::PublicKey> {
+    pub(crate) fn path(&self, leaf_idx: usize) -> E::Path<K::PublicKey> {
         let n = K::PublicKey::SIZE;
         let per_root = slots_per_root::<E>();
         let mut level_off = 0usize;

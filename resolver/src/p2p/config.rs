@@ -1,5 +1,4 @@
 use crate::{Consumer, p2p::Producer};
-use bytes::Bytes;
 use commonware_p2p::{Blocker, Provider};
 use commonware_utils::{Array, NonZeroDuration, Span};
 use std::{num::NonZeroUsize, time::Duration};
@@ -10,7 +9,7 @@ pub struct Config<
     D: Provider<Name = N>,
     B: Blocker<Name = N>,
     Key: Span,
-    Con: Consumer<Key = Key, Value = Bytes>,
+    Con: Consumer<Key = Key>,
     Pro: Producer<Key = Key>,
 > {
     /// Manages the current set of peers.

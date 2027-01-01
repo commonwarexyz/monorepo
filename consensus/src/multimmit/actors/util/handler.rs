@@ -105,12 +105,28 @@ where
 
     fn deliver(&mut self, delivery: Delivery<K, S>, value: Bytes) -> oneshot::Receiver<O> {
         let (response, receiver) = oneshot::channel();
+        crate::repair::Repairable::deliver_to(self, delivery, value, response);
+        receiver
+    }
+}
+
+impl<K, S, O> crate::repair::Repairable for Handler<K, S, O>
+where
+    K: Span,
+    S: Clone + Eq + Send + 'static,
+    O: Into<Outcome> + Send + 'static,
+{
+    fn deliver_to(
+        &mut self,
+        delivery: Delivery<Self::Key, Self::Subscriber>,
+        value: Bytes,
+        response: oneshot::Sender<Self::Outcome>,
+    ) {
         let _ = self.sender.enqueue(HandlerMessage::Deliver {
             delivery,
             value,
             response,
         });
-        receiver
     }
 }
 

@@ -1,26 +1,34 @@
 use super::*;
-use crate::multimmit::{
-    Config as EngineConfig, Engine, OpenError,
-    epoch::seal::{AuthorityRecord, SealState, authority_partition, frozen_digest},
-    machine::{
-        BatchId, Change, Cursor, DomainEvent, DurableEffect, EffectId, Generation, PersistJob,
-        SignRequest,
+use crate::{
+    multimmit::{
+        Config as EngineConfig, Engine, OpenError,
+        epoch::seal::{AuthorityRecord, SealState, authority_partition, frozen_digest},
+        machine::{
+            BatchId, Change, Cursor, DomainEvent, DurableEffect, EffectId, Generation, PersistJob,
+            SignRequest,
+        },
+        mocks::{MockApplication, keys},
+        scheme::{Error as SchemeError, Generic, Scheme, wots_c as refreshed},
+        storage::{JournalConfig, SafetyJournal, partitions},
+        types::Artifact,
     },
-    mocks::MockApplication,
-    scheme::Generic,
-    storage::{JournalConfig, SafetyJournal, partitions},
-    types::Artifact,
+    wots_c::{
+        Actor as ForestActor, Authority, Catalog, Config as ForestConfig, Initial,
+        Protocol as ForestProtocol,
+    },
 };
 use commonware_codec::Decode;
-use commonware_cryptography::ed25519;
+use commonware_cryptography::{Signer as _, ed25519};
 use commonware_cryptography_crc::Crc32;
+use commonware_cryptography_wots_c::TreeLayout;
+use commonware_macros::select;
 use commonware_p2p::utils::mocks::NoopBlocker;
 use commonware_runtime::{
     Blob as _, Storage as _, WriteOptions,
     mocks::{RecordingContext, WriteFaultContext, WriteFaults},
 };
 use commonware_storage::metadata::{self, Metadata};
-use commonware_utils::sequence::Unit;
+use commonware_utils::{NZU32, sequence::Unit};
 use std::num::NonZeroUsize;
 
 fn page_cache() -> CacheRef {
@@ -31,7 +39,7 @@ const fn default_limits() -> SealLimits {
     SealLimits::new(NZUsize!(16), NZUsize!(64), NZUsize!(64 * 1024))
 }
 
-pub(super) fn seal_config<'a, S: Fixture>(
+pub(super) fn seal_config<'a, S: Scheme>(
     prefix: &'a str,
     protocol: &'a Protocol<D>,
     scheme: &'a Generic<S>,
@@ -131,8 +139,18 @@ pub(super) async fn write_journal_changes<S: Fixture>(
     me: usize,
     changes: Vec<Change<S, D>>,
 ) -> Cursor {
+    write_changes(context, prefix, &committee.config, me, changes).await
+}
+
+async fn write_changes<S: Scheme>(
+    context: &deterministic::Context,
+    prefix: &str,
+    protocol: &Protocol<D>,
+    me: usize,
+    changes: Vec<Change<S, D>>,
+) -> Cursor {
     let profile = Profile::new::<S>(
-        committee.config.clone(),
+        protocol.clone(),
         Role::Validator(Participant::from_usize(me)),
         Tuning::default(),
     )
@@ -146,7 +164,7 @@ pub(super) async fn write_journal_changes<S: Fixture>(
         cursor = rec.end_cursor();
     }
     let mut journal = replay.finish().unwrap();
-    let epoch = committee.config.epoch();
+    let epoch = protocol.epoch();
     for (idx, change) in changes.into_iter().enumerate() {
         let next = Cursor::new(cursor.get() + 1);
         let event = DomainEvent::new(epoch, next, change);
@@ -1604,5 +1622,183 @@ fn corruption_truncation_version_and_write_faults_fail_closed() {
                 .unwrap(),
             Some(sealed)
         );
+    });
+}
+
+#[test]
+fn offline_seal_exports_a_refreshed_origin_for_a_cold_reader() {
+    offline_seal(Keys::Replaced);
+}
+
+/// Sealing holds the keys for lost signatures before it fences the partition.
+#[test]
+fn offline_seal_never_fences_without_keys() {
+    offline_seal(Keys::Spent);
+    offline_seal(Keys::Stalled);
+}
+
+/// What the signer has left when sealing needs a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keys {
+    /// A replacement forest.
+    Replaced,
+    /// Nothing for the rest of the epoch.
+    Spent,
+    /// Nothing until its service runs.
+    Stalled,
+}
+
+fn offline_seal(keys: Keys) {
+    type Suite = refreshed::Scheme<ed25519::PublicKey, TreeLayout<2, 3>>;
+    deterministic::Runner::default().start(|mut ctx| async move {
+        let owner = Participant::new(0);
+        let base = keys::test_config(8, b"seal", 1, vec![owner], PathLimits::new(0, 0));
+        let params = base
+            .parameters()
+            .as_ref()
+            .clone()
+            .with_closing_view::<Suite, D>(NonZeroU64::new(5).unwrap())
+            .unwrap();
+        let protocol = Protocol::from_parameters(Arc::new(params), base.genesis().clone()).unwrap();
+        let header = TransactionBlockHeader::new(
+            protocol.epoch(),
+            ChainId::new(0),
+            Height::new(1),
+            protocol.genesis().tips()[0].digest(),
+            digest(b"pending", 1),
+        )
+        .unwrap();
+        let next = TransactionBlockHeader::new(
+            protocol.epoch(),
+            ChainId::new(0),
+            Height::new(2),
+            header.block_ref::<Sha256>().digest(),
+            digest(b"pending", 2),
+        )
+        .unwrap();
+        let key = Authority::from_seed(47);
+        let initial = Initial::generate(&mut ctx, &Sequential);
+        let identity = ed25519::PrivateKey::from_seed(17).public_key();
+        let roster = vec![(identity, initial.registration(&key))];
+        let inventory = || {
+            Catalog::with_generations(
+                ForestProtocol::Multimmit,
+                b"seal",
+                protocol.epoch(),
+                NZU32!(1),
+                roster.clone(),
+            )
+            .unwrap()
+        };
+        let forests = inventory();
+        let (actor, _) = ForestActor::open(
+            ctx.child("service"),
+            ForestConfig {
+                partition: "offline".into(),
+                capacity: NZUsize!(4),
+                burst: NZUsize!(4),
+                interval: Duration::from_secs(1),
+                lease: NZUsize!(4),
+                control_reserve: 2,
+                retry: Duration::from_millis(100),
+            },
+            forests.clone(),
+            Sequential,
+        )
+        .await
+        .unwrap();
+        let (actor, session) = actor.signer(key, Some(initial)).await.unwrap();
+        let signer = Suite::signer(protocol.parameters(), session).unwrap();
+        // Lose every key that is ready. Only the first case can complete the lost signature,
+        // with an offline replacement.
+        let (spent, _service) = match keys {
+            Keys::Replaced => (16, Ok(actor.start_local())),
+            Keys::Spent => (32, Ok(actor.start_local())),
+            Keys::Stalled => (4, Err(actor)),
+        };
+        drop(Suite::reserve(&signer, spent, true).unwrap().await.unwrap());
+        seal::bind::<_, Sha256, _>(
+            ctx.child("bind"),
+            "offline",
+            protocol.clone(),
+            &signer,
+            default_limits(),
+        )
+        .await
+        .unwrap();
+        write_changes::<Suite>(
+            &ctx,
+            "offline",
+            &protocol,
+            0,
+            [&header, &next]
+                .into_iter()
+                .zip(1..)
+                .map(|(header, id)| Change::OutboxQueued {
+                    id: EffectId::from_cursor(Cursor::new(id)),
+                    effect: Box::new(DurableEffect::sign(SignRequest::TransactionBlock(
+                        header.clone(),
+                    ))),
+                })
+                .collect(),
+        )
+        .await;
+        let seal = select! {
+            seal = seal_for(
+                ctx.child("seal"),
+                seal_config("offline", &protocol, &signer),
+                None,
+                owner,
+            ) => Some(seal),
+            _ = ctx.sleep(Duration::from_secs(1)) => None,
+        };
+        if keys != Keys::Replaced {
+            match seal {
+                Some(Err(OpenError::Signing(SchemeError::Exhausted))) => {
+                    assert_eq!(keys, Keys::Spent);
+                }
+                None => assert_eq!(keys, Keys::Stalled),
+                _ => panic!("sealed without keys"),
+            }
+            let limits = default_limits();
+            let context = ctx.child("unfenced");
+            let bound =
+                seal::bind::<_, Sha256, _>(context, "offline", protocol, &signer, limits).await;
+            assert!(bound.is_ok());
+            return;
+        }
+        let seal = seal.unwrap().unwrap();
+        assert_eq!(seal.signed_blocks().count(), 2);
+        let proof = seal.signed_blocks().next().unwrap().clone();
+        let public = Suite::verifier(protocol.parameters(), forests).unwrap();
+        let evidence = public.sealed_manifests(&seal).unwrap();
+        assert_eq!(evidence.len(), 1);
+        let cold = inventory();
+        let reader = Suite::verifier(protocol.parameters(), cold.clone()).unwrap();
+        let mut epochs = Epochs::<Sha256>::default();
+        epochs.register(protocol.clone(), reader).unwrap();
+        assert!(matches!(
+            epochs.ordinary(proof.clone(), &mut ctx, &Sequential),
+            Err(Error::Missing)
+        ));
+        for manifest in evidence {
+            cold.import(manifest.id(), manifest.as_ref().clone())
+                .unwrap();
+        }
+        assert_eq!(
+            epochs.ordinary(proof, &mut ctx, &Sequential).unwrap(),
+            header
+        );
+        assert!(matches!(
+            seal::bind::<_, Sha256, _>(
+                ctx.child("reopen"),
+                "offline",
+                protocol,
+                &signer,
+                default_limits()
+            )
+            .await,
+            Err(OpenError::Sealed)
+        ));
     });
 }

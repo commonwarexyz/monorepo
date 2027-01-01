@@ -3,7 +3,7 @@
 use super::types::LqcVerifier;
 use crate::multimmit::{
     scheme::{Generic, Scheme},
-    types::Lqc,
+    types::{Artifact, Lqc},
 };
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
@@ -11,10 +11,16 @@ use commonware_runtime::Supervisor;
 use rand_core::CryptoRng;
 use std::{future::Future, sync::Arc};
 
-/// The committee rejected an L-QC.
+/// A committee's reason not to accept an L-QC.
 #[derive(Debug, thiserror::Error)]
-#[error("committee rejected the L-QC")]
-pub struct InvalidLqc;
+pub enum InvalidLqc {
+    /// The L-QC fails verification.
+    #[error("committee rejected the L-QC")]
+    Rejected,
+    /// This node lacks public material to check the L-QC, such as a signing forest.
+    #[error("missing evidence to check the L-QC")]
+    Unresolved,
+}
 
 /// Verifies each L-QC against a committee [`Scheme`] through `strategy`.
 ///
@@ -71,12 +77,21 @@ where
         let strategy = self.strategy.clone();
         let mut rng = self.context.child("verify");
         let proof = proof.clone();
-        let verified = self.strategy.spawn(1, move |_| {
+        self.strategy.spawn(1, move |_| {
+            let unverified = if scheme.lacks_evidence::<H>(|| Artifact::Lqc(proof.clone())) {
+                InvalidLqc::Unresolved
+            } else {
+                InvalidLqc::Rejected
+            };
             scheme
                 .verify_standalone_lqc::<H>(&mut rng, &proof, &strategy)
-                .is_some()
-        });
-        async move { verified.await.then_some(()).ok_or(InvalidLqc) }
+                .map(|_| ())
+                .ok_or(unverified)
+        })
+    }
+
+    fn unresolved(error: &InvalidLqc) -> bool {
+        matches!(error, InvalidLqc::Unresolved)
     }
 }
 
@@ -110,7 +125,7 @@ mod tests {
             let mut clone = verifier.clone();
             assert!(matches!(
                 LqcVerifier::<Sha256, FnDsa>::verify(&mut clone, &other.lqc(View::new(3))).await,
-                Err(InvalidLqc)
+                Err(InvalidLqc::Rejected)
             ));
         });
     }

@@ -30,6 +30,13 @@ pub trait LqcVerifier<H: Hasher, S: Scheme>: Send + 'static {
         &mut self,
         proof: &Lqc<S, H::Digest>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Returns whether `error` only shows that this node lacks material to judge the proof.
+    ///
+    /// Marshal then asks for the proof again without blocking its supplier.
+    fn unresolved(_error: &Self::Error) -> bool {
+        false
+    }
 }
 
 /// Index of a block in Marshal's finalized stream.

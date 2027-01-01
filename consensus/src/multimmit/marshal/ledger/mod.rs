@@ -159,7 +159,7 @@ pub(super) enum Event<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
         Result<Read<E, Part<S, H::Digest>>, StoreError>,
     ),
     Fact(CertificateId<H::Digest>, Option<Arc<SweepFact<H::Digest>>>),
-    Verified(Verify<H::Digest>, Option<Proven<S, H::Digest>>),
+    Verified(Verify<H::Digest>, Result<Proven<S, H::Digest>, Outcome>),
     Buffered(BlockRef<H::Digest>, Option<Probe>, Option<Block<H, B>>),
     OpenedBlocks(Stream, Result<Opened<E, Block<H, B>>, StoreError>),
     OpenedProofs(Result<Opened<E, Part<S, H::Digest>>, StoreError>),

@@ -132,6 +132,8 @@ stability_scope!(BETA {
 });
 stability_scope!(ALPHA {
     pub mod multimmit;
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mod wots_c;
 });
 stability_scope!(ALPHA, cfg(any(test, feature = "mocks")) {
     pub mod twins;
@@ -146,6 +148,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     };
     use std::future::Future;
 
+    mod repair;
     mod reporter;
     pub use reporter::*;
 

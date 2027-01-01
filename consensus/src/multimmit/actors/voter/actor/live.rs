@@ -203,6 +203,7 @@ where
             }
             RuntimeEvent::Application(finished) => self.application_completed(finished)?,
             RuntimeEvent::Crypto(finished) => self.crypto_completed(finished)?,
+            RuntimeEvent::SigningFailed(error) => return Err((self.round_span(), error)),
             RuntimeEvent::ChainTask(update) => {
                 let root = self.round_span();
                 root.in_scope(|| self.chain_update(update)).at(&root)?;

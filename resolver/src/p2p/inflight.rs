@@ -16,21 +16,25 @@ type Verdict<Con, N> =
 /// Tracks all in-flight fetch state.
 pub(super) struct Inflight<Con, N>
 where
-    Con: Consumer<Value = Bytes>,
+    Con: Consumer,
+    Con::Value: Clone + Send + 'static,
     N: Array,
 {
+    value: fn(&N, Bytes) -> Con::Value,
     /// Resolver-agnostic delivery state shared with non-P2P resolver implementations.
     deliveries: Tracker<Con, (N, Duration, usize), histogram::Timer>,
 }
 
 impl<Con, N> Inflight<Con, N>
 where
-    Con: Consumer<Value = Bytes>,
+    Con: Consumer,
+    Con::Value: Clone + Send + 'static,
     N: Array,
 {
-    pub(super) fn new(consumer: Con) -> Self {
+    pub(super) fn new(consumer: Con, value: fn(&N, Bytes) -> Con::Value) -> Self {
         Self {
             deliveries: Tracker::new(consumer),
+            value,
         }
     }
 
@@ -83,10 +87,12 @@ where
         delivery: Delivery<Con::Key, Con::Subscriber>,
         peer: N,
         elapsed: Duration,
-        value: Con::Value,
+        value: Bytes,
     ) {
+        let size = value.len();
+        let value = (self.value)(&peer, value);
         self.deliveries
-            .deliver(delivery, (peer, elapsed, value.len()), value);
+            .deliver(delivery, (peer, elapsed, size), value);
     }
 
     /// Begin another consumer delivery for an already received response.
@@ -143,7 +149,7 @@ mod tests {
     type TestInflight = Inflight<MockConsumer<MockKey, Bytes>, PublicKey>;
 
     fn dummy_inflight() -> TestInflight {
-        Inflight::new(MockConsumer::dummy())
+        Inflight::new(MockConsumer::dummy(), |_, bytes| bytes)
     }
 
     fn make_timed(context: &Context) -> histogram::Timed {
@@ -268,7 +274,7 @@ mod tests {
         runner.start(|context| async move {
             let timed = make_timed(&context);
             let (consumer, mut events) = MockConsumer::<MockKey, Bytes>::new();
-            let mut inflight: TestInflight = Inflight::new(consumer);
+            let mut inflight: TestInflight = Inflight::new(consumer, |_, bytes| bytes);
             let peer = pubkey();
             let key = MockKey(7);
             let value = Bytes::from("data");
@@ -306,7 +312,7 @@ mod tests {
             Runner::default().start(move |context| async move {
                 let timed = make_timed(&context);
                 let (consumer, _events) = MockConsumer::<MockKey, Bytes>::new();
-                let mut inflight: TestInflight = Inflight::new(consumer);
+                let mut inflight: TestInflight = Inflight::new(consumer, |_, bytes| bytes);
                 let peer = pubkey();
                 let key = MockKey(1);
 
@@ -344,7 +350,7 @@ mod tests {
         runner.start(|context| async move {
             let timed = make_timed(&context);
             let (consumer, _events) = MockConsumer::<MockKey, Bytes>::new();
-            let mut inflight: TestInflight = Inflight::new(consumer);
+            let mut inflight: TestInflight = Inflight::new(consumer, |_, bytes| bytes);
             let peer = pubkey();
             let key = MockKey(1);
 

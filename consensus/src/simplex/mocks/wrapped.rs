@@ -219,6 +219,11 @@ where
         self.inner.verify_certificates(rng, certificates, strategy)
     }
 
+    #[commonware_macros::stability(ALPHA)]
+    fn lacks_evidence(&self, certificate: &Self::Certificate) -> bool {
+        self.inner.lacks_evidence(certificate)
+    }
+
     fn max_certificate_size(participants: u32) -> usize {
         S::max_certificate_size(participants)
     }
@@ -349,6 +354,11 @@ where
             return result.and(Err(AssemblyError::RecoveryFailed));
         }
         result
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    fn requires_external_evidence() -> bool {
+        S::requires_external_evidence()
     }
 
     fn is_attributable() -> bool {

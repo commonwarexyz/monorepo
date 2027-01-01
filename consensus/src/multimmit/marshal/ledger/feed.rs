@@ -27,7 +27,7 @@ use commonware_cryptography::Hasher;
 use commonware_resolver::{Outcome, Resolution, Resolver};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use commonware_utils::Array;
+use commonware_utils::{Array, channel::oneshot};
 use std::{sync::Arc, time::SystemTime};
 
 /// A walk of records backward from an L-QC's history toward the stored chain.
@@ -418,10 +418,18 @@ where
         self.spawn(
             "verify",
             async move {
-                verifier.verify(&lqc).await.ok()?;
-                let fact = SweepFact::from_lqc::<H, S>(&lqc, codec).ok()?;
-                let proof = LqcProof::new(id, Arc::new(Artifact::Lqc(lqc)))?;
-                Some((proof, Arc::new(fact)))
+                if let Err(error) = verifier.verify(&lqc).await {
+                    return Err(if V::unresolved(&error) {
+                        Outcome::Unresolved
+                    } else {
+                        Outcome::Invalid
+                    });
+                }
+                let fact =
+                    SweepFact::from_lqc::<H, S>(&lqc, codec).map_err(|_| Outcome::Invalid)?;
+                let proof =
+                    LqcProof::new(id, Arc::new(Artifact::Lqc(lqc))).ok_or(Outcome::Invalid)?;
+                Ok((proof, Arc::new(fact)))
             },
             move |verified| Event::Verified(verify, verified),
         );
@@ -431,7 +439,7 @@ where
     pub(super) fn on_verified(
         &mut self,
         verify: Verify<H::Digest>,
-        verified: Option<super::Proven<S, H::Digest>>,
+        verified: Result<super::Proven<S, H::Digest>, Outcome>,
     ) {
         match verify {
             Verify::Proof {
@@ -449,11 +457,13 @@ where
                     let _ = verdict.send(Outcome::Ignored);
                     return;
                 }
-                let Some((proof, fact)) = verified else {
-                    // Keep the query charged so the resolver's immediate retry can answer it.
-                    self.metrics.invalid_responses.inc();
-                    let _ = verdict.send(Outcome::Invalid);
-                    return;
+                let (proof, fact) = match verified {
+                    Ok(verified) => verified,
+                    Err(outcome) => {
+                        // Keep the query charged so the resolver's immediate retry can answer it.
+                        self.refuse(outcome, verdict);
+                        return;
+                    }
                 };
                 if after.is_some() {
                     self.proof_after = None;
@@ -469,15 +479,17 @@ where
             }
             Verify::Fetched(id, verdict) => {
                 self.verifying_lqcs.remove(&id);
-                let Some((proof, fact)) = verified else {
-                    // Reissue the fetch as a public fetch, so the lookup driver cancels it if the
-                    // last caller left during verification.
-                    let key = Key::Lqc { id };
-                    self.public_fetches.insert(key);
-                    self.asked.issue(key, 0, self.context.current());
-                    self.metrics.invalid_responses.inc();
-                    let _ = verdict.send(Outcome::Invalid);
-                    return;
+                let (proof, fact) = match verified {
+                    Ok(verified) => verified,
+                    Err(outcome) => {
+                        // Reissue the fetch as a public fetch, so the lookup driver cancels it if
+                        // the last caller left during verification.
+                        let key = Key::Lqc { id };
+                        self.public_fetches.insert(key);
+                        self.asked.issue(key, 0, self.context.current());
+                        self.refuse(outcome, verdict);
+                        return;
+                    }
                 };
 
                 // An exact lookup can be answered even below the installed floor.
@@ -486,10 +498,18 @@ where
                 self.accept_proof(proof, fact);
             }
             Verify::Floor => match verified {
-                Some((proof, fact)) => self.on_floor_verified(proof, fact),
-                None => self.reject("the floor's certificate does not verify"),
+                Ok((proof, fact)) => self.on_floor_verified(proof, fact),
+                Err(_) => self.reject("the floor's certificate does not verify"),
             },
         }
+    }
+
+    /// Answers a peer whose L-QC this node could not accept.
+    fn refuse(&self, outcome: Outcome, verdict: oneshot::Sender<Outcome>) {
+        if outcome == Outcome::Invalid {
+            self.metrics.invalid_responses.inc();
+        }
+        let _ = verdict.send(outcome);
     }
 
     fn cancel_walk(&mut self) {

@@ -12,8 +12,8 @@ use crate::{
         epoch::{Candidate, CandidateVerifier, Error, Selected},
         scheme::{Generic, Scheme},
         types::{
-            Body, CertificateId, ChainId, Lqc, SignedTransactionBlock, TransactionBlockHeader,
-            genesis_history,
+            Artifact, Body, CertificateId, ChainId, Lqc, SignedTransactionBlock,
+            TransactionBlockHeader, genesis_history,
         },
     },
     types::{Epoch, Round},
@@ -150,10 +150,11 @@ impl<H: Hasher, T: Strategy, S: Scheme> Reader<H, T> for Native<S, H::Digest> {
         strategy: &T,
     ) -> Result<Proof<H::Digest>, Error> {
         let proof = self.decode(bytes.clone())?;
+        let unverified = Error::unverified::<H, S>(&self.scheme, || Artifact::Lqc(proof.clone()));
         let id = self
             .scheme
             .verify_standalone_lqc::<H>(&mut rng, &proof, strategy)
-            .ok_or(Error::Proof)?;
+            .ok_or(unverified)?;
         if proof.leader().predecessor() != self.protocol.predecessor() {
             return Err(Error::Conflict);
         }
@@ -204,11 +205,17 @@ impl<H: Hasher, T: Strategy, S: Scheme> Reader<H, T> for Native<S, H::Digest> {
             SignedTransactionBlock::<S, H::Digest>::decode(bytes).map_err(|_| Error::Proof)?;
         if block.header().context().origin().is_some()
             || self.protocol.payment_chain(block.header().chain())
-            || !self
-                .scheme
-                .verify_transaction_block(&mut rng, &block, strategy)
+            || self.protocol.producer(block.header().chain()) != Some(block.attestation().signer)
         {
             return Err(Error::Proof);
+        }
+        let unverified =
+            Error::unverified::<H, S>(&self.scheme, || Artifact::TransactionBlock(block.clone()));
+        if !self
+            .scheme
+            .verify_transaction_block(&mut rng, &block, strategy)
+        {
+            return Err(unverified);
         }
         Ok(block.header().clone())
     }
@@ -427,8 +434,9 @@ impl<H: Hasher, T: Strategy> Epochs<H, T> {
     /// must verify under the origin epoch's verifier, match the carried header, and come from a
     /// producer with the same stable identity.
     ///
-    /// Returns retryable [`Error::Missing`] if either the active epoch or `origin_epoch` is
-    /// not registered, for example after [`Self::retire`].
+    /// Returns retryable [`Error::Missing`] if either the active epoch or `origin_epoch`
+    /// is not currently registered (for example after [`Self::retire`]), or
+    /// the origin's public signature evidence still needs to be installed.
     pub fn verify_carried(
         &self,
         header: &TransactionBlockHeader<H::Digest>,
