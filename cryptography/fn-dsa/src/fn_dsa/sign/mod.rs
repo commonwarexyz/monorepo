@@ -114,6 +114,10 @@ pub trait SigningKey: Sized {
     /// `ctx` is ignored. The `mu` value can be obtained with `compute_mu()`
     /// or `compute_mu_start()`.
     ///
+    /// The implementations of the `simd` module accept only `HASH_ID_EXTMU`
+    /// with a `hv` of 64 bytes and panic on any other input. The scalar
+    /// reference of this module accepts every form.
+    ///
     /// This function returns `None` if the process failed, which would
     /// indicate that the private key is invalid.
     fn sign(

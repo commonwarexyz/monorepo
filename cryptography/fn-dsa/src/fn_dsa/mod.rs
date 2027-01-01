@@ -47,7 +47,7 @@
 //! copied.
 //!
 //! The signer and the key generator of the `simd` module zeroize these values. The scalar ones of
-//! this module are the reference for tests and do not zeroize their working values.
+//! this module are the reference for tests and do not zeroize all of their working values.
 //!
 //! Tests use [`commonware_formatting::from_hex`] and compare the value, reference and assignment
 //! forms of `FLR` operators. The vendored code follows workspace formatting with the lint

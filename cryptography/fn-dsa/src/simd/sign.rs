@@ -820,7 +820,8 @@ fn sign_inner<S: Simd, P: PRNG>(
 macro_rules! sign_key_impl {
     ($typename:ident, $logn:literal) => {
         /// Decoded signing key. It retains the second FFT column, the full integer basis and the
-        /// LDL tree. It has no destructor, so its owner wipes it.
+        /// LDL tree. It has no destructor, so its owner wipes it. It signs a message representative
+        /// only and panics for another hash identifier.
         pub struct $typename {
             vrfy_key: [u8; vrfy_key_size($logn)],
             hashed_vrfy_key: [u8; 64],
