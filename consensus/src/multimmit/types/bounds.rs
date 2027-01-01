@@ -11,9 +11,7 @@ use super::{
     SignedTransactionBlock, TipRecord, Vote, Vqc,
 };
 use crate::multimmit::scheme::{BundleOf, Scheme};
-use commonware_codec::{
-    Buf, EncodeSize as _, Error as CodecError, FixedSize as _, Read, varint::UInt,
-};
+use commonware_codec::{Buf, EncodeSize as _, Error as CodecError, Read, varint::UInt};
 use commonware_cryptography::{
     Digest,
     certificate::{Bundler, Verifier},
@@ -244,12 +242,6 @@ pub(super) fn encoded_vec(count: usize, item_size: usize) -> Option<usize> {
 /// Returns the encoded size of the largest index below `count`.
 pub(super) fn max_index_width(count: usize) -> Option<usize> {
     encoded_len(count - 1)
-}
-
-/// Returns the encoded size of a signer bitmap over `participants`.
-pub(super) fn signers_size(participants: usize) -> Option<usize> {
-    // `Signers` wraps `BitMap<1>`. The bitmap prefixes its bit count with a fixed-width `u64`.
-    checked_sum(&[u64::SIZE, participants.div_ceil(8)])
 }
 
 /// Returns the total encoded size of every index below `count`.

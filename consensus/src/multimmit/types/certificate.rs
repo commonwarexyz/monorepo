@@ -7,7 +7,7 @@ use super::{
     bounds::{
         MAX_U64_VARINT_SIZE, VARINT_BOUNDARIES, checked_product, checked_sum, encoded_len,
         largest_index_width_sum, max_bundle_size, max_da_certificate_size, max_nullification_size,
-        read_bundle, signers_size,
+        read_bundle,
     },
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -277,7 +277,7 @@ impl<S: Scheme, D: Digest> Vqc<S, D> {
 
         // Tally deviations and conflicting votes name distinct signers.
         let signer_indices = largest_index_width_sum(participants, maximum)?;
-        let novoters = signers_size(participants)?;
+        let novoters = Signers::max_encode_size(u32::try_from(participants).ok()?);
         let mut largest = 0;
         for votes in vqc_candidates(codec.designation_quorum(), maximum, codec.chains()) {
             let conflicting = maximum - votes;
