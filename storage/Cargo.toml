@@ -100,6 +100,10 @@ test-traits = []
 [lib]
 bench = false
 
+[[example]]
+name = "expiry"
+required-features = ["std"]
+
 [[bench]]
 name = "cold_read"
 harness = false

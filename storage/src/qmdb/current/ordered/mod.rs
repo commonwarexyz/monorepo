@@ -13,6 +13,7 @@
 //! - [variable]: Variant for values of variable size.
 
 pub(crate) mod db;
+commonware_macros::stability_mod!(ALPHA, pub mod expiry);
 pub mod fixed;
 pub mod proof;
 pub mod variable;
