@@ -1470,7 +1470,7 @@ pub fn ctr_le32_tweaked_batch_256(
 mod tests {
     use super::*;
     use crate::{Aes128, Aes192, Aes256};
-    use commonware_simd::{check_consistent, test_dispatch};
+    use commonware_simd::check_consistent;
     use core::array;
     use std::panic;
 
@@ -1542,8 +1542,7 @@ mod tests {
                     key: &key,
                     block: &block,
                 };
-                check_consistent(|| &op);
-                let expected = test_dispatch(&op);
+                let expected = check_consistent(|| &op);
                 assert_eq!(dispatch(&op), expected);
 
                 // Check the trace through the penultimate even round and compare the final
@@ -1617,8 +1616,7 @@ mod tests {
                 keys: cipher.round_keys(),
                 blocks: &blocks,
             };
-            check_consistent(|| &op);
-            let expected = test_dispatch(&op);
+            let expected = check_consistent(|| &op);
             let mut actual = blocks.clone();
             cipher.encrypt_blocks(&mut actual);
             assert_eq!(actual, expected);
@@ -1664,10 +1662,10 @@ mod tests {
                         out_stride,
                         count,
                     };
-                    check_consistent(|| &op);
+                    let expected = check_consistent(|| &op);
                     let mut actual = vec![0; count * out_stride];
                     $api(keys, key_stride, ctr, &mut actual, out_stride, count);
-                    assert_eq!(actual, test_dispatch(&op));
+                    assert_eq!(actual, expected);
 
                     // Reconstruct each counter block independently of the batch layout.
                     for (i, stream) in actual.chunks(out_stride).enumerate() {

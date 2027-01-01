@@ -14,10 +14,10 @@
 //!
 //! [`CertificateVerifier`] verifies the certificates of [`Scheme`] from the group key alone. The
 //! group key stays constant across reshares, so one instance verifies the certificates of every
-//! committee that shares it. It knows no committee, so it is neither a roster nor a scheme:
+//! committee that shares it. It needs no committee roster.
 //!
 //! ```text
-//!   type                  built from                          Verifier  Roster  Scheme
+//!   type                  built from                          Verifier  Roster  Signer
 //!   Scheme                participants, polynomial (, share)  yes       yes     yes
 //!   CertificateVerifier   group key                           yes       no      no
 //! ```
@@ -32,7 +32,7 @@
 //! # };
 //! fn verifies<S: Verifies<Digest>>() {}
 //! fn roster<S: certificate::Roster>() {}
-//! fn signs<S: certificate::Scheme>() {}
+//! fn signs<S: certificate::Signer>() {}
 //!
 //! verifies::<CertificateVerifier<MinSig>>();
 //! verifies::<Scheme<PublicKey, MinSig>>();
@@ -52,7 +52,7 @@
 //! # };
 //! fn verifies<S: Verifies<Digest>>() {}
 //! fn roster<S: certificate::Roster>() {}
-//! fn signs<S: certificate::Scheme>() {}
+//! fn signs<S: certificate::Signer>() {}
 //!
 //! roster::<CertificateVerifier<MinSig>>();
 //! ```
@@ -69,7 +69,7 @@
 //! # };
 //! fn verifies<S: Verifies<Digest>>() {}
 //! fn roster<S: certificate::Roster>() {}
-//! fn signs<S: certificate::Scheme>() {}
+//! fn signs<S: certificate::Signer>() {}
 //!
 //! signs::<CertificateVerifier<MinSig>>();
 //! ```

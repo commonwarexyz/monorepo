@@ -3,7 +3,7 @@ use commonware_bridge::{
     APPLICATION_NAMESPACE, CONSENSUS_SUFFIX, CertificateVerifier, INDEXER_NAMESPACE, MAILBOX_SIZE,
     MAX_MESSAGE_SIZE, P2P_SUFFIX, application,
 };
-use commonware_codec::{Decode, DecodeExt};
+use commonware_codec::{Decode, DecodeExt, FixedSize as _};
 use commonware_consensus::{
     simplex::{
         self, Engine, Floor, ForwardPolicy, SkipPolicy, elector::RoundRobin,
@@ -12,7 +12,7 @@ use commonware_consensus::{
     types::{Epoch, ViewDelta},
 };
 use commonware_cryptography::{
-    ChaCha20Poly1305, Sha256, Signer as _,
+    Blake3, ChaCha20Poly1305, Sha256, Signer as _,
     bls12381::primitives::{
         group,
         sharing::{ModeVersion, Sharing},
@@ -22,6 +22,7 @@ use commonware_cryptography::{
 };
 use commonware_formatting::from_hex;
 use commonware_p2p::{Manager as _, authenticated, max_message_size};
+use commonware_parallel::Sequential;
 use commonware_runtime::{
     Network, Quota, Runner, Strategizer, Supervisor as _, buffer::paged::CacheRef, tokio,
 };
@@ -108,15 +109,16 @@ fn main() {
     // Configure the handshake and the registry entry every peer runs: peers named by their
     // Ed25519 keys at SAKE V1 and CUPS V1.
     let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-        Identity::new(signer.public_key()).with(signer.clone(), sake::X25519),
+        Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
         Duration::from_secs(5),
         Duration::from_secs(10),
+        Sequential,
     ));
-    let legacy =
-        upgrader.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+    let keyed: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+        upgrader.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
 
     // Configure bootstrappers (if provided)
-    let suite = legacy.suite(&());
+    let suite = keyed.suite(&());
     let bootstrappers = matches.get_many::<String>("bootstrappers");
     let mut bootstrapper_identities = Vec::new();
     if let Some(bootstrappers) = bootstrappers {
@@ -179,17 +181,22 @@ fn main() {
     // Configure indexer
     let indexer_upgrader = Timeout::new(
         Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            Identity::new(signer.public_key()).with(signer, sake::X25519),
+            Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519),
             Duration::from_secs(1),
             Duration::from_secs(60),
+            Sequential,
         )),
         NZDuration!(Duration::from_secs(5)),
     );
 
-    // Configure the network, sized for consensus messages
+    // Configure the network, sized for consensus and peer discovery messages
     let participants = u32::try_from(validators.len()).expect("validator count must fit in u32");
     let payload = simplex::max_payload_size::<Scheme<ed25519::PublicKey, MinSig>, sha256::Digest>(
         participants,
+    );
+    let gossip = authenticated::discovery::min_message_size::<ed25519::PublicKey>(
+        max_peers_per_set,
+        ed25519::Signature::SIZE,
     );
     let p2p_cfg = authenticated::discovery::Config::local(
         upgrader,
@@ -198,7 +205,7 @@ fn main() {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
         bootstrapper_identities.clone(),
         max_peers_per_set,
-        max_message_size([payload]),
+        max_message_size([payload, gossip]),
         MAILBOX_SIZE,
     );
 
@@ -232,7 +239,7 @@ fn main() {
         //
         // In a real-world scenario, this would be updated as new peer sets are created (like when
         // the composition of a validator set changes).
-        oracle.track(0, legacy.peers(validators.clone()));
+        oracle.track(0, keyed.peers(validators.clone()));
 
         // Register consensus channels
         //

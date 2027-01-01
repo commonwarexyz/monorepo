@@ -2,7 +2,7 @@
 
 use crate::Simd;
 #[cfg(not(miri))]
-use crate::{ArmV9, ClMul, Neon, X86V4C};
+use crate::{ArmV9, ClMul, Neon, Operation, X86V4C};
 #[cfg(not(miri))]
 use arbitrary::Unstructured;
 
@@ -468,9 +468,24 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
     let b: [u64; 2] = u.arbitrary()?;
     clmul(n, e, &a, &b);
     assert_eq!(
+        longs(n, n.u64_eq(n.u64_load(&a), n.u64_load(&b))),
+        longs(e, e.u64_eq(e.u64_load(&a), e.u64_load(&b)))
+    );
+    assert_eq!(
         longs(n, n.u64_ext(n.u64_load(&a), n.u64_load(&b))),
         longs(e, e.u64_ext(e.u64_load(&a), e.u64_load(&b))),
     );
+    macro_rules! rotations { ($($rotation:literal),*) => { $(
+        assert_eq!(
+            n.xor_rotated_u64::<$rotation>(a[0], b[1]),
+            e.xor_rotated_u64::<$rotation>(a[0], b[1]),
+        );
+        assert_eq!(
+            n.andnot_rotated_u64::<$rotation>(a[0], b[1]),
+            e.andnot_rotated_u64::<$rotation>(a[0], b[1]),
+        );
+    )* }; }
+    rotations!(0, 1, 7, 16, 31, 32, 33, 47, 63);
     let acc: [u64; 2] = u.arbitrary()?;
     let na = n.u64_narrow(n.u64_load(&a));
     let nb = n.u64_narrow(n.u64_load(&b));
@@ -514,6 +529,10 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
         a[0] = 1 << 31;
         b[0] = 1 << 31;
     }
+    assert_eq!(
+        words(n, n.u32_eq(n.u32_load(&a), n.u32_load(&b))),
+        words(e, e.u32_eq(e.u32_load(&a), e.u32_load(&b)))
+    );
     assert_eq!(
         words(n, n.u32_doubling_mul_high(n.u32_load(&a), n.u32_load(&b))),
         words(e, e.u32_doubling_mul_high(e.u32_load(&a), e.u32_load(&b)))
@@ -599,6 +618,16 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
         bytes(e, e.u8_gf_mul(e.u8_load(&a), e.u8_load(&b)))
     );
     assert_eq!(
+        bytes(
+            n,
+            n.u8_gf_affine::<0x63>(n.u8_load(&a), n.u8_as_u64(n.u8_load(&b)))
+        ),
+        bytes(
+            e,
+            e.u8_gf_affine::<0x63>(e.u8_load(&a), e.u8_as_u64(e.u8_load(&b)))
+        )
+    );
+    assert_eq!(
         bytes(n, n.u8_shuffle128(n.u8_load(&a), n.u8_load(&b))),
         bytes(e, e.u8_shuffle128(e.u8_load(&a), e.u8_load(&b)))
     );
@@ -618,6 +647,14 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
     }
     assert_eq!(words128(n, na), words128(e, ea));
     narrow!(u32x4_add(na, nb); (ea, eb));
+    macro_rules! rotations { ($($r:literal),*) => { $(
+        assert_eq!(words128(n, n.u32x4_rotate_left64::<$r>(na)), words128(e, e.u32x4_rotate_left64::<$r>(ea)));
+    )* }; }
+    rotations!(0, 1, 17, 31, 32, 33, 47, 63);
+    macro_rules! masks { ($($m:literal),*) => { $(
+        assert_eq!(words128(n, n.u32x4_ternary::<$m>(na, nb, nk)), words128(e, e.u32x4_ternary::<$m>(ea, eb, ek)));
+    )* }; }
+    masks!(0, 255, 0x96, 0xd2, 0xca, 0xe8);
     narrow!(sha256_rounds2(na, nb, nk); (ea, eb, ek));
     narrow!(sha256_msg1(na, nb); (ea, eb));
     narrow!(sha256_msg2(na, nb); (ea, eb));
@@ -651,6 +688,7 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
     let nb = n.u32_load(&b);
     let ea = e.u32_load(&a);
     let eb = e.u32_load(&b);
+    assert_eq!(n.u32_eq_mask(na, nb), e.u32_eq_mask(ea, eb));
     assert_eq!(
         words(n, n.u32_shuffle128::<0>(na)),
         words(e, e.u32_shuffle128::<0>(ea))
@@ -737,6 +775,7 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
         let c: [u64; 8] = u.arbitrary()?;
         let (na, nb, nc) = (n.u64_load(&a), n.u64_load(&b), n.u64_load(&c));
         let (ea, eb, ec) = (e.u64_load(&a), e.u64_load(&b), e.u64_load(&c));
+        assert_eq!(n.u64_eq_mask(na, nb), e.u64_eq_mask(ea, eb));
         macro_rules! ternary64 { ($($m:literal),*) => { $(
             assert_eq!(longs(n, n.u64_ternary::<$m>(na, nb, nc)), longs(e, e.u64_ternary::<$m>(ea, eb, ec)));
         )* }; }
@@ -769,6 +808,53 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
             longs(n, n.u64_leading_zeros(n.u64_load(&lz))),
             longs(e, e.u64_leading_zeros(e.u64_load(&lz)))
         );
+    }
+    {
+        // Live vectors derived before zero_upper must survive intact across VZEROUPPER.
+        struct CheckZeroUpper {
+            w0: [u32; 16],
+            w1: [u32; 16],
+            l0: [u64; 8],
+            l1: [u64; 8],
+            q0: [u32; 4],
+            q1: [u32; 4],
+        }
+        impl<S: Simd> Operation<S> for &CheckZeroUpper {
+            type Output = ([u32; 16], [u64; 8], [u32; 4]);
+
+            fn portable(self, _simd: S) -> Self::Output {
+                unreachable!("only executed on X86V4C profiles")
+            }
+
+            #[inline(always)]
+            fn x86_v4c(self, simd: S) -> Self::Output
+            where
+                S: X86V4C,
+            {
+                let vw = simd.u32_rotate_right::<7>(
+                    simd.u32_add(simd.u32_load(&self.w0), simd.u32_load(&self.w1)),
+                );
+                let vl = simd.u64_xor(simd.u64_load(&self.l0), simd.u64_load(&self.l1));
+                let vq = simd.u32x4_add(simd.u32x4_load(&self.q0), simd.u32x4_load(&self.q1));
+                simd.zero_upper();
+                let mut out_w = [0u32; 16];
+                let mut out_l = [0u64; 8];
+                let mut out_q = [0u32; 4];
+                simd.u32_store(simd.u32_xor(vw, simd.u32_load(&self.w1)), &mut out_w);
+                simd.u64_store(simd.u64_add(vl, simd.u64_load(&self.l0)), &mut out_l);
+                simd.u32x4_store(simd.u32x4_xor(vq, simd.u32x4_load(&self.q1)), &mut out_q);
+                (out_w, out_l, out_q)
+            }
+        }
+        let op = CheckZeroUpper {
+            w0: u.arbitrary()?,
+            w1: u.arbitrary()?,
+            l0: u.arbitrary()?,
+            l1: u.arbitrary()?,
+            q0: u.arbitrary()?,
+            q1: u.arbitrary()?,
+        };
+        assert_eq!(n.execute(&op), e.execute(&op));
     }
     Ok(())
 }

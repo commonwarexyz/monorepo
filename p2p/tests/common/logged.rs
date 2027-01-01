@@ -390,8 +390,24 @@ where
     U: discovery::Upgrader,
     U::Suite: Clone + Send + Sync + 'static,
 {
-    fn max_signature_size(&self) -> usize {
-        self.inner.identity().max_signature_size()
+    fn signatures(&self) -> discovery::Signatures<U::Name> {
+        let mut signatures = self.inner.identity().signatures();
+        if let discovery::Signatures::Both { verify_keyed, .. } = &mut signatures {
+            let inner = verify_keyed.clone();
+            let local = self.inner.name();
+            let journal = self.journal.clone();
+            *verify_keyed = Arc::new(move |name, namespace, message, signature| {
+                let valid = inner(name, namespace, message, signature);
+                journal.lock().push(Event::Verified {
+                    local: local.clone(),
+                    name: name.clone(),
+                    suite: None,
+                    valid,
+                });
+                valid
+            });
+        }
+        signatures
     }
 
     fn sign(&self, own: &U::Suite, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
@@ -427,29 +443,5 @@ where
 
     fn scheme(&self, suite: &U::Suite) -> Option<u8> {
         self.inner.identity().scheme(suite)
-    }
-
-    fn keyed_signature_size(&self) -> Option<usize> {
-        self.inner.identity().keyed_signature_size()
-    }
-
-    fn verify_keyed(
-        &self,
-        name: &U::Name,
-        namespace: NonEmptyBytes<'_>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> bool {
-        let valid = self
-            .inner
-            .identity()
-            .verify_keyed(name, namespace, message, signature);
-        self.journal.lock().push(Event::Verified {
-            local: self.inner.name(),
-            name: name.clone(),
-            suite: None,
-            valid,
-        });
-        valid
     }
 }

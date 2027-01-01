@@ -8,8 +8,9 @@
 //! # Persistence
 //!
 //! Only the operations and the frontier are durable. The frontier is one metadata record holding
-//! the durable boundary and the digests pinned there. Startup replays the retained operations to
-//! rebuild the Merkle digests kept in memory.
+//! the durable boundary and the digests pinned there. Startup and region fills hash each
+//! item's stored encoding. Verifiers re-encode the items returned with a proof, so decoding
+//! and re-encoding an item must reproduce its stored bytes.
 //!
 //! ```text
 //!             pins     resident nodes, at or above the resident height
@@ -57,11 +58,12 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use commonware_codec::{Encode, EncodeShared};
+use bytes::Bytes;
+use commonware_codec::{Encode, EncodeShared, Read};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
-use commonware_runtime::{Handle, ReadOptions, Spawner};
+use commonware_runtime::{Error as RuntimeError, Handle, ReadOptions, Spawner};
 use commonware_utils::{NZU64, channel::mpsc};
 use core::{
     borrow::Borrow,
@@ -656,6 +658,9 @@ where
     /// [Self::persist_boundary], so the frontier and the operations before `start` stay as they
     /// were until the caller has verified the root. The operations must be durable.
     ///
+    /// Each tree update applies at most `apply_batch_size` leaves. Replay hashes up to
+    /// 65,536 operations per window so small updates can share a journal read.
+    ///
     /// Returns [Error::Merkle] with [`merkle::Error::RangeOutOfBounds`] if `start` lies outside
     /// the readable operation range. Its end is a valid start for a fully pruned journal.
     #[boxed]
@@ -700,9 +705,7 @@ where
 
     /// Align the Merkle structure with the journal.
     ///
-    /// The Merkle structure must not extend past the journal end. Missing leaves are read and
-    /// added in batches of `apply_batch_size` to bound peak memory use. Each batch's items are
-    /// buffered in memory so their leaves can be hashed across the strategy.
+    /// The Merkle structure must not extend past the journal end.
     async fn align(
         merkle: Tree<F, H::Digest, S>,
         journal: &C,
@@ -1317,6 +1320,18 @@ where
         Ok(items)
     }
 
+    async fn read_many_encoded(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<Bytes>, JournalError> {
+        if let Some(position) = positions.first()
+            && *position.borrow() < self.bounds().start
+        {
+            return Err(JournalError::ItemPruned(*position.borrow()));
+        }
+        self.journal.read_many_encoded(positions).await
+    }
+
     fn try_read_sync(&self, position: u64) -> Option<C::Item> {
         if position < self.bounds().start {
             return None;
@@ -1339,7 +1354,7 @@ where
     fn prefetch(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, H, S> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, H, S> {
         let start = self.bounds().start;
         let first = positions.partition_point(|&position| position < start);
         self.journal.prefetch(&positions[first..])
@@ -1348,7 +1363,7 @@ where
     fn prefetch_dense(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, H, S> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, H, S> {
         let start = self.bounds().start;
         let first = positions.partition_point(|&position| position < start);
         self.journal.prefetch_dense(&positions[first..])
@@ -1364,6 +1379,21 @@ where
             return Err(JournalError::ItemPruned(range.start));
         }
         self.journal.replay(range, buffer, read_options).await
+    }
+
+    async fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), JournalError> + Send,
+    ) -> Result<(), JournalError> {
+        if range.start < self.bounds().start {
+            return Err(JournalError::ItemPruned(range.start));
+        }
+        self.journal
+            .replay_encoded(range, buffer, read_options, visit)
+            .await
     }
 }
 
@@ -1615,6 +1645,18 @@ where
         self.journal.read_many(positions).await
     }
 
+    async fn read_many_encoded(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<Bytes>, JournalError> {
+        if let Some(position) = positions.first()
+            && *position.borrow() < self.bounds().start
+        {
+            return Err(JournalError::ItemPruned(*position.borrow()));
+        }
+        self.journal.read_many_encoded(positions).await
+    }
+
     fn try_read_sync(&self, position: u64) -> Option<R::Item> {
         if position < self.bounds().start {
             return None;
@@ -1634,6 +1676,15 @@ where
         items
     }
 
+    fn prefetch(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, R, H, S> {
+        let start = self.bounds().start;
+        let first = positions.partition_point(|&position| position < start);
+        self.journal.prefetch(&positions[first..])
+    }
+
     async fn replay(
         &self,
         range: Range<u64>,
@@ -1644,6 +1695,21 @@ where
             return Err(JournalError::ItemPruned(range.start));
         }
         self.journal.replay(range, buffer, read_options).await
+    }
+
+    async fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), JournalError> + Send,
+    ) -> Result<(), JournalError> {
+        if range.start < self.bounds().start {
+            return Err(JournalError::ItemPruned(range.start));
+        }
+        self.journal
+            .replay_encoded(range, buffer, read_options, visit)
+            .await
     }
 }
 
@@ -1856,7 +1922,7 @@ pub(crate) async fn pinned_nodes_from_frontier<F, E, C, H, S>(
 where
     F: Family,
     E: Context,
-    C: Contiguous<Item: EncodeShared>,
+    C: Contiguous,
     H: Hasher,
     S: Strategy,
 {
@@ -1905,7 +1971,7 @@ mod tests {
     use crate::{
         journal::contiguous::{
             fixed::{Config as JConfig, Journal as ContiguousJournal},
-            tests::replay_items,
+            tests::{check_encoded_replay, replay_items},
             variable::{Config as VConfig, Journal as VariableJournal},
         },
         merkle::{
@@ -3421,6 +3487,51 @@ mod tests {
         }
     }
 
+    #[test_traced]
+    fn from_components_reads_a_page_once_across_small_applies() {
+        deterministic::Runner::default().start(|context| async move {
+            // Fill one page with one-byte operations and force replay to read it from storage.
+            let (context, recordings) = RecordingContext::new(context);
+            let mut cfg = journal_config("small-applies");
+            cfg.page_cache = CacheRef::new(NZU16!(4096), PAGE_CACHE_SIZE);
+            cfg.items_per_blob = NZU64!(4096);
+            let items: Vec<_> = (0..4096).map(|i| i as u8).collect();
+            let ops = ContiguousJournal::init(context.child("ops"), cfg.clone())
+                .await
+                .unwrap();
+            let (ops, _) = ops.append_many(Many::Flat(&items)).await.unwrap();
+            let ops = ops.sync().await.unwrap();
+            cfg.page_cache.clear();
+            recordings.clear();
+
+            // Apply 128 leaves at a time without reopening the page for each batch.
+            let hasher = StandardHasher::<Sha256>::new(ForwardFold);
+            let mut config = merkle_config("small-applies");
+            config.replay_buffer = NZUsize!(4096);
+            let journal = Journal::<mmr::Family, _, _, _, _>::from_components(
+                context.child("import"),
+                &config,
+                ops,
+                hasher.clone(),
+                Location::new(0),
+                Vec::new(),
+                NZU64!(128),
+            )
+            .await
+            .unwrap();
+            assert_eq!(journal.merkle.replay_batch_sizes, [128; 32]);
+            assert_eq!(recordings.snapshot().reads.len(), 1);
+
+            // Compare with a single append of the typed operations.
+            let base = Mem::<mmr::Family, _>::new();
+            let expected = base
+                .new_batch()
+                .add_many(&hasher, &items)
+                .merkleize(&base, &hasher);
+            assert_eq!(journal.root(0).unwrap(), expected.root(&hasher, 0).unwrap());
+        });
+    }
+
     /// A journal built from synced operations records the synced boundary, and reopens there with
     /// the same root.
     async fn from_components_records_boundary<F: Family + PartialEq>(context: Context) {
@@ -3543,7 +3654,27 @@ mod tests {
     }
 
     #[test]
-    fn test_prefetch_skips_positions_below_authenticated_bound() {
+    fn test_prefetch_and_encoded_reads_respect_authenticated_bound() {
+        async fn check_bound(view: &impl Contiguous) {
+            // Reject the whole request before returning or visiting the pruned operation.
+            assert!(matches!(
+                view.read_many_encoded(&[19, 20]).await,
+                Err(JournalError::ItemPruned(19))
+            ));
+            assert!(matches!(
+                view.replay_encoded(19..21, NZUsize!(64), ReadOptions::default(), |_, _, _| {
+                    panic!("replay visited a pruned range")
+                })
+                .await,
+                Err(JournalError::ItemPruned(19))
+            ));
+
+            // The first retained operation is readable through both paths.
+            let expected = create_operation::<mmr::Family>(20).encode();
+            check_encoded_replay(view, 20..21, NZUsize!(64), |_| &expected).await;
+            assert_eq!(view.read_many_encoded(&[20]).await.unwrap(), [expected]);
+        }
+
         deterministic::Runner::default().start(|context| async move {
             let suffix = "prefetch-bound";
             let cfg = journal_config(suffix);
@@ -3589,10 +3720,87 @@ mod tests {
             assert_eq!(journal.bounds().start, 20);
             cache.clear();
             assert!(journal.journal.try_read_sync(14).is_none());
-            journal.prefetch(&[14]).await;
+            journal.prefetch(&[14]).await.unwrap();
             assert!(journal.journal.try_read_sync(14).is_none());
-            journal.prefetch(&[21]).await;
+            journal.prefetch(&[21]).await.unwrap();
             assert!(journal.try_read_sync(21).is_some());
+
+            // Both views enforce the authenticated boundary while the backing log starts at zero.
+            let (journal, snapshot) = journal.snapshot().await.unwrap();
+            check_bound(&journal).await;
+            check_bound(&snapshot).await;
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6105.
+    ///
+    /// Prefetching through a snapshot warms the positions it holds and skips those below its
+    /// start, as prefetching through its journal does.
+    #[test]
+    fn issue_6105_regression() {
+        deterministic::Runner::default().start(|context| async move {
+            // Import operations from 20 onward. Until the import records its boundary, the
+            // operation journal keeps the operations below it readable.
+            let suffix = "prefetch-snapshot";
+            let cfg = journal_config(suffix);
+            let cache = cfg.page_cache.clone();
+            let merkle = merkle_config(suffix);
+            let mut source = TestJournal::<mmr::Family>::new(
+                context.child("source"),
+                merkle.clone(),
+                cfg,
+                |op: &TestOp<mmr::Family>| op.is_commit(),
+                ForwardFold,
+            )
+            .await
+            .unwrap();
+            for i in 0..50 {
+                (source, _) = source.append(&create_operation(i)).await.unwrap();
+            }
+            let source = source.sync().await.unwrap();
+            let start = Location::new(20);
+            let pins = source.pinned_nodes_at(start).await.unwrap();
+            let Journal {
+                journal: ops,
+                frontier,
+                hasher,
+                ..
+            } = source;
+            drop(frontier);
+            let journal = TestJournal::<mmr::Family>::from_components(
+                context.child("import"),
+                &merkle,
+                ops,
+                hasher,
+                start,
+                pins,
+                NZU64!(7),
+            )
+            .await
+            .unwrap();
+
+            // Prefetch through a snapshot, from a cold cache.
+            let (journal, snapshot) = journal.snapshot().await.unwrap();
+            assert_eq!(snapshot.journal.bounds().start, 0);
+            assert_eq!(snapshot.bounds().start, 20);
+            cache.clear();
+            let positions = [14, 21, 28, 35];
+            assert!(
+                snapshot
+                    .journal
+                    .try_read_many_sync(&positions)
+                    .iter()
+                    .all(Option::is_none)
+            );
+            snapshot.prefetch(&positions).await.unwrap();
+
+            // Positions the snapshot holds are served from the cache. The one below its start is
+            // not read.
+            let served = snapshot.journal.try_read_many_sync(&positions);
+            assert!(served[0].is_none());
+            assert!(served[1..].iter().all(Option::is_some));
+            drop(snapshot);
             journal.destroy().await.unwrap();
         });
     }
@@ -5454,6 +5662,18 @@ mod tests {
         (journal, _) = journal.prune(Location::new(20)).await.unwrap();
         assert!(journal.size() > size);
 
+        // Encoded reads honor each view's pruning boundary and the snapshot's frozen tail.
+        let positions = [0, 3, 51, 54];
+        assert!(matches!(
+            journal.read_many_encoded(&positions).await,
+            Err(JournalError::ItemPruned(0))
+        ));
+        let frozen = snapshot.read_many(&positions).await.unwrap();
+        assert_eq!(
+            snapshot.read_many_encoded(&positions).await.unwrap(),
+            frozen.iter().map(Encode::encode).collect::<Vec<_>>()
+        );
+
         // The snapshot still serves the same proof and the same bytes, including for locations
         // the live journal has since pruned.
         let (snapshot_proof2, snapshot_ops2) = snapshot
@@ -5529,6 +5749,10 @@ mod tests {
             .collect::<Vec<_>>()
             .await;
         assert_eq!(replayed, expected);
+        check_encoded_replay(&snapshot, 0..*size, NZUsize!(7), |pos| {
+            &expected[pos as usize]
+        })
+        .await;
         for (position, item) in snapshot.try_read_many_sync(&positions).iter().enumerate() {
             if let Some(item) = item {
                 assert_eq!(item.encode(), expected[position]);

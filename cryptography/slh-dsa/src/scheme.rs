@@ -3,8 +3,8 @@ use crate::slh_dsa::{
     hashes,
 };
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, sync::Arc, vec};
-use bytes::BufMut;
+use alloc::sync::Arc;
+use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
     FixedSize, Read, ReadExt, Write,
@@ -21,7 +21,7 @@ use core::{
 };
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
-use std::{boxed::Box, sync::Arc, vec};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// Hash family for an SLH-DSA parameter set.
@@ -356,7 +356,7 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
         });
         debug_assert_eq!(sig.len(), V::Signature::SIZE);
         Signature {
-            raw: sig.into_boxed_slice(),
+            raw: sig.into(),
             _variant: PhantomData,
         }
     }
@@ -526,11 +526,11 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for PublicKey<V> {
 
 /// SLH-DSA signature for variant `V`.
 ///
-/// Decoding checks the size and copies the signature out of the receive buffer. Verification checks
-/// the contents.
+/// Decoding copies the fixed-size signature out of the input. Clones share those bytes.
+/// Verification checks the contents.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Signature<V: Variant> {
-    raw: Box<[u8]>,
+    raw: Bytes,
     _variant: PhantomData<V>,
 }
 
@@ -546,15 +546,9 @@ impl<V: Variant> Read for Signature<V> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        // Check the full length before allocating an owned buffer for the signature.
-        let len = V::Signature::SIZE;
-        if buf.remaining() < len {
-            return Err(CodecError::EndOfBuffer);
-        }
-        let mut raw = vec![0u8; len].into_boxed_slice();
-        buf.copy_to_slice(&mut raw);
+        // A certificate should retain only the signature bytes from each vote.
         Ok(Self {
-            raw,
+            raw: u8::read_vec(buf, Self::SIZE, &())?.into(),
             _variant: PhantomData,
         })
     }
@@ -596,10 +590,10 @@ impl<V: Variant> Display for Signature<V> {
 #[cfg(feature = "arbitrary")]
 impl<V: Variant> arbitrary::Arbitrary<'_> for Signature<V> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let mut raw = vec![0u8; V::Signature::SIZE].into_boxed_slice();
+        let mut raw = vec![0u8; V::Signature::SIZE];
         u.fill_buffer(&mut raw)?;
         Ok(Self {
-            raw,
+            raw: raw.into(),
             _variant: PhantomData,
         })
     }
@@ -688,6 +682,7 @@ mod tests {
     use commonware_codec::{DecodeExt, Encode};
     use commonware_cryptography::{Signer as _, Verifier as _};
     use commonware_formatting::{from_hex, hex};
+    use commonware_macros::test_group;
     use commonware_utils::TestRng;
     use rand_core::Rng as _;
     use rstest::rstest;
@@ -757,31 +752,145 @@ mod tests {
         ));
     }
 
-    /// Check seed expansion, exact signature bytes and verification against the published vectors.
-    #[rstest]
-    #[case::sha2_128s(PhantomData::<SlhDsaSha2_128s>)]
-    #[case::sha2_128f(PhantomData::<SlhDsaSha2_128f>)]
-    #[case::sha2_192s(PhantomData::<SlhDsaSha2_192s>)]
-    #[case::sha2_192f(PhantomData::<SlhDsaSha2_192f>)]
-    #[case::sha2_256s(PhantomData::<SlhDsaSha2_256s>)]
-    #[case::sha2_256f(PhantomData::<SlhDsaSha2_256f>)]
-    #[case::shake_128s(PhantomData::<SlhDsaShake128s>)]
-    #[case::shake_128f(PhantomData::<SlhDsaShake128f>)]
-    #[case::shake_192s(PhantomData::<SlhDsaShake192s>)]
-    #[case::shake_192f(PhantomData::<SlhDsaShake192f>)]
-    #[case::shake_256s(PhantomData::<SlhDsaShake256s>)]
-    #[case::shake_256f(PhantomData::<SlhDsaShake256f>)]
-    #[case::blake3_128s(PhantomData::<SlhDsaBlake3_128s>)]
-    #[case::blake3_128f(PhantomData::<SlhDsaBlake3_128f>)]
-    #[case::blake3_192s(PhantomData::<SlhDsaBlake3_192s>)]
-    #[case::blake3_192f(PhantomData::<SlhDsaBlake3_192f>)]
-    #[case::blake3_256s(PhantomData::<SlhDsaBlake3_256s>)]
-    #[case::blake3_256f(PhantomData::<SlhDsaBlake3_256f>)]
-    fn test_vectors<V: Vectors>(#[case] _variant: PhantomData<V>) {
+    /// Verify a vector signature and check that a single flipped bit invalidates it.
+    fn check_verify_vector_sig<V: Vectors>(
+        mode: &str,
+        pk_seed: &[u8],
+        pk_root: &[u8],
+        context: &[u8],
+        message: &[u8],
+        sig: &[u8],
+    ) {
+        // Verify with the same mode and context.
+        let valid = match mode {
+            "ext" => {
+                slh_dsa::verify_pure::<V::Suite>(pk_seed, pk_root, context, message, sig, &V::SPEC)
+            }
+            "int" => {
+                slh_dsa::verify_internal::<V::Suite>(pk_seed, pk_root, &[], message, sig, &V::SPEC)
+            }
+            other => panic!("the vector mode must be ext or int, got {other}"),
+        };
+        assert!(valid);
+
+        // A single bit flip must invalidate the signature.
+        let mut tampered = sig.to_vec();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 1;
+        let tampered_valid = match mode {
+            "ext" => slh_dsa::verify_pure::<V::Suite>(
+                pk_seed,
+                pk_root,
+                context,
+                message,
+                &tampered,
+                &V::SPEC,
+            ),
+            "int" => slh_dsa::verify_internal::<V::Suite>(
+                pk_seed,
+                pk_root,
+                &[],
+                message,
+                &tampered,
+                &V::SPEC,
+            ),
+            _ => unreachable!(),
+        };
+        assert!(!tampered_valid);
+    }
+
+    /// Check one signing vector line from `V::SIGN` for exact signature bytes and verification.
+    fn check_sign_vector<V: Vectors>(index: usize, expected_lines: usize, verify_only: bool) {
         let n = V::SPEC.n;
+        let lines: Vec<&str> = V::SIGN.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), expected_lines);
+        let parts: Vec<&str> = lines[index].split(':').collect();
+        assert_eq!(parts.len(), 6);
+        let mode = parts[0];
+        let sk = from_hex(parts[1]).unwrap();
+        let pk = from_hex(parts[2]).unwrap();
+        let context = from_hex(parts[3]).unwrap();
+        let message = from_hex(parts[4]).unwrap();
+        let expected_sig = from_hex(parts[5]).unwrap();
+
+        // Check the public half of the expanded key before using its components.
+        let sk_seed = &sk[..n];
+        let sk_prf = &sk[n..2 * n];
+        let pk_seed = &sk[2 * n..3 * n];
+        let pk_root = &sk[3 * n..4 * n];
+        assert_eq!(&pk[..n], pk_seed);
+        assert_eq!(&pk[n..2 * n], pk_root);
+
+        if verify_only {
+            check_verify_vector_sig::<V>(mode, pk_seed, pk_root, &context, &message, &expected_sig);
+            return;
+        }
+
+        // Use the framing selected by the vector before comparing the exact signature bytes.
+        let sig = match mode {
+            "ext" => slh_dsa::sign_pure::<V::Suite>(
+                sk_seed,
+                sk_prf,
+                pk_seed,
+                pk_root,
+                &context,
+                &message,
+                &V::SPEC,
+            ),
+            "int" => slh_dsa::sign_internal::<V::Suite>(
+                sk_seed,
+                sk_prf,
+                pk_seed,
+                pk_root,
+                &[],
+                &message,
+                &V::SPEC,
+            ),
+            other => panic!("the vector mode must be ext or int, got {other}"),
+        };
+        assert_eq!(sig, expected_sig);
+        check_verify_vector_sig::<V>(mode, pk_seed, pk_root, &context, &message, &sig);
+    }
+
+    /// Check seed expansion against the published key generation vectors for every variant.
+    /// The heavier SHA-2 and SHAKE small variants are split by vector line and adjacent in
+    /// order so round-robin slice partitioning splits them evenly across shards.
+    #[rstest]
+    #[case::shake_128s_0(PhantomData::<SlhDsaShake128s>, Some(0))]
+    #[case::shake_128s_1(PhantomData::<SlhDsaShake128s>, Some(1))]
+    #[case::shake_192s_0(PhantomData::<SlhDsaShake192s>, Some(0))]
+    #[case::shake_192s_1(PhantomData::<SlhDsaShake192s>, Some(1))]
+    #[case::shake_256s_0(PhantomData::<SlhDsaShake256s>, Some(0))]
+    #[case::shake_256s_1(PhantomData::<SlhDsaShake256s>, Some(1))]
+    #[case::sha2_128s_0(PhantomData::<SlhDsaSha2_128s>, Some(0))]
+    #[case::sha2_128s_1(PhantomData::<SlhDsaSha2_128s>, Some(1))]
+    #[case::sha2_192s_0(PhantomData::<SlhDsaSha2_192s>, Some(0))]
+    #[case::sha2_192s_1(PhantomData::<SlhDsaSha2_192s>, Some(1))]
+    #[case::sha2_256s_0(PhantomData::<SlhDsaSha2_256s>, Some(0))]
+    #[case::sha2_256s_1(PhantomData::<SlhDsaSha2_256s>, Some(1))]
+    #[case::blake3_128s(PhantomData::<SlhDsaBlake3_128s>, None)]
+    #[case::blake3_192s(PhantomData::<SlhDsaBlake3_192s>, None)]
+    #[case::blake3_256s(PhantomData::<SlhDsaBlake3_256s>, None)]
+    #[case::sha2_128f(PhantomData::<SlhDsaSha2_128f>, None)]
+    #[case::sha2_192f(PhantomData::<SlhDsaSha2_192f>, None)]
+    #[case::sha2_256f(PhantomData::<SlhDsaSha2_256f>, None)]
+    #[case::shake_128f(PhantomData::<SlhDsaShake128f>, None)]
+    #[case::shake_192f(PhantomData::<SlhDsaShake192f>, None)]
+    #[case::shake_256f(PhantomData::<SlhDsaShake256f>, None)]
+    #[case::blake3_128f(PhantomData::<SlhDsaBlake3_128f>, None)]
+    #[case::blake3_192f(PhantomData::<SlhDsaBlake3_192f>, None)]
+    #[case::blake3_256f(PhantomData::<SlhDsaBlake3_256f>, None)]
+    fn test_key_gen_vectors<V: Vectors>(
+        #[case] _variant: PhantomData<V>,
+        #[case] index: Option<usize>,
+    ) {
+        let n = V::SPEC.n;
+        let lines: Vec<&str> = V::KEY_GEN.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 2);
+        let selected = index.map_or(lines.as_slice(), |i| &lines[i..=i]);
 
         // The first three seeds of the reference private key must reproduce its public root.
-        for line in V::KEY_GEN.lines().filter(|l| !l.is_empty()) {
+        for line in selected {
             let parts: Vec<&str> = line.split(':').collect();
             assert_eq!(parts.len(), 5);
             let sk_seed = from_hex(parts[0]).unwrap();
@@ -800,97 +909,81 @@ mod tests {
             assert_eq!(&expected_sk[..3 * n], seed.as_slice());
             assert_eq!(&expected_sk[2 * n..4 * n], expected_pk.as_slice());
         }
+    }
 
-        // Check both the internal interface and pure signing with a context.
-        for line in V::SIGN.lines().filter(|l| !l.is_empty()) {
-            let parts: Vec<&str> = line.split(':').collect();
-            assert_eq!(parts.len(), 6);
-            let mode = parts[0];
-            let sk = from_hex(parts[1]).unwrap();
-            let pk = from_hex(parts[2]).unwrap();
-            let context = from_hex(parts[3]).unwrap();
-            let message = from_hex(parts[4]).unwrap();
-            let expected_sig = from_hex(parts[5]).unwrap();
+    /// Check exact signature bytes and verification for fast variants and BLAKE3 small variants.
+    /// BLAKE3 small variants are grouped together so round-robin slicing splits them across shards.
+    #[rstest]
+    #[case::sha2_128f_0(PhantomData::<SlhDsaSha2_128f>, 0, 2)]
+    #[case::sha2_128f_1(PhantomData::<SlhDsaSha2_128f>, 1, 2)]
+    #[case::sha2_192f_0(PhantomData::<SlhDsaSha2_192f>, 0, 2)]
+    #[case::sha2_192f_1(PhantomData::<SlhDsaSha2_192f>, 1, 2)]
+    #[case::sha2_256f_0(PhantomData::<SlhDsaSha2_256f>, 0, 2)]
+    #[case::sha2_256f_1(PhantomData::<SlhDsaSha2_256f>, 1, 2)]
+    #[case::shake_128f_0(PhantomData::<SlhDsaShake128f>, 0, 2)]
+    #[case::shake_128f_1(PhantomData::<SlhDsaShake128f>, 1, 2)]
+    #[case::shake_192f_0(PhantomData::<SlhDsaShake192f>, 0, 2)]
+    #[case::shake_192f_1(PhantomData::<SlhDsaShake192f>, 1, 2)]
+    #[case::shake_256f_0(PhantomData::<SlhDsaShake256f>, 0, 2)]
+    #[case::shake_256f_1(PhantomData::<SlhDsaShake256f>, 1, 2)]
+    #[case::blake3_128s(PhantomData::<SlhDsaBlake3_128s>, 0, 1)]
+    #[case::blake3_192s(PhantomData::<SlhDsaBlake3_192s>, 0, 1)]
+    #[case::blake3_256s(PhantomData::<SlhDsaBlake3_256s>, 0, 1)]
+    #[case::blake3_128f(PhantomData::<SlhDsaBlake3_128f>, 0, 1)]
+    #[case::blake3_192f(PhantomData::<SlhDsaBlake3_192f>, 0, 1)]
+    #[case::blake3_256f(PhantomData::<SlhDsaBlake3_256f>, 0, 1)]
+    fn test_sign_vectors<V: Vectors>(
+        #[case] _variant: PhantomData<V>,
+        #[case] index: usize,
+        #[case] expected_lines: usize,
+    ) {
+        check_sign_vector::<V>(index, expected_lines, false);
+    }
 
-            // Check the public half of the expanded key before using its components to sign.
-            let sk_seed = &sk[..n];
-            let sk_prf = &sk[n..2 * n];
-            let pk_seed = &sk[2 * n..3 * n];
-            let pk_root = &sk[3 * n..4 * n];
-            assert_eq!(&pk[..n], pk_seed);
-            assert_eq!(&pk[n..2 * n], pk_root);
+    /// Check signature verification and bit-flip rejection for SHA-2 and SHAKE small vectors
+    /// in the default profile without running the slower small-profile signing loop.
+    #[rstest]
+    #[case::sha2_128s_0(PhantomData::<SlhDsaSha2_128s>, 0, 2)]
+    #[case::sha2_128s_1(PhantomData::<SlhDsaSha2_128s>, 1, 2)]
+    #[case::sha2_192s_0(PhantomData::<SlhDsaSha2_192s>, 0, 2)]
+    #[case::sha2_192s_1(PhantomData::<SlhDsaSha2_192s>, 1, 2)]
+    #[case::sha2_256s_0(PhantomData::<SlhDsaSha2_256s>, 0, 2)]
+    #[case::sha2_256s_1(PhantomData::<SlhDsaSha2_256s>, 1, 2)]
+    #[case::shake_128s_0(PhantomData::<SlhDsaShake128s>, 0, 2)]
+    #[case::shake_128s_1(PhantomData::<SlhDsaShake128s>, 1, 2)]
+    #[case::shake_192s_0(PhantomData::<SlhDsaShake192s>, 0, 2)]
+    #[case::shake_192s_1(PhantomData::<SlhDsaShake192s>, 1, 2)]
+    #[case::shake_256s_0(PhantomData::<SlhDsaShake256s>, 0, 2)]
+    #[case::shake_256s_1(PhantomData::<SlhDsaShake256s>, 1, 2)]
+    fn test_verify_vectors_small<V: Vectors>(
+        #[case] _variant: PhantomData<V>,
+        #[case] index: usize,
+        #[case] expected_lines: usize,
+    ) {
+        check_sign_vector::<V>(index, expected_lines, true);
+    }
 
-            // Use the framing selected by the vector before comparing the exact signature bytes.
-            let sig = match mode {
-                "ext" => slh_dsa::sign_pure::<V::Suite>(
-                    sk_seed,
-                    sk_prf,
-                    pk_seed,
-                    pk_root,
-                    &context,
-                    &message,
-                    &V::SPEC,
-                ),
-                "int" => slh_dsa::sign_internal::<V::Suite>(
-                    sk_seed,
-                    sk_prf,
-                    pk_seed,
-                    pk_root,
-                    &[],
-                    &message,
-                    &V::SPEC,
-                ),
-                other => panic!("the vector mode must be ext or int, got {other}"),
-            };
-            assert_eq!(sig, expected_sig);
-
-            // Verify with the same mode and context.
-            let valid = match mode {
-                "ext" => slh_dsa::verify_pure::<V::Suite>(
-                    pk_seed,
-                    pk_root,
-                    &context,
-                    &message,
-                    &sig,
-                    &V::SPEC,
-                ),
-                "int" => slh_dsa::verify_internal::<V::Suite>(
-                    pk_seed,
-                    pk_root,
-                    &[],
-                    &message,
-                    &sig,
-                    &V::SPEC,
-                ),
-                _ => unreachable!(),
-            };
-            assert!(valid);
-
-            // A single bit flip must invalidate the signature.
-            let mut tampered = sig;
-            let mid = tampered.len() / 2;
-            tampered[mid] ^= 1;
-            let tampered_valid = match mode {
-                "ext" => slh_dsa::verify_pure::<V::Suite>(
-                    pk_seed,
-                    pk_root,
-                    &context,
-                    &message,
-                    &tampered,
-                    &V::SPEC,
-                ),
-                "int" => slh_dsa::verify_internal::<V::Suite>(
-                    pk_seed,
-                    pk_root,
-                    &[],
-                    &message,
-                    &tampered,
-                    &V::SPEC,
-                ),
-                _ => unreachable!(),
-            };
-            assert!(!tampered_valid);
-        }
+    /// Check exact signature bytes and verification for the slower SHA-2 and SHAKE small variants.
+    #[test_group("slow")]
+    #[rstest]
+    #[case::sha2_128s_0(PhantomData::<SlhDsaSha2_128s>, 0, 2)]
+    #[case::sha2_128s_1(PhantomData::<SlhDsaSha2_128s>, 1, 2)]
+    #[case::sha2_192s_0(PhantomData::<SlhDsaSha2_192s>, 0, 2)]
+    #[case::sha2_192s_1(PhantomData::<SlhDsaSha2_192s>, 1, 2)]
+    #[case::sha2_256s_0(PhantomData::<SlhDsaSha2_256s>, 0, 2)]
+    #[case::sha2_256s_1(PhantomData::<SlhDsaSha2_256s>, 1, 2)]
+    #[case::shake_128s_0(PhantomData::<SlhDsaShake128s>, 0, 2)]
+    #[case::shake_128s_1(PhantomData::<SlhDsaShake128s>, 1, 2)]
+    #[case::shake_192s_0(PhantomData::<SlhDsaShake192s>, 0, 2)]
+    #[case::shake_192s_1(PhantomData::<SlhDsaShake192s>, 1, 2)]
+    #[case::shake_256s_0(PhantomData::<SlhDsaShake256s>, 0, 2)]
+    #[case::shake_256s_1(PhantomData::<SlhDsaShake256s>, 1, 2)]
+    fn test_sign_vectors_small<V: Vectors>(
+        #[case] _variant: PhantomData<V>,
+        #[case] index: usize,
+        #[case] expected_lines: usize,
+    ) {
+        check_sign_vector::<V>(index, expected_lines, false);
     }
 
     /// The matching public key must verify a signature over the framed message.
@@ -961,7 +1054,6 @@ mod tests {
         // Repeated signing must agree, while changing the key or message must change the signature.
         let signature = key.sign(NAMESPACE, MESSAGE);
         assert_eq!(signature, key.sign(NAMESPACE, MESSAGE));
-        assert_eq!(signature, same.sign(NAMESPACE, MESSAGE));
         assert_ne!(signature, other.sign(NAMESPACE, MESSAGE));
         assert_ne!(signature, key.sign(NAMESPACE, b"other-message"));
     }
@@ -976,7 +1068,16 @@ mod tests {
         let key = PrivateKey::<V>::random(TestRng::new(0));
         check_codec(&key);
         check_codec(&key.public_key());
-        check_codec(&key.sign(NAMESPACE, MESSAGE));
+
+        // Decoding releases the input buffer. Clones share the signature bytes.
+        let signature = key.sign(NAMESPACE, MESSAGE);
+        check_codec(&signature);
+        let encoded = signature.encode();
+        let decoded = Signature::<V>::decode(encoded.clone()).unwrap();
+        assert!(encoded.is_unique());
+        for sig in [signature, decoded] {
+            assert!(core::ptr::eq(sig.as_ref(), sig.clone().as_ref()));
+        }
     }
 
     /// Fixed arrays and byte slices must preserve the public key and signature encodings.

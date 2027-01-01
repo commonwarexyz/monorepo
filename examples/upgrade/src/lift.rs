@@ -9,6 +9,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digest, certificate};
 use std::marker::PhantomData;
+use tracing::debug;
 
 /// A reporter of the certificates of every committee, such as a marshal application wrapper.
 ///
@@ -38,13 +39,13 @@ pub trait Certificates<D: Digest>: Clone + Send + 'static {
 /// Votes are dropped because [Verifier] only verifies and has no vote type. Marshal reads none.
 /// Nullifications are forwarded because marshal's application wrapper releases the state of
 /// earlier epochs on any activity of a later one.
-pub struct Lift<S: certificate::Scheme, D, R> {
+pub struct Lift<S: certificate::Attester, D, R> {
     reporter: R,
     wrap: fn(S::Certificate) -> Certificate,
     _digest: PhantomData<D>,
 }
 
-impl<S: certificate::Scheme, D, R: Clone> Clone for Lift<S, D, R> {
+impl<S: certificate::Attester, D, R: Clone> Clone for Lift<S, D, R> {
     fn clone(&self) -> Self {
         Self {
             reporter: self.reporter.clone(),
@@ -54,7 +55,7 @@ impl<S: certificate::Scheme, D, R: Clone> Clone for Lift<S, D, R> {
     }
 }
 
-impl<S: certificate::Scheme, D, R> Lift<S, D, R> {
+impl<S: certificate::Attester, D, R> Lift<S, D, R> {
     /// Returns a reporter that wraps each certificate with `wrap` and forwards it to
     /// `reporter`.
     pub const fn new(reporter: R, wrap: fn(S::Certificate) -> Certificate) -> Self {
@@ -79,7 +80,7 @@ impl<S: certificate::Scheme, D, R> Lift<S, D, R> {
 
 impl<S, D, R> Reporter for Lift<S, D, R>
 where
-    S: certificate::Scheme,
+    S: certificate::Attester,
     D: Digest,
     R: Certificates<D>,
 {
@@ -100,9 +101,20 @@ where
                 })
             }
             Activity::Finalization(finalization) => {
+                let proposal = finalization.proposal;
+                let certificate = (self.wrap)(finalization.certificate);
+                if let Certificate::WotsC(proof) = &certificate {
+                    debug!(
+                        epoch = %proposal.round.epoch(),
+                        view = %proposal.round.view(),
+                        votes = proof.wots.as_ref().map_or(0, |part| part.signatures.len()),
+                        fallback = proof.fallback.is_some(),
+                        "WOTS+C finalization"
+                    );
+                }
                 CertificateActivity::Finalization(Finalization {
-                    proposal: finalization.proposal,
-                    certificate: (self.wrap)(finalization.certificate),
+                    proposal,
+                    certificate,
                 })
             }
             _ => return Feedback::Ok,
@@ -140,8 +152,8 @@ mod tests {
     };
 
     /// Plan of the test network: epochs of ten heights, ML-DSA from epoch 2, FN-DSA from epoch
-    /// 3, new FN-DSA keys from epoch 4, and ML-KEM-1024 from epoch 5.
-    const PLAN: Plan = Plan::new(NZU64!(10), [2, 3, 4, 5]);
+    /// 3, new FN-DSA keys from epoch 4, ML-KEM-1024 from epoch 5 and WOTS+C from epoch 6.
+    const PLAN: Plan = Plan::new(NZU64!(10), [2, 3, 4, 5, 6]);
 
     /// Returns a network of four validators on [PLAN].
     fn network() -> Network {
@@ -225,7 +237,7 @@ mod tests {
         schedule
     }
 
-    /// Checks that a finalization of each committee reaches the reporter wrapped as its variant
+    /// Checks that a finalization of each CUPS era reaches the reporter wrapped as its variant
     /// and verifies under the provider marshal uses in its own epoch, and that a certificate
     /// does not verify in the epoch of another committee.
     #[test]
@@ -271,7 +283,7 @@ mod tests {
             Certificate::Rekeyed(_)
         ));
 
-        let provider = network.provider(&Keys::from_seed(0), schedule());
+        let provider = network.schemes(&Keys::from_seed(0)).provider(schedule());
         let mut rng = test_rng();
         let finalizations = [bls_fin, mldsa_fin, fn_dsa_fin, rekeyed_fin, ml_kem_1024_fin];
         for finalization in finalizations {
@@ -329,7 +341,7 @@ mod tests {
 
         for (epoch, bytes, valid) in stored {
             // Decode with the storage configuration of marshal, which knows only the schedule.
-            let provider = network.provider(&Keys::from_seed(0), schedule());
+            let provider = network.schemes(&Keys::from_seed(0)).provider(schedule());
             let cfg = provider.certificate_codec_config_unbounded();
             let decoded = Finalization::<Verifier, Digest>::decode_cfg(bytes, &cfg)
                 .expect("an FN-DSA certificate must decode in an FN-DSA epoch");

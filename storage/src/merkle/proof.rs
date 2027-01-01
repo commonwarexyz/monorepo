@@ -339,14 +339,14 @@ impl<F: Family, D: Digest> Proof<F, D> {
         self.reconstruct_root_inner(hasher, start_loc, elements, None)
     }
 
-    /// Verify this proof against `root` and extract all authenticated digests.
+    /// Verify this proof against `root` and return authenticated node digests with their positions.
     ///
-    /// Reconstructs the root from the proof and provided elements and returns every
-    /// `(position, digest)` pair required by that reconstruction, including the proof's own
-    /// digests. `elements` must yield consecutive elements from `start_loc`, and a `len()` that
-    /// differs from the number yielded is rejected. Returns [`Error::InvalidProof`] if the input
-    /// data is malformed and [`Error::RootMismatch`] if the reconstructed root does not match
-    /// `root`.
+    /// Includes nodes reconstructed from `elements` and nodes supplied individually by the
+    /// proof. The result omits prefix and suffix accumulators, even for a single peak.
+    ///
+    /// `elements` must yield consecutive elements from `start_loc` and report their exact count.
+    /// Returns [`Error::InvalidProof`] for malformed inputs and [`Error::RootMismatch`] if the
+    /// reconstructed root differs from `root`.
     pub fn verify_range_inclusion_and_extract_digests<H, E>(
         &self,
         hasher: &H,

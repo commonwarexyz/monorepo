@@ -90,7 +90,6 @@ pub(super) fn qmdb_config(prefix: &str, page_cache: CacheRef) -> fixed::Config<T
             replay_buffer: IO_BUFFER_SIZE,
         },
         translator: TwoCap,
-        init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }
@@ -198,6 +197,7 @@ impl Block {
 #[derive(Clone)]
 pub(super) struct App<S = MockScheme<ed25519::PublicKey>> {
     scheme: PhantomData<S>,
+    handoff: Handoff,
     observations: Option<Arc<Mutex<Observations>>>,
     genesis: Block,
 }
@@ -207,6 +207,7 @@ impl<S> App<S> {
         Self {
             genesis,
             scheme: PhantomData,
+            handoff: Handoff::default(),
             observations: None,
         }
     }
@@ -316,6 +317,7 @@ where
         _captured: Self::Captured,
         readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) {
+        self.handoff.finalized(block.height);
         if let Some(observations) = &self.observations {
             let applied = readers.read().await.unwrap().sync_target();
             assert_eq!(applied, <Self as Application<E>>::sync_targets(block));
@@ -342,7 +344,7 @@ pub(crate) struct SingleDbEngine<
     providers: Vec<P>,
     epochs: Option<Vec<Node<P::Verifier>>>,
     enable_state_sync: bool,
-    sync_config: SyncEngineConfig,
+    initial_sync_config: SyncEngineConfig,
     retained_marshal_blocks: usize,
     elector: RoundRobin,
 }
@@ -361,11 +363,7 @@ impl SingleDbEngine {
             providers: schemes.into_iter().map(ConstantProvider::new).collect(),
             epochs: None,
             enable_state_sync: false,
-            sync_config: SyncEngineConfig {
-                fetch_batch_size: SYNC_BATCH_SIZE,
-                apply_batch_size: NZU64!(64),
-                max_outstanding_requests: NZUsize!(8),
-            },
+            initial_sync_config: SYNC_CONFIG,
             retained_marshal_blocks: 10,
             elector: RoundRobin::default(),
         }
@@ -376,13 +374,8 @@ impl SingleDbEngine {
         self
     }
 
-    /// Forces state sync to progress in the smallest possible batches.
-    pub(crate) fn with_slow_state_sync(mut self) -> Self {
-        self.sync_config = SyncEngineConfig {
-            fetch_batch_size: NZU64!(1),
-            apply_batch_size: NZU64!(1),
-            max_outstanding_requests: NZUsize!(1),
-        };
+    pub(crate) fn with_slow_initial_sync(mut self) -> Self {
+        self.initial_sync_config = SLOW_INITIAL_SYNC;
         self.retained_marshal_blocks = SLOW_SYNC_MARSHAL_RETENTION;
         self
     }
@@ -662,6 +655,7 @@ where
 
         // Stateful actor
         let mut application = App::<S>::new(genesis_block.clone());
+        let handoff = application.handoff.clone();
         let mut retention = self.retained_marshal_blocks;
         if let Some(node) = &node {
             application.observations = Some(node.observations.clone());
@@ -683,7 +677,11 @@ where
                 plan,
                 resolvers: qmdb_sync_resolver,
                 snapshot_publisher,
-                sync_config: self.sync_config,
+                sync_config: if state_sync_resumed {
+                    SYNC_CONFIG
+                } else {
+                    self.initial_sync_config
+                },
                 prune_config: Some(PruneConfig {
                     maintenance_interval: NZUsize!(5),
                     retained_marshal_blocks: retention,
@@ -692,6 +690,10 @@ where
                 strategy: Sequential,
             },
         );
+
+        if requested && node.is_none() {
+            handoff.watch(&context, &stateful_mailbox);
+        }
 
         // Observe the first readable operation after pruning.
         let pruning_boundary: PruningBoundary = Arc::new(move || {
@@ -835,6 +837,7 @@ where
                 marshal: marshal_mailbox,
                 state_sync_resumed,
                 state_sync_height,
+                handoff,
                 pruning_boundary,
             },
         )

@@ -23,6 +23,7 @@ use commonware_utils::{
 };
 use std::{
     collections::VecDeque,
+    future::pending,
     sync::Arc,
     task::{Context, Poll},
 };
@@ -212,8 +213,8 @@ where
 /// Implements the consensus [`Application`](commonware_consensus::Application) and receives
 /// finalized blocks from marshal as a [`Reporter`]. The mailbox forwards proposal, verification,
 /// and reporting calls to the actor. If the actor stops before responding, `prepare` returns
-/// [`Handoff::Wait`], `propose` returns `None`, and `verify` panics with "stateful actor dropped
-/// during verify".
+/// [`Handoff::Wait`] and `propose` returns `None`. A verification interrupted before a verdict
+/// stays pending until consensus cancels it.
 pub struct Mailbox<E, A>
 where
     A: Application<E>,
@@ -353,11 +354,14 @@ where
         let (owner, receiver) = self.enqueue_verification(span, ancestry);
 
         // Keep the queued input available until admission or caller cancellation.
-        let result = receiver
-            .await
-            .expect("stateful actor dropped during verify");
+        let result = receiver.await;
         drop(owner);
-        result
+
+        // Shutdown can drop the reply before consensus cancels this call.
+        match result {
+            Ok(valid) => valid,
+            Err(_) => pending().await,
+        }
     }
 }
 

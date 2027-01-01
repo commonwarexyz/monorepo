@@ -41,7 +41,8 @@ _Examples may include insecure code (i.e. deriving keypairs from an integer argu
 * [bridge](./examples/bridge/README.md): Send succinct consensus certificates between two networks.
 * [chat](./examples/chat/README.md): Send encrypted messages to a group of friends.
 * [estimator](./examples/estimator/README.md): Simulate mechanism performance under realistic network conditions.
-* [log](./examples/log/README.md): Commit to a secret log and agree to its hash.
+* [log](./examples/log/README.md): Commit to a secret log and agree to its hash with Simplex.
+* [multilog](./examples/multilog/README.md): Order blocks from independent producers in a single log with Multimmit.
 * [upgrade](./examples/upgrade/README.md): Upgrade a running network to new cryptography.
 
 ## Miscellaneous
@@ -85,7 +86,9 @@ RUSTFLAGS="--cfg commonware_stability_BETA" cargo build -p my-app
 
 By default, `WIP` is left out, so published crates give you `ALPHA` and everything above it. `WIP` code is only compiled when the compiler is given `--cfg commonware_stability_WIP` and no other level. This repository passes that flag in [`.cargo/config.toml`](./.cargo/config.toml), so builds, tests and docs run here include `WIP` code. Cargo never reads that file when the crates are a dependency.
 
-If you set `RUSTFLAGS`, `RUSTDOCFLAGS` or target rustflags yourself, Cargo uses yours and drops the repository's flag. You then have to add `--cfg commonware_stability_WIP` or `--cfg commonware_stability_ALPHA`, or the build stops with an error that tells you this. Code at `ALPHA` or above must not use `WIP` code because users cannot compile it, so CI builds at `ALPHA` to catch that.
+If you set `RUSTFLAGS` or `RUSTDOCFLAGS` yourself, Cargo uses yours and drops the repository's flag (target flags, such as `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, are added to it instead). You then have to add `--cfg commonware_stability_WIP` or `--cfg commonware_stability_ALPHA`, or the build stops with an error that tells you this. Code at `ALPHA` or above must not use `WIP` code because users cannot compile it, so CI builds at `ALPHA` to catch that.
+
+Cargo ignores flags under `[build]` in your own Cargo config when building this repository. Set them under `[target.'cfg(all())']` instead, as an array (`rustflags = ["-C", "target-cpu=native"]`), because Cargo cannot merge a string with the repository's array.
 
 ## Platform Compatibility
 

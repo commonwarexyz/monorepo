@@ -157,6 +157,12 @@ commonware_macros::stability_scope!(BETA {
         /// The type of errors that can occur during encoding, checking, and decoding.
         type Error: std::fmt::Debug + Send;
 
+        /// Returns whether the scheme can code data under the shard counts of `config`.
+        ///
+        /// [`Self::encode`] and [`Self::decode`] return an error for every configuration this
+        /// rejects. They can still reject data that is too long for a supported configuration.
+        fn supports(config: &Config) -> bool;
+
         /// Returns an upper bound on the encoded size of any shard [`Self::encode`] produces under
         /// `config` from at most `data` bytes, using each encoded type's maximum width.
         fn max_shard_size(config: &Config, data: usize) -> usize;

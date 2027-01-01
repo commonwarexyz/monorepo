@@ -19,7 +19,7 @@ use crate::{
 use commonware_codec::Codec;
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
-use commonware_runtime::Handle;
+use commonware_runtime::{Error as RuntimeError, Handle};
 use core::{borrow::Borrow, num::NonZeroU64};
 use std::{future::Future, ops::Range, sync::Arc};
 
@@ -156,7 +156,12 @@ where
     U: Update,
     S: Strategy,
     Operation<F, U>: Codec,
-    Self: BatchableDb<Family = F, Key = U::Key, Value = U::Value>,
+    Self: BatchableDb<
+            Family = F,
+            Key = U::Key,
+            Value = U::Value,
+            Merkleized = Arc<MerkleizedBatch<F, H, U, S>>,
+        >,
 {
     type Digest = H::Digest;
 
@@ -171,16 +176,18 @@ where
         Self::get_many(self, keys).await
     }
 
-    fn prefetch<Q: Borrow<U::Key>>(&self, keys: &[Q]) -> impl Future<Output = ()> + Send + 'static {
+    fn prefetch<Q: Borrow<U::Key>>(
+        &self,
+        keys: &[Q],
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
         Self::prefetch(self, keys)
     }
 
-    fn prefetch_floor(
+    fn prefetch_child_floor(
         &self,
-        floor: Location<F>,
-        candidates: usize,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        Self::prefetch_floor(self, floor, candidates)
+        batch: &Self::Merkleized,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
+        Self::prefetch_child_floor(self, batch)
     }
 
     fn root(&self) -> H::Digest {
@@ -234,7 +241,12 @@ where
     U: Update,
     S: Strategy,
     Operation<F, U>: Codec,
-    Self: BatchableDb<Family = F, Key = U::Key, Value = U::Value>,
+    Self: BatchableDb<
+            Family = F,
+            Key = U::Key,
+            Value = U::Value,
+            Merkleized = Arc<MerkleizedBatch<F, H, U, S>>,
+        >,
 {
     type Operation = Operation<F, U>;
 

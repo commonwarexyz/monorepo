@@ -33,7 +33,9 @@ zeroize.workspace = true
 commonware-conformance.workspace = true
 commonware-cryptography = { workspace = true, features = [ "mocks" ] }
 commonware-parallel.workspace = true
+commonware-simd = { workspace = true, features = [ "test-utils" ] }
 commonware-utils = { workspace = true, features = [ "std" ] }
+rstest.workspace = true
 
 [lib]
 bench = false
@@ -42,6 +44,7 @@ bench = false
 default = [ "std" ]
 arbitrary = [
 	"commonware-codec/arbitrary",
+	"commonware-cryptography-keccak/arbitrary",
 	"commonware-cryptography/arbitrary",
 	"commonware-math/arbitrary",
 	"commonware-utils/arbitrary",

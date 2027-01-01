@@ -112,6 +112,9 @@ pub(super) fn launch(launch: Launch<Reservation>) -> Result<(), Launch<Reservati
         .name("iou-dedicated".into())
         .stack_size(launch.shared.cfg.thread_stack_size)
         .spawn(move || {
+            // Run the hook before the thread's worker and task start.
+            launch.shared.cfg.thread_start_hook.run();
+
             launch.run(|shared, task| {
                 let parker = Parker::new();
                 let (mut worker, output) =

@@ -917,6 +917,32 @@ impl X86V4C for NativeX86V4C {
     }
 
     #[inline]
+    fn u32_eq_mask(self, a: __m512i, b: __m512i) -> u16 {
+        // SAFETY: The token guarantees AVX-512F.
+        unsafe { _mm512_cmpeq_epi32_mask(a, b) }
+    }
+
+    #[inline]
+    fn u64_eq_mask(self, a: __m512i, b: __m512i) -> u8 {
+        // SAFETY: The token guarantees AVX-512F.
+        unsafe { _mm512_cmpeq_epi64_mask(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_ternary<const MASK: i32>(self, a: __m128i, b: __m128i, c: __m128i) -> __m128i {
+        assert!((0..256).contains(&MASK));
+        // SAFETY: Token construction established AVX-512F and AVX-512VL.
+        unsafe { _mm_ternarylogic_epi32::<MASK>(a, b, c) }
+    }
+
+    #[inline]
+    fn u32x4_rotate_left64<const N: u32>(self, value: __m128i) -> __m128i {
+        assert!(N < 64);
+        // SAFETY: Token construction established AVX-512F and AVX-512VL.
+        unsafe { _mm_rolv_epi64(value, _mm_set1_epi64x(N as i64)) }
+    }
+
+    #[inline]
     fn u32_ternary<const MASK: i32>(self, a: __m512i, b: __m512i, c: __m512i) -> __m512i {
         assert!((0..256).contains(&MASK));
         // SAFETY: Token construction established AVX-512F support.
@@ -953,6 +979,13 @@ impl X86V4C for NativeX86V4C {
     fn u8_gf_mul(self, a: __m512i, b: __m512i) -> __m512i {
         // SAFETY: Token construction established all required instruction features.
         unsafe { _mm512_gf2p8mul_epi8(a, b) }
+    }
+
+    #[inline]
+    fn u8_gf_affine<const XOR: i32>(self, value: __m512i, matrix: __m512i) -> __m512i {
+        assert!((0..256).contains(&XOR));
+        // SAFETY: Token construction established GFNI and AVX-512F support.
+        unsafe { _mm512_gf2p8affine_epi64_epi8::<XOR>(value, matrix) }
     }
 
     #[inline]
@@ -1043,5 +1076,11 @@ impl X86V4C for NativeX86V4C {
     fn u64_leading_zeros(self, value: __m512i) -> __m512i {
         // SAFETY: Token construction established AVX-512CD support.
         unsafe { _mm512_lzcnt_epi64(value) }
+    }
+
+    #[inline]
+    fn zero_upper(self) {
+        // SAFETY: Token construction established AVX support.
+        unsafe { _mm256_zeroupper() }
     }
 }

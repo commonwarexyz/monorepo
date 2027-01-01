@@ -8,7 +8,7 @@ use crate::{
         value::{VariableEncoding, VariableValue},
     },
 };
-use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
+use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, Write};
 use commonware_runtime::BufMut;
 
 impl<F: Family, K: Key, V: VariableValue> EncodeSize for Operation<F, K, VariableEncoding<V>> {
@@ -40,17 +40,15 @@ impl<F: Family, K: Key, V: VariableValue> Read for Operation<F, K, VariableEncod
     type Cfg = (<K as Read>::Cfg, <V as Read>::Cfg);
 
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
-        match u8::read(buf)? {
-            SET_CONTEXT => {
-                let key = K::read_cfg(buf, &cfg.0)?;
+        match super::read_key_prefix(buf, &cfg.0)? {
+            Some(key) => {
                 let value = V::read_cfg(buf, &cfg.1)?;
                 Ok(Self::Set(key, value))
             }
-            COMMIT_CONTEXT => {
+            None => {
                 let (metadata, floor_loc) = read_commit_variable(buf, &cfg.1)?;
                 Ok(Self::Commit(metadata, floor_loc))
             }
-            e => Err(CodecError::InvalidEnum(e)),
         }
     }
 }

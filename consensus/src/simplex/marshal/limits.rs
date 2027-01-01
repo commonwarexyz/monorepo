@@ -76,7 +76,7 @@ mod tests {
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p8Root1};
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
     use commonware_math::algebra::Random as _;
     use commonware_parallel::Sequential;
     use commonware_resolver::p2p::{MAX_RESPONSE_OVERHEAD, REQUEST_OVERHEAD};
@@ -147,9 +147,12 @@ mod tests {
             ] {
                 let attestations = schemes.iter().take(count).map(|scheme| {
                     scheme
-                        .sign::<V::Commitment>(Subject::Notarize {
-                            proposal: &proposal,
-                        })
+                        .sign_after::<V::Commitment>(
+                            Subject::Notarize {
+                                proposal: &proposal,
+                            },
+                            0,
+                        )
                         .unwrap()
                 });
                 let certificate = schemes[0]
@@ -227,7 +230,7 @@ mod tests {
             0,
         );
         check_encoding::<StandardVariant, _>(
-            wots_c::fixture::<WotsCBlake3W16, Epoch2p8Root1, _>(&mut rng, NAMESPACE, 4),
+            wots_c::fixture::<WotsCBlake3W16, TreeLayout<1, 8>, _>(&mut rng, NAMESPACE, 4),
             0,
         );
         check_encoding::<StandardVariant, _>(

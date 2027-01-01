@@ -1,7 +1,16 @@
 //! BLAKE3 hashing, key derivation and extendable output.
 //!
 //! The SIMD kernels process multiple chunks or independent messages on one thread. Callers can
-//! split work across threads with the `hazmat` subtree API.
+//! split work across threads with the `hazmat` subtree API. [Blake3] implements
+//! [commonware_cryptography::Hasher] and splits large messages across a caller's strategy.
+//!
+//! ```
+//! use commonware_cryptography::Hasher;
+//! use commonware_cryptography_blake3::Blake3;
+//!
+//! let digest = Blake3::hash(&[b"hello", b" world"]);
+//! assert_eq!(digest.as_ref(), commonware_cryptography_blake3::hash(b"hello world").as_bytes());
+//! ```
 //!
 //! # From chunks to parents
 //!
@@ -38,12 +47,17 @@ commonware_macros::stability_mod!(ALPHA, mod simd);
 commonware_macros::stability_mod!(ALPHA, mod tree);
 
 commonware_macros::stability_scope!(ALPHA {
+    #[cfg(not(feature = "std"))]
+    extern crate alloc;
+
     use compress::{
         CHUNK_END, CHUNK_START, CompressBlockOp, CompressPairRootOp, CompressRoot2BlocksOp,
         DERIVE_KEY_MATERIAL, IV, KEYED_HASH, PARENT, ROOT, words_from_le_bytes_32,
     };
     use core::fmt;
-    pub use keyed::KeyedBlocks;
+    pub use keyed::{KeyedBlocks, KeyedCounterBlocks};
+    mod scheme;
+    pub use scheme::Blake3;
     use simd::{
         hash_chains_64_16, hash_many_32, hash_many_4k_as_ref, hash_many_64_as_ref,
         hash_many_equal_single_chunk, hash_pair_1_block, hash_pair_2_blocks, hash_pairs_64_root,
@@ -358,6 +372,9 @@ commonware_macros::stability_scope!(ALPHA {
     /// Panics if inputs.len() != outputs.len().
     pub fn hash_many<T: AsRef<[u8]>>(inputs: &[T], outputs: &mut [[u8; OUT_LEN]]) {
         assert_eq!(inputs.len(), outputs.len());
+        #[cfg(test)]
+        tests::record(tests::Kernel::Batch(inputs.len()));
+
         let mut i = 0usize;
         while i < inputs.len() {
             let first = inputs[i].as_ref();
@@ -544,19 +561,20 @@ commonware_macros::stability_scope!(ALPHA {
         }
 
         #[inline]
-        fn pop_stack(&mut self) -> [u8; 32] {
-            self.cv_stack_len -= 1;
-            self.cv_stack[usize::from(self.cv_stack_len)]
-        }
-
-        #[inline]
-        fn add_chunk_chaining_value(&mut self, mut new_cv: [u8; 32], mut total_chunks: u64) {
-            while total_chunks & 1 == 0 {
-                let left = self.pop_stack();
-                new_cv = parent_cv(&left, &new_cv, &self.key, self.chunk_state.flags);
-                total_chunks >>= 1;
+        fn merge_stack(&mut self) {
+            // Each set bit of the completed chunk count represents one subtree.
+            let chunks = self.chunk_state.chunk_counter - self.initial_chunk_counter;
+            let wanted = chunks.count_ones() as u8;
+            while self.cv_stack_len > wanted {
+                let i = usize::from(self.cv_stack_len) - 2;
+                self.cv_stack[i] = parent_cv(
+                    &self.cv_stack[i],
+                    &self.cv_stack[i + 1],
+                    &self.key,
+                    self.chunk_state.flags,
+                );
+                self.cv_stack_len -= 1;
             }
-            self.push_stack(new_cv);
         }
 
         /// Absorbs input into the hasher.
@@ -586,68 +604,63 @@ commonware_macros::stability_scope!(ALPHA {
                 let take = want.min(input.len());
                 self.chunk_state.update(&input[..take]);
                 input = &input[take..];
-                if !input.is_empty() {
-                    let chunk_cv = self.chunk_state.output().chaining_value();
-                    let next_counter = self.chunk_state.chunk_counter + 1;
-                    self.add_chunk_chaining_value(
-                        chunk_cv,
-                        next_counter - self.initial_chunk_counter,
-                    );
-                    self.chunk_state =
-                        ChunkState::new(self.key, next_counter, self.chunk_state.flags);
-                } else {
+                if input.is_empty() {
                     return self;
                 }
+                self.push_stack(self.chunk_state.output().chaining_value());
+                let next = self.chunk_state.chunk_counter + 1;
+                self.chunk_state = ChunkState::new(self.key, next, self.chunk_state.flags);
             }
 
-            // Take aligned subtrees of up to 32 chunks. Reserve at least one byte for the final
-            // chunk.
-            while input.len() > CHUNK_LEN {
-                let remaining_full = (input.len() - 1) / CHUNK_LEN;
+            // Merge siblings only when more input rules out their parent as the root.
+            // Stack entries below give subtree sizes in chunks.
+            //
+            //   update(8 chunks)   [4, 4]   -> finalize as a parent
+            //   update(4 chunks)   [8, 4]   -> finalize as a parent
+            //   update(1 byte)     [8, 4]   +  one open chunk
+            while !input.is_empty() {
+                self.merge_stack();
+                if input.len() <= CHUNK_LEN {
+                    self.chunk_state.update(input);
+                    break;
+                }
+
+                // The first subtree must leave a right child. Later subtrees
+                // can consume every remaining byte in the update.
+                let reserve = usize::from(self.cv_stack_len == 0);
+                let remaining_full = (input.len() - reserve) / CHUNK_LEN;
                 let ctr = self.chunk_state.chunk_counter;
-                let max_batch = remaining_full.min(32);
-                let pow2 = 1usize << max_batch.ilog2();
-                let aligned = if ctr == 0 {
-                    pow2
-                } else {
-                    pow2.min(1usize << (ctr.trailing_zeros().min(5)))
-                };
+                let height = remaining_full.ilog2().min(ctr.trailing_zeros());
+                let aligned = 1usize << height;
                 let subtree_bytes = aligned * CHUNK_LEN;
                 let subtree_cv = compress_subtree_non_root(
                     &self.key,
                     &input[..subtree_bytes],
-                    self.chunk_state.chunk_counter,
+                    ctr,
                     self.chunk_state.flags,
                 );
                 input = &input[subtree_bytes..];
                 self.chunk_state.chunk_counter += aligned as u64;
-
-                // Each trailing zero in the subtree count closes another pair of equal-sized
-                // subtrees.
-                let rel_after = self.chunk_state.chunk_counter - self.initial_chunk_counter;
-                let mut new_cv = subtree_cv;
-                let mut shifted = rel_after >> aligned.trailing_zeros();
-                while shifted & 1 == 0 {
-                    let left = self.pop_stack();
-                    new_cv = parent_cv(&left, &new_cv, &self.key, self.chunk_state.flags);
-                    shifted >>= 1;
-                }
-                self.push_stack(new_cv);
-            }
-
-            // Keep the last chunk, even when full, until we know whether it is the root.
-            if !input.is_empty() {
-                self.chunk_state.update(input);
+                self.push_stack(subtree_cv);
             }
             self
         }
 
         fn final_output(&self) -> Output {
-            let mut output = self.chunk_state.output();
-            let mut parent_nodes_remaining = usize::from(self.cv_stack_len);
-            while parent_nodes_remaining > 0 {
-                parent_nodes_remaining -= 1;
-                let left = &self.cv_stack[parent_nodes_remaining];
+            // At a subtree boundary the stack ends with both children of a parent.
+            let mut stack = &self.cv_stack[..usize::from(self.cv_stack_len)];
+            let mut output = if self.chunk_state.len() == 0 && !stack.is_empty() {
+                let (rest, [left, right]) = stack
+                    .split_last_chunk()
+                    .expect("a complete final subtree has a left sibling");
+                stack = rest;
+                parent_output(left, right, &self.key, self.chunk_state.flags)
+            } else {
+                self.chunk_state.output()
+            };
+
+            // Fold the remaining left children into the rightmost subtree.
+            for left in stack.iter().rev() {
                 let right = output.chaining_value();
                 output = parent_output(left, &right, &self.key, self.chunk_state.flags);
             }
@@ -926,12 +939,131 @@ commonware_macros::stability_scope!(ALPHA {
         use super::{hazmat::*, *};
         use crate::compress::HashSingleChunkOp;
         use blake3::hazmat::HasherExt as _;
-        use commonware_simd::{ArmV9, Operation, Simd, check_consistent, dispatch};
-        use core::array;
-        use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
+        use commonware_cryptography::Hasher as _;
+        use commonware_parallel::{Rayon, mocks::Explorer, rayon::ThreadPoolBuilder};
+        use commonware_simd::{
+            ArmV9, Operation, Simd, check_consistent, dispatch, emulated::EmulatedX86V4C,
+        };
+        use commonware_utils::NZUsize;
+        use core::{array, cell::RefCell};
+        use std::{
+            io::{ErrorKind, Read as _, Seek as _, SeekFrom},
+            sync::Arc,
+        };
+
+        use Kernel::{Batch, Subtree};
+
+        #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+        pub(super) enum Kernel {
+            Batch(usize),
+            Subtree(u64, usize),
+        }
+
+        thread_local! {
+            static CALLS: RefCell<Option<Vec<Kernel>>> = const { RefCell::new(None) };
+        }
+
+        pub(super) fn record(kernel: Kernel) {
+            CALLS.with_borrow_mut(|calls| {
+                if let Some(calls) = calls {
+                    calls.push(kernel);
+                }
+            });
+        }
+
+        fn kernels(parallelism: usize, run: impl FnOnce(&Explorer) + Send) -> Vec<Kernel> {
+            // Run every batch on one worker so the trace belongs to this call alone.
+            let pool = Arc::new(ThreadPoolBuilder::new(NZUsize!(1)).build().unwrap());
+            let strategy = Rayon::with_pool(pool.clone()).with_parallelism(NZUsize!(parallelism));
+            pool.install(|| {
+                CALLS.replace(Some(Vec::new()));
+                run(&Explorer::parallel(&strategy));
+                let mut calls = CALLS.take().unwrap();
+                calls.sort_unstable();
+                calls
+            })
+        }
 
         fn pattern(len: usize) -> Vec<u8> {
             (0..len).map(|i| (i % 251) as u8).collect()
+        }
+
+        #[test]
+        fn four_chunk_batches_keep_kernel_groups_together() {
+            // Only the eight-message kernel groups four-chunk inputs.
+            assert_eq!(EmulatedX86V4C.execute(simd::FourChunkWidth), Some(NZUsize!(8)));
+            if dispatch(simd::FourChunkWidth).is_none() {
+                return;
+            }
+
+            // Seven full groups leave a single six-message tail.
+            let data = pattern(4 * CHUNK_LEN);
+            let expected = commonware_cryptography::Blake3::hash(&[&data]);
+            let calls = kernels(8, |strategy| {
+                assert_eq!(Blake3::hash_many(&[&data; 62], strategy), [expected; 62]);
+            });
+            assert_eq!(calls[0], Batch(6));
+            assert_eq!(calls[1..], [Batch(8); 7]);
+        }
+
+        #[test]
+        fn parallel_subtrees_split_only_at_part_boundaries() {
+            // Both halves of a contiguous message fit in one dispatch each.
+            const HALF: usize = 64 * CHUNK_LEN;
+            let data = pattern(2 * HALF - 1);
+            let expected = commonware_cryptography::Blake3::hash(&[&data]);
+            let calls = kernels(2, |s| {
+                assert_eq!(Blake3::hash_across(&[&data], s), expected);
+            });
+            assert_eq!(calls, [Subtree(0, HALF), Subtree(64, HALF - 1)]);
+
+            // A slice boundary inside the last chunk splits only the right subtree.
+            let (body, tail) = data.split_at(data.len() - 8);
+            let calls = kernels(2, |s| {
+                assert_eq!(Blake3::hash_across(&[body, &[], tail], s), expected);
+            });
+            assert_eq!(
+                calls,
+                [Subtree(0, HALF), Subtree(64, HALF / 2), Subtree(96, HALF / 2 - 1)]
+            );
+        }
+
+        #[test]
+        fn streaming_keeps_the_largest_aligned_subtree() {
+            // One byte remains for finalization after the entire subtree.
+            let data = pattern(128 * CHUNK_LEN + 1);
+            let calls = kernels(1, |_| {
+                let mut state = Hasher::new();
+                state.update(&data);
+                assert_eq!(state.finalize().as_bytes(), blake3::hash(&data).as_bytes());
+            });
+            assert_eq!(calls, [Subtree(0, 128 * CHUNK_LEN)]);
+        }
+
+        #[test]
+        fn streaming_finalizes_and_resumes_at_subtree_boundaries() {
+            // A full first update leaves two possible root children. The next fills a sibling.
+            const STEP: usize = 64 * CHUNK_LEN;
+            let data = pattern(2 * STEP + 1);
+            let key = array::from_fn(|i| i as u8);
+            let calls = kernels(1, |_| {
+                let mut state = Hasher::new_keyed(&key);
+                let mut reference = blake3::Hasher::new_keyed(&key);
+                for part in data.chunks(STEP) {
+                    state.update(part).update(&[]);
+                    reference.update(part);
+                    assert_eq!(state.count(), reference.count());
+                    assert_eq!(state.finalize().as_bytes(), reference.finalize().as_bytes());
+
+                    // A snapshot can produce more than one output block without consuming input.
+                    let mut actual = [0; 97];
+                    let mut expected = [0; 97];
+                    state.finalize_xof().fill(&mut actual);
+                    reference.finalize_xof().fill(&mut expected);
+                    assert_eq!(actual, expected);
+                }
+            });
+            assert_eq!(calls, [Subtree(0, STEP / 2), Subtree(32, STEP / 2), Subtree(64, STEP)]);
         }
 
         #[test]
@@ -976,7 +1108,7 @@ commonware_macros::stability_scope!(ALPHA {
         fn keyed_hash_and_derive_key_match_reference() {
             // Check both keyed modes on empty inputs, full chunks, and partial tails.
             let key = [0x42u8; 32];
-            for len in [0, 1, 64, 65, 1024, 1025, 16384, 35000] {
+            for len in [0, 1, 64, 65, 1024, 1025, 16384, 35000, 128 * CHUNK_LEN + 1] {
                 let data = pattern(len);
                 assert_eq!(
                     keyed_hash(&key, &data).as_bytes(),
@@ -1005,7 +1137,7 @@ commonware_macros::stability_scope!(ALPHA {
         #[test]
         fn xof_output_and_seek_match_reference() {
             // Start both output readers from the same input.
-            for len in [0, 32, 64, 1024, 4096, 35000] {
+            for len in [0, 32, 64, 1024, 4096, 35000, 128 * CHUNK_LEN + 1] {
                 let data = pattern(len);
                 let mut h_ref = blake3::Hasher::new();
                 h_ref.update(&data);
@@ -1307,6 +1439,9 @@ commonware_macros::stability_scope!(ALPHA {
                 (4, 4 * CHUNK_LEN),
                 (32, 32 * CHUNK_LEN),
                 (64, 48 * CHUNK_LEN + 99),
+                (256, 256 * CHUNK_LEN),
+                (1 << 32, 14 * CHUNK_LEN),
+                (1 << 32, 128 * CHUNK_LEN + 8),
             ] {
                 let offset = offset_chunks * CHUNK_LEN as u64;
                 let data = pattern(len);
@@ -1317,11 +1452,13 @@ commonware_macros::stability_scope!(ALPHA {
                 ref_h.update(&data);
                 let expected = ref_h.finalize_non_root();
 
-                // Check both ways to obtain the chaining value without setting the root flag.
-                let mut h = Hasher::new();
-                h.set_input_offset(offset);
-                h.update(&data);
-                assert_eq!(h.finalize_non_root(), expected);
+                // A short prefix leaves a buffered chunk before the first aligned subtree.
+                for split in [0, 8] {
+                    let mut h = Hasher::new();
+                    h.set_input_offset(offset);
+                    h.update(&data[..split]).update(&data[split..]);
+                    assert_eq!(h.finalize_non_root(), expected);
+                }
                 assert_eq!(hash_subtree_non_root(&data, offset, Mode::Hash), expected);
             }
         }

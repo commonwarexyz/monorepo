@@ -6,6 +6,7 @@ use commonware_runtime::{
     telemetry::metrics::{GaugeValue, Registered},
 };
 use commonware_utils::sync::{Mutex, Notify};
+use futures::future::{Either, ready};
 use prometheus_client::metrics::{counter::Counter, gauge::Gauge};
 use std::sync::Arc;
 
@@ -94,8 +95,8 @@ impl<S> Publisher<S> {
         )
     }
 
-    /// Let misses wait for the next publication before any member starts writing.
-    /// Further applies must not wake requests waiting for that publication.
+    /// Mark the next publication as pending before any member starts writing.
+    /// A peer can ask for the new tip while the writer is still applying it.
     pub(crate) fn begin_apply(&mut self) {
         if let Some(latest) = &mut *self.cell.latest.lock() {
             latest.pending = true;
@@ -193,16 +194,18 @@ impl<S, M> Subscriber<S, M> {
         Some((self.view)(&snapshots).clone())
     }
 
-    /// Pin the current member and, if a newer apply has begun, subscribe to the next
-    /// publication under the same lock. A publication during the first read counts.
-    pub(in crate::stateful) fn for_serve(
+    /// Select one snapshot before reading. If an apply is pending and the request
+    /// is ahead of this member, wait for publication without pinning the old set.
+    pub(in crate::stateful) fn for_serve<P>(
         &self,
-    ) -> Option<(M, impl Future<Output = Option<M>> + use<S, M>)>
+        ahead: P,
+    ) -> Option<impl Future<Output = Option<M>> + use<S, M, P>>
     where
         M: Clone,
+        P: FnOnce(&M) -> bool,
     {
+        // Subscribe under the lock so a publication before the first poll counts.
         let (snapshots, next) = {
-            // A broadcast counts from the creation of the waiter, even before its first poll.
             let latest = self.cell.latest.lock();
             let publication = latest.as_ref()?;
             let next = publication
@@ -211,14 +214,18 @@ impl<S, M> Subscriber<S, M> {
             (publication.snapshots.clone(), next)
         };
 
-        // A miss releases its snapshot before waiting. Several publishes can coalesce.
-        let next = next.map(|waiter| (waiter, self.clone()));
-        let retry = async move {
-            let (waiter, subscriber) = next?;
-            waiter.await;
-            subscriber.latest()
-        };
-        Some(((self.view)(&snapshots).clone(), retry))
+        // Check the member outside the publication lock.
+        let member = (self.view)(&snapshots);
+        if let Some(waiter) = next
+            && ahead(member)
+        {
+            let subscriber = self.clone();
+            return Some(Either::Right(async move {
+                waiter.await;
+                subscriber.latest()
+            }));
+        }
+        Some(Either::Left(ready(Some(member.clone()))))
     }
 }
 
@@ -287,67 +294,70 @@ mod tests {
     }
 
     #[test]
-    fn only_publication_or_close_wakes_a_retry() {
+    fn only_requests_ahead_of_a_pending_publication_wait() {
         deterministic::Runner::default().start(|context| async move {
-            // At the applied tip a miss has no publication to wait for.
+            // A request beyond the tip has nothing to wait for while the writer is idle.
             let (mut publisher, subscriber) = Publisher::new(&context);
             publisher.publish(Height::zero(), (1, 10));
             let (_, second) = subscriber.members();
-            let (_, retry) = second.for_serve().unwrap();
-            assert_eq!(retry.await, None);
+            assert_eq!(second.for_serve(|&tip| tip < 11).unwrap().await, Some(10));
 
-            // The next publication may cover several applies.
+            // The current tip stays available while a newer request waits through two applies.
             publisher.begin_apply();
-            let (current, retry) = second.for_serve().unwrap();
-            assert_eq!(current, 10);
-            let mut retry = std::pin::pin!(retry);
+            let current = second.for_serve(|&tip| tip < 10).unwrap();
+            let next = second.for_serve(|&tip| tip < 11).unwrap();
+            let mut next = std::pin::pin!(next);
             publisher.begin_apply();
-            assert!(futures::poll!(&mut retry).is_pending());
+            assert!(futures::poll!(&mut next).is_pending());
             publisher.publish(Height::new(2), (3, 30));
-            assert_eq!(retry.await, Some(30));
+            assert_eq!(current.await, Some(10));
+            assert_eq!(next.await, Some(30));
 
-            // Publications during the first read coalesce before a retry is polled.
+            // Publications before the first poll can coalesce.
             publisher.begin_apply();
-            let (_, retry) = second.for_serve().unwrap();
+            let next = second.for_serve(|&tip| tip < 31).unwrap();
             publisher.publish(Height::new(3), (4, 40));
             publisher.publish(Height::new(4), (5, 50));
-            assert_eq!(retry.await, Some(50));
+            assert_eq!(next.await, Some(50));
 
-            // Closing while a retry is outstanding releases it without serving stale state.
+            // Closing releases waiters without serving stale state.
             publisher.begin_apply();
-            let (_, retry) = second.for_serve().unwrap();
+            let next = second.for_serve(|&tip| tip < 51).unwrap();
             drop(publisher);
-            assert_eq!(retry.await, None);
+            assert_eq!(next.await, None);
         });
     }
 
     #[test]
-    fn waiting_retries_wake_in_the_same_order_for_the_same_seed() {
-        // Returns the order in which retries waiting for one publication ran.
+    fn waiting_requests_wake_in_the_same_order_for_the_same_seed() {
+        // Record the order in which requests observe one publication.
         fn run() -> Vec<u32> {
             deterministic::Runner::seeded(7).start(|context| async move {
                 let (mut publisher, subscriber) = Publisher::<u32>::new(&context);
                 publisher.publish(Height::new(1), 1);
                 publisher.begin_apply();
 
-                // Park each retry in a task of its own.
+                // Park each request in a task of its own.
                 let order = Arc::new(Mutex::new(Vec::new()));
                 let (parked, mut ready) = mpsc::unbounded_channel();
                 let mut tasks = Vec::new();
                 for index in 0..32 {
-                    let (_, retry) = subscriber.for_serve().unwrap();
+                    let next = subscriber.for_serve(|&tip| tip < 2).unwrap();
                     let order = order.clone();
                     let parked = parked.clone();
-                    tasks.push(context.child("retry").with_attribute("index", index).spawn(
-                        move |_| async move {
-                            let mut retry = std::pin::pin!(retry);
-                            assert!(futures::poll!(&mut retry).is_pending());
-                            parked.send(()).unwrap();
-                            let next = retry.await;
-                            order.lock().push(index);
-                            next
-                        },
-                    ));
+                    tasks.push(
+                        context
+                            .child("request")
+                            .with_attribute("index", index)
+                            .spawn(move |_| async move {
+                                let mut next = std::pin::pin!(next);
+                                assert!(futures::poll!(&mut next).is_pending());
+                                parked.send(()).unwrap();
+                                let next = next.await;
+                                order.lock().push(index);
+                                next
+                            }),
+                    );
                 }
                 drop(parked);
                 for _ in &tasks {

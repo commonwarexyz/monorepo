@@ -2,7 +2,10 @@
 //!
 //! The impl blocks in this file define shared functionality across all Any QMDB variants.
 
-use super::operation::{Operation, update::Update};
+use super::{
+    batch::MerkleizedBatch,
+    operation::{Operation, update::Update},
+};
 use crate::{
     Context,
     index::Unordered as UnorderedIndex,
@@ -11,13 +14,13 @@ use crate::{
         contiguous::{Contiguous, Mutable},
     },
     merkle::{Family, Location, Proof},
-    qmdb::{Error, bitmap::fill_from, chain::Commitment, metrics::Metrics},
+    qmdb::{Error, bitmap::fill_from, chain::Commitment, metrics::Metrics, operation::KeyConfig},
 };
 use commonware_codec::{Codec, CodecShared};
 use commonware_cryptography::Hasher;
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
-use commonware_runtime::{Handle, Spawner};
+use commonware_runtime::{Error as RuntimeError, Handle, Spawner};
 use commonware_utils::bitmap;
 use core::{
     borrow::Borrow,
@@ -203,6 +206,43 @@ where
         |key_idx, pos| misses.push((base + key_idx, pos)),
     );
     (results, misses)
+}
+
+/// Append `position` to `positions`, sorting and deduplicating the buffer first if it is full. The
+/// caller sorts and deduplicates the result.
+///
+/// For `d` distinct positions, the capacity stays within the larger of its initial value and
+/// `4 * d`. A compaction leaves the buffer at most half full, so the pushes since the previous one
+/// number at least half of the entries it sorts.
+///
+/// ```text
+/// full        | c a a b a b c b |
+/// compacted   | a b c . . . . . |                     at most half full: keep the capacity
+///
+/// full        | c a d b e a c b |
+/// compacted   | a b c d e . . . . . . . . . . . |     more than half full: double it
+/// ```
+pub(super) fn push_position(positions: &mut Vec<u64>, position: u64) {
+    if positions.len() == positions.capacity() {
+        positions.sort_unstable();
+        positions.dedup();
+        positions.reserve(positions.len());
+    }
+    positions.push(position);
+}
+
+/// Return the ascending positions `index` holds for the translated keys of `keys`.
+fn key_positions<F: Family, K: AsRef<[u8]>>(
+    index: &impl UnorderedIndex<Value = Location<F>>,
+    keys: impl ExactSizeIterator<Item = K>,
+) -> Vec<u64> {
+    // Extra slack (*3/2) avoids compactions when index collisions cause a few keys to have more
+    // than one location.
+    let mut positions = Vec::with_capacity(keys.len() * 3 / 2);
+    index.get_many(keys, |_, &loc| push_position(&mut positions, *loc));
+    positions.sort_unstable();
+    positions.dedup();
+    positions
 }
 
 /// Type alias for the authenticated journal used by [Db].
@@ -404,41 +444,64 @@ where
     /// operations to be read. Unapplied batches are ignored.
     ///
     /// Only the keys' own operations are read. The neighbor an ordered index reads when a key is
-    /// created or deleted is not, and [Self::prefetch_floor] warms the operations read by raising
-    /// the inactivity floor.
+    /// created or deleted is not, and [Self::prefetch_child_floor] warms the operations read by
+    /// raising the inactivity floor.
     ///
     /// The future does not borrow the database, so it can run alongside any database operation,
-    /// and it can be dropped at any point. Prefetching is best effort. Failures are logged.
+    /// and it can be dropped at any point. The first read error ends the prefetch.
     /// A prefetch may hold backing blobs open before it is first polled. Finish or drop
     /// outstanding prefetches before reopening the same database.
     ///
     /// With the built-in [fixed](crate::journal::contiguous::fixed) and
     /// [variable](crate::journal::contiguous::variable) journals, each call to `prefetch`,
-    /// `prefetch_floor`, or `prefetch_neighbors` gets its own page budget, even for the same
-    /// block. Warmed pages are not pinned. Together the calls can warm more pages than Main
-    /// holds, evicting each other's pages before they are read and potentially costing more
-    /// reads than skipping prefetch.
+    /// `prefetch_child_floor`, `prefetch_floor`, or `prefetch_neighbors` gets its own page
+    /// budget, even for the same block. Warmed pages are not pinned. Together the calls can warm
+    /// more pages than Main holds, evicting each other's pages before they are read and
+    /// potentially costing more reads than skipping prefetch.
     /// Warmed pages can also displace Main residents not read since the eviction sweep last
     /// passed them, so prefetching many cold keys evicts the existing working set faster than
     /// reading them on demand would.
     pub fn prefetch<Q: Borrow<U::Key>>(
         &self,
         keys: &[Q],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S, Q> {
-        let mut positions = Vec::with_capacity(keys.len());
-        self.index
-            .get_many(keys.iter().map(Borrow::borrow), |_, &loc| {
-                positions.push(*loc)
-            });
-        positions.sort_unstable();
-        positions.dedup();
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, I, H, U, N, S, Q>
+    {
+        let positions = key_positions(&self.index, keys.iter().map(Borrow::borrow));
         self.log.prefetch(&positions)
+    }
+
+    /// Return a future that reads the operations a child of `batch` is likely to read when it
+    /// raises the inactivity floor into the page cache, so merkleizing the child can avoid storage
+    /// I/O.
+    ///
+    /// The child's [walk](crate::qmdb::floor) starts at the floor of `batch`. The operations read
+    /// are those it can pass if the child appends no more operations than `batch` did, including
+    /// the ones superseded by `batch` or by an ancestor this database has not applied. The walk of
+    /// a child that appends more can go further. Otherwise behaves like [Self::prefetch].
+    pub fn prefetch_child_floor(
+        &self,
+        batch: &MerkleizedBatch<F, H, U, S>,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, I, H, U, N, S>
+    {
+        // Each operation the walk passes that this database counts as active was superseded by an
+        // operation past the database's tip, or is decided by the walk, which appends at least one
+        // operation for it. The operations past the database's tip therefore bound the count.
+        //
+        //   database's tip                      tip of `batch`
+        //        | unapplied ancestors | `batch` | child, sized as `batch` |
+        //        |<---------- pending ---------->|<------ appended ------->|
+        let bounds = batch.bounds();
+        let pending = (*bounds.tip.size).saturating_sub(*self.log.size());
+        let appended = *bounds.tip.size - *bounds.base.size;
+        let candidates = usize::try_from(pending.saturating_add(appended)).unwrap_or(usize::MAX);
+        self.prefetch_floor(bounds.inactivity_floor, candidates)
     }
 
     /// Return a future that reads the first `candidates` operations at or above `floor` that this
     /// database counts as active, and possibly the inactive operations between them, into the page
     /// cache, so a later batch can raise the floor without storage I/O. A `floor` below the
-    /// inactivity floor reads from the inactivity floor.
+    /// inactivity floor reads from the inactivity floor. For a child of a merkleized batch,
+    /// [Self::prefetch_child_floor] chooses both.
     ///
     /// A batch raises the floor by reading active operations in location order from the floor of
     /// the state it builds on, which `floor` should be, up to the `entries` of its policy's
@@ -451,7 +514,8 @@ where
         &self,
         floor: Location<F>,
         candidates: usize,
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, I, H, U, N, S>
+    {
         let candidates = candidates.min(self.active_keys);
         let mut positions = Vec::with_capacity(candidates);
         fill_from(
@@ -661,16 +725,16 @@ where
         bitmap: Option<bitmap::Prunable<N>>,
         init_concurrency: NonZeroUsize,
         init_buffer: NonZeroUsize,
-        cache_size: Option<NonZeroUsize>,
         metrics: Metrics<E>,
     ) -> Result<Self, crate::qmdb::Error<F>>
     where
         E: Spawner,
         I: crate::qmdb::IndexBuild<F>,
         C: 'static,
+        Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
     {
-        // Share the log so the index build can hand each parallel worker its own reader. Sole
-        // ownership is recovered (`Arc::into_inner`) once the build has dropped every worker clone.
+        // Share the log so the index build can hand it to each of its tasks. Sole ownership
+        // is recovered (`Arc::into_inner`) once the build has dropped every task's clone.
         let log = Arc::new(log);
         let (inactivity_floor_loc, active_keys, activity) = {
             let bounds = log.bounds();
@@ -689,7 +753,6 @@ where
                     &log,
                     init_concurrency,
                     init_buffer,
-                    cache_size,
                 )
                 .await?;
             (inactivity_floor_loc, active_keys, activity)
@@ -879,5 +942,98 @@ where
         let log;
         (self.log, log) = self.log.snapshot().await?;
         Ok((self, log))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        index::{ordered, partitioned, unordered},
+        merkle::mmr,
+        translator::{OneCap, TwoCap},
+    };
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+
+    /// Check [key_positions] over an empty `index` that translates keys to their first two bytes.
+    fn check_key_positions(mut index: impl UnorderedIndex<Value = Location<mmr::Family>>) {
+        // Interleave the locations of a large and a small bucket, and fill one that no key probes.
+        let mut expected = Vec::new();
+        for i in 0..64u8 {
+            let loc = 2 * u64::from(i);
+            index.insert(&[1, 0, i], Location::new(loc));
+            expected.push(loc);
+        }
+        for i in 0..3u8 {
+            let loc = 2 * u64::from(i) + 1;
+            index.insert(&[3, 0, i], Location::new(loc));
+            expected.push(loc);
+        }
+        index.insert(&[5, 0, 0], Location::new(7));
+        expected.sort_unstable();
+
+        // Probe the large bucket with present and absent keys, the small one with a repeated key,
+        // and an empty one. The probes do not ascend.
+        let keys: Vec<[u8; 3]> = [[3, 0, 0], [2, 0, 0]]
+            .into_iter()
+            .chain((0..128).map(|i| [1, 0, i]))
+            .chain([[3, 0, 0]])
+            .collect();
+        let positions = key_positions(&index, keys.iter());
+        assert_eq!(positions, expected);
+
+        // The capacity shows how many positions were held at once, even if some were removed.
+        let limit = 2 * keys.len() + 4 * expected.len();
+        let capacity = positions.capacity();
+        assert!(capacity <= limit, "capacity={capacity} limit={limit}");
+    }
+
+    /// Repeated positions neither grow the buffer past its bound nor make most pushes sort it,
+    /// including when the distinct positions nearly fill it.
+    #[test]
+    fn test_push_position_bounds_buffer_and_sorting() {
+        const PUSHES: usize = 1024;
+        for initial in [0, 1, 64] {
+            for distinct in 1..=130 {
+                // Cycle through the distinct positions and count the entries full buffers sort.
+                let mut positions = Vec::with_capacity(initial);
+                let initial = positions.capacity();
+                let mut sorted = 0;
+                for i in 0..PUSHES {
+                    if positions.len() == positions.capacity() {
+                        sorted += positions.len();
+                    }
+                    push_position(&mut positions, (i % distinct) as u64);
+                }
+                let capacity = positions.capacity();
+                let case = format!("initial={initial} distinct={distinct}");
+                assert!(sorted <= 2 * PUSHES, "{case} sorted={sorted}");
+                assert!(
+                    capacity <= initial.max(4 * distinct),
+                    "{case} capacity={capacity}"
+                );
+
+                // No position is lost.
+                positions.sort_unstable();
+                positions.dedup();
+                assert!(positions.into_iter().eq(0..distinct as u64), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_key_positions_bounds_buffer() {
+        deterministic::Runner::default().start(|context| async move {
+            check_key_positions(unordered::Index::new(context.child("unordered"), TwoCap));
+            check_key_positions(ordered::Index::new(context.child("ordered"), TwoCap));
+            check_key_positions(partitioned::unordered::Index::<_, _, 1>::new(
+                context.child("partitioned_unordered"),
+                OneCap,
+            ));
+            check_key_positions(partitioned::ordered::Index::<_, _, 1>::new(
+                context.child("partitioned_ordered"),
+                OneCap,
+            ));
+        });
     }
 }

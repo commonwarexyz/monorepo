@@ -51,9 +51,11 @@ impl<D: Digest, N: Array> Relay<D, N> {
             let mut channels = Vec::new();
             let registered = self.recipients.lock();
             match recipients {
-                Recipients::All => {
+                Recipients::All | Recipients::AllBut(_) => {
                     for (name, channel) in registered.iter() {
-                        if name == sender {
+                        if name == sender
+                            || matches!(&recipients, Recipients::AllBut(peer) if peer == name)
+                        {
                             continue;
                         }
                         channels.push((name.clone(), channel.clone()));

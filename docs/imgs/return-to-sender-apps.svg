@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1640" height="780" viewBox="0 0 820 390" role="img" aria-labelledby="title description">
+  <title id="title">Rust application workloads: mailloc compared with mimalloc</title>
+  <desc id="description">Paired horizontal bar chart comparing mailloc with mimalloc across eight Rust application workloads on an AMD EPYC 9R45 VM (10 runs each). Warm throughput change ranges from +108% on rayon pipeline and +31% on tokio channels to -0.5% on kv store (fjall), averaging +18% overall (+9% excluding rayon). Peak RSS drops on all eight workloads, averaging 31% less memory at peak.</desc>
+  <rect width="820" height="390" fill="#fff"/>
+  <style>
+    text { font-family: monospace; }
+    .title { font-size: 14px; font-weight: 700; fill: #111; }
+    .sub { font-size: 10.5px; fill: #666; }
+    .th { font-size: 10.5px; font-weight: 700; fill: #666; }
+    .name { font-size: 11px; fill: #111; }
+    .name-b { font-size: 11px; font-weight: 700; fill: #111; }
+    .val-b { font-size: 10.5px; font-weight: 700; fill: #2424d4; }
+    .val-g { font-size: 10.5px; font-weight: 700; fill: #0e8f3e; }
+    .val-n { font-size: 10.5px; font-weight: 700; fill: #555; }
+    .det { font-size: 10px; fill: #666; }
+    .sum-b { font-size: 11px; font-weight: 700; fill: #2424d4; }
+    .sum-g { font-size: 11px; font-weight: 700; fill: #0e8f3e; }
+    .sum-sub { font-size: 10px; fill: #2424d4; }
+  </style>
+  <rect x="8" y="8" width="804" height="374" rx="4" fill="#fff" stroke="#d6d6d6" stroke-width="1"/>
+  <text class="title" x="22" y="30">Rust application workloads: mailloc compared with mimalloc</text>
+  <text class="sub" x="798" y="30" text-anchor="end">10 runs · AMD EPYC 9R45 VM</text>
+  <text class="sub" x="22" y="47">Warm throughput change (positive = faster) and peak resident set size (RSS) change (negative = less memory).</text>
+  <line x1="22" y1="60" x2="798" y2="60" stroke="#222" stroke-width="1.2"/>
+  <text class="th" x="22" y="77">Workload</text>
+  <text class="th" x="176" y="77">Throughput vs mimalloc</text>
+  <text class="th" x="392" y="77" text-anchor="end">Speed</text>
+  <text class="th" x="412" y="77">Peak RSS change</text>
+  <text class="th" x="628" y="77" text-anchor="end">RSS</text>
+  <text class="th" x="798" y="77" text-anchor="end">Peak (ml vs mi)</text>
+  <line x1="22" y1="86" x2="798" y2="86" stroke="#d6d6d6" stroke-width="0.9"/>
+  <text class="name-b" x="22" y="105.5">rayon pipeline</text>
+  <line x1="190.0" y1="93.5" x2="190.0" y2="109.5" stroke="#888" stroke-width="1"/>
+  <rect x="190.0" y="96.5" width="131.6" height="10" rx="1.5" fill="#2424d4"/>
+  <rect x="344" y="92.0" width="48" height="19" rx="2.5" fill="#f0f2ff"/>
+  <text class="val-b" x="387" y="105.5" text-anchor="end">+108%</text>
+  <rect x="412" y="96.5" width="26.7" height="10" rx="1.5" fill="#0e8f3e"/>
+  <rect x="580" y="92.0" width="48" height="19" rx="2.5" fill="#e9f5ec"/>
+  <text class="val-g" x="623" y="105.5" text-anchor="end">-9%</text>
+  <text class="det" x="798" y="105.5" text-anchor="end">1358 vs 1497 MiB</text>
+  <line x1="22" y1="117.0" x2="798" y2="117.0" stroke="#e8e8e8" stroke-width="0.8"/>
+  <text class="name-b" x="22" y="136.5">tokio channels</text>
+  <line x1="190.0" y1="124.5" x2="190.0" y2="140.5" stroke="#888" stroke-width="1"/>
+  <rect x="190.0" y="127.5" width="38.2" height="10" rx="1.5" fill="#2424d4"/>
+  <rect x="344" y="123.0" width="48" height="19" rx="2.5" fill="#f0f2ff"/>
+  <text class="val-b" x="387" y="136.5" text-anchor="end">+31%</text>
+  <rect x="412" y="127.5" width="113.3" height="10" rx="1.5" fill="#0e8f3e"/>
+  <rect x="580" y="123.0" width="48" height="19" rx="2.5" fill="#e9f5ec"/>
+  <text class="val-g" x="623" y="136.5" text-anchor="end">-39%</text>
+  <text class="det" x="798" y="136.5" text-anchor="end">6.5 vs 10.8 MiB</text>
+  <line x1="22" y1="148.0" x2="798" y2="148.0" stroke="#e8e8e8" stroke-width="0.8"/>
+  <text class="name-b" x="22" y="167.5">http (8 clients)</text>
+  <line x1="190.0" y1="155.5" x2="190.0" y2="171.5" stroke="#888" stroke-width="1"/>
+  <rect x="190.0" y="158.5" width="11.5" height="10" rx="1.5" fill="#2424d4"/>
+  <rect x="344" y="154.0" width="48" height="19" rx="2.5" fill="#f0f2ff"/>
+  <text class="val-b" x="387" y="167.5" text-anchor="end">+9%</text>
+  <rect x="412" y="158.5" width="140.3" height="10" rx="1.5" fill="#0e8f3e"/>
+  <rect x="580" y="154.0" width="48" height="19" rx="2.5" fill="#e9f5ec"/>
+  <text class="val-g" x="623" y="167.5" text-anchor="end">-49%</text>
+  <text class="det" x="798" y="167.5" text-anchor="end">6.9 vs 13.4 MiB</text>
+  <line x1="22" y1="179.0" x2="798" y2="179.0" stroke="#e8e8e8" stroke-width="0.8"/>
+  <text class="name-b" x="22" y="198.5">http (256 clients)</text>
+  <line x1="190.0" y1="186.5" x2="190.0" y2="202.5" stroke="#888" stroke-width="1"/>
+  <rect x="190.0" y="189.5" width="10.4" height="10" rx="1.5" fill="#2424d4"/>
+  <rect x="344" y="185.0" width="48" height="19" rx="2.5" fill="#f0f2ff"/>
+  <text class="val-b" x="387" y="198.5" text-anchor="end">+9%</text>
+  <rect x="412" y="189.5" width="86.7" height="10" rx="1.5" fill="#0e8f3e"/>
+  <rect x="580" y="185.0" width="48" height="19" rx="2.5" fill="#e9f5ec"/>
+  <text class="val-g" x="623" y="198.5" text-anchor="end">-30%</text>
+  <text class="det" x="798" y="198.5" text-anchor="end">47.4 vs 67.8 MiB</text>
+  <line x1="22" y1="210.0" x2="798" y2="210.0" stroke="#e8e8e8" stroke-width="0.8"/>
+  <text class="name-b" x="22" y="229.5">serde_json</text>
+  <line x1="190.0" y1="217.5" x2="190.0" y2="233.5" stroke="#888" stroke-width="1"/>
+  <rect x="190.0" y="220.5" width="9.7" height="10" rx="1.5" fill="#2424d4"/>
+  <rect x="344" y="216.0" width="48" height="19" rx="2.5" fill="#f0f2ff"/>
+  <text class="val-b" x="387" y="229.5" text-anchor="end">+8%</text>
+  <rect x="412" y="220.5" width="92.9" height="10" rx="1.5" fill="#0e8f3e"/>
+  <rect x="580" y="216.0" width="48" height="19" rx="2.5" fill="#e9f5ec"/>
+  <text class="val-g" x="623" y="229.5" text-anchor="end">-32%</text>
+  <text class="det" x="798" y="229.5" text-anchor="end">61.5 vs 90.8 MiB</text>
+  <line x1="22" y1="241.0" x2="798" y2="241.0" stroke="#e8e8e8" stroke-width="0.8"/>
+  <text class="name-b" x="22" y="260.5">syn (Rust parser)</text>
+  <line x1="190.0" y1="248.5" x2="190.0" y2="264.5" stroke="#888" stroke-width="1"/>
+  <rect x="190.0" y="251.5" width="8.7" height="10" rx="1.5" fill="#2424d4"/>
+  <rect x="344" y="247.0" width="48" height="19" rx="2.5" fill="#f0f2ff"/>
+  <text class="val-b" x="387" y="260.5" text-anchor="end">+7%</text>
+  <rect x="412" y="251.5" width="89.2" height="10" rx="1.5" fill="#0e8f3e"/>
+  <rect x="580" y="247.0" width="48" height="19" rx="2.5" fill="#e9f5ec"/>
+  <text class="val-g" x="623" y="260.5" text-anchor="end">-31%</text>
+  <text class="det" x="798" y="260.5" text-anchor="end">74.0 vs 107.2 MiB</text>
+  <line x1="22" y1="272.0" x2="798" y2="272.0" stroke="#e8e8e8" stroke-width="0.8"/>
+  <text class="name" x="22" y="291.5">regex</text>
+  <line x1="190.0" y1="279.5" x2="190.0" y2="295.5" stroke="#888" stroke-width="1"/>
+  <rect x="190.0" y="282.5" width="0.5" height="10" rx="1.5" fill="#2424d4"/>
+  <rect x="344" y="278.0" width="48" height="19" rx="2.5" fill="#eceef2"/>
+  <text class="val-n" x="387" y="291.5" text-anchor="end">+0.4%</text>
+  <rect x="412" y="282.5" width="107.8" height="10" rx="1.5" fill="#0e8f3e"/>
+  <rect x="580" y="278.0" width="48" height="19" rx="2.5" fill="#e9f5ec"/>
+  <text class="val-g" x="623" y="291.5" text-anchor="end">-37%</text>
+  <text class="det" x="798" y="291.5" text-anchor="end">31.0 vs 49.5 MiB</text>
+  <line x1="22" y1="303.0" x2="798" y2="303.0" stroke="#e8e8e8" stroke-width="0.8"/>
+  <text class="name" x="22" y="322.5">kv store (fjall)</text>
+  <line x1="190.0" y1="310.5" x2="190.0" y2="326.5" stroke="#888" stroke-width="1"/>
+  <rect x="189.4" y="313.5" width="0.6" height="10" rx="1.5" fill="#d9251c"/>
+  <rect x="344" y="309.0" width="48" height="19" rx="2.5" fill="#eceef2"/>
+  <text class="val-n" x="387" y="322.5" text-anchor="end">-0.5%</text>
+  <rect x="412" y="313.5" width="41.1" height="10" rx="1.5" fill="#0e8f3e"/>
+  <rect x="580" y="309.0" width="48" height="19" rx="2.5" fill="#e9f5ec"/>
+  <text class="val-g" x="623" y="322.5" text-anchor="end">-14%</text>
+  <text class="det" x="798" y="322.5" text-anchor="end">619 vs 722 MiB</text>
+  <line x1="22" y1="334.0" x2="798" y2="334.0" stroke="#e8e8e8" stroke-width="0.8"/>
+  <rect x="22" y="338" width="776" height="32" rx="3" fill="#f0f2ff"/>
+  <text class="sum-b" x="28" y="358">Suite geomean</text>
+  <text class="sum-sub" x="176" y="358">+9% excluding rayon</text>
+  <text class="sum-b" x="387" y="358" text-anchor="end">+18%</text>
+  <text class="sum-sub" x="412" y="358" fill="#0e8f3e" style="fill:#0e8f3e">69% of mimalloc RSS</text>
+  <text class="sum-g" x="623" y="358" text-anchor="end">-31%</text>
+  <text class="det" x="792" y="358" text-anchor="end">8 Rust workloads</text>
+</svg>

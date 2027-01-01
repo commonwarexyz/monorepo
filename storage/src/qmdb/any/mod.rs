@@ -130,7 +130,7 @@ use crate::{
             update::{Ordered as OrderedUpdate, Unordered as UnorderedUpdate},
         },
         metrics::Metrics,
-        operation::{Committable as _, Key},
+        operation::{Committable as _, Key, KeyConfig},
         single_operation_root,
         value::ValueEncoding,
     },
@@ -176,6 +176,9 @@ where
 pub(crate) const BITMAP_CHUNK_BYTES: usize = 64;
 
 /// Configuration for an `Any` authenticated db.
+///
+/// Initialization holds the key and location of every keyed operation above the inactivity floor
+/// in memory while it rebuilds the index.
 #[derive(Clone)]
 pub struct Config<T: Translator, J, S: Strategy> {
     /// Configuration for the Merkle structure backing the authenticated journal.
@@ -188,17 +191,14 @@ pub struct Config<T: Translator, J, S: Strategy> {
     /// [OrderedTranslator](crate::translator::OrderedTranslator).
     pub translator: T,
 
-    /// Maximum number of entries in the `(location -> key)` cache used during init to resolve
-    /// index collisions without re-reading the log; `None` disables it.
-    pub init_cache: Option<NonZeroUsize>,
-
     /// Size (in bytes) of the read buffer used to replay the log during init.
     pub init_buffer: NonZeroUsize,
 
-    /// Tasks that initialization spawns to scan the log at once. A partitioned index decodes on
-    /// them, beside fewer insert tasks, and any other index builds on the calling task. With 1,
-    /// initialization spawns nothing, and the calling task scans the log while the strategy hashes
-    /// it.
+    /// Tasks used to rebuild the index. With one task, the caller builds the index
+    /// first, then hashes the log. Multiple tasks do both in one pass.
+    ///
+    /// The index decodes only the keys it needs. A value above the configured limit
+    /// can fail to decode on lookup even after a successful open.
     pub init_concurrency: NonZeroUsize,
 }
 
@@ -212,7 +212,7 @@ where
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
-    Operation<F, UnorderedUpdate<K, V>>: Codec,
+    Operation<F, UnorderedUpdate<K, V>>: Codec<Cfg: KeyConfig<K>>,
 {
     /// Initialize an unordered `Any` authenticated db from the given config. Uncommitted log
     /// operations are discarded. `Some(max_size)` selects the latest retained commit with at most
@@ -239,7 +239,7 @@ where
     I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
-    Operation<F, OrderedUpdate<K, V>>: Codec,
+    Operation<F, OrderedUpdate<K, V>>: Codec<Cfg: KeyConfig<K>>,
 {
     /// Initialize an ordered `Any` authenticated db from the given config. Uncommitted log
     /// operations are discarded. `Some(max_size)` selects the latest retained commit with at most
@@ -274,7 +274,7 @@ where
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec<Cfg: KeyConfig<U::Key>>,
 {
     // Keep the selected commit unpublished until every variant-owned reconstruction constraint has
     // been checked against the same retained prefix.
@@ -310,41 +310,38 @@ where
         let index = I::new(context.child("index"), cfg.translator);
         let index_context = context.child("index_build");
         let metrics = Metrics::new(context);
-        let (concurrency, buffer, cache) = (cfg.init_concurrency, cfg.init_buffer, cfg.init_cache);
+        let (concurrency, buffer) = (cfg.init_concurrency, cfg.init_buffer);
 
-        // A partitioned index built on decode tasks hashes the journal's operations as it decodes
-        // them, so the log is read once. Any other index builds on this task, and the journal
-        // replays the log as `finish_with` describes.
-        let (log, (index, active_keys, activity)) = match index.hashing_plan(concurrency, cache) {
-            Some(plan) => {
-                pending
-                    .finish_hashing(|journal, leaves| async move {
-                        let mut index = index;
-                        let (active_keys, activity) = index
-                            .build_index_hashing(
-                                index_context,
-                                floor,
-                                &journal,
-                                plan,
-                                buffer,
-                                leaves,
-                            )
-                            .await?;
-                        Ok::<_, QmdbError<F>>((index, active_keys, activity))
-                    })
-                    .await?
-            }
-            None => {
-                pending
-                    .finish_with(concurrency, |journal| async move {
-                        let mut index = index;
-                        let (active_keys, activity) = index
-                            .build_index(index_context, floor, &journal, concurrency, buffer, cache)
-                            .await?;
-                        Ok::<_, QmdbError<F>>((index, active_keys, activity))
-                    })
-                    .await?
-            }
+        // A build on several tasks hashes the journal's operations as it replays them, so the log
+        // is read once. A build on one task spawns nothing, and the journal replays the log
+        // afterwards as `finish_with` describes.
+        let (log, (index, active_keys, activity)) = if concurrency.get() > 1 {
+            pending
+                .finish_hashing(|journal, leaves| async move {
+                    let mut index = index;
+                    let (active_keys, activity) = index
+                        .build_index_hashing(
+                            index_context,
+                            floor,
+                            &journal,
+                            concurrency,
+                            buffer,
+                            leaves,
+                        )
+                        .await?;
+                    Ok::<_, QmdbError<F>>((index, active_keys, activity))
+                })
+                .await?
+        } else {
+            pending
+                .finish_with(concurrency, |journal| async move {
+                    let mut index = index;
+                    let (active_keys, activity) = index
+                        .build_index(index_context, floor, &journal, concurrency, buffer)
+                        .await?;
+                    Ok::<_, QmdbError<F>>((index, active_keys, activity))
+                })
+                .await?
         };
         return db::Db::from_index(log, index, floor, active_keys, &activity, bitmap, metrics);
     }
@@ -367,7 +364,6 @@ where
         bitmap,
         cfg.init_concurrency,
         cfg.init_buffer,
-        cfg.init_cache,
         metrics,
     )
     .await
@@ -453,17 +449,17 @@ pub(crate) mod test {
                 replay_buffer: NZUsize!(1024),
             },
             translator: T::default(),
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
         }
     }
 
-    /// Like [fixed_db_config], but initializes serially.
+    /// Like [fixed_db_config], but builds its index on three tasks. The variable configuration
+    /// builds on one, so the shared tests cover both.
     pub(crate) fn fixed_db_config_partitioned<T: Translator + Default>(
         suffix: &str,
     ) -> Config<T, FConfig, Sequential> {
-        fixed_db_config_full(suffix, Sequential, NZUsize!(1))
+        fixed_db_config_full(suffix, Sequential, NZUsize!(3))
     }
 
     /// Like [variable_db_config], but initializes serially.
@@ -502,7 +498,6 @@ pub(crate) mod test {
                 replay_buffer: NZUsize!(1024),
             },
             translator: T::default(),
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
         }
@@ -1707,9 +1702,8 @@ pub(crate) mod test {
         write_all(db, model, &writes).await
     }
 
-    /// Apply the chain A <- B <- C. A is applied and dropped before C is merkleized on B, so C
-    /// resolves the keys A created through the base locations of the dropped prefix. B and C
-    /// touch only keys A created, so a lost base location duplicates them silently.
+    /// Applying C must replace each key once after A is applied and dropped.
+    /// Both B and C touch only keys that A created.
     #[boxed]
     async fn apply_dropped_chain<F: Family, U, S, D>(
         db: D,
@@ -1811,9 +1805,8 @@ pub(crate) mod test {
         db
     }
 
-    /// Apply the chain A <- B <- C <- D. A is applied and dropped before D is merkleized, and B
-    /// is applied before D. D then resolves B's keys through the applied ancestor and the keys A
-    /// shares with C through the base locations of the dropped prefix.
+    /// Drop A before building D, then apply B separately. The remaining
+    /// writes must replace keys from both sides of that boundary.
     #[boxed]
     async fn apply_crossed_chain<F: Family, U, S, D>(
         db: D,
@@ -2612,7 +2605,7 @@ pub(crate) mod test {
         let (tail_key, tail_value) = fillers[fillers.len() - 1];
         let absent = Sha256::hash(&[b"absent"]);
         let warm = [&keys[0], &tail_key, &absent];
-        db.prefetch(&warm).await;
+        db.prefetch(&warm).await.unwrap();
         let before = misses();
         assert_eq!(
             db.get_many(&warm).await.unwrap(),
@@ -2628,6 +2621,18 @@ pub(crate) mod test {
         );
         assert!(misses() > before, "unprefetched keys must miss");
 
+        // A cold read failure reaches the caller through the authenticated log.
+        cache.clear();
+        context
+            .storage()
+            .set_read_rate(Some(commonware_utils::probability!(1.0)));
+        let result = db.prefetch(&[&keys[0]]).await;
+        context.storage().set_read_rate(None);
+        assert!(
+            matches!(result, Err(commonware_runtime::Error::Io(_))),
+            "{result:?}"
+        );
+
         // A prefetch outlives the database handle it came from across a floor raise and a prune,
         // which may remove the blobs it reads, and completes harmlessly.
         let pending = assert_send_static(db.prefetch(&[&keys[4], &keys[5]]));
@@ -2637,8 +2642,8 @@ pub(crate) mod test {
         let db = db.commit().await.unwrap();
         let boundary = db.sync_boundary();
         let db = db.prune(boundary).await.unwrap();
-        pending.await;
-        db.prefetch(&[&keys[4], &keys[5]]).await;
+        pending.await.unwrap();
+        db.prefetch(&[&keys[4], &keys[5]]).await.unwrap();
         assert_eq!(
             db.get_many(&[&keys[4], &keys[5]]).await.unwrap(),
             [Some(values[4]), Some(values[5])]
@@ -2656,59 +2661,73 @@ pub(crate) mod test {
         db.destroy().await.unwrap();
     }
 
-    /// Prefetching a batch's keys and the floor window its walk reads (its entries plus the keys it
-    /// updates, whose superseded operations the walk passes) leaves merkleizing it with
-    /// [Proportional] no log page to read from storage. `cache` is the database's page cache.
-    pub(crate) async fn test_any_db_prefetch_floor<F: Family, D>(
+    /// Seed 300 keys with the floor held below them, then build a batch and its child that raise
+    /// it. Return the database, the keys in log order, and the two pending batches.
+    ///
+    /// ```text
+    /// key  0                      21                27                         47
+    ///      | moved by grandparent | moved by parent | superseded by grandparent | ...
+    ///                                               ^ parent's floor
+    /// ```
+    ///
+    /// The grandparent appends 20 writes, 21 moves, and a commit. The parent appends 5 writes, 6
+    /// moves, and a commit.
+    async fn pending_floor_raises<F: Family, D: Inspect<F>>(
+        db: D,
+    ) -> (D, Vec<Digest>, D::Merkleized, D::Merkleized) {
+        let digest = |i: u64| Sha256::hash(&[&i.to_be_bytes()]);
+        let mut keys: Vec<Digest> = (0..300).map(digest).collect();
+        keys.sort();
+        let seed: Vec<_> = keys.iter().map(|key| (*key, Some(digest(1000)))).collect();
+        let db = hold(db, &seed).await;
+        let db = db.sync().await.unwrap();
+
+        let grandparent = keys[27..47].iter().fold(db.new_batch(), |batch, key| {
+            batch.write(*key, Some(digest(2000)))
+        });
+        let grandparent = merkleize(&db, grandparent, &mut Proportional)
+            .await
+            .unwrap();
+        let parent = keys[200..205]
+            .iter()
+            .fold(D::child(&grandparent), |batch, key| {
+                batch.write(*key, Some(digest(3000)))
+            });
+        let parent = merkleize(&db, parent, &mut Proportional).await.unwrap();
+        (db, keys, grandparent, parent)
+    }
+
+    /// Prefetching a child's keys and the floor window after its pending parent leaves merkleizing
+    /// the child with [Proportional] no log page to read from storage, although the walk first
+    /// passes 20 updates that an unapplied ancestor superseded. `cache` is the database's page
+    /// cache.
+    pub(crate) async fn test_any_db_prefetch_child_floor<F: Family, D: Inspect<F>>(
         context: Context,
         db: D,
         cache: CacheRef,
-    ) where
-        D: DbAny<Family = F, Key = Digest, Value = Digest>,
-    {
-        // Seed keys with the floor held below them, so the walk reads the oldest seeded
-        // operations, none of which the batch updates.
-        let digest = |i: u64| Sha256::hash(&[&i.to_be_bytes()]);
-        let seed: Vec<_> = (0..300)
-            .map(|i| (digest(i), Some(digest(i + 1000))))
-            .collect();
-        let db = hold(db, &seed).await;
-        let db = db.sync().await.unwrap();
-        let keys: Vec<Digest> = (200..240).map(digest).collect();
-        let batch = |db: &D| {
-            keys.iter().fold(db.new_batch(), |batch, key| {
-                batch.write(*key, Some(digest(5000)))
+    ) {
+        let (db, keys, _grandparent, parent) = pending_floor_raises(db).await;
+        let keys = &keys[210..215];
+        let child = || {
+            keys.iter().fold(D::child(&parent), |batch, key| {
+                batch.write(*key, Some(Sha256::hash(&[b"child"])))
             })
         };
-        let entries = Policy::<F, Digest, Digest>::limits(&Proportional, keys.len()).entries;
         let misses = || counter(&context, "log_journal_cache_misses_total");
 
         // With only the keys prefetched, the walk reads its candidates from storage.
         cache.clear();
-        db.prefetch(&keys).await;
+        db.prefetch(keys).await.unwrap();
         let before = misses();
-        drop(merkleize(&db, batch(&db), &mut Proportional).await.unwrap());
+        drop(merkleize(&db, child(), &mut Proportional).await.unwrap());
         assert!(misses() > before, "the walk must read cold candidates");
-
-        // Prefetching from a floor past the window leaves the window to be read from storage.
-        cache.clear();
-        db.prefetch(&keys).await;
-        db.prefetch_floor(db.bounds().end, entries + keys.len())
-            .await;
-        let before = misses();
-        drop(merkleize(&db, batch(&db), &mut Proportional).await.unwrap());
-        assert!(
-            misses() > before,
-            "the walk must read candidates below the floor"
-        );
 
         // With the floor window prefetched too, merkleizing reads nothing from storage.
         cache.clear();
-        db.prefetch(&keys).await;
-        db.prefetch_floor(db.inactivity_floor(), entries + keys.len())
-            .await;
+        db.prefetch(keys).await.unwrap();
+        db.prefetch_child_floor(&parent).await.unwrap();
         let before = misses();
-        drop(merkleize(&db, batch(&db), &mut Proportional).await.unwrap());
+        drop(merkleize(&db, child(), &mut Proportional).await.unwrap());
         assert_eq!(misses(), before, "a prefetched batch must not miss");
 
         db.destroy().await.unwrap();
@@ -2725,7 +2744,7 @@ pub(crate) mod test {
         prefetch_neighbors: impl Fn(&D, &[Digest], &[Digest]) -> W,
     ) where
         D: DbAny<Family = F, Key = Digest, Value = Digest>,
-        W: Future<Output = ()>,
+        W: Future<Output = Result<(), commonware_runtime::Error>>,
     {
         // Seed keys, then pick creates whose first two bytes no seeded key shares, so the index
         // holds no candidates for them under a two-byte translator or partition prefix.
@@ -2755,15 +2774,15 @@ pub(crate) mod test {
 
         // With only the keys prefetched, relinking reads cold neighbors.
         cache.clear();
-        db.prefetch(&keys).await;
+        db.prefetch(&keys).await.unwrap();
         let before = misses();
         drop(hold_batch(&db, db.new_batch(), &changes).await);
         assert!(misses() > before, "relinking must read cold neighbors");
 
         // With the neighbors prefetched too, merkleizing reads nothing from storage.
         cache.clear();
-        db.prefetch(&keys).await;
-        prefetch_neighbors(&db, writes, deletes).await;
+        db.prefetch(&keys).await.unwrap();
+        prefetch_neighbors(&db, writes, deletes).await.unwrap();
         let before = misses();
         drop(hold_batch(&db, db.new_batch(), &changes).await);
         assert_eq!(misses(), before, "a prefetched batch must not miss");
@@ -2786,10 +2805,10 @@ pub(crate) mod test {
                 }
 
                 #[test_traced("WARN")]
-                fn [<$name _floor>]() {
+                fn [<$name _child_floor>]() {
                     deterministic::Runner::default().start(|context| async move {
                         let (db, cache) = prefetch_test!(@open context, $db, $cfg);
-                        test_any_db_prefetch_floor(context.child("test"), db, cache).await;
+                        test_any_db_prefetch_child_floor(context.child("test"), db, cache).await;
                     });
                 }
             }
@@ -2836,6 +2855,50 @@ pub(crate) mod test {
         MmbOrderedVariable,
         variable_db_config
     );
+
+    /// Prefetching the floor after a batch warms the pages of the first active operations from the
+    /// batch's floor, one for each operation between the database's tip and the batch's tip and
+    /// one for each operation of the batch.
+    #[test_traced("WARN")]
+    fn test_any_db_prefetch_child_floor_span() {
+        deterministic::Runner::default().start(|context| async move {
+            let (db, cache) = prefetch_test!(@open context, UnorderedFixed, fixed_db_config);
+            let (mut db, _, grandparent, parent) = pending_floor_raises(db).await;
+            let floor = parent.bounds().inactivity_floor;
+            assert!(floor > db.inactivity_floor());
+            let resident = |db: &UnorderedFixed| -> Vec<u64> {
+                (*db.bounds().start..*db.bounds().end)
+                    .filter(|&loc| db.log.try_read_sync(loc).is_some())
+                    .collect()
+            };
+
+            // The grandparent appends 42 operations and the parent 12. Applying a batch takes its
+            // operations out of those past the database's tip.
+            let mut unapplied = [grandparent, Arc::clone(&parent)].into_iter();
+            for candidates in [42 + 12 + 12, 12 + 12, 12] {
+                cache.clear();
+                db.prefetch_child_floor(&parent).await.unwrap();
+                let warmed = resident(&db);
+
+                // Two operations fill more than a page, so a count off by two warms other pages.
+                for (count, same) in [
+                    (candidates, true),
+                    (candidates - 2, false),
+                    (candidates + 2, false),
+                ] {
+                    cache.clear();
+                    db.prefetch_floor(floor, count).await.unwrap();
+                    assert_eq!(resident(&db) == warmed, same, "count={count}");
+                }
+
+                if let Some(batch) = unapplied.next() {
+                    db = db.apply_batch(batch).await.unwrap();
+                }
+            }
+
+            db.destroy().await.unwrap();
+        });
+    }
 
     // Instantiate the neighbor prefetch test for one ordered variant. Its creates need an index
     // with no candidates for keys whose first two bytes no seeded key shares, which a two-byte
@@ -3512,9 +3575,8 @@ pub(crate) mod test {
         db.destroy().await.unwrap();
     }
 
-    /// Evicting a key a pending parent created leaves it absent once the child applies over the
-    /// still-pending parent: the child's diff deletes the key with no base location, the live
-    /// keys return to the base's, and the applied bitmap never marks the parent's create.
+    /// A child that evicts its parent's create must clear that update's bit
+    /// even if both batches are applied together.
     #[boxed]
     pub(crate) async fn test_any_policy_evicts_parent_created_key<F, D, Fut>(
         context: Context,
@@ -3557,7 +3619,7 @@ pub(crate) mod test {
             .await
             .unwrap();
         assert!(policy.visited.contains(&(created, k4, make_value(4))));
-        assert_eq!(D::changes(&child, &k4), [(None, None)]);
+        assert_eq!(D::changes(&child, &k4), [(Some(created), None)]);
 
         // Applying the child over the pending parent leaves the base's keys alone and the created
         // key absent, with an exact bitmap, through commit and reopen.
@@ -5380,7 +5442,7 @@ pub(crate) mod test {
     fn changes<F: Family>(diff: &[(Digest, batch::DiffEntry<F>)], key: &Digest) -> Vec<Change<F>> {
         diff.iter()
             .filter(|(k, _)| k == key)
-            .map(|(_, entry)| (entry.base_old_loc(), entry.loc()))
+            .map(|(_, entry)| (entry.parent_loc(), entry.loc()))
             .collect()
     }
 
@@ -5934,13 +5996,13 @@ pub(crate) mod test {
         db.destroy().await.unwrap();
     }
 
-    /// Evicting the first live update a child of two pending ancestors reaches rewrites the key's
-    /// predecessor, an update of the parent the walk leaves undecided, to link past it. Keys
-    /// A < B < C < D < E share one translated-key bucket. The grandparent writes B, the parent
-    /// updates it, and the child, with one entry, evicts C. The child appends the delete and then
-    /// B with the parent's value, and its diff holds one entry for B whose base is the update of B
-    /// in the database the ancestors were built on: none when the grandparent creates B
-    /// (rewriting A), and B's last applied update when the database holds it.
+    /// Five keys share a translated-key bucket. Removing C must relink the
+    /// exact update of B left by the parent.
+    ///
+    /// ```text
+    /// grandparent writes B -> parent updates B -> child evicts C
+    /// A -> B -> C -> D -> E                       A -> B -> D -> E
+    /// ```
     ///
     /// The child makes the same decision and appends the same operations under the same floor and
     /// root whether it applies directly over both pending ancestors, merkleizes after the
@@ -6002,7 +6064,6 @@ pub(crate) mod test {
                 for &i in updated {
                     fresh = hold(fresh, &[(keys[i], Some(make_value(100 + i as u64)))]).await;
                 }
-                let applied = fresh.live().await;
                 let mut live: BTreeMap<_, _> = seed
                     .iter()
                     .map(|(key, value)| (*key, value.unwrap()))
@@ -6060,12 +6121,12 @@ pub(crate) mod test {
                 );
                 assert_eq!(
                     D::changes(&merkleized, &b),
-                    [(applied.get(&b).copied(), Some(state.tip + 1))],
+                    [(Some(state.live[&b]), Some(state.tip + 1))],
                     "{label}: B's diff entries",
                 );
                 assert_eq!(
                     D::changes(&merkleized, &c),
-                    [(Some(applied[&c]), None)],
+                    [(Some(state.live[&c]), None)],
                     "{label}: C's diff entries",
                 );
                 assert_neighbors(&fresh, Some(&merkleized), &live, &all, &label).await;
@@ -6361,8 +6422,7 @@ pub(crate) mod test {
     }
 
     /// Dropping an in-flight parallel init (e.g. losing a select against a timeout) aborts
-    /// its index workers and decoders rather than leaving them running until they happen
-    /// to observe a closed channel.
+    /// its index build tasks rather than leaving them running.
     #[test_traced("INFO")]
     fn test_parallel_init_aborted_on_cancel() {
         let executor = deterministic::Runner::default();
@@ -6395,8 +6455,8 @@ pub(crate) mod test {
                     }
                     context.sleep(Duration::from_millis(1)).await;
                     let metrics = context.encode();
-                    if tasks(&metrics, RUNNING, "index_worker")
-                        + tasks(&metrics, RUNNING, "index_decoder")
+                    if tasks(&metrics, RUNNING, "index_decoder")
+                        + tasks(&metrics, RUNNING, "index_sorter")
                         > 0
                     {
                         spawned = true;
@@ -6410,13 +6470,13 @@ pub(crate) mod test {
             // the aborted tasks.
             context.sleep(Duration::from_millis(10)).await;
             let metrics = context.encode();
-            assert_eq!(tasks(&metrics, RUNNING, "index_worker"), 0, "{metrics}");
             assert_eq!(tasks(&metrics, RUNNING, "index_decoder"), 0, "{metrics}");
+            assert_eq!(tasks(&metrics, RUNNING, "index_sorter"), 0, "{metrics}");
         });
     }
 
-    /// With a partitioned index, initialization spawns index decode tasks and none of the
-    /// journal's own replay tasks.
+    /// With an `init_concurrency` above 1, initialization spawns index decode tasks and none
+    /// of the journal's own replay tasks.
     #[test_traced("INFO")]
     fn test_hashing_build_spawns_no_journal_replay() {
         let executor = deterministic::Runner::default();
@@ -6451,10 +6511,10 @@ pub(crate) mod test {
         });
     }
 
-    /// With an unpartitioned index, initialization replays the log on tasks of its own while this
-    /// task scans it for the index, and with an `init_concurrency` of 1 it spawns none.
+    /// An unpartitioned index also builds on index decode tasks that hash the log, and with an
+    /// `init_concurrency` of 1 initialization spawns none.
     #[test_traced("INFO")]
-    fn test_init_concurrency_replays_beside_the_index() {
+    fn test_init_concurrency_of_one_spawns_nothing() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Commit and sync operations for a reopen to scan, then close the database.
@@ -6479,22 +6539,17 @@ pub(crate) mod test {
             let db = db.sync().await.unwrap();
             drop(db);
 
-            // With an `init_concurrency` of 3, initialization replays the log on tasks of its own
-            // while this task builds the index.
+            // With an `init_concurrency` of 3, the build's decode tasks hash the log, so the
+            // journal spawns no replay tasks of its own.
             let metrics = context.encode();
             let chunks = tasks(&metrics, SPAWNED, "replay_chunk");
-            let builders = tasks(&metrics, SPAWNED, "index_decoder")
-                + tasks(&metrics, SPAWNED, "index_worker");
+            let decoders = tasks(&metrics, SPAWNED, "index_decoder");
             let db: UnorderedFixed = UnorderedFixedDb::init(ctx.child("storage"), cfg(3), None)
                 .await
                 .unwrap();
             let metrics = context.encode();
-            assert!(tasks(&metrics, SPAWNED, "replay_chunk") > chunks);
-            assert_eq!(
-                tasks(&metrics, SPAWNED, "index_decoder")
-                    + tasks(&metrics, SPAWNED, "index_worker"),
-                builders
-            );
+            assert_eq!(tasks(&metrics, SPAWNED, "replay_chunk"), chunks);
+            assert!(tasks(&metrics, SPAWNED, "index_decoder") > decoders);
             drop(db);
 
             // One task: nothing is spawned.

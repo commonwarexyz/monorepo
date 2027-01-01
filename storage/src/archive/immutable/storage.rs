@@ -1,14 +1,11 @@
 use crate::{
     Context,
-    archive::{
-        Error, Identifier,
-        immutable::Config,
-        view::{Latest, Publisher},
-    },
+    archive::{Error, Identifier, immutable::Config},
     freezer::{self, Checkpoint, Cursor, Freezer},
     journal::segmented::glob,
     metadata::{self, Metadata},
     ordinal::{self, Ordinal},
+    view::{Latest, Publisher},
 };
 use commonware_codec::{Buf, CodecShared, EncodeSize, FixedSize, Read, ReadExt, Write};
 use commonware_runtime::{

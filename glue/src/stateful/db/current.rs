@@ -5,12 +5,12 @@
 
 use crate::stateful::db::{
     Reader,
-    qmdb::{BatchError, Merkleized, Qmdb, Unmerkleized, floor_candidates},
+    qmdb::{BatchError, Merkleized, Qmdb, Unmerkleized},
 };
 use commonware_codec::Codec;
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
-use commonware_runtime::Handle;
+use commonware_runtime::{Error as RuntimeError, Handle};
 use commonware_storage::{
     Context,
     index::{Ordered as OrderedIndex, Unordered as UnorderedIndex},
@@ -320,13 +320,8 @@ where
     fn prefetch_floor(
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        let bounds = batch.bounds();
-        Self::prefetch_floor(
-            self,
-            bounds.inactivity_floor,
-            floor_candidates(bounds, Self::bounds(self).end),
-        )
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
+        self.prefetch_child_floor(batch)
     }
 }
 
@@ -375,13 +370,8 @@ where
     fn prefetch_floor(
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        let bounds = batch.bounds();
-        Self::prefetch_floor(
-            self,
-            bounds.inactivity_floor,
-            floor_candidates(bounds, Self::bounds(self).end),
-        )
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
+        self.prefetch_child_floor(batch)
     }
 }
 
@@ -491,7 +481,6 @@ mod tests {
             },
             grafted_metadata_partition: format!("stateful-current-grafted-{suffix}"),
             translator: TwoCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency: NZUsize!(2),
         }
@@ -519,7 +508,6 @@ mod tests {
             },
             grafted_metadata_partition: format!("stateful-current-grafted-{suffix}"),
             translator: TwoCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency: NZUsize!(2),
         }

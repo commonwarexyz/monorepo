@@ -50,6 +50,19 @@ impl<V: CodecShared> Read for Record<V> {
     }
 }
 
+/// The journal bounds the input to one record, so the value can be skipped in place.
+struct RecordIndex(u64);
+
+impl Read for RecordIndex {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, commonware_codec::Error> {
+        let index = UInt::read(buf)?.into();
+        buf.advance(buf.remaining());
+        Ok(Self(index))
+    }
+}
+
 impl<V: CodecShared> EncodeSize for Record<V> {
     fn encode_size(&self) -> usize {
         UInt(self.index).encode_size() + self.value.encode_size()
@@ -91,11 +104,6 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
         (index / self.items_per_blob) * self.items_per_blob
     }
 
-    /// The journal reports the encoded payload length without its varint prefix.
-    fn frame(offset: u64, len: u32) -> Range<u64> {
-        offset..offset + UInt(len).encode_size() as u64 + u64::from(len)
-    }
-
     /// See [Cache::init].
     async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
         // Initialize journal
@@ -113,24 +121,27 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
         )
         .await?;
 
-        // Initialize keys and run corruption check
+        // The first full record checks the codec and compression settings. Compressed
+        // bytes can start with a valid index when read as an uncompressed record.
+        debug!("initializing cache");
         let mut indices = BTreeMap::new();
         let mut intervals = RMap::new();
-        let journal = {
-            debug!("initializing cache");
-            while let Some(result) = replay.next().await {
-                // Extract key from record
-                let (_, offset, len, data) = result?;
-
-                // Store index
-                indices.insert(data.index, Self::frame(offset, len));
-
-                // Store index in intervals
-                intervals.insert(data.index);
-            }
-            debug!(items = indices.len(), "cache initialized");
-            replay.finish()?
+        let mut insert = |index, frame| {
+            indices.insert(index, frame);
+            intervals.insert(index);
         };
+        if let Some(result) = replay.next_as::<Record<V>>(|cfg| cfg).await {
+            let (_, frame, _, record) = result?;
+            insert(record.index, frame);
+        }
+
+        // Subsequent frames only contribute their index and stored byte range.
+        while let Some(result) = replay.next_as::<RecordIndex>(|_| &()).await {
+            let (_, frame, _, RecordIndex(index)) = result?;
+            insert(index, frame);
+        }
+        debug!(items = indices.len(), "cache initialized");
+        let journal = replay.finish()?;
 
         // Initialize metrics
         let items_tracked = context.gauge("items_tracked", "Number of items tracked");
@@ -235,27 +246,28 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
     }
 
     /// See [Cache::put].
-    async fn put(mut self: Box<Self>, index: u64, value: V) -> Result<(Box<Self>, bool), Error> {
+    async fn put(mut self: Box<Self>, index: u64, value: V) -> Result<Box<Self>, Error> {
         // A put below the prune floor is satisfied without storing
         let oldest_allowed = self.oldest_allowed;
         if index < oldest_allowed {
             debug!(index, oldest_allowed, "ignoring put below prune floor");
-            return Ok((self, false));
+            return Ok(self);
         }
 
         // Check for existing index
         if self.indices.contains_key(&index) {
-            return Ok((self, true));
+            return Ok(self);
         }
 
         // Store item in journal
         let record = Record::new(index, value);
         let section = self.section(index);
-        let (offset, len);
-        (self.journal, offset, len) = self.journal.append(section, &record).await?;
+        let offset;
+        (self.journal, offset, _) = self.journal.append(section, &record).await?;
 
         // Store index
-        self.indices.insert(index, Self::frame(offset, len));
+        let end = self.journal.size(section)?;
+        self.indices.insert(index, offset..end);
 
         // Add index to intervals
         self.intervals.insert(index);
@@ -265,7 +277,7 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
 
         // Update metrics
         let _ = self.items_tracked.try_set(self.indices.len());
-        Ok((self, true))
+        Ok(self)
     }
 
     /// See [Cache::sync].
@@ -300,8 +312,8 @@ impl<E: Storage + Metrics, V: CodecShared> std::fmt::Debug for Cache<E, V> {
 impl<E: Storage + Metrics, V: CodecShared> Cache<E, V> {
     /// Initialize a new `Cache` instance.
     ///
-    /// The in-memory index for `Cache` is populated during this call
-    /// by replaying the journal.
+    /// Rebuilds the index from the journal. Only the first value is decoded on open.
+    /// Other value decoding errors surface on [Self::get].
     pub async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
     }
@@ -347,7 +359,7 @@ impl<E: Storage + Metrics, V: CodecShared> Cache<E, V> {
     /// Puts at an occupied index or below the live prune boundary do nothing.
     /// Reopening can expose an earlier value in a retained section.
     pub async fn put(mut self, index: u64, value: V) -> Result<Self, Error> {
-        (self.0, _) = self.0.put(index, value).await?;
+        self.0 = self.0.put(index, value).await?;
         Ok(self)
     }
 
@@ -357,17 +369,11 @@ impl<E: Storage + Metrics, V: CodecShared> Cache<E, V> {
         Ok(self)
     }
 
-    /// Stores an item in the [Cache] and syncs it, plus any other pending writes, to disk.
+    /// Performs a [Cache::put] and then a [Cache::sync].
     ///
-    /// If the index already exists, the cache is just synced. A put satisfied below the
-    /// prune floor stored nothing, so it skips the sync.
-    pub async fn put_sync(mut self, index: u64, value: V) -> Result<Self, Error> {
-        let stored;
-        (self.0, stored) = self.0.put(index, value).await?;
-        if !stored {
-            return Ok(self);
-        }
-        self.sync().await
+    /// Syncs even when the put stores nothing, so on success every accepted write is durable.
+    pub async fn put_sync(self, index: u64, value: V) -> Result<Self, Error> {
+        self.put(index, value).await?.sync().await
     }
 
     /// Remove all persistent data created by this [Cache].
@@ -389,6 +395,7 @@ mod conformance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::codec::ReplayValue;
     use commonware_macros::test_traced;
     use commonware_runtime::{
         Runner, Supervisor as _,
@@ -396,6 +403,53 @@ mod tests {
         deterministic::{self, Context},
     };
     use commonware_utils::{NZU16, NZU64, NZUsize};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[rstest::rstest]
+    #[test_traced]
+    fn restart_reads_indexes_across_sections(#[values(None, Some(1))] compression: Option<u8>) {
+        deterministic::Runner::default().start(|context| async move {
+            // Write out of order across sections using multi-byte indexes and small pages.
+            let decodes = Arc::new(AtomicUsize::new(0));
+            let config = || Config {
+                partition: "index-replay".into(),
+                items_per_blob: NZU64!(128),
+                compression,
+                codec_config: decodes.clone(),
+                write_buffer: NZUsize!(256),
+                replay_buffer: NZUsize!(64),
+                page_cache: CacheRef::new(NZU16!(64), NZUsize!(4)),
+            };
+            let mut cache = Cache::init(context.child("seed"), config()).await.unwrap();
+            for index in [3, 1, 130, 128, 129] {
+                cache = cache.put(index, ReplayValue(index as u8)).await.unwrap();
+            }
+            let cache = cache.sync().await.unwrap();
+            let frames = cache.0.indices.clone();
+            drop(cache);
+
+            // Only the first record goes through the value decoder during recovery.
+            decodes.store(0, Ordering::Relaxed);
+            let cache = Cache::<_, ReplayValue>::init(context.child("reopen"), config())
+                .await
+                .unwrap();
+            assert_eq!(cache.first(), Some(1));
+            assert_eq!(cache.missing_items(127, 2), [127]);
+            assert_eq!(cache.0.indices, frames);
+            assert_eq!(decodes.load(Ordering::Relaxed), 1);
+
+            // Prune within a section and read through the recovered frame offsets.
+            let cache = cache.prune(129).await.unwrap();
+            assert!(!cache.has(128));
+            for index in [129, 130] {
+                assert_eq!(cache.get(index).await.unwrap().unwrap().0, index as u8);
+            }
+            assert_eq!(decodes.load(Ordering::Relaxed), 3);
+        });
+    }
 
     #[test_traced]
     fn test_prune_out_of_order_frame_pages() {

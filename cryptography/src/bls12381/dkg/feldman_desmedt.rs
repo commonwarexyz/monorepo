@@ -355,7 +355,7 @@
 //! ```
 
 use crate::{
-    BatchEntry, BatchVerifier, PublicKey, Secret, Signer,
+    BatchEntry, BatchVerifier, Blake3, PublicKey, Secret, Signer,
     bls12381::primitives::{
         group::{Private, Scalar, ScalarReadCfg, Share},
         sharing::{Mode, ModeVersion, Sharing},
@@ -699,7 +699,7 @@ where
         )
         .map_err(|_| arbitrary::Error::IncorrectFormat)?;
 
-        let max_revealed = N3f1::max_faults(total) as usize;
+        let max_revealed = N3f1::max_faults(public.total()) as usize;
         let revealed = Set::from_iter_dedup(
             players
                 .iter()
@@ -991,7 +991,7 @@ impl<V: Variant, P: PublicKey> Info<V, P> {
             }
         }
         let summary = {
-            let mut transcript = Transcript::new(NAMESPACE, TRANSCRIPT_VERSION);
+            let mut transcript = Transcript::<Blake3>::new(NAMESPACE, TRANSCRIPT_VERSION);
             transcript
                 .commit(namespace)
                 .commit(round.encode())
@@ -1646,7 +1646,7 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
         // path can easily be exercised by an adversary.
         strategy.map_collect_vec(checks, |(dealer, log, seed)| {
             let mut local_rng =
-                Transcript::resume(seed, TRANSCRIPT_VERSION).noise(NOISE_PRE_VERIFY);
+                Transcript::<Blake3>::resume(seed, TRANSCRIPT_VERSION).noise(NOISE_PRE_VERIFY);
             let result =
                 info.check_dealer_log::<M>(&mut local_rng, strategy, transcript, &dealer, log);
             (dealer, result)
@@ -2302,6 +2302,11 @@ mod test_plan {
     use core::num::NonZeroI32;
     use std::collections::BTreeSet;
 
+    fn committee_size(participants: &[u32]) -> NonZeroU32 {
+        let n = u32::try_from(participants.len()).expect("participant count must fit in u32");
+        NZU32!(n)
+    }
+
     /// Apply a mask to some bytes, returning whether or not a modification happened
     fn apply_mask(bytes: &mut BytesMut, mask: &[u8]) -> bool {
         let mut modified = false;
@@ -2545,8 +2550,8 @@ mod test_plan {
                     }
                 }
                 // Must have >= quorum(prev_players) dealers
-                let required = N3f1::quorum(prev_players.len());
-                if (self.dealers.len() as u32) < required {
+                let required = N3f1::quorum(committee_size(prev_players));
+                if self.dealers.len() < required as usize {
                     return Err(anyhow!(
                         "not enough dealers: have {}, need {} (quorum of {} previous players)",
                         self.dealers.len(),
@@ -2564,7 +2569,7 @@ mod test_plan {
                 return true;
             }
             if let Some(shift) = self.shift_degrees.get(&dealer) {
-                let degree = N3f1::quorum(self.players.len()) as i32 - 1;
+                let degree = N3f1::quorum(committee_size(&self.players)) as i32 - 1;
                 // We shift the degree, but saturate at 0, so it's possible
                 // that the shift isn't actually doing anything.
                 //
@@ -2584,20 +2589,20 @@ mod test_plan {
                 .chain(self.no_acks.iter().copied())
                 .filter_map(|(d, p)| if d == dealer { Some(p) } else { None })
                 .collect::<BTreeSet<_>>();
-            revealed_players.len() as u32 > N3f1::max_faults(self.players.len())
+            revealed_players.len() > N3f1::max_faults(committee_size(&self.players)) as usize
         }
 
         /// Determine if this round is expected to fail.
-        fn expect_failure(&self, previous_successful_round: Option<u32>) -> bool {
+        fn expect_failure(&self, previous_quorum: Option<u32>) -> bool {
             let good_dealer_count = self
                 .dealers
                 .iter()
-                .filter(|&&d| !self.bad(previous_successful_round.is_some(), d))
+                .filter(|&&d| !self.bad(previous_quorum.is_some(), d))
                 .count();
-            let required = previous_successful_round
-                .map(N3f1::quorum)
+            let required = previous_quorum
                 .unwrap_or_default()
-                .max(N3f1::quorum(self.dealers.len())) as usize;
+                .max(N3f1::quorum(committee_size(&self.dealers)))
+                as usize;
             good_dealer_count < required
         }
     }
@@ -2633,7 +2638,12 @@ mod test_plan {
                 )?;
 
                 // If this round is expected to succeed, update last_successful_players
-                if !round.expect_failure(last_successful_players.as_ref().map(|x| x.len() as u32)) {
+                if !round.expect_failure(
+                    last_successful_players
+                        .as_deref()
+                        .map(committee_size)
+                        .map(N3f1::quorum),
+                ) {
                     last_successful_players = Some(round.players.clone());
                 }
             }
@@ -2705,8 +2715,7 @@ mod test_plan {
             let mut threshold_public_key: Option<V::Public> = None;
 
             for (i_round, round) in self.rounds.into_iter().enumerate() {
-                let previous_successful_round =
-                    previous_output.as_ref().map(|o| o.players.len() as u32);
+                let previous_quorum = previous_output.as_ref().map(Output::quorum::<N3f1>);
 
                 let dealer_set = round
                     .dealers
@@ -2882,7 +2891,7 @@ mod test_plan {
                         } else {
                             assert!(
                                 round.bad_shares.contains(&(i_dealer, player_key_idx))
-                                    || round.bad(previous_successful_round.is_some(), i_dealer)
+                                    || round.bad(previous_quorum.is_some(), i_dealer)
                             );
                         }
                     }
@@ -2938,7 +2947,7 @@ mod test_plan {
                         .flatten()
                     {
                         assert!(
-                            !round.bad(previous_successful_round.is_some(), missing_dealer),
+                            !round.bad(previous_quorum.is_some(), missing_dealer),
                             "resume_missing_dealer_msg_fails requires dealer {missing_dealer} to be good"
                         );
                         let missing_pk = keys[missing_dealer as usize].public_key();
@@ -3007,14 +3016,14 @@ mod test_plan {
                         .map(|(pk, _)| pk.clone())
                         .collect::<BTreeSet<_>>();
                     for &i_dealer in &round.dealers {
-                        if round.bad(previous_successful_round.is_some(), i_dealer) {
+                        if round.bad(previous_quorum.is_some(), i_dealer) {
                             assert!(!good_pks.contains(&keys[i_dealer as usize].public_key()));
                         }
                     }
                 }
                 // Run observer
                 let observe_result = observe::<_, _, N3f1>(&mut rng, logs.clone(), &Sequential);
-                if round.expect_failure(previous_successful_round) {
+                if round.expect_failure(previous_quorum) {
                     assert!(
                         observe_result.is_err(),
                         "Round {i_round} should have failed but succeeded",
@@ -3041,7 +3050,7 @@ mod test_plan {
                     .iter()
                     .filter(|pk| {
                         let i = keys.iter().position(|k| &k.public_key() == *pk).unwrap() as u32;
-                        !round.bad(previous_successful_round.is_some(), i)
+                        !round.bad(previous_quorum.is_some(), i)
                     })
                     .take(required_commitments)
                     .cloned()
@@ -3087,7 +3096,7 @@ mod test_plan {
                     let player_sk = keys[i_player as usize].clone();
                     let mut tested = 0u32;
                     for &dealer_idx in &selected_dealers {
-                        if round.bad(previous_successful_round.is_some(), dealer_idx) {
+                        if round.bad(previous_quorum.is_some(), dealer_idx) {
                             continue;
                         }
                         let dealer_pk = keys[dealer_idx as usize].public_key();
@@ -3347,7 +3356,7 @@ mod test_plan {
                     indices
                         .into_iter()
                         .map(|k| {
-                            let expected = N3f1::quorum(players.len()) as i32 - 1;
+                            let expected = N3f1::quorum(committee_size(&players)) as i32 - 1;
                             let shift = u.int_in_range(1..=expected.max(1))?;
                             let shift = if bool::arbitrary(u)? { -shift } else { shift };
                             Ok((k, NonZeroI32::new(shift).expect("checked to not be zero")))
@@ -3368,9 +3377,9 @@ mod test_plan {
                 u.arbitrary_loop(None, Some(MAX_ROUNDS), |u| {
                     let round =
                         arbitrary_round(u, num_participants, last_successful_players.as_ref())?;
-                    if !round
-                        .expect_failure(last_successful_players.as_ref().map(|x| x.len() as u32))
-                    {
+                    if !round.expect_failure(
+                        last_successful_players.as_ref().map(Quorum::quorum::<N3f1>),
+                    ) {
                         last_successful_players =
                             Some(round.players.iter().copied().try_collect().unwrap());
                     }
@@ -5335,7 +5344,7 @@ mod test {
         revealed: Set<ed25519::PublicKey>,
     ) -> Output<V, ed25519::PublicKey> {
         Output {
-            summary: Transcript::new(NAMESPACE, Version::V1).summarize(),
+            summary: Transcript::<Blake3>::new(NAMESPACE, Version::V1).summarize(),
             public: Sharing::new(
                 Mode::NonZeroCounter,
                 NonZeroU32::new(total).expect("total must be non-zero"),

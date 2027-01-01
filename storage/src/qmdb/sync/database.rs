@@ -10,7 +10,7 @@ use crate::{
     },
     translator::Translator,
 };
-use commonware_codec::{Encode, EncodeShared};
+use commonware_codec::Encode;
 use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
 use commonware_utils::{non_empty_range, range::NonEmptyRange};
@@ -216,7 +216,7 @@ pub(crate) async fn local_pinned_nodes<F, E, H, S>(
     context: E,
     config: &authenticated::Config<S>,
     target: &Target<F, H::Digest>,
-    journal: &impl Contiguous<Item: EncodeShared + Committable<F>>,
+    journal: &impl Contiguous<Item: Committable<F>>,
 ) -> Result<Option<Vec<H::Digest>>, Error<F>>
 where
     F: Family,
@@ -256,7 +256,7 @@ mod tests {
             keyless::{self, fixed::Operation},
             sync::{
                 self, Request, Source, Target,
-                engine::Config,
+                engine::{Config, NextStep},
                 source::{
                     self,
                     tests::{FailSource, SequenceSource},
@@ -268,6 +268,7 @@ mod tests {
     use commonware_parallel::Sequential;
     use commonware_runtime::{
         Metrics as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+        mocks::RecordingContext,
     };
     use commonware_utils::{
         NZU16, NZU64, NZUsize, channel::ring, non_empty_range, range::NonEmptyRange, sequence::U64,
@@ -297,7 +298,8 @@ mod tests {
         }
     }
 
-    type KeylessDb = keyless::fixed::Db<MmrFamily, deterministic::Context, U64, Sha256, Sequential>;
+    type KeylessDb<E = deterministic::Context> =
+        keyless::fixed::Db<MmrFamily, E, U64, Sha256, Sequential>;
 
     /// A keyless config whose partitions end with `suffix`.
     fn keyless_config(suffix: &str) -> keyless::fixed::Config<Sequential> {
@@ -402,6 +404,76 @@ mod tests {
                 .unwrap();
             assert_eq!(db.bounds(), Location::new(30)..Location::new(51));
             assert_eq!(db.root(), root);
+        });
+    }
+
+    #[rstest]
+    #[case::small_batches(4096, &[4096, 4096, 3])]
+    #[case::whole_prefix(u64::MAX, &[8195])]
+    fn advancing_pins_shares_one_read_across_batches(
+        #[case] limit: u64,
+        #[case] expected: &'static [u64],
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            // Keep the retired prefix and a few surviving operations in one blob.
+            let mut config = keyless_config("-pin-batches");
+            config.log.items_per_blob = NZU64!(1 << 15);
+            config.log.replay_buffer = NZUsize!(2 << 20);
+            config.log.page_cache = CacheRef::new(NZU16!(4096), NZUsize!(5));
+            let start = Location::new(8195);
+            let values: Vec<_> = (0..*start + 3).collect();
+            let db = keyless_db(context.child("seed"), config.clone(), 0, &[&values]).await;
+            let target = sync::Database::target(&db);
+
+            // Supply only the new commit. The client must derive the boundary pins locally.
+            let pins = db.pinned_nodes_at(start).await.unwrap();
+            let batch = db
+                .new_batch()
+                .with_inactivity_floor(start)
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(batch).await.unwrap();
+            let next = sync::Database::target(&db);
+            let (reply, _) = db
+                .serve(Request::Operations {
+                    size: next.range.end(),
+                    start: target.range.end(),
+                    max_ops: NZU64!(1),
+                })
+                .await
+                .unwrap();
+            drop(db);
+
+            // Resume at the old commit and measure only the boundary advance.
+            let (context, recordings) = RecordingContext::new(context.child("client"));
+            let (tx, rx) = ring::channel(NZUsize!(1));
+            let engine = sync::Engine::<KeylessDb<_>, _>::new(Config {
+                context,
+                db_config: config,
+                target,
+                source: SequenceSource::new(vec![reply]),
+                max_outstanding_requests: NZUsize!(1),
+                fetch_batch_size: NZU64!(1),
+                apply_batch_size: NZU64!(limit),
+                update_rx: Some(rx),
+                finish_rx: None,
+                reached_target_tx: None,
+            })
+            .await
+            .unwrap();
+            assert!(tx.send_lossy(next.clone()));
+            recordings.clear();
+            let NextStep::Continue(engine) = engine.step().await.unwrap() else {
+                panic!("the new commit is still missing");
+            };
+            assert_eq!(engine.pin_batch_sizes, expected);
+            assert_eq!(recordings.snapshot().reads.len(), 1);
+
+            // Splitting the prefix must preserve the authenticated boundary.
+            let synced = engine.sync().await.unwrap();
+            assert_eq!(sync::Database::target(&synced), next);
+            assert_eq!(synced.pinned_nodes_at(start).await.unwrap(), pins);
         });
     }
 

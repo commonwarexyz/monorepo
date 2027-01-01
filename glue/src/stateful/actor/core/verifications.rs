@@ -198,7 +198,7 @@ where
 
     /// Surface the first failure without waiting on unfinished calls or cleanup.
     pub(super) fn check_builds(&self) {
-        self.verifier.build_failure.check(&self.context);
+        self.verifier.build_failure.check();
     }
 
     /// Awaits `operation` while continuing to handle requests.

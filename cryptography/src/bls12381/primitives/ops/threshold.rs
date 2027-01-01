@@ -578,9 +578,9 @@ mod tests {
 
     fn recover_with_weights_correct<V: Variant>() {
         let mut rng = test_rng();
-        let (n, t) = (6, N3f1::quorum(6));
-        let (sharing, shares) =
-            dkg::deal_anonymous::<V, N3f1>(&mut rng, Mode::NonZeroCounter, NZU32!(n));
+        let n = NZU32!(6);
+        let t = N3f1::quorum(n);
+        let (sharing, shares) = dkg::deal_anonymous::<V, N3f1>(&mut rng, Mode::NonZeroCounter, n);
 
         let partials: Vec<_> = shares
             .iter()
@@ -601,9 +601,9 @@ mod tests {
 
     fn recover_multiple_test<V: Variant>() {
         let mut rng = test_rng();
-        let (n, t) = (6, N3f1::quorum(6));
-        let (sharing, shares) =
-            dkg::deal_anonymous::<V, N3f1>(&mut rng, Mode::NonZeroCounter, NZU32!(n));
+        let n = NZU32!(6);
+        let t = N3f1::quorum(n);
+        let (sharing, shares) = dkg::deal_anonymous::<V, N3f1>(&mut rng, Mode::NonZeroCounter, n);
 
         let partials_1: Vec<_> = shares
             .iter()
@@ -1041,7 +1041,8 @@ mod tests {
         }
 
         let mut rng = test_rng();
-        let (n, t) = (NZU32!(5), N3f1::quorum(5));
+        let n = NZU32!(5);
+        let t = N3f1::quorum(n);
         let (public, shares) = dkg::deal_anonymous::<V, N3f1>(&mut rng, Mode::NonZeroCounter, n);
         let scalars = public.mode().all_scalars(n);
 

@@ -4,12 +4,12 @@ use crate::{
     types::{Participant, View},
 };
 use commonware_actor::mailbox::{Overflow, Policy, Sender};
-use commonware_cryptography::{Digest, certificate::Scheme};
+use commonware_cryptography::{Digest, certificate::Attester};
 use std::collections::VecDeque;
 use tracing::Span;
 
 /// Messages sent to the [super::actor::Actor].
-pub enum Message<S: Scheme, D: Digest> {
+pub enum Message<S: Attester, D: Digest> {
     /// View update with leader info.
     Update {
         span: Span,
@@ -22,7 +22,7 @@ pub enum Message<S: Scheme, D: Digest> {
     Constructed(Vote<S, D>),
 }
 
-impl<S: Scheme, D: Digest> Message<S, D> {
+impl<S: Attester, D: Digest> Message<S, D> {
     /// Returns the message view used for pruning and span attribution.
     pub(crate) fn view(&self) -> View {
         match self {
@@ -63,12 +63,12 @@ impl<S: Scheme, D: Digest> Message<S, D> {
 }
 
 /// Pending batcher messages retained after the mailbox fills.
-pub struct Pending<S: Scheme, D: Digest> {
+pub struct Pending<S: Attester, D: Digest> {
     update: Option<Message<S, D>>,
     constructed: VecDeque<Vote<S, D>>,
 }
 
-impl<S: Scheme, D: Digest> Default for Pending<S, D> {
+impl<S: Attester, D: Digest> Default for Pending<S, D> {
     fn default() -> Self {
         Self {
             update: None,
@@ -77,7 +77,7 @@ impl<S: Scheme, D: Digest> Default for Pending<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Overflow<Message<S, D>> for Pending<S, D> {
+impl<S: Attester, D: Digest> Overflow<Message<S, D>> for Pending<S, D> {
     fn is_empty(&self) -> bool {
         self.update.is_none() && self.constructed.is_empty()
     }
@@ -105,7 +105,7 @@ impl<S: Scheme, D: Digest> Overflow<Message<S, D>> for Pending<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Policy for Message<S, D> {
+impl<S: Attester, D: Digest> Policy for Message<S, D> {
     type Overflow = Pending<S, D>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
@@ -160,11 +160,11 @@ impl<S: Scheme, D: Digest> Policy for Message<S, D> {
 }
 
 #[derive(Clone)]
-pub struct Mailbox<S: Scheme, D: Digest> {
+pub struct Mailbox<S: Attester, D: Digest> {
     sender: Sender<Message<S, D>>,
 }
 
-impl<S: Scheme, D: Digest> Mailbox<S, D> {
+impl<S: Attester, D: Digest> Mailbox<S, D> {
     /// Create a new mailbox.
     pub const fn new(sender: Sender<Message<S, D>>) -> Self {
         Self { sender }

@@ -518,7 +518,7 @@ mod h1 {
     #[cfg(test)]
     mod tests {
         use super::{super::ShakeCtx, *};
-        use commonware_simd::{check_consistent, test_dispatch};
+        use commonware_simd::check_consistent;
         use core::array;
 
         struct Check<'a> {
@@ -564,8 +564,7 @@ mod h1 {
                             inputs: &inputs[..count],
                             lambda,
                         };
-                        check_consistent(|| &check);
-                        assert_eq!(test_dispatch(&check), expected[..count]);
+                        assert_eq!(check_consistent(|| &check), expected[..count]);
                     }
                 }
             }

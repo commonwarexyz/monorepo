@@ -5,10 +5,10 @@ use std::{env, ffi::OsString};
 
 fn main() {
     println!("cargo:rerun-if-changed=mimalloc");
-    // `--cfg bcmalloc_portable_tls` makes bcmalloc find a thread's heap through
+    // `--cfg mailloc_portable_tls` makes mailloc find a thread's heap through
     // `thread_local!` on every target, instead of reading the thread pointer
     // directly on Apple silicon.
-    println!("cargo::rustc-check-cfg=cfg(bcmalloc_portable_tls)");
+    println!("cargo::rustc-check-cfg=cfg(mailloc_portable_tls)");
     if env::var_os("CARGO_FEATURE_MIMALLOC").is_none() {
         return;
     }

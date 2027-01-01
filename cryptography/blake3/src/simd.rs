@@ -14,9 +14,10 @@ use commonware_simd::{
     ArmV9, Neon, Operation, Simd, X86V4C, dispatch,
     transpose::{store_transpose_16x8, transpose_16x16},
 };
+use core::num::NonZeroUsize;
 
 /// Maximum number of 32-bit lanes in one vector.
-const MAX_LANES: usize = 16;
+pub(super) const MAX_LANES: usize = 16;
 
 /// One pending left child per level for up to 2^54 chunks of 1024 bytes.
 const MAX_STACK_DEPTH: usize = 54;
@@ -3641,17 +3642,20 @@ fn store_transpose_16x8_permuted<S: X86V4C>(simd: S, cv: &[S::U32; 8], out: &mut
     ];
 
     for g in 0..4 {
-        let lo = simd.u32_shuffle_groups::<0x44>(d0[g], d1[g]);
-        let hi = simd.u32_shuffle_groups::<0xEE>(d0[g], d1[g]);
-        simd.u32_store_le(
-            simd.u32_shuffle_groups::<0xD8>(lo, lo),
-            &mut out[g * 128..g * 128 + 64],
-        );
-        simd.u32_store_le(
-            simd.u32_shuffle_groups::<0xD8>(hi, hi),
-            &mut out[g * 128 + 64..g * 128 + 128],
-        );
+        store_four_digests(simd, d0[g], d1[g], &mut out[g * 128..(g + 1) * 128]);
     }
+}
+
+// Join the low and high halves of four digests in message order.
+//
+//     low   A0 B0 C0 D0     high   A1 B1 C1 D1
+//     out   A0 A1 B0 B1            C0 C1 D0 D1
+#[inline(always)]
+fn store_four_digests<S: X86V4C>(simd: S, low: S::U32, high: S::U32, out: &mut [u8]) {
+    let ab = simd.u32_shuffle_groups::<0x44>(low, high);
+    let cd = simd.u32_shuffle_groups::<0xEE>(low, high);
+    simd.u32_store_le(simd.u32_shuffle_groups::<0xD8>(ab, ab), &mut out[..64]);
+    simd.u32_store_le(simd.u32_shuffle_groups::<0xD8>(cd, cd), &mut out[64..128]);
 }
 
 /// Packs adjacent chaining values into parent blocks using 128-bit lane shuffles.
@@ -5307,6 +5311,87 @@ pub(crate) fn hash_slice_single_dispatch(
             flags,
             is_root,
         }),
+    }
+}
+
+/// Computes the chaining value of two full chunks below the root.
+#[derive(Clone, Copy)]
+pub(crate) struct Hash2ChunksOp<'a> {
+    pub key: &'a [u32; 8],
+    pub input: &'a [u8; 2048],
+    pub base_counter: u64,
+    pub flags: u32,
+}
+
+impl Hash2ChunksOp<'_> {
+    #[inline(always)]
+    fn parent<S: Simd>(self, simd: S, children: &[[u8; 32]; 2]) -> [u8; 32] {
+        compress_parent_one_u32x4(
+            simd,
+            simd.u32x4_load(&self.key[..4]),
+            simd.u32x4_load(&self.key[4..]),
+            simd.u32x4_load(&IV[..4]),
+            &children.as_flattened().as_chunks::<64>().0[0],
+            self.flags | PARENT,
+        )
+    }
+
+    // Both Arm profiles hash two chunks individually. Share one copy of the scalar rounds.
+    #[inline(never)]
+    fn hash_two_chunks_scalar(self) -> [u8; 32] {
+        let (a, b) = self.input.split_at(1024);
+        let left = hash_single_chunk_scalar(self.key, a, self.base_counter, self.flags, false);
+        let right = hash_single_chunk_scalar(self.key, b, self.base_counter + 1, self.flags, false);
+
+        // Chunk counters apply only to leaves. The parent counter is zero.
+        let children = [left, right];
+        let block = &children.as_flattened().as_chunks::<64>().0[0];
+        let flags = self.flags | PARENT;
+        le_bytes_from_words_32(&compress_cv_scalar(self.key, block, 0, 64, flags))
+    }
+}
+
+impl<S: Simd> Operation<S> for Hash2ChunksOp<'_> {
+    type Output = [u8; 32];
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> [u8; 32] {
+        let mut cvs = [[0u8; 32]; 2];
+        hash_chunks_in_portable(
+            simd,
+            self.key,
+            self.input.as_chunks::<1024>().0,
+            self.base_counter,
+            self.flags,
+            &mut cvs,
+        );
+        self.parent(simd, &cvs)
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S) -> [u8; 32]
+    where
+        S: X86V4C,
+    {
+        // Two inputs fill the low lanes of a single four-lane group.
+        let mut cvs = [[0u8; 32]; 2];
+        hash_chunks_in_x86_v4c(
+            simd,
+            self.key,
+            self.input.as_chunks::<1024>().0,
+            self.base_counter,
+            self.flags,
+            &mut cvs,
+        );
+        self.parent(simd, &cvs)
+    }
+
+    #[inline(always)]
+    fn neon(self, _: S) -> [u8; 32]
+    where
+        S: Neon,
+    {
+        self.hash_two_chunks_scalar()
     }
 }
 
@@ -7876,6 +7961,29 @@ pub(crate) fn hash_many_64_as_ref<T: AsRef<[u8]>>(inputs: &[T], outputs: &mut [[
     dispatch(HashMany64AsRefOp { inputs, outputs })
 }
 
+/// Two vectors of sixteen chunks hold eight independent four-chunk trees.
+const FOUR_CHUNK_WIDTH: usize = 8;
+
+/// Only profiles with a four-chunk batch kernel need whole groups.
+pub(super) struct FourChunkWidth;
+
+impl<S: Simd> Operation<S> for FourChunkWidth {
+    type Output = Option<NonZeroUsize>;
+
+    #[inline(always)]
+    fn portable(self, _: S) -> Self::Output {
+        None
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, _: S) -> Self::Output
+    where
+        S: X86V4C,
+    {
+        NonZeroUsize::new(FOUR_CHUNK_WIDTH)
+    }
+}
+
 struct HashMany4kAsRefOp<'a, T: AsRef<[u8]>> {
     inputs: &'a [T],
     outputs: &'a mut [[u8; 32]],
@@ -7901,30 +8009,28 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany4kAsRefOp<'_, T> {
         const T_HI_4K: [u32; 16] = [0u32; 16];
 
         let len = self.inputs.len().min(self.outputs.len());
-        if len < 8 {
-            return 0;
-        }
         let mut m_ab = Aligned64([0u32; 512]);
         let mut pairs16_buf = Aligned64([0u32; 256]);
         let key0_z = broadcast_quad_zmm(simd, &[IV[0], IV[1], IV[2], IV[3]]);
         let key1_z = broadcast_quad_zmm(simd, &[IV[4], IV[5], IV[6], IV[7]]);
         let r3_root = broadcast_quad_zmm(simd, &[0, 0, 64, PARENT | ROOT]);
-        let in_groups = self.inputs[..len].as_chunks::<8>().0;
-        let out_groups = self.outputs[..len].as_chunks_mut::<8>().0;
         let mut done = 0usize;
-        for (inp, dst) in in_groups.iter().zip(out_groups.iter_mut()) {
-            let (Ok(m0), Ok(m1), Ok(m2), Ok(m3), Ok(m4), Ok(m5), Ok(m6), Ok(m7)) = (
-                <&[u8; 4096]>::try_from(inp[0].as_ref()),
-                <&[u8; 4096]>::try_from(inp[1].as_ref()),
-                <&[u8; 4096]>::try_from(inp[2].as_ref()),
-                <&[u8; 4096]>::try_from(inp[3].as_ref()),
-                <&[u8; 4096]>::try_from(inp[4].as_ref()),
-                <&[u8; 4096]>::try_from(inp[5].as_ref()),
-                <&[u8; 4096]>::try_from(inp[6].as_ref()),
-                <&[u8; 4096]>::try_from(inp[7].as_ref()),
-            ) else {
+        while len - done >= 2 {
+            // Each message has its own tree. Unused lanes can read zeros without
+            // affecting any digest in a short group.
+            let mut group = [&[0u8; 4096]; FOUR_CHUNK_WIDTH];
+            let mut count = 0;
+            for (slot, input) in group.iter_mut().zip(&self.inputs[done..len]) {
+                let Ok(message) = input.as_ref().try_into() else {
+                    break;
+                };
+                *slot = message;
+                count += 1;
+            }
+            if count < 2 {
                 break;
-            };
+            }
+            let [m0, m1, m2, m3, m4, m5, m6, m7] = group;
             let mut cv_a = splat_cv8(simd, no_hoist(&IV));
             let mut cv_b = cv_a;
             for b in 0..16 {
@@ -8048,21 +8154,22 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany4kAsRefOp<'_, T> {
             let (ra0, ra1, rb0, rb1) = compress_8_rowwise_zmm(
                 simd, key0_z, key1_z, key0_z, key1_z, key0_z, r3_root, r3_root, ba, bb,
             );
-            let mut a0_b = [0u8; 64];
-            let mut a1_b = [0u8; 64];
-            let mut b0_b = [0u8; 64];
-            let mut b1_b = [0u8; 64];
-            simd.u32_store_le(ra0, &mut a0_b);
-            simd.u32_store_le(ra1, &mut a1_b);
-            simd.u32_store_le(rb0, &mut b0_b);
-            simd.u32_store_le(rb1, &mut b1_b);
-            for k in 0..4 {
-                dst[k][0..16].copy_from_slice(&a0_b[k * 16..(k + 1) * 16]);
-                dst[k][16..32].copy_from_slice(&a1_b[k * 16..(k + 1) * 16]);
-                dst[k + 4][0..16].copy_from_slice(&b0_b[k * 16..(k + 1) * 16]);
-                dst[k + 4][16..32].copy_from_slice(&b1_b[k * 16..(k + 1) * 16]);
+
+            // Full groups go straight to the output. A short group can only
+            // write the roots for the inputs it consumed.
+            let dst = &mut self.outputs[done..done + count];
+            let mut partial = [[0u8; 32]; FOUR_CHUNK_WIDTH];
+            let out = if count == FOUR_CHUNK_WIDTH {
+                dst.as_flattened_mut()
+            } else {
+                partial.as_flattened_mut()
+            };
+            store_four_digests(simd, ra0, ra1, &mut out[..128]);
+            store_four_digests(simd, rb0, rb1, &mut out[128..]);
+            if count < FOUR_CHUNK_WIDTH {
+                dst.copy_from_slice(&partial[..count]);
             }
-            done += 8;
+            done += count;
         }
         done
     }
@@ -9869,7 +9976,7 @@ impl<S: Simd> Operation<S> for HashChainsOp<'_> {
 mod tests {
     use super::*;
     use commonware_invariants::minifuzz;
-    use commonware_simd::check_dispatch;
+    use commonware_simd::{check_dispatch, emulated::EmulatedX86V4C};
     use core::array;
 
     fn pattern(len: usize) -> Vec<u8> {
@@ -9877,7 +9984,46 @@ mod tests {
     }
 
     #[test]
+    fn four_chunk_groups_stop_at_the_first_short_message() {
+        // Vary the last group's width and leave a short message before the next run.
+        let data = pattern(4096 + 16);
+        for count in [2, 3, 4, 5, 6, 7, 8, 14] {
+            let mut inputs: [_; 16] = array::from_fn(|i| &data[i..i + 4096]);
+            inputs[count] = &data[..1];
+            let mut outputs = [[0; 32]; 16];
+            let done = EmulatedX86V4C.execute(HashMany4kAsRefOp {
+                inputs: &inputs,
+                outputs: &mut outputs,
+            });
+
+            // Only the leading run can have produced digests.
+            assert_eq!(done, count);
+            for i in 0..done {
+                assert_eq!(&outputs[i], blake3::hash(inputs[i]).as_bytes());
+            }
+            assert!(outputs[done..].iter().all(|digest| *digest == [0; 32]));
+        }
+    }
+
+    #[test]
     fn all_profiles_agree_on_hash_slice() {
+        // Two full chunks can start a larger tree or follow an earlier subtree.
+        let data = pattern(2048);
+        for base_counter in [0, 1u64 << 32] {
+            let expected = check_dispatch(&RunHashSlice {
+                data: &data,
+                base_counter,
+                is_root: false,
+            });
+            let actual = check_dispatch(Hash2ChunksOp {
+                key: &IV,
+                input: data.as_slice().try_into().unwrap(),
+                base_counter,
+                flags: 0,
+            });
+            assert_eq!(actual, expected);
+        }
+
         // Check the dedicated paths for complete subtrees of 4, 8 and 16 chunks.
         {
             let data4 = pattern(4096);

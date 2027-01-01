@@ -12,31 +12,49 @@ super::common::impl_common!(EmulatedNeon, 16, 8, 4, 2, neon);
 super::common::impl_clmul!(EmulatedNeon);
 
 impl Neon for EmulatedNeon {
-    #[commonware_macros::stability(ALPHA)]
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
+    fn xor_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
+        assert!(N < 64);
+        a ^ b.rotate_right(N)
+    }
+
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
+    fn andnot_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
+        assert!(N < 64);
+        a & !b.rotate_right(N)
+    }
+
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         [a[1], b[0]]
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_h(self, abcd: Self::U32x4, efgh: Self::U32x4, wk: Self::U32x4) -> Self::U32x4 {
         let state = rounds(abcd, efgh, wk);
         [state[0], state[1], state[2], state[3]]
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_h2(self, efgh: Self::U32x4, abcd: Self::U32x4, wk: Self::U32x4) -> Self::U32x4 {
         let state = rounds(abcd, efgh, wk);
         [state[4], state[5], state[6], state[7]]
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_su0(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
         let next = [a[1], a[2], a[3], b[0]];
         core::array::from_fn(|i| a[i].wrapping_add(sigma0(next[i])))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_su1(self, a: Self::U32x4, b: Self::U32x4, c: Self::U32x4) -> Self::U32x4 {
         let mut result = [0u32; 4];
         let next = [b[1], b[2], b[3], c[0]];
@@ -47,12 +65,14 @@ impl Neon for EmulatedNeon {
         result
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_table(self, table: Self::U8) -> Self::U8Table {
         table
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_clmul_lo(self, a: Self::U8, b: Self::U8) -> Self::U16 {
         core::array::from_fn(|i| {
             let mut product = 0;
@@ -65,7 +85,8 @@ impl Neon for EmulatedNeon {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_clmul_hi(self, a: Self::U8, b: Self::U8) -> Self::U16 {
         core::array::from_fn(|i| {
             let mut product = 0;
@@ -78,7 +99,8 @@ impl Neon for EmulatedNeon {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u16_narrow_pair(self, low: Self::U16, high: Self::U16) -> Self::U8 {
         core::array::from_fn(|i| {
             if i < 8 {
@@ -89,17 +111,20 @@ impl Neon for EmulatedNeon {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u16_widen_madd_lo(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
         core::array::from_fn(|i| acc[i].wrapping_add(u32::from(a[i]) * u32::from(b[i])))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u16_widen_madd_hi(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
         core::array::from_fn(|i| acc[i].wrapping_add(u32::from(a[i + 4]) * u32::from(b[i + 4])))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16 {
         core::array::from_fn(|i| {
             if a[i] == 0x8000 && b[i] == 0x8000 {
@@ -110,45 +135,66 @@ impl Neon for EmulatedNeon {
         })
     }
 
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
+    fn u32_eq(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        core::array::from_fn(|i| u32::from(a[i] == b[i]).wrapping_neg())
+    }
+
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
+    fn u64_eq(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        core::array::from_fn(|i| u64::from(a[i] == b[i]).wrapping_neg())
+    }
+
     type U32Half = [u32; 2];
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_narrow(self, value: Self::U64) -> Self::U32Half {
         value.map(|v| v as u32)
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_half_splat(self, value: u32) -> Self::U32Half {
         [value; 2]
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_half_add(self, a: Self::U32Half, b: Self::U32Half) -> Self::U32Half {
         core::array::from_fn(|i| a[i].wrapping_add(b[i]))
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_half_shl<const N: u32>(self, value: Self::U32Half) -> Self::U32Half {
         assert!(N < 32);
         value.map(|v| v << N)
     }
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_widen_mul(self, a: Self::U32Half, b: Self::U32Half) -> Self::U64 {
         core::array::from_fn(|i| u64::from(a[i]) * u64::from(b[i]))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64 {
         core::array::from_fn(|i| acc[i].wrapping_add(u64::from(a[i]) * u64::from(b[i])))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_widen_madd_lo(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
         core::array::from_fn(|i| acc[i].wrapping_add(u64::from(a[i]) * u64::from(b[i])))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_widen_madd_hi(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
         core::array::from_fn(|i| acc[i].wrapping_add(u64::from(a[i + 2]) * u64::from(b[i + 2])))
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         core::array::from_fn(|i| {
             // Doubling overflows only for the product of two most negative lanes, and saturating
@@ -158,13 +204,15 @@ impl Neon for EmulatedNeon {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn aes_enc(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
         let xored = core::array::from_fn(|i| state[i] ^ round_key[i]);
         super::common::aes_sub_shift(&xored)
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn aes_mix_columns(self, state: Self::U8) -> Self::U8 {
         super::common::aes_mix_columns(state)
     }
@@ -176,8 +224,84 @@ mod tests {
         super::{common::AES_SBOX, test_utils},
         EmulatedNeon,
     };
-    use crate::{Neon, Simd};
+    use crate::{Neon, Simd, emulated::EmulatedArmV9};
     use core::array;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn rotated_integer_operands() {
+        fn check<S: Neon>(simd: S) {
+            // Cover the entire immediate field with asymmetric operands.
+            let a = 0xf13a_75c9_0e8d_2b46u64;
+            let b = 0x7fff_ffff_ffff_fffeu64;
+            macro_rules! rotations { ($($n:literal),*) => { $(
+                assert_eq!(simd.xor_rotated_u64::<$n>(a, b), a ^ b.rotate_right($n));
+                assert_eq!(simd.andnot_rotated_u64::<$n>(a, b), a & !b.rotate_right($n));
+            )* }; }
+            rotations!(
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+                44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
+            );
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.xor_rotated_u64::<64>(a, b))).is_err());
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| simd.andnot_rotated_u64::<64>(a, b))).is_err()
+            );
+        }
+
+        // Both Arm profiles expose the same integer instructions.
+        check(EmulatedNeon);
+        check(EmulatedArmV9);
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+        {
+            if let Some(simd) = crate::native::NativeNeon::new() {
+                check(simd);
+            }
+            if let Some(simd) = crate::native::NativeArmV9::new() {
+                check(simd);
+            }
+        }
+    }
+
+    fn equality_cases<S: Neon>(simd: S) {
+        // A one-bit difference must clear the entire lane.
+        let words = [0, 1 << 31, u32::MAX, u32::MAX - 1];
+        for key in words {
+            let mask = simd.u32_eq(simd.u32_load(&words), simd.u32_splat(key));
+            let mut actual = [0; 4];
+            simd.u32_store(mask, &mut actual);
+            assert_eq!(actual, words.map(|x| if x == key { u32::MAX } else { 0 }));
+        }
+
+        // Exercise both halves of a 64-bit comparison independently.
+        for longs in [[0, 1 << 63], [u64::MAX, u64::MAX - 1]] {
+            for key in longs {
+                let mask = simd.u64_eq(simd.u64_load(&longs), simd.u64_splat(key));
+                let mut actual = [0; 2];
+                simd.u64_store(mask, &mut actual);
+                assert_eq!(actual, longs.map(|x| if x == key { u64::MAX } else { 0 }));
+            }
+        }
+    }
+
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn equality_lanes() {
+        equality_cases(EmulatedNeon);
+        equality_cases(EmulatedArmV9);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    #[test]
+    fn native_equality_lanes() {
+        if let Some(simd) = crate::native::NativeNeon::new() {
+            equality_cases(simd);
+        }
+        if let Some(simd) = crate::native::NativeArmV9::new() {
+            equality_cases(simd);
+        }
+    }
 
     #[test]
     fn common_contracts() {

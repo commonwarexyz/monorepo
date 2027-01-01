@@ -2,7 +2,9 @@
 //!
 //! Use [hash] for SHA3-256 over one slice, [hash_parts] for a message in pieces, or
 //! [Hasher] to take a digest while keeping the stream open. [hash_pair_parts] and
-//! [hash_many] hash independent messages.
+//! [hash_many] hash independent messages. For Ethereum's Keccak-256, use
+//! [Hasher::finalize_keccak256] or [keccak256_many]. [Sha3_256] and [Keccak256]
+//! implement [commonware_cryptography::Hasher].
 //!
 //! ```
 //! use commonware_cryptography_keccak::{Hasher, hash, hash_many, hash_parts};
@@ -14,6 +16,30 @@
 //! let mut out = [[0; 32]; 2];
 //! hash_many(&[b"abc", b"xyz"], &mut out);
 //! assert_eq!(out, [hash(b"abc"), hash(b"xyz")]);
+//! ```
+//!
+//! # Transcripts
+//!
+//! [Sha3_256] and [Keccak256] implement [commonware_cryptography::transcript::Hasher]. Each uses
+//! its own digest for summaries and SHAKE256 for labeled noise. The first byte selects the
+//! operation. `parent` is the 32-byte summary and `packet` appends the length in the chosen
+//! framing.
+//!
+//! ```text
+//! new      0 | packet(namespace) | ...
+//! resume   1 | parent            | ...
+//! fork     2 | parent            | packet(label) | ...
+//! noise    3 | parent            | packet(label)
+//! ```
+//!
+//! ```
+//! use commonware_cryptography::transcript::{Transcript, Version};
+//! use commonware_cryptography_keccak::Sha3_256;
+//!
+//! let mut t = Transcript::<Sha3_256>::new(b"example", Version::V1);
+//! t.commit(b"message".as_slice());
+//! let resumed = Transcript::<Sha3_256>::resume(t.summarize(), Version::V1);
+//! assert_ne!(t.summarize(), resumed.summarize());
 //! ```
 //!
 //! # Batching SHA3-256 messages of different lengths
@@ -73,11 +99,19 @@
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
 commonware_macros::stability_scope!(ALPHA {
+    #[cfg(not(feature = "std"))]
+    extern crate alloc;
+
+    mod keccak256;
     mod permutation;
+    mod scheme;
     mod sha3_256;
     mod sponge;
 
-    pub use sha3_256::{Hasher, hash, hash_many, hash_pair_parts};
+    pub use keccak256::Keccak256;
+    pub use commonware_cryptography::sha3_256::Digest as Sha3_256Digest;
+    pub use scheme::Sha3_256;
+    pub use sha3_256::{Hasher, hash, hash_many, hash_pair_parts, keccak256_many};
     pub use sponge::sha3_256 as hash_parts;
     pub use sponge::{Permute, SHAKE128, SHAKE256, Sha3, Shake, Squeeze, sha3_256, shake256};
     pub use permutation::{WORDS, permute, permute_hybrid, permute_many, permute_three};

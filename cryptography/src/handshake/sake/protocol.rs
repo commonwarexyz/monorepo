@@ -1,8 +1,7 @@
-use super::{Error, X25519};
+use super::{Error, X25519, exchange::Exchange};
 use crate::{
-    Kem, PublicKey, Signature, Signer, Verifier,
-    handshake::signed,
-    transcript::{self, Summary, Transcript},
+    Blake3, PublicKey, Signature, Signer,
+    transcript::{self, Hasher, Summary, Transcript},
 };
 use commonware_codec::{
     Buf, Encode, Error as CodecError, FixedSize, Mode, Read, ReadExt, Write, mode, modes,
@@ -10,12 +9,9 @@ use commonware_codec::{
 use core::{marker::PhantomData, ops::Range};
 use rand_core::CryptoRng;
 
-const LABEL_CONFIRMATION_L2D: &[u8] = b"confirmation_l2d";
-const LABEL_CONFIRMATION_D2L: &[u8] = b"confirmation_d2l";
-
 /// Transcript schema used by a SAKE handshake.
 ///
-/// The version is part of the protocol definition: both peers must agree on it out of band.
+/// Both peers must agree on the version out of band.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Version {
@@ -26,26 +22,24 @@ pub enum Version {
     V0,
     /// Commits both identities before every signature and uses injective transcript framing.
     V1,
-    /// Uses the namespace and framing of [Version::V1] and commits mode 2, the scheme byte, and
-    /// the [Names] of the dialer and the listener, followed by the same handshake fields as V1. A
-    /// handshake then completes only between peers that agree on the scheme and on who dialed
-    /// whom by name.
+    /// Uses the namespace and framing of [Version::V1]. Before the V1 fields, both peers commit
+    /// mode `2`, the exchange, the scheme byte and the [Names] in dialer-first order. The
+    /// signatures bind both names to their roles and to the same registry entry.
     ///
-    /// The scheme byte is an index into the application's protocol registry. An entry of the
-    /// registry is one combination of signature key type, KEM, and record protocol:
+    /// Each entry fixes the signature key type, exchange, transcript hasher and record protocol.
     ///
     /// ```text
-    /// Context::namespace    separates applications or networks (arbitrary bytes)
-    /// Version::V2(scheme)   separates registry entries within one application (1 byte)
+    /// application namespace    separates applications or networks (arbitrary bytes)
+    /// Version::V2(scheme)      separates entries within one application (1 byte)
     ///
-    /// Example entries under one namespace:
-    ///   0   Ed25519 + X25519 + record v1
-    ///   1   ML-DSA  + ML-KEM + record v1
+    /// scheme    signature   exchange         transcript   records
+    ///   0       Ed25519     X25519           BLAKE3       CUPS V1
+    ///   1       ML-DSA      ML-KEM           SHA3-256     CUPS V1
+    ///   2       SLH-DSA     authentication   BLAKE3       WOTS+C
     /// ```
     ///
-    /// _Give each entry its own byte. A change of any primitive makes a new entry with its own
-    /// byte. The byte does not name a key, so a new key of the same type keeps the byte of its
-    /// entry._
+    /// Assign each entry a distinct byte. Changing any primitive requires a new byte. Rotating a
+    /// key within the same entry keeps its byte.
     V2(u8),
 }
 
@@ -93,7 +87,12 @@ impl Version {
 
     /// Commits the scheme byte of [Version::V2] and then the names of the dialer and the
     /// listener, each as its own packet. Earlier versions commit nothing.
-    fn commit_names(self, transcript: &mut Transcript, dialer: &[u8], listener: &[u8]) {
+    fn commit_names(
+        self,
+        transcript: &mut Transcript<impl Hasher>,
+        dialer: &[u8],
+        listener: &[u8],
+    ) {
         if let Self::V2(scheme) = self {
             transcript
                 .commit(&[scheme][..])
@@ -105,21 +104,26 @@ impl Version {
     /// Returns the statement signed by the dialer and leaves both identities in the transcript.
     fn syn_summary(
         self,
-        transcript: &mut Transcript,
+        transcript: &mut Transcript<impl Hasher>,
         time_ms: u64,
         dialer: &impl PublicKey,
         listener: &impl PublicKey,
-        ek: impl bytes::Buf,
+        offer: impl bytes::Buf,
     ) -> Summary {
         if self.binds_identity_before_syn() {
-            return signed::commit_syn(transcript, time_ms, dialer, listener, ek).summarize();
+            return transcript
+                .commit(time_ms.encode())
+                .commit(listener.encode())
+                .commit(dialer.encode())
+                .commit(offer)
+                .summarize();
         }
 
         // V0 covers the dialer key only from SynAck onward.
         let summary = transcript
             .commit(time_ms.encode())
             .commit(listener.encode())
-            .commit(ek)
+            .commit(offer)
             .summarize();
         transcript.commit(dialer.encode());
         summary
@@ -155,83 +159,83 @@ impl<'a> Names<'a> {
 }
 
 /// First handshake message sent by the dialer.
-/// Contains the dialer's timestamp, encapsulation key, and transcript signature.
+/// Carries the dialer's timestamp, ephemeral offer and transcript signature.
 #[cfg_attr(test, derive(Debug, PartialEq))]
-pub struct Syn<S: Signature, K: Kem = X25519> {
+pub struct Syn<S: Signature, K: Exchange = X25519> {
     time_ms: u64,
-    ek: K::EncapsulationKey,
+    offer: K::Offer,
     sig: S,
 }
 
-impl<S: Signature, K: Kem> FixedSize for Syn<S, K> {
-    const SIZE: usize = u64::SIZE + K::EncapsulationKey::SIZE + S::SIZE;
+impl<S: Signature, K: Exchange> FixedSize for Syn<S, K> {
+    const SIZE: usize = u64::SIZE + K::Offer::SIZE + S::SIZE;
 }
 
-impl<S: Signature, K: Kem> Write for Syn<S, K> {
+impl<S: Signature, K: Exchange> Write for Syn<S, K> {
     fn write(&self, buf: &mut impl bytes::BufMut) {
         self.time_ms.write(buf);
-        self.ek.write(buf);
+        self.offer.write(buf);
         self.sig.write(buf);
     }
 }
 
-impl<S: Signature, K: Kem> Read for Syn<S, K> {
+impl<S: Signature, K: Exchange> Read for Syn<S, K> {
     type Cfg = S::Cfg;
 
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
         Ok(Self {
             time_ms: ReadExt::read(buf)?,
-            ek: ReadExt::read(buf)?,
+            offer: ReadExt::read(buf)?,
             sig: Read::read_cfg(buf, cfg)?,
         })
     }
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Signature, K: Kem> arbitrary::Arbitrary<'_> for Syn<S, K>
+impl<S: Signature, K: Exchange> arbitrary::Arbitrary<'_> for Syn<S, K>
 where
     S: for<'a> arbitrary::Arbitrary<'a>,
-    K::EncapsulationKey: for<'a> arbitrary::Arbitrary<'a>,
+    K::Offer: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         Ok(Self {
             time_ms: u.arbitrary()?,
-            ek: u.arbitrary()?,
+            offer: u.arbitrary()?,
             sig: u.arbitrary()?,
         })
     }
 }
 
 /// Second handshake message sent by the listener.
-/// Contains the listener's timestamp, KEM ciphertext, transcript signature, and confirmation tag.
+/// Carries the listener's timestamp, reply, transcript signature and any key confirmation.
 #[cfg_attr(test, derive(Debug, PartialEq))]
-pub struct SynAck<S: Signature, K: Kem = X25519> {
+pub struct SynAck<S: Signature, K: Exchange = X25519> {
     time_ms: u64,
-    ct: K::Ciphertext,
+    reply: K::Reply,
     sig: S,
-    confirmation: Summary,
+    confirmation: K::Confirmation,
 }
 
-impl<S: Signature, K: Kem> FixedSize for SynAck<S, K> {
-    const SIZE: usize = u64::SIZE + K::Ciphertext::SIZE + S::SIZE + Summary::SIZE;
+impl<S: Signature, K: Exchange> FixedSize for SynAck<S, K> {
+    const SIZE: usize = u64::SIZE + K::Reply::SIZE + S::SIZE + K::Confirmation::SIZE;
 }
 
-impl<S: Signature, K: Kem> Write for SynAck<S, K> {
+impl<S: Signature, K: Exchange> Write for SynAck<S, K> {
     fn write(&self, buf: &mut impl bytes::BufMut) {
         self.time_ms.write(buf);
-        self.ct.write(buf);
+        self.reply.write(buf);
         self.sig.write(buf);
         self.confirmation.write(buf);
     }
 }
 
-impl<S: Signature, K: Kem> Read for SynAck<S, K> {
+impl<S: Signature, K: Exchange> Read for SynAck<S, K> {
     type Cfg = S::Cfg;
 
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
         Ok(Self {
             time_ms: ReadExt::read(buf)?,
-            ct: ReadExt::read(buf)?,
+            reply: ReadExt::read(buf)?,
             sig: Read::read_cfg(buf, cfg)?,
             confirmation: ReadExt::read(buf)?,
         })
@@ -239,27 +243,27 @@ impl<S: Signature, K: Kem> Read for SynAck<S, K> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Signature, K: Kem> arbitrary::Arbitrary<'_> for SynAck<S, K>
+impl<S: Signature, K: Exchange> arbitrary::Arbitrary<'_> for SynAck<S, K>
 where
     S: for<'a> arbitrary::Arbitrary<'a>,
-    K::Ciphertext: for<'a> arbitrary::Arbitrary<'a>,
+    K::Reply: for<'a> arbitrary::Arbitrary<'a>,
+    K::Confirmation: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         Ok(Self {
             time_ms: u.arbitrary()?,
-            ct: u.arbitrary()?,
+            reply: u.arbitrary()?,
             sig: u.arbitrary()?,
             confirmation: u.arbitrary()?,
         })
     }
 }
 
-/// Third handshake message sent by the dialer.
-/// Contains dialer's confirmation tag to complete the handshake.
+/// The dialer's confirmation tag for a KEM exchange.
 #[cfg_attr(test, derive(PartialEq))]
 #[cfg_attr(feature = "arbitrary", derive(Debug, arbitrary::Arbitrary))]
 pub struct Ack {
-    confirmation: Summary,
+    pub(super) confirmation: Summary,
 }
 
 impl FixedSize for Ack {
@@ -283,50 +287,57 @@ impl Read for Ack {
 }
 
 /// State maintained by the dialer during handshake.
-/// Retains the decapsulation key, peer identity, and protocol transcript.
-pub struct DialState<P, K: Kem = X25519> {
-    dk: K::DecapsulationKey,
+/// Retains the private state of the offer until the listener authenticates its reply.
+pub struct DialState<P, K: Exchange = X25519, H: Hasher = Blake3> {
+    private: K::Dial,
     peer_identity: P,
-    transcript: Transcript,
+    transcript: Transcript<H>,
     ok_timestamps: Range<u64>,
 }
 
 /// State maintained by the listener during handshake.
-/// Retains the secret transcript until the dialer's confirmation is verified.
-pub struct ListenState {
-    transcript: Transcript,
-}
+/// Withholds the session until [listen_end] verifies the dialer's acknowledgement.
+pub struct ListenState<K: Exchange = X25519, H: Hasher = Blake3>(K::Pending<H>);
 
-/// Inputs that start a dialer or listener: the namespace, timing bounds, identities, and
-/// [Version]. `K` is the KEM both peers run.
-pub struct Context<S, P, K: Kem = X25519> {
-    kem: PhantomData<fn() -> K>,
+/// Local inputs for starting a handshake. Both peers must agree on the namespace,
+/// [Version], exchange `K` and transcript hasher `H`.
+pub struct Context<S, P, K: Exchange = X25519, H: Hasher = Blake3> {
+    exchange: PhantomData<fn() -> K>,
     version: Version,
-    transcript: Transcript,
+    transcript: Transcript<H>,
     current_time: u64,
     ok_timestamps: Range<u64>,
     my_identity: S,
     peer_identity: P,
 }
 
-impl<S, P, K: Kem> Context<S, P, K> {
+impl<S, P, K: Exchange, H: Hasher> Context<S, P, K, H> {
     /// Creates a context from the application namespace, the local time, the accepted range of
     /// peer timestamps (both in milliseconds), the local signer, the expected peer identity, and
-    /// the [Version].
+    /// the version. A KEM runs under any [Version]. Authentication takes only
+    /// [V2](super::authentication::V2).
     pub fn new(
         namespace: &[u8],
         current_time_ms: u64,
         ok_timestamps: Range<u64>,
         my_identity: S,
         peer_identity: P,
-        version: Version,
+        version: K::Version,
     ) -> Self {
-        let transcript = modes![version].map_or_else(
-            || Transcript::new(namespace, version.transcript()).fork(version.namespace()),
-            |modes| signed::start_transcript(namespace, version.namespace(), modes.encode()),
-        );
+        let version = version.into();
+        let mut transcript =
+            Transcript::<H>::new(namespace, version.transcript()).fork(version.namespace());
+        if let Some(modes) = modes![version] {
+            transcript.commit(modes.encode());
+        }
+
+        // V2 names its exchange. Earlier versions run only a KEM and omit it.
+        if matches!(version, Version::V2(_)) {
+            transcript = transcript.fork(K::NAMESPACE);
+        }
+        K::bind(&mut transcript);
         Self {
-            kem: PhantomData,
+            exchange: PhantomData,
             version,
             transcript,
             current_time: current_time_ms,
@@ -342,11 +353,11 @@ impl<S, P, K: Kem> Context<S, P, K> {
 ///
 /// `names` holds the dialer's own name and the name it dials. [Version::V2] commits them, and
 /// [Version::V0] and [Version::V1] ignore them.
-pub fn dial_start<S: Signer, P: PublicKey, K: Kem>(
+pub fn dial_start<S: Signer, P: PublicKey, K: Exchange, H: Hasher>(
     rng: impl CryptoRng,
-    ctx: Context<S, P, K>,
+    ctx: Context<S, P, K, H>,
     names: Names<'_>,
-) -> (DialState<P, K>, Syn<<S as Signer>::Signature, K>) {
+) -> (DialState<P, K, H>, Syn<S::Signature, K>) {
     let Context {
         version,
         current_time,
@@ -357,8 +368,8 @@ pub fn dial_start<S: Signer, P: PublicKey, K: Kem>(
         ..
     } = ctx;
 
-    // Generate a fresh encapsulation key and commit the first handshake fields.
-    let (dk, ek) = K::generate(rng);
+    // Sign the fresh offer under the selected identities and names.
+    let (private, offer) = K::offer(rng);
     version.commit_names(&mut transcript, names.local, names.peer);
     let sig = version
         .syn_summary(
@@ -366,33 +377,33 @@ pub fn dial_start<S: Signer, P: PublicKey, K: Kem>(
             current_time,
             &my_identity.public_key(),
             &peer_identity,
-            ek.encode(),
+            offer.encode(),
         )
         .sign(&my_identity);
     (
         DialState {
-            dk,
+            private,
             peer_identity,
             transcript,
             ok_timestamps,
         },
         Syn {
             time_ms: current_time,
-            ek,
+            offer,
             sig,
         },
     )
 }
 
 /// Completes a handshake as the dialer.
-/// Verifies the listener's [SynAck] and returns the [Ack] to send and the confirmed secret
-/// transcript. The caller must send [Ack] before using the transcript for application data.
-pub fn dial_end<P: PublicKey, K: Kem>(
-    state: DialState<P, K>,
-    msg: SynAck<<P as Verifier>::Signature, K>,
-) -> Result<(Ack, Transcript), Error> {
+/// Verifies the listener's [SynAck]. Send the returned acknowledgement before using the
+/// session for application data.
+pub fn dial_end<P: PublicKey, K: Exchange, H: Hasher>(
+    state: DialState<P, K, H>,
+    msg: SynAck<P::Signature, K>,
+) -> Result<(K::Ack, K::Output<H>), Error> {
     let DialState {
-        dk,
+        private,
         peer_identity,
         mut transcript,
         ok_timestamps,
@@ -402,31 +413,15 @@ pub fn dial_end<P: PublicKey, K: Kem>(
     if !ok_timestamps.contains(&msg.time_ms) {
         return Err(Error::InvalidTimestamp(msg.time_ms, ok_timestamps));
     }
-    if !signed::commit_syn_ack(&mut transcript, msg.time_ms, msg.ct.encode())
+    if !transcript
+        .commit(msg.time_ms.encode())
+        .commit(msg.reply.encode())
         .verify(&peer_identity, &msg.sig)
     {
         return Err(Error::InvalidSignature);
     }
 
-    // Commit the shared secret, then derive the confirmations from the transcript.
-    let Some(shared) = K::decapsulate(dk, &msg.ct) else {
-        return Err(Error::InvalidEphemeralKey);
-    };
-    shared.expose(|secret| transcript.commit(secret.as_ref()));
-    let confirmation_l2d = transcript.fork(LABEL_CONFIRMATION_L2D).summarize();
-    let confirmation_d2l = transcript.fork(LABEL_CONFIRMATION_D2L).summarize();
-
-    // Accept the listener only if it derived the same transcript.
-    if msg.confirmation != confirmation_l2d {
-        return Err(Error::InvalidConfirmation);
-    }
-
-    Ok((
-        Ack {
-            confirmation: confirmation_d2l,
-        },
-        transcript,
-    ))
+    K::finish_dial(private, msg.reply, msg.confirmation, transcript)
 }
 
 /// Processes the first handshake message as the listener.
@@ -434,12 +429,13 @@ pub fn dial_end<P: PublicKey, K: Kem>(
 ///
 /// `names` holds the listener's own name and the name the dialer claims. [Version::V2] commits
 /// them, and [Version::V0] and [Version::V1] ignore them.
-pub fn listen_start<S: Signer, P: PublicKey, K: Kem>(
+#[allow(clippy::type_complexity)]
+pub fn listen_start<S: Signer, P: PublicKey, K: Exchange, H: Hasher>(
     rng: impl CryptoRng,
-    ctx: Context<S, P, K>,
+    ctx: Context<S, P, K, H>,
     names: Names<'_>,
-    msg: Syn<<P as Verifier>::Signature, K>,
-) -> Result<(ListenState, SynAck<<S as Signer>::Signature, K>), Error> {
+    msg: Syn<P::Signature, K>,
+) -> Result<(ListenState<K, H>, SynAck<S::Signature, K>), Error> {
     let Context {
         version,
         current_time,
@@ -461,50 +457,45 @@ pub fn listen_start<S: Signer, P: PublicKey, K: Kem>(
             msg.time_ms,
             &peer_identity,
             &my_identity.public_key(),
-            msg.ek.encode(),
+            msg.offer.encode(),
         )
         .verify(&peer_identity, &msg.sig)
     {
         return Err(Error::InvalidSignature);
     }
 
-    // Encapsulate a fresh secret and sign the listener's timestamp and ciphertext.
-    let Some((ct, shared)) = K::encapsulate(rng, &msg.ek) else {
-        return Err(Error::InvalidEphemeralKey);
-    };
-    let sig = signed::commit_syn_ack(&mut transcript, current_time, ct.encode()).sign(&my_identity);
-
-    // Commit the shared secret and derive the confirmation the dialer must match.
-    shared.expose(|secret| transcript.commit(secret.as_ref()));
-    let confirmation_l2d = transcript.fork(LABEL_CONFIRMATION_L2D).summarize();
-
+    // Generate the reply only after authenticating the dialer.
+    let (response, reply) = K::respond(rng, msg.offer)?;
+    let sig = transcript
+        .commit(current_time.encode())
+        .commit(reply.encode())
+        .sign(&my_identity);
+    let (pending, confirmation) = K::confirm(response, transcript);
     Ok((
-        ListenState { transcript },
+        ListenState(pending),
         SynAck {
             time_ms: current_time,
-            ct,
+            reply,
             sig,
-            confirmation: confirmation_l2d,
+            confirmation,
         },
     ))
 }
 
-/// Completes the handshake as the listener.
-/// Verifies the dialer's confirmation and returns the confirmed secret transcript.
-pub fn listen_end(state: ListenState, msg: Ack) -> Result<Transcript, Error> {
-    let confirmation_d2l = state.transcript.fork(LABEL_CONFIRMATION_D2L).summarize();
-    if msg.confirmation != confirmation_d2l {
-        return Err(Error::InvalidConfirmation);
-    }
-
-    Ok(state.transcript)
+/// Completes a handshake as the listener.
+/// Verifies the dialer's acknowledgement before releasing the session.
+pub fn listen_end<K: Exchange, H: Hasher>(
+    state: ListenState<K, H>,
+    msg: K::Ack,
+) -> Result<K::Output<H>, Error> {
+    K::finish_listen(state.0, msg)
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
     use crate::{
-        Secret, Signer,
+        Kem, Secret, Signer,
         ed25519::{self, PrivateKey},
         handshake::sake::{EphemeralPublicKey, SecretKey},
         secp256r1::standard,
@@ -711,7 +702,7 @@ mod test {
             let mut rng = test_rng();
             let dialer_crypto = PrivateKey::random(&mut rng);
             let listener_crypto = PrivateKey::random(&mut rng);
-            let wrong = Transcript::new(b"wrong", version.transcript()).summarize();
+            let wrong = Transcript::<Blake3>::new(b"wrong", version.transcript()).summarize();
             let start = |rng: &mut _| {
                 let (d_state, msg1) = dial_start(
                     &mut *rng,
@@ -1060,8 +1051,8 @@ mod test {
     }
 
     /// Reconstructs the transcript a listener verifies a [Syn] against, with the dialer identity
-    /// included or omitted before the encapsulation key. Under V2 it commits the scheme byte and
-    /// then the names of [DIALER_NAMES], packet by packet, dialer first.
+    /// included or omitted before the encapsulation key. Under V2 it forks for the KEM, then
+    /// commits the scheme byte and the names of [DIALER_NAMES], packet by packet, dialer first.
     fn syn_transcript<P: PublicKey, K: Kem>(
         version: Version,
         syn: &Syn<P::Signature, K>,
@@ -1076,8 +1067,9 @@ mod test {
                 transcript.commit(&[1][..]);
             }
             Version::V2(scheme) => {
+                transcript.commit(&[2][..]);
+                transcript = transcript.fork(b"_COMMONWARE_CRYPTOGRAPHY_SAKE_KEM");
                 transcript
-                    .commit(&[2][..])
                     .commit(&[scheme][..])
                     .commit(&b"dialer"[..])
                     .commit(&b"listener"[..]);
@@ -1089,7 +1081,7 @@ mod test {
         if let Some(dialer) = dialer {
             transcript.commit(dialer.encode());
         }
-        transcript.commit(syn.ek.encode());
+        transcript.commit(syn.offer.encode());
         transcript
     }
 
@@ -1174,7 +1166,7 @@ mod test {
             // The dialer decapsulates with a key the ciphertext was not made for. It accepts the
             // signature and rejects the confirmation.
             let state = DialState {
-                dk: K::generate(&mut rng).0,
+                private: K::generate(&mut rng).0,
                 ..state
             };
             assert!(

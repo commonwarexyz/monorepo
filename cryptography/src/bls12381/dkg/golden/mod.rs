@@ -127,7 +127,7 @@
 mod evrf;
 
 use crate::{
-    Signer as _, Verifier as _,
+    Blake3, Signer as _, Verifier as _,
     bls12381::primitives::{
         group::{G1, Private, Scalar, ScalarReadCfg, Share, SmallScalar},
         sharing::{Mode, ModeVersion, Sharing},
@@ -359,7 +359,7 @@ impl Info {
             .map(|previous| dealer_quorum.max(previous.quorum()))
             .unwrap_or(dealer_quorum);
         let summary = {
-            let mut transcript = Transcript::new(NAMESPACE, Version::V1);
+            let mut transcript = Transcript::<Blake3>::new(NAMESPACE, Version::V1);
             transcript
                 .commit(namespace)
                 .commit(round.encode())
@@ -771,7 +771,7 @@ impl SignedDealerLog {
     }
 
     fn signature_message(info: &Info, log: &DealerLog) -> Vec<u8> {
-        Transcript::resume(*info.summary(), Version::V1)
+        Transcript::<Blake3>::resume(*info.summary(), Version::V1)
             .fork(b"dealer log")
             .commit(log.encode())
             .summarize()
@@ -1168,7 +1168,7 @@ mod test_plan {
             let Some(&shift) = self.shift_degrees.get(&dealer) else {
                 return false;
             };
-            let degree = N3f1::quorum(self.num_players).saturating_sub(1);
+            let degree = N3f1::quorum(NZU32!(self.num_players)).saturating_sub(1);
             let new_degree = (degree as i32 + shift).max(0) as u32;
             new_degree != degree
         }
@@ -1185,14 +1185,8 @@ mod test_plan {
         }
 
         fn expect_failure(&self) -> bool {
-            let required = N3f1::quorum(self.num_dealers);
-            let previous_quorum = if self.reshare {
-                // In reshare, dealers == players from previous round.
-                N3f1::quorum(self.num_dealers)
-            } else {
-                0
-            };
-            let required = required.max(previous_quorum);
+            // In a reshare the dealers are the previous players, so both thresholds agree.
+            let required = N3f1::quorum(NZU32!(self.num_dealers));
             self.honest_dealer_count() < required
         }
 

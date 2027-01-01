@@ -8,6 +8,8 @@ use crate::fn_dsa::{
     vrfy_key_size,
 };
 use commonware_formatting::from_hex;
+use core::ops::Range;
+use rstest::rstest;
 
 fn self_test_inner<KG: KeyPairGenerator, SK: SigningKey, VK: VerifyingKey>(logn: u32) {
     let mut kg = KG::default();
@@ -234,19 +236,29 @@ fn inner_kat<KG: KeyPairGenerator, SK: SigningKey, VK: VerifyingKey>(
     sh.digest()
 }
 
-#[test]
-fn test_kat() {
-    for i in 0..KAT.len() {
-        let logn = (i as u32) + 2;
-        for j in 0..KAT[i].len() {
-            let r = if logn <= 8 {
-                inner_kat::<KeyPairGeneratorWeak, SigningKeyWeak, VerifyingKeyWeak>(logn, j as u32)
-            } else {
-                inner_kat::<KeyPairGeneratorStandard, SigningKeyStandard, VerifyingKeyStandard>(
-                    logn, j as u32,
-                )
-            };
-            assert!(r[..] == from_hex(KAT[i][j]).unwrap());
-        }
+#[rstest]
+#[case::logn_2(2, 0..10)]
+#[case::logn_3(3, 0..10)]
+#[case::logn_4(4, 0..10)]
+#[case::logn_5(5, 0..10)]
+#[case::logn_6(6, 0..10)]
+#[case::logn_7(7, 0..10)]
+#[case::logn_8(8, 0..10)]
+#[case::logn_9_lo(9, 0..5)]
+#[case::logn_9_hi(9, 5..10)]
+#[case::logn_10_lo(10, 0..5)]
+#[case::logn_10_hi(10, 5..10)]
+fn test_kat(#[case] logn: u32, #[case] seeds: Range<usize>) {
+    let i = (logn - 2) as usize;
+    assert_eq!(KAT[i].len(), 10);
+    for j in seeds {
+        let r = if logn <= 8 {
+            inner_kat::<KeyPairGeneratorWeak, SigningKeyWeak, VerifyingKeyWeak>(logn, j as u32)
+        } else {
+            inner_kat::<KeyPairGeneratorStandard, SigningKeyStandard, VerifyingKeyStandard>(
+                logn, j as u32,
+            )
+        };
+        assert!(r[..] == from_hex(KAT[i][j]).unwrap());
     }
 }

@@ -327,7 +327,7 @@ mod tests {
             self.register(0, 1);
             self.spawn(1).await;
             let (id, channels) = self.ready().await;
-            let _ = channels.send(answer());
+            assert!(channels.send(answer()).is_ok());
             self.register(1, 2);
             self.context.sleep(COOLDOWN).await;
             id
@@ -393,7 +393,7 @@ mod tests {
             );
 
             // Once the router answers, the old connection closes and the new one stays.
-            let _ = channels.send(answer());
+            assert!(channels.send(answer()).is_ok());
             harness.released(old).await;
             context.sleep(Duration::from_secs(1)).await;
             assert!(
@@ -462,8 +462,7 @@ mod tests {
         });
     }
 
-    /// Checks that a replacement the tracker revokes while the router has not answered for it
-    /// does not close the old connection, which stays routed.
+    /// Revoking a replacement while the router's reply is pending leaves the old link open.
     #[test]
     fn test_revoked_replacement_keeps_old_connection() {
         deterministic::Runner::default().start(|context| async move {
@@ -482,7 +481,7 @@ mod tests {
             let _ = harness.tracker.dialable().await;
 
             // Once the router answers, the replacement closes and the old connection stays.
-            let _ = channels.send(answer());
+            assert!(channels.send(answer()).is_ok());
             harness.released(new).await;
             context.sleep(Duration::from_secs(1)).await;
             assert!(

@@ -396,14 +396,19 @@ Two cases sit outside plain stateless child operations:
 
 ### Testing
 
-When testing an operation, check both that it agrees across backends and that it
-matches an independent reference implementation. The testing helpers
-`check_consistent`, `check_dispatch`, and `test_dispatch` are `ALPHA`.
+Enable `commonware-simd`'s `test-utils` feature in your dev-dependencies to use
+the `ALPHA` helpers `check_consistent`, `check_dispatch`, and `test_dispatch`.
+If a fuzz target calls these helpers outside a test build, enable
+`commonware-simd/test-utils` in the target's crate as well.
+
+Check that an operation agrees across backends and matches an independent
+reference implementation.
 
 Use `check_consistent` in a fuzz test to compare all emulated backends. Using
 the `Add` operation above:
 
 ```rust
+# #[cfg(feature = "test-utils")]
 # #[cfg(not(any(
 #     commonware_stability_BETA,
 #     commonware_stability_GAMMA,
@@ -437,8 +442,11 @@ minifuzz::test(|u| {
 
 The factory must create equivalent inputs each time, including fresh mutable
 buffers. Include observable buffer changes in the output so they are compared.
-These checks exercise different lane counts and specialized algorithm paths;
-agreement alone does not prove that the algorithm is correct.
+These checks exercise different lane counts and specialized algorithm paths.
+Agreement alone does not prove that the algorithm is correct. `check_consistent`
+returns the portable scalar output after all emulated backends agree, so callers
+can compare the returned value against a reference without running
+`test_dispatch` a second time.
 
 For deterministic unit tests whose input is `Copy` (typically a shared
 reference `&Op`), `check_dispatch` runs every emulated backend plus the
@@ -446,6 +454,7 @@ backend selected by `dispatch`, asserts that all results match, and returns
 the result:
 
 ```rust
+# #[cfg(feature = "test-utils")]
 # #[cfg(not(any(
 #     commonware_stability_BETA,
 #     commonware_stability_GAMMA,
@@ -474,6 +483,7 @@ assert_eq!(check_dispatch(Add(u64::MAX, 1)), 0);
 Use `test_dispatch` to compare the portable scalar result against a reference:
 
 ```rust
+# #[cfg(feature = "test-utils")]
 # #[cfg(not(any(
 #     commonware_stability_BETA,
 #     commonware_stability_GAMMA,

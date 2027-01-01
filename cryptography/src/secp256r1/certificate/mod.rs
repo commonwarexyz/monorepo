@@ -10,9 +10,8 @@ pub type Certificate = individual::Certificate<Signature>;
 
 /// Generates a Secp256r1 signing scheme wrapper for a specific protocol.
 ///
-/// This macro creates a complete wrapper struct with constructors, `Scheme` trait
-/// implementation, and a `fixture` function for testing when this crate's `mocks` feature is
-/// enabled.
+/// The generated `Scheme` implements [`crate::certificate::Signer`]. The `mocks` feature
+/// also generates a `fixture` function for tests.
 ///
 /// # Parameters
 ///

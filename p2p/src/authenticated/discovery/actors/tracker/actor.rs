@@ -34,6 +34,9 @@ pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S> {
     /// The maximum number of peer address records allowed in a single message.
     peer_gossip_max_count: usize,
 
+    /// The largest message, in bytes, that a connection carries.
+    max_frame_size: usize,
+
     /// The mailbox for the actor.
     ///
     /// We use this to support sending a [`Message::Release`] message to the actor
@@ -97,6 +100,7 @@ where
         let actor = Self {
             context: ContextCell::new(context),
             peer_gossip_max_count: cfg.peer_gossip_max_count,
+            max_frame_size: cfg.max_frame_size,
             receiver,
             directory,
             mailboxes: Mailboxes::new(),
@@ -250,18 +254,20 @@ where
                     return;
                 };
 
-                // Truncate to a random selection of peers if we have too many infos
-                let max = self.peer_gossip_max_count;
-                if infos.len() > max {
+                // Send a random selection of peers if one message cannot carry all infos. The
+                // frame always fits at least one.
+                let max = self.peer_gossip_max_count.min(infos.len());
+                if max < infos.len()
+                    || types::count_fitting(&infos, self.max_frame_size) < infos.len()
+                {
                     // `partial_shuffle` places the `max` sampled elements at the end of the slice.
                     let _ = infos.partial_shuffle(self.context.as_mut(), max);
                     infos.drain(..infos.len() - max);
+                    infos.truncate(types::count_fitting(&infos, self.max_frame_size));
                 }
 
-                // Send the info. A peer set has one protocol, so its records are all of one
-                // format. Legacy records go out as legacy Peers, which peers that know no suites
-                // can read. Named records go out as NamedPeers for the set the bit vector names,
-                // so the requester verifies each record under the suite that set registers.
+                // A peer set has one record format. Only NamedPeers carries the set index
+                // the receiver needs to look up each peer's verification key.
                 let Some(first) = infos.first() else {
                     return;
                 };
@@ -389,6 +395,7 @@ mod tests {
     use crate::{
         Ingress, Manager, PeerSet, Provider, TrackedPeers,
         authenticated::discovery::{
+            Signatures,
             actors::{peer, tracker},
             types,
         },
@@ -448,6 +455,7 @@ mod tests {
             tracked_peer_sets: NZUsize!(2),
             peer_connection_cooldown: Duration::from_millis(200),
             peer_gossip_max_count: 5,
+            max_frame_size: 64 * 1024,
             dial_fail_limit: 1,
             block_duration: Duration::from_secs(100),
         }
@@ -611,7 +619,10 @@ mod tests {
             };
             assert_eq!(tracker_info.name, tracker_pk);
             assert_eq!(tracker_info.ingress, cfg.myself.ingress);
-            assert!(cfg.myself.keys.verify_keyed(
+            let Signatures::Both { verify_keyed, .. } = cfg.myself.keys.signatures() else {
+                panic!("expected keyed and named signatures");
+            };
+            assert!(verify_keyed(
                 &tracker_info.name,
                 NonEmptyBytes::new(&ip_namespace).unwrap(),
                 &(tracker_info.ingress.clone(), tracker_info.timestamp).encode(),
@@ -1422,7 +1433,7 @@ mod tests {
             let (mut signer1, peer1_pk) = new_signer_and_pk(1);
             let (_signer2, peer2_pk) = new_signer_and_pk(2);
 
-            // Rejection closes this attempt without sending Kill.
+            // Rejection closes the mailbox without sending a kill signal.
             let (peer_mailbox1, mut peer_receiver1) =
                 peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
             assert!(
@@ -1545,12 +1556,20 @@ mod tests {
         });
     }
 
-    #[test]
-    fn test_bit_vec_reply_samples_every_candidate() {
+    /// A reply that can hold one record of three samples every record over time, whether the
+    /// count or the frame leaves the others out. Each record takes 110 bytes.
+    #[rstest]
+    #[case::count(1, 64 * 1024)]
+    #[case::frame(5, 200)]
+    fn test_bit_vec_reply_samples_every_candidate(
+        #[case] peer_gossip_max_count: usize,
+        #[case] max_frame_size: usize,
+    ) {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let mut cfg = default_test_config(&context, PrivateKey::from_seed(0), Vec::new());
-            cfg.peer_gossip_max_count = 1;
+            cfg.peer_gossip_max_count = peer_gossip_max_count;
+            cfg.max_frame_size = max_frame_size;
             let TestHarness {
                 mailbox,
                 mut oracle,
@@ -2342,7 +2361,7 @@ mod tests {
 
     /// Checks the form of the reply to a bit vector, which follows the protocol of the set it
     /// asks about (here an even suite is keyed and an odd one named). A set of a keyed suite
-    /// answers with legacy `Peers`. A set of a named suite answers with `NamedPeers` for that set,
+    /// answers with `Peers`. A set of a named suite answers with `NamedPeers` for that set,
     /// holding only records of its suite.
     #[test]
     fn test_reply_format_follows_the_set() {
@@ -2391,14 +2410,14 @@ mod tests {
             mailbox.peers(vec![(types::Signed::Named(named.clone()), 1)]);
             context.sleep(Duration::from_millis(10)).await;
 
-            // Set 0 answers with legacy Peers holding the local record and the peer's.
+            // Set 0 answers with Peers holding the local record and the peer's.
             let ask = |index| types::BitVec {
                 index,
                 bits: BitMap::zeroes(2),
             };
             mailbox.bit_vec(pk.clone(), reservation.id(), ask(0));
             let Some(peer::Message::Peers(peers)) = receiver.replies.recv().await else {
-                panic!("expected legacy Peers for a set of a keyed suite");
+                panic!("expected Peers for a keyed set");
             };
             assert_eq!(peers.len(), 2);
 
@@ -2696,8 +2715,8 @@ mod tests {
         });
     }
 
-    /// Checks that the tracker drops the mailbox of a connected replacement, without sending it
-    /// `Kill`, once the replacement is released while the old reservation is still held.
+    /// Releasing the replacement while the old reservation is held closes the replacement's
+    /// mailbox without sending a kill signal.
     #[test]
     fn test_released_replacement_is_forgotten() {
         let executor = deterministic::Runner::default();
@@ -2717,7 +2736,7 @@ mod tests {
             let _ = mailbox.dialable().await;
             assert!(
                 closed(&mut new_receiver),
-                "a released replacement must be forgotten without Kill"
+                "releasing a replacement must close its mailbox without a kill signal"
             );
             assert!(idle(&mut old_receiver), "the old connection must stay open");
         });
@@ -2773,8 +2792,8 @@ mod tests {
             let _ = mailbox.routed(pk.clone(), id);
             let _ = mailbox.dialable().await;
 
-            // The report sends no Kill. A connection the tracker still holds has nothing pending,
-            // and one it released or withdrew before the report has ended.
+            // The report leaves live connections open. A release closes the channel
+            // without a signal. On revocation we already received the signal above.
             let ended = match before {
                 Before::Session => [false, false],
                 Before::Promoted => [true, false],
@@ -2785,7 +2804,10 @@ mod tests {
                 (&mut new_receiver, ended[1], "replacement"),
             ] {
                 if ended {
-                    assert!(closed(receiver), "the {name} must end without Kill");
+                    assert!(
+                        closed(receiver),
+                        "the {name} must have no pending kill signal"
+                    );
                 } else {
                     assert!(idle(receiver), "the {name} must stay open");
                 }

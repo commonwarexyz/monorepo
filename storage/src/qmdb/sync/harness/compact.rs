@@ -879,6 +879,11 @@ macro_rules! compact_sync_tests {
             }
 
             #[test_traced("WARN")]
+            fn test_compact_advances_pins_across_adjacent_commits() {
+                crate::qmdb::sync::engine::tests::test_compact_advances_pins_across_adjacent_commits::<$harness>();
+            }
+
+            #[test_traced("WARN")]
             fn test_compact_sync_recovers_after_invalid_proof() {
                 crate::qmdb::sync::harness::test_compact_sync_recovers_after_invalid_proof::<$harness>();
             }

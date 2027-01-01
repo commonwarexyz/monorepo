@@ -30,7 +30,7 @@ use futures::{
     future::{Either, pending, ready},
 };
 use std::collections::VecDeque;
-use tracing::{Instrument as _, debug, info_span, warn};
+use tracing::{Instrument as _, debug, info_span};
 
 /// Work selected for one iteration of the processing loop.
 enum Step<M, P> {
@@ -233,15 +233,23 @@ where
     /// The floor prefetch the processor starts reads throughout, including while a proposal
     /// builds or a block finalizes.
     pub async fn run(self) {
-        // The floor prefetch never completes, so serving decides when this returns.
+        // Either the prefetch or the request loop can stop processing.
+        let build_failure = self.processor.build_failure.clone();
         let warm = self.processor.warm();
         select! {
-            _ = warm => {},
+            error = warm => {
+                if !error.is_closed_or_aborted() {
+                    panic!("floor prefetch failed: {error}");
+                }
+            },
             _ = self.serve() => {},
         }
+
+        // A build can report a failure before its task finishes dropping the application.
+        build_failure.check();
     }
 
-    /// Serves requests for [`Self::run`].
+    /// [`Self::run`] drives floor prefetches alongside this request loop.
     #[boxed]
     async fn serve(mut self) {
         let mut pending_prune = None;
@@ -354,10 +362,10 @@ where
                                 durability.barrier.is_none(),
                             ))
                             .instrument(process.clone());
-                        let Some(Applied { barrier, prune }) =
+                        let Some(Ok(Applied { barrier, prune })) =
                             until_stopped(self.context.as_present(), finalize).await
                         else {
-                            warn!(height = block.height().get(), "stopped mid-finalization");
+                            debug!(height = block.height().get(), "stopped mid-finalization");
                             break;
                         };
                         let _process = process.enter();
@@ -408,11 +416,6 @@ where
                 }
             },
         }
-
-        // Shutdown and mailbox closure can race the last flush or proposal.
-        // Observe ready failures without waiting or releasing any receipts.
-        let _ = durability.completion().now_or_never();
-        verifications.check_builds();
     }
 }
 
@@ -460,6 +463,7 @@ mod tests {
         Runner as _, Spawner, Storage, Supervisor as _, deterministic,
         mocks::with_last_budget_unit, reschedule, spawn_cell,
     };
+    use commonware_storage::{journal, mmr, qmdb};
     use commonware_utils::{
         NZU64, NZUsize,
         acknowledgement::{Acknowledgement as _, Exact},
@@ -2566,6 +2570,155 @@ mod tests {
         });
     }
 
+    #[test]
+    fn interrupted_verification_has_no_verdict() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Interrupt the first candidate's storage call while the actor stays live.
+            let (called, entered) = oneshot::channel();
+            let called = Mutex::new(Some(called));
+            let app = TestApp::default().with_process_hook(move || {
+                if let Some(called) = called.lock().take() {
+                    called.send(()).unwrap();
+                    return Err(qmdb::Error::<mmr::Family>::Runtime(RuntimeError::Aborted).into());
+                }
+                Ok(())
+            });
+            let (mut mailbox, _marshal, actor) =
+                spawn_application(&context, "interrupted-verify", app).await;
+            let genesis = TestBlock::new(0, 0);
+            let first = TestBlock::child(&genesis, 1);
+            let mut caller = mailbox.clone();
+            let mut verify = Box::pin(caller.verify(
+                (context.child("first"), first.context()),
+                ancestry::from_iter([digested(first), digested(genesis.clone())]),
+            ));
+            assert!(poll!(&mut verify).is_pending());
+            entered.await.unwrap();
+
+            // The next candidate is rejected. Only its caller receives a verdict.
+            let second = TestBlock::child(&genesis, 2);
+            let valid = mailbox
+                .verify(
+                    (context.child("second"), second.context()),
+                    ancestry::from_iter([digested(second), digested(genesis)]),
+                )
+                .await;
+            assert!(!valid);
+            assert!(poll!(&mut verify).is_pending());
+            drop(verify);
+            actor.abort();
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::closed(|| RuntimeError::Closed)]
+    #[case::aborted(|| RuntimeError::Aborted)]
+    #[case::failed(|| RuntimeError::ReadFailed)]
+    fn interrupted_finalized_read(#[case] error: fn() -> RuntimeError) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // A real read error can arrive in the same poll that signals shutdown.
+            let stop = context.child("stop");
+            let app = TestApp::default().with_process_hook(move || {
+                if !error().is_closed_or_aborted() {
+                    let _ = stop.child("signal").stop(0, None).now_or_never();
+                }
+                Err(qmdb::Error::<mmr::Family>::Journal(journal::Error::Runtime(error())).into())
+            });
+            let control = FlushControl::default();
+            let databases = Single::from(TestDb::gated(control.clone()));
+            let (mut mailbox, _guards, processing) =
+                application_processing(&context, "finalize-read", app, databases).await;
+            let (ack, receipt) = Exact::handle();
+            let block = TestBlock::child(&TestBlock::new(0, 0), 1);
+            let _ = mailbox.report(Update::Block(digested(block), ack));
+
+            // Neither exit may apply the block or acknowledge it to Marshal.
+            let result = std::panic::AssertUnwindSafe(processing.run())
+                .catch_unwind()
+                .await;
+            assert_eq!(control.applied.load(Ordering::Relaxed), 0);
+            assert!(receipt.await.is_err());
+            if error().is_closed_or_aborted() {
+                result.expect("interruption must stop processing quietly");
+            } else {
+                let failure = result.expect_err("a failed read must stop the owner");
+                let message = failure.downcast_ref::<String>().unwrap();
+                assert!(
+                    message.contains("journal error: runtime error: read failed"),
+                    "{message}"
+                );
+            }
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::build(true)]
+    #[case::verify(false)]
+    #[should_panic(expected = "storage failure: injected")]
+    fn execution_failure_during_shutdown(#[case] build: bool) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Signal shutdown during the application call, after the actor chose to poll it.
+            let stop = context.child("stop");
+            let fail = move || {
+                let _ = stop.child("signal").stop(0, None).now_or_never();
+                Err(ExecutionError::Fatal("injected".into()))
+            };
+            let app = if build {
+                TestApp::default().with_build_hook(fail)
+            } else {
+                TestApp::default().with_process_hook(fail)
+            };
+            let (mut mailbox, _guards, processing) =
+                application_processing(&context, "execution-failure", app, test_databases()).await;
+
+            // Keep the request alive until the actor observes the failure.
+            let genesis = TestBlock::new(0, 0);
+            let block = TestBlock::child(&genesis, 1);
+            let request = (context.child("request"), block.context());
+            if build {
+                let mut proposal = Box::pin(mailbox.propose(
+                    request,
+                    ancestry::from_iter([digested(genesis)]),
+                    (),
+                ));
+                assert!(poll!(&mut proposal).is_pending());
+                processing.run().await;
+            } else {
+                let mut verification = Box::pin(mailbox.verify(
+                    request,
+                    ancestry::from_iter([digested(block), digested(genesis)]),
+                ));
+                assert!(poll!(&mut verification).is_pending());
+                processing.run().await;
+            }
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::closed(RuntimeError::Closed)]
+    #[case::aborted(RuntimeError::Aborted)]
+    #[should_panic(expected = "floor prefetch failed")]
+    #[case::failed(RuntimeError::ReadFailed)]
+    fn floor_prefetch_error_stops_processing(#[case] error: RuntimeError) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Hold the block's sync open while the floor read runs.
+            let (mut mailbox, control, _subscriber, _marshal, actor) =
+                spawn_processing(&context, "prefetch-error", None).await;
+            let (release, read) = oneshot::channel();
+            *control.prefetch.lock() = Some(Handle::from_receiver(read));
+            let block = TestBlock::child(&TestBlock::new(0, 0), 1);
+            let (ack, waiter) = Exact::handle();
+            let _ = mailbox.report(Update::Block(digested(block), ack));
+            control.prefetched_at_least(1).await;
+            let _flush = control.next_flush().await;
+
+            // An interruption stops processing without acknowledging the block.
+            release.send(Err(error)).unwrap();
+            actor.await.unwrap();
+            assert!(waiter.await.is_err());
+        });
+    }
+
     /// A floor prefetch that a verification starts while a proposal builds runs before the build
     /// finishes.
     #[test]
@@ -3076,10 +3229,15 @@ mod tests {
         });
     }
 
-    /// A stopped flush cancels receipts without hiding a settled application
-    /// failure or waiting for an unrelated acquisition.
+    /// An interrupted storage call cancels receipts. The actor still owns a build
+    /// failure it has already recorded.
     #[rstest::rstest]
-    fn interrupted_flush_observes_completed_build(#[values(true, false)] fatal: bool) {
+    #[case::flush(false)]
+    #[case::prefetch(true)]
+    fn interrupted_storage_observes_completed_build(
+        #[case] prefetch: bool,
+        #[values(true, false)] fatal: bool,
+    ) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             // The actor polls the application only through the child handle.
             let (started, entered) = oneshot::channel();
@@ -3092,6 +3250,8 @@ mod tests {
                 Ok(())
             });
             let control = FlushControl::default();
+            let (interrupt, read) = oneshot::channel();
+            *control.prefetch.lock() = Some(Handle::from_receiver(read));
             let databases = Single::from(TestDb::gated(control.clone()));
             let (mut mailbox, _guards, processing) =
                 application_processing(&context, "build-flush", app, databases).await;
@@ -3112,7 +3272,7 @@ mod tests {
                 Box::pin(verifier.verify((context.child("verify"), two.context()), unavailable));
             assert!(poll!(&mut waiting).is_pending());
 
-            // Let the build settle, then close the flush before polling the actor again.
+            // Let the build settle before interrupting either storage call.
             let mut proposal = Box::pin(mailbox.propose(
                 (context.child("propose"), two.context()),
                 ancestry::from_iter([digested(one)]),
@@ -3126,7 +3286,11 @@ mod tests {
             assert_eq!(application_tasks(&context), (1, 0));
             assert!(!gate.lock().wakers.is_empty());
             assert!(poll!(&mut receipt).is_pending());
-            drop(release);
+            if prefetch {
+                interrupt.send(Err(RuntimeError::Closed)).unwrap();
+            } else {
+                drop(release);
+            }
 
             // Only the completed application failure can take down the actor.
             let result = actor.await;
@@ -3138,7 +3302,7 @@ mod tests {
                     .expect("build failure must carry a message");
                 assert!(message.contains("injected build failure"), "{message}");
             } else {
-                result.expect("an interrupted flush must stop cleanly");
+                result.expect("an interrupted storage call must stop cleanly");
             }
         });
     }
@@ -5097,6 +5261,12 @@ mod tests {
                 waiter2.await.is_err(),
                 "shutdown must cancel the dirty acknowledgement",
             );
+
+            // The consensus task can observe actor exit before its own cancellation.
+            assert!(
+                poll!(&mut verify).is_pending(),
+                "shutdown cannot decide validity"
+            );
         });
     }
 
@@ -5276,8 +5446,7 @@ mod tests {
             )
             .await;
 
-            // The only request for block 1 arrives during apply. It must find the
-            // previous snapshot and be able to wait for the new one.
+            // A request for block 1 arrives during apply, before the writer publishes it.
             let (applying, resume) = TestDb::gate_next_apply();
             let (acknowledgement, mut waiter1) = Exact::handle();
             let _ = mailbox.report(Update::Block(
@@ -5285,12 +5454,12 @@ mod tests {
                 acknowledgement,
             ));
             applying.await.unwrap();
-            let (current, first) = subscriber.for_serve().unwrap();
-            assert_eq!(current, (0, None));
+            assert_eq!(subscriber.latest(), Some((0, None)));
+            let first = subscriber.for_serve(|&(tip, _)| tip < 1).unwrap();
             let mut first = std::pin::pin!(first);
             assert!(
                 poll!(&mut first).is_pending(),
-                "a miss during apply must wait for publication"
+                "the request must wait for publication"
             );
             resume.send(()).unwrap();
             assert_eq!(first.await, Some((1, None)));
@@ -5304,10 +5473,10 @@ mod tests {
             control.applied_at_least(2).await;
 
             // Block 1's snapshots already published while its flush is parked.
-            let (current, next) = subscriber.for_serve().unwrap();
+            let next = subscriber.for_serve(|&(tip, _)| tip < 2).unwrap();
             assert_eq!(
-                current,
-                (1, None),
+                subscriber.latest(),
+                Some((1, None)),
                 "snapshots must serve before their flush completes",
             );
             let mut next = std::pin::pin!(next);
@@ -5388,19 +5557,30 @@ mod tests {
             ));
             let release1 = control.next_flush().await;
 
+            let second = TestBlock::child(&TestBlock::new(1, 1), 2);
             let (acknowledgement, waiter2) = Exact::handle();
-            let _ = mailbox.report(Update::Block(
-                digested(TestBlock::child(&TestBlock::new(1, 1), 2)),
-                acknowledgement,
-            ));
+            let _ = mailbox.report(Update::Block(digested(second.clone()), acknowledgement));
             control.applied_at_least(2).await;
             assert!(
                 control.flushes.lock().is_empty(),
                 "the pending barrier must cover block 2 without starting a second flush",
             );
+
+            // The actor has an unanswered verification in its inbox when the flush is interrupted.
+            let third = digested(TestBlock::child(&second, 3));
+            let queued = Arc::downgrade(&third.inner_shared());
+            let mut verify = Box::pin(mailbox.verify(
+                (context.child("verify"), third.context()),
+                ancestry::from_iter([third, digested(second)]),
+            ));
+            assert!(poll!(&mut verify).is_pending());
+            assert!(queued.upgrade().is_some());
             drop(release1);
 
+            // The runtime is still live. Neither a verdict nor an acknowledgement is justified.
             actor.await.expect("processing actor should stop");
+            assert!(poll!(&mut verify).is_pending());
+            assert!(queued.upgrade().is_none());
             assert!(control.flushes.lock().is_empty());
             assert!(
                 waiter1.await.is_err(),
@@ -5611,12 +5791,12 @@ mod tests {
         });
     }
 
-    /// A ready failure must win even if the actor could take another block or exit.
+    /// A live actor sees the failed flush before reading its mailbox. A stop cancels the wait.
     #[rstest::rstest]
     #[case::mailbox_closed(false, false)]
     #[case::next_block(true, false)]
     #[case::shutdown(false, true)]
-    fn flush_failure_precedes_ingress_or_exit(#[case] report: bool, #[case] stop: bool) {
+    fn flush_failure_races_ingress_or_shutdown(#[case] report: bool, #[case] stop: bool) {
         let config = deterministic::Config::new()
             .with_timeout(Some(Duration::from_secs(10)))
             .with_catch_panics(true);
@@ -5641,8 +5821,12 @@ mod tests {
             }
             flush.send(Err(RuntimeError::WriteFailed)).unwrap();
 
-            // No further mutation or acknowledgement may pass the failure.
-            assert!(matches!(actor.await, Err(RuntimeError::Exited)));
+            // Neither exit may apply another block or release the receipt.
+            if stop {
+                actor.await.expect("shutdown cancels the flush wait");
+            } else {
+                assert!(matches!(actor.await, Err(RuntimeError::Exited)));
+            }
             assert_eq!(control.applied.load(Ordering::Relaxed), 1);
             assert!(receipt.await.is_err());
         });
@@ -6285,7 +6469,8 @@ mod tests {
             for block in &chain[1..] {
                 let applied = processor
                     .finalize(&context, &marshal.mailbox, &digested(block.clone()), true)
-                    .await;
+                    .await
+                    .unwrap();
                 assert!(applied.barrier.unwrap().durable().await);
             }
 

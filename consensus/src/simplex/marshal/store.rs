@@ -1,7 +1,8 @@
 //! Interfaces for stores of finalized certificates and blocks.
 //!
 //! The marshal actor owns both stores. [CertificateReader] and [BlockReader] serve heights while
-//! the actor writes.
+//! the actor writes. The reader task checks both height lookups and prepared reads for
+//! [interruptions](StorageError::is_closed_or_aborted).
 //!
 //! Here height 4 ends a section of a prunable store.
 //!
@@ -25,10 +26,11 @@ use commonware_cryptography::{
 };
 use commonware_runtime::{Clock, Handle, Metrics, Storage};
 use commonware_storage::{
+    Error as StorageError,
     archive::{self, Archive, Identifier, Lookup, immutable, prunable},
     translator::Translator,
 };
-use std::{error::Error, future::Future};
+use std::future::Future;
 
 /// Reads [finalizations](Finalization) by height while the [Certificates] store accepts writes.
 ///
@@ -36,7 +38,7 @@ use std::{error::Error, future::Future};
 /// - A hit must match the stored value. Unless pruned, a write must be visible by the time its sync
 ///   completes. It may become visible earlier.
 /// - Reads started after [prune](Certificates::prune) returns must miss any height it removed.
-/// - Reads started after the store drops must miss or return an error.
+/// - A read started after the store drops reports a miss or an interruption.
 pub trait CertificateReader: Send + Sync {
     /// The type of [Digest] included in consensus certificates.
     type Commitment: Digest;
@@ -45,7 +47,7 @@ pub trait CertificateReader: Send + Sync {
     type Verifier: Verifier;
 
     /// Error returned when a read fails.
-    type Error: Error + Send;
+    type Error: StorageError + Send;
 
     /// Retrieve the [Finalization] at `height`.
     ///
@@ -61,29 +63,29 @@ pub trait CertificateReader: Send + Sync {
     > + Send;
 }
 
+/// Height lookups and prepared digest reads return `Ok(None)` when their view has no match.
+type BlockReadResult<R> = Result<Option<<R as BlockReader>::Block>, <R as BlockReader>::Error>;
+
 /// Reads finalized [blocks](Block) by height while the [Blocks] store accepts writes.
 ///
 /// - Reads must not wait for writes or block mutations.
 /// - A hit must match the stored value. Unless pruned, a write must be visible by the time its sync
 ///   completes. It may become visible earlier.
 /// - Reads started after [prune](Blocks::prune) returns must miss any height it removed.
-/// - Reads started after the store drops must miss or return an error.
+/// - A read started after the store drops reports a miss or an interruption.
 pub trait BlockReader: Send + Sync {
     /// The type of [Block] that is read, as decoded from storage.
     type Block: Send;
 
     /// Error returned when a read fails.
-    type Error: Error + Send;
+    type Error: StorageError + Send;
 
     /// Retrieve the finalized block at `height`.
     ///
     /// # Returns
     ///
     /// `Ok(Some(block))` if readable, `Ok(None)` on a miss, or `Err` on read failure.
-    fn get(
-        &self,
-        height: Height,
-    ) -> impl Future<Output = Result<Option<Self::Block>, Self::Error>> + Send;
+    fn get(&self, height: Height) -> impl Future<Output = BlockReadResult<Self>> + Send;
 }
 
 /// Durable store for [Finalizations](Finalization) keyed by height and block digest.
@@ -104,7 +106,9 @@ pub trait Certificates: Send + Sync + Sized + 'static {
     type Reader: CertificateReader<Commitment = Self::Commitment, Verifier = Self::Verifier>;
 
     /// Error returned when storing, retrieving, or pruning finalizations.
-    type Error: Error + Send + Sync + 'static;
+    ///
+    /// It reports whether it is an [interruption](StorageError::is_closed_or_aborted) or a failure.
+    type Error: StorageError + Send + Sync + 'static;
 
     /// Returns a reusable reader. Each read observes the effects of syncs and prunes
     /// completed before it started.
@@ -215,7 +219,9 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     type Reader: BlockReader<Block = Self::Block>;
 
     /// Error returned when storing, retrieving, or pruning blocks.
-    type Error: Error + Send + Sync + 'static;
+    ///
+    /// It reports whether it is an [interruption](StorageError::is_closed_or_aborted) or a failure.
+    type Error: StorageError + Send + Sync + 'static;
 
     /// Returns a reusable reader. Each read observes the effects of syncs and prunes
     /// completed before it started.
@@ -227,8 +233,7 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     fn prepare_read_by_digest(
         &self,
         _digest: <Self::Block as Digestible>::Digest,
-    ) -> Lookup<impl Future<Output = Result<Option<Self::Block>, Self::Error>> + Send + 'static>
-    {
+    ) -> Lookup<impl Future<Output = BlockReadResult<Self::Reader>> + Send + 'static> {
         Lookup::Fallback::<std::future::Ready<_>>
     }
 

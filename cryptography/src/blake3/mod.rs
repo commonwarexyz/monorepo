@@ -1,7 +1,7 @@
 //! BLAKE3 implementation of the [Hasher] trait.
 //!
 //! [Hasher::hash_across] lets the [Strategy] partition complete BLAKE3 chunks.
-//! The final batch also hashes any trailing bytes.
+//! The final batch also hashes any trailing bytes. This type uses the `blake3` crate.
 //!
 //! # Example
 //! ```rust
@@ -32,7 +32,10 @@
 use crate::Hasher;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use blake3::Hash;
+use blake3::{
+    Hash,
+    hazmat::{HasherExt as _, Mode, merge_subtrees_non_root, merge_subtrees_root},
+};
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
 use commonware_formatting::Hex;
@@ -42,12 +45,17 @@ use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{
     cmp::Ordering,
     fmt::{Debug, Display},
+    num::NonZeroUsize,
     ops::Deref,
 };
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
+mod transcript;
 mod tree;
+
+pub use transcript::XofReader;
+pub use tree::{Backend, hash_across, hash_many};
 
 /// Re-export [blake3::Hasher] as `CoreBlake3` for external use if needed.
 pub type CoreBlake3 = blake3::Hasher;
@@ -55,9 +63,39 @@ pub type CoreBlake3 = blake3::Hasher;
 const DIGEST_LENGTH: usize = blake3::OUT_LEN;
 
 /// BLAKE3 hasher.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Zeroize)]
 pub struct Blake3 {
     hasher: CoreBlake3,
+}
+
+impl Backend for Blake3 {
+    // The `blake3` crate hashes up to 16 inputs at once. Thirty-two chunks fill that width twice,
+    // and their 16 parents fill it again.
+    const MAX_GATHER_CHUNKS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+
+    fn start(offset: u64) -> Self {
+        let mut state = Self::default();
+        state.hasher.set_input_offset(offset);
+        state
+    }
+
+    fn finish(self) -> [u8; 32] {
+        self.hasher.finalize_non_root()
+    }
+
+    fn hash_subtree(input: &[u8], offset: u64) -> [u8; 32] {
+        let mut hasher = Self::start(offset);
+        hasher.update(input);
+        hasher.finish()
+    }
+
+    fn merge(left: &[u8; 32], right: &[u8; 32], root: bool) -> [u8; 32] {
+        if root {
+            *merge_subtrees_root(left, right, Mode::Hash).as_bytes()
+        } else {
+            merge_subtrees_non_root(left, right, Mode::Hash)
+        }
+    }
 }
 
 impl Hasher for Blake3 {
@@ -72,7 +110,7 @@ impl Hasher for Blake3 {
     }
 
     fn hash_across(parts: &[&[u8]], strategy: &impl Strategy) -> Self::Digest {
-        tree::hash_across(parts, strategy)
+        hash_across::<Self>(parts, strategy)
     }
 
     fn hash_pair(
@@ -90,14 +128,11 @@ impl Hasher for Blake3 {
         messages: &[M],
         strategy: &impl Strategy,
     ) -> Vec<Self::Digest> {
-        if let [message] = messages {
-            return Vec::from([Self::hash_across(&[message.as_ref()], strategy)]);
-        }
-
-        // Each message belongs to one batch. Hash it locally on the selected worker.
-        crate::hash_batches(messages, 1, strategy, |batch| {
-            batch.iter().map(|m| Self::hash(&[m.as_ref()])).collect()
-        })
+        hash_many::<Self, _>(
+            messages,
+            |batch| batch.iter().map(|m| Self::hash(&[m.as_ref()])).collect(),
+            strategy,
+        )
     }
 
     fn update(&mut self, message: &[u8]) -> &mut Self {
@@ -222,7 +257,7 @@ mod tests {
     use commonware_codec::{Copying, DecodeExt, Encode};
     use commonware_parallel::{
         Rayon,
-        mocks::{Explorer, explore},
+        mocks::{Explorer, explore, inline},
         rayon::{ThreadPoolBuilder, Yield},
     };
     use commonware_utils::{NZUsize, TestRng};
@@ -357,6 +392,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hash_many_splits_large_messages() {
+        // Four equal batches split both long messages. Empty inputs sit on the cuts.
+        let strategy = Explorer::parallel(&inline(NZUsize!(4)));
+        let data = random(16 * CHUNK_LEN + 5, 9);
+        let messages = [&data[..0], &data, &[], &[], &data[1..], &[]];
+        let digests = hash_many::<Blake3, _>(
+            &messages,
+            |batch| {
+                assert!(batch.iter().all(|m| m.is_empty()));
+                batch.iter().map(|m| Blake3::hash(&[m])).collect()
+            },
+            &strategy,
+        );
+
+        // The two trees overlap in memory but have independent chunk counters.
+        let expected = messages.map(|m| Digest::from(blake3::hash(m)));
+        assert_eq!(digests, expected);
     }
 
     #[test]

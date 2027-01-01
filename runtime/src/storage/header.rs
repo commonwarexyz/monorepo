@@ -7,7 +7,7 @@ use commonware_macros::stability_scope;
 stability_scope!(BETA {
     use crate::{BlobLayout as Layout, BlobVersion, BufMut};
     use commonware_codec::{DecodeExt, Encode, FixedSize, Read as CodecRead, Write as CodecWrite};
-    use commonware_cryptography::Crc32;
+    use commonware_cryptography_crc::Crc32;
     use commonware_formatting::hex;
     use std::ops::RangeInclusive;
     use tracing::warn;
@@ -599,7 +599,7 @@ pub(crate) mod tests {
         assert_eq!(&region[..8], &expected);
         // CRC32 over the 8-byte prelude.
         let crc = u32::from_be_bytes(region[8..12].try_into().unwrap());
-        assert_eq!(crc, commonware_cryptography::Crc32::checksum(&expected));
+        assert_eq!(crc, commonware_cryptography_crc::Crc32::checksum(&expected));
     }
 
     #[test]

@@ -6,18 +6,18 @@
 //!
 //! # Setup
 //!
-//! [Cups] runs its [handshake](crate::Handshake) to obtain a confirmed secret transcript `T`.
-//! [V0](Version::V0) uses `T` unchanged. [V1](Version::V1) replaces `T` with
-//! `T.fork(b"_COMMONWARE_STREAM_CUPS")`, then commits a single-byte mode packet containing `1`.
-//! `Cipher::random(T.noise(b"cipher_l2d"))` derives the listener-to-dialer cipher, and
-//! `Cipher::random(T.noise(b"cipher_d2l"))` derives the reverse direction. CUPS wraps these
-//! ciphers in [Sender] and [Receiver] halves.
+//! [Cups] derives both traffic keys from the confirmed [handshake](crate::Handshake) transcript
+//! using the suite's hasher. [V0](Version::V0) uses that transcript directly. [V1](Version::V1)
+//! forks it under `b"_COMMONWARE_STREAM_CUPS"` and commits a one-byte mode packet containing `1` to
+//! the fork.
 //!
-//! Both peers must use the same cipher (type parameter `C` on [Cups]) and the same record
-//! [Version] (carried by each peer's [Suite]) for a connection, agreed out of band. The handshake
-//! contract does not require
-//! authentication of these settings. The caller sets a plaintext message limit no greater than
-//! [Cups::MAX_SIZE].
+//! Let `T` be the resulting transcript. `Cipher::random(T.noise(b"cipher_l2d"))` derives the
+//! listener-to-dialer cipher. `Cipher::random(T.noise(b"cipher_d2l"))` derives the reverse cipher.
+//! CUPS wraps them in [Sender] and [Receiver] halves.
+//!
+//! Peers must agree on the cipher `C` of [Cups] and the record [Version] in each [Suite] out of
+//! band. The handshake may leave these choices unauthenticated. The caller sets a plaintext message
+//! limit of at most [Cups::MAX_SIZE].
 //!
 //! # Records
 //!

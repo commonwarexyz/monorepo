@@ -329,7 +329,6 @@ fn config<E: Strategizer>(ctx: &E, args: &Args) -> AnyConfig<EightCap, Rayon> {
             replay_buffer: REPLAY_BUFFER,
         },
         translator: EightCap,
-        init_cache: Some(NZUsize!(1 << 20)),
         init_buffer: NZUsize!(1 << 22),
         init_concurrency: NZUsize!(args.threads),
     }
@@ -530,7 +529,9 @@ async fn read_phase<E: Ctx + Spawner>(ctx: &E, mut db: AnyDb<E>, args: &Args) ->
                     );
                     let keys = db.prefetch(next_keys);
                     async move {
-                        join!(keys, floor);
+                        let (keys, floor) = join!(keys, floor);
+                        keys.unwrap();
+                        floor.unwrap();
                     }
                 });
                 let warm = ctx.child("warm").spawn(move |_| async move {

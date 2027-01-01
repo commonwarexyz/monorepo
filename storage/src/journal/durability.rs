@@ -39,10 +39,10 @@ where
 
     // Shutdown may be the caller's last observation. Check each unfinished write
     // once for an already available failure without waiting for a stalled worker.
-    if matches!(result, Err(Error::Closed | Error::Aborted)) {
+    if result.as_ref().is_err_and(Error::is_closed_or_aborted) {
         for sync in &mut syncs[done..] {
             if let Some(Err(error)) = poll_once(sync)
-                && !matches!(error, Error::Closed | Error::Aborted)
+                && !error.is_closed_or_aborted()
             {
                 return Err(error);
             }

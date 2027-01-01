@@ -14,7 +14,7 @@
 
 use arbitrary::Arbitrary;
 use commonware_codec::{Buf, Copying, DecodeExt as _, FixedSize, Read, ReadExt as _};
-use commonware_cryptography::Crc32;
+use commonware_cryptography_crc::Crc32;
 use commonware_runtime::{
     Blob as _, Handle, ReadOptions, Runner, Storage as _, Supervisor as _,
     buffer::paged::{CacheRef, page_len},

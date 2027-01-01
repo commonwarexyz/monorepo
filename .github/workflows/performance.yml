@@ -80,7 +80,6 @@ jobs:
           kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
           kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
           kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
-          additional-cache-key: gungraun-v1
 
       - name: Install Gungraun runner
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13

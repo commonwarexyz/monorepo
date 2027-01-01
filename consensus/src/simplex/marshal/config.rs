@@ -32,6 +32,11 @@ pub enum Start<S: Verifier, C: Digest, B> {
     /// or below the anchor. Durable progress above the anchor takes precedence on restart. The anchor height must be less than `u64::MAX`.
     Anchor(B),
     /// Start from a finalized commitment.
+    ///
+    /// If the round is still uncovered, marshal verifies the finalization. When its
+    /// block is missing, a gap-free chain from the processed height through a later
+    /// finalization can prove that the block was already processed. Marshal checks
+    /// again as blocks and finalizations arrive.
     Floor(Finalization<S, C>),
 }
 
@@ -106,7 +111,11 @@ where
     /// ```
     pub view_retention: ViewDelta,
 
-    /// Prunable archive partition prefix.
+    /// Number of views in each section of the round cache, which marshal deletes in whole sections.
+    /// Blocks cached by height use the same number of heights.
+    ///
+    /// Keep this value fixed for the life of a [partition prefix](Self::partition_prefix). Startup
+    /// panics if a stored item maps to a different section.
     pub prunable_items_per_section: NonZeroU64,
 
     /// The page cache to use for the freezer journal.
@@ -131,6 +140,10 @@ where
     /// Repair fetches the lowest missing heights above the processed height and moves up as they
     /// fill, so a larger value fills a gap with more parallel requests. Blocks requested by
     /// commitment, hints, and subscriptions are not counted.
+    ///
+    /// It is also the most deliveries marshal handles between two passes over its mailbox. A
+    /// delivered notarized or certified block waits for its own flush, so such a batch can hold
+    /// the next mailbox message for up to this many flushes.
     pub max_repair: NonZeroUsize,
 
     /// Maximum number of dispatched blocks awaiting application acknowledgement,

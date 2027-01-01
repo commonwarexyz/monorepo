@@ -10,7 +10,7 @@ use crate::{
 };
 use commonware_codec::CodecShared;
 use commonware_cryptography::Digest;
-use commonware_runtime::Handle;
+use commonware_runtime::{Error as RuntimeError, Handle};
 use core::{borrow::Borrow, num::NonZeroU64};
 use std::{future::Future, ops::Range};
 
@@ -118,22 +118,20 @@ pub trait DbAny: BatchableDb<Key: Key, Value: CodecShared + Clone> + Send + Sync
     ///
     /// Prefetching is best effort and candidate-based. Keys absent from the index are skipped.
     /// An absent key whose translated key collides with an indexed key's may cause reads of
-    /// unrelated operations. Failures are logged.
+    /// unrelated operations. A failed read returns its error.
     fn prefetch<Q: Borrow<Self::Key>>(
         &self,
         keys: &[Q],
-    ) -> impl Future<Output = ()> + Send + 'static;
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static;
 
-    /// Return a future that reads the first `candidates` operations at or above `floor` that the
-    /// store counts as active into the page cache, so a later batch building on a state whose
-    /// inactivity floor is `floor` can raise it without storage I/O. The future does not borrow
-    /// the database, so it can run alongside any database operation. The same reopen restriction
-    /// as [Self::prefetch] applies. Failures are logged.
-    fn prefetch_floor(
+    /// Return a future that reads the operations a child of `batch` is likely to read when it
+    /// raises the inactivity floor into the page cache. The future does not borrow the database,
+    /// so it can run alongside any database operation. See [Self::prefetch] for read errors and
+    /// when the database can reopen.
+    fn prefetch_child_floor(
         &self,
-        floor: Location<Self::Family>,
-        candidates: usize,
-    ) -> impl Future<Output = ()> + Send + 'static;
+        batch: &Self::Merkleized,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static;
 
     /// Returns the root digest of the authenticated store.
     fn root(&self) -> Self::Digest;

@@ -16,7 +16,7 @@
 //! publish a new checkpoint.
 
 use arbitrary::Arbitrary;
-use commonware_cryptography::Crc32;
+use commonware_cryptography_crc::Crc32;
 use commonware_runtime::{
     Runner, Supervisor as _,
     buffer::paged::CacheRef,

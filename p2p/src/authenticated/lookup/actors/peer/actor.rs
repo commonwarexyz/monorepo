@@ -179,7 +179,7 @@ mod tests {
     };
     use commonware_codec::Encode;
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer,
+        Blake3, ChaCha20Poly1305, Signer,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_runtime::{
@@ -273,9 +273,9 @@ mod tests {
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             |_| async move {
-                                vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                vec![SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                     sake::X25519,
-                                    sake::Legacy::V1,
+                                    sake::KeyedVersion::V1,
                                     cups::Version::V1,
                                 )]
                                 .into()
@@ -298,9 +298,9 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(
+                    SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1,
                     ),
                     None,
@@ -418,9 +418,9 @@ mod tests {
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             |_| async move {
-                                vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                vec![SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                     sake::X25519,
-                                    sake::Legacy::V1,
+                                    sake::KeyedVersion::V1,
                                     cups::Version::V1,
                                 )]
                                 .into()
@@ -443,9 +443,9 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(
+                    SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1,
                     ),
                     None,
@@ -584,9 +584,9 @@ mod tests {
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             |_| async move {
-                                vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                vec![SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                     sake::X25519,
-                                    sake::Legacy::V1,
+                                    sake::KeyedVersion::V1,
                                     cups::Version::V1,
                                 )]
                                 .into()
@@ -605,9 +605,9 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(
+                    SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1,
                     ),
                     None,

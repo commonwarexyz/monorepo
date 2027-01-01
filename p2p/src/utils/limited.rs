@@ -6,7 +6,7 @@ use commonware_runtime::{Clock, IoBufs, KeyedRateLimiter, Quota};
 use commonware_utils::{Array, channel::ring, sync::Mutex};
 use std::{cmp, fmt, sync::Arc, time::SystemTime};
 
-/// Provides peer snapshots for resolving [`Recipients::All`].
+/// Provides peer snapshots for [`Recipients::All`] and [`Recipients::AllBut`].
 pub trait Connected: Clone + Send + Sync + 'static {
     type Name: Array;
 
@@ -37,7 +37,7 @@ where
 struct State<N: Array, E: Clock> {
     // Per-peer rate limiter shared by all clones
     rate_limit: KeyedRateLimiter<N, E>,
-    // Latest peer updates from the source used for Recipients::All
+    // Latest peer updates for broadcasts
     peer_subscription: ring::Receiver<Vec<N>>,
     // Snapshot used until the subscription yields a newer peer list
     known_peers: Vec<N>,
@@ -116,46 +116,32 @@ where
         &mut self,
         recipients: Recipients<S::Name>,
     ) -> Result<CheckedSender<'_, S>, SystemTime> {
+        // All broadcasts use the same snapshot across sender clones.
         let mut state = self.state.lock();
-        if matches!(&recipients, Recipients::All)
-            && let Some(peers) = state.peer_subscription.try_recv().ok()
+        let State {
+            known_peers,
+            peer_subscription,
+            rate_limit,
+        } = &mut *state;
+        if matches!(recipients, Recipients::All | Recipients::AllBut(_))
+            && let Ok(peers) = peer_subscription.try_recv()
         {
-            state.known_peers = peers;
-            state.rate_limit.retain_recent();
+            *known_peers = peers;
+            rate_limit.retain_recent();
         }
 
+        // Checking a key spends quota, so exclude peers before checking.
         let recipients = match recipients {
-            Recipients::One(peer) => match state.rate_limit.check_key(&peer) {
-                Ok(()) => Recipients::One(peer),
-                Err(retry) => return Err(retry),
-            },
-            Recipients::Some(peers) => {
-                let (allowed, max_retry) = filter_rate_limited(peers.iter(), &mut state.rate_limit);
-                if allowed.is_empty() {
-                    match max_retry {
-                        Some(retry) => return Err(retry),
-                        None => Recipients::Some(Vec::new()),
-                    }
-                } else {
-                    Recipients::Some(allowed)
-                }
+            Recipients::One(peer) => {
+                rate_limit.check_key(&peer)?;
+                Recipients::One(peer)
             }
-            Recipients::All => {
-                let State {
-                    known_peers,
-                    rate_limit,
-                    ..
-                } = &mut *state;
-                let (allowed, max_retry) = filter_rate_limited(known_peers.iter(), rate_limit);
-                if allowed.is_empty() {
-                    match max_retry {
-                        Some(retry) => return Err(retry),
-                        None => Recipients::Some(Vec::new()),
-                    }
-                } else {
-                    Recipients::Some(allowed)
-                }
-            }
+            Recipients::Some(peers) => filter_rate_limited(peers.iter(), rate_limit)?,
+            Recipients::All => filter_rate_limited(known_peers.iter(), rate_limit)?,
+            Recipients::AllBut(excluded) => filter_rate_limited(
+                known_peers.iter().filter(|peer| **peer != excluded),
+                rate_limit,
+            )?,
         };
         drop(state);
 
@@ -166,29 +152,29 @@ where
     }
 }
 
-/// Filters peers by rate limit, returning those that pass and the latest retry
-/// time among those that don't.
-pub(crate) fn filter_rate_limited<'a, K, C>(
+/// An empty set succeeds. A nonempty set with no available peer returns its latest retry time.
+fn filter_rate_limited<'a, K, C>(
     peers: impl Iterator<Item = &'a K>,
     rate_limit: &mut KeyedRateLimiter<K, C>,
-) -> (Vec<K>, Option<SystemTime>)
+) -> Result<Recipients<K>, SystemTime>
 where
     K: Array,
     C: Clock,
 {
-    peers.fold(
-        (Vec::new(), None),
-        |(mut allowed, max_retry), p| match rate_limit.check_key(p) {
-            Ok(()) => {
-                allowed.push(p.clone());
-                (allowed, max_retry)
-            }
-            Err(retry) => {
-                let new_max = max_retry.map_or(retry, |current| cmp::max(current, retry));
-                (allowed, Some(new_max))
-            }
-        },
-    )
+    let mut allowed = Vec::new();
+    let mut max_retry = None;
+    for peer in peers {
+        match rate_limit.check_key(peer) {
+            Ok(()) => allowed.push(peer.clone()),
+            Err(retry) => max_retry = cmp::max(max_retry, Some(retry)),
+        }
+    }
+    if allowed.is_empty()
+        && let Some(retry) = max_retry
+    {
+        return Err(retry);
+    }
+    Ok(Recipients::Some(allowed))
 }
 
 /// An exclusive reference to an [`UnlimitedSender`] with a pre-checked list of
@@ -201,16 +187,19 @@ pub struct CheckedSender<'a, S: UnlimitedSender> {
     recipients: Recipients<S::Name>,
 }
 
-impl<'a, S: UnlimitedSender> CheckedSender<'a, S> {
-    /// Extracts the inner [`UnlimitedSender`] reference.
-    ///
-    /// # Warning
-    ///
-    /// Rate limiting has already been applied to the original recipients. Any
-    /// messages sent via the extracted sender will bypass the rate limiter.
+impl<S: UnlimitedSender> CheckedSender<'_, S> {
+    /// A split sender can narrow the checked list after inspecting the payload.
+    /// Keep the original order and never add a recipient or spend quota again.
     #[commonware_macros::stability(ALPHA)]
-    pub(crate) fn into_inner(self) -> &'a mut S {
-        self.sender
+    pub(crate) fn restrict(mut self, selected: &Recipients<S::Name>) -> Option<Self> {
+        match &mut self.recipients {
+            Recipients::One(peer) => selected.contains(peer).then_some(self),
+            Recipients::Some(peers) => {
+                peers.retain(|peer| selected.contains(peer));
+                (!peers.is_empty()).then_some(self)
+            }
+            Recipients::All | Recipients::AllBut(_) => unreachable!("broadcast already resolved"),
+        }
     }
 }
 
@@ -219,7 +208,7 @@ impl<'a, S: UnlimitedSender> crate::CheckedSender for CheckedSender<'a, S> {
 
     fn recipients(&self) -> Vec<Self::Name> {
         match &self.recipients {
-            Recipients::All => Vec::new(),
+            Recipients::All | Recipients::AllBut(_) => unreachable!("broadcast already resolved"),
             Recipients::Some(peers) => peers.clone(),
             Recipients::One(peer) => vec![peer.clone()],
         }
@@ -337,6 +326,50 @@ mod tests {
 
     fn quota_per_second(n: u32) -> Quota {
         Quota::per_second(NZU32!(n))
+    }
+
+    /// Only the peers selected by a broadcast spend quota.
+    #[test]
+    fn check_all_but_preserves_excluded_quota() {
+        Runner::default().start(|context| async move {
+            let sender = MockSender::new();
+            let peers = MockPeers::with_peers(vec![key(1), key(2), key(3)]);
+            let mut limited = LimitedSender::new(sender, quota_per_second(1), context, peers);
+
+            // The checked recipients and the underlying send must agree.
+            let checked = limited.check(Recipients::AllBut(key(2))).unwrap();
+            assert_eq!(checked.recipients(), vec![key(1), key(3)]);
+            assert!(checked.send(IoBuf::from(b"shard"), true).accepted());
+            assert_sent_to(&limited.sender, 0, &[key(1), key(3)]);
+
+            // The excluded peer cannot mask the retry for the other two peers.
+            assert!(limited.check(Recipients::AllBut(key(2))).is_err());
+            let direct = limited.check(Recipients::One(key(2))).unwrap();
+            assert!(direct.send(IoBuf::from(b"direct"), true).accepted());
+            assert!(limited.check(Recipients::All).is_err());
+        });
+    }
+
+    /// Excluding the only peer leaves the shared snapshot and its quota intact.
+    #[test]
+    fn check_all_but_uses_latest_snapshot() {
+        Runner::default().start(|context| async move {
+            let (mut updates, receiver) = ring::channel(NZUsize!(1));
+            let peers = UpdatingPeers {
+                peers: vec![key(1)],
+                receiver: Arc::new(Mutex::new(Some(receiver))),
+            };
+            let mut limited =
+                LimitedSender::new(MockSender::new(), quota_per_second(1), context, peers);
+            let mut other = limited.clone();
+
+            // Both clones must see the replacement peer.
+            updates.send(vec![key(2)]).await.unwrap();
+            let empty = limited.check(Recipients::AllBut(key(2))).unwrap();
+            assert!(empty.recipients().is_empty());
+            let checked = other.check(Recipients::AllBut(key(1))).unwrap();
+            assert_eq!(checked.recipients(), vec![key(2)]);
+        });
     }
 
     #[test]

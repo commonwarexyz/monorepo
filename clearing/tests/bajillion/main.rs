@@ -279,7 +279,6 @@ fn config_for<O: commonware_cryptography::PublicKey>(
             log: log(name.to_string()),
             grafted_metadata_partition: format!("{name}-grafted-metadata"),
             translator: EightCap,
-            init_cache: None,
             init_buffer: NZUsize!(1024),
             init_concurrency: NZUsize!(2),
         },
@@ -294,7 +293,7 @@ fn config_for<O: commonware_cryptography::PublicKey>(
 /// Certifies `summary` with every scheme's signature, as validators that did not check it would.
 fn certify<C>(schemes: &[C], summary: &Summary<Sha256>) -> C::Certificate
 where
-    C: certificate::Scheme
+    C: certificate::Signer
         + for<'a> certificate::Verifier<Subject<'a, Digest> = &'a Summary<Sha256>>,
 {
     let attestations: Vec<_> = schemes
@@ -311,7 +310,7 @@ where
 struct Deployment<
     P: commonware_cryptography::PublicKey,
     K: Signer,
-    C: certificate::Scheme,
+    C: certificate::Signer,
     A: Amount,
 > {
     operator: Operator<P, K, Sha256, A>,
@@ -340,7 +339,7 @@ impl<P, K, C, A> Deployment<P, K, C, A>
 where
     P: commonware_cryptography::PublicKey,
     K: Signer,
-    C: certificate::Scheme
+    C: certificate::Signer
         + for<'a> certificate::Verifier<Subject<'a, Digest> = &'a Summary<Sha256>>,
     A: Amount,
 {

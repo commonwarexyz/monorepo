@@ -17,12 +17,15 @@
 //!   Because peer connections are authenticated, evidence can be used locally (as it must be sent by said participant)
 //!   but can't be used by an external observer.
 //!
-//! The [`CertificateScheme::is_attributable()`] associated function signals whether evidence can be safely
-//! exposed. For applications only interested in collecting evidence for liveness/faults, use [`reporter::AttributableReporter`]
-//! which automatically handles filtering and verification based on scheme (hiding votes/proofs that are not attributable). To
-//! observe all exported activity, process all messages passed through the [`crate::Reporter`] interface (note that reports
-//! are not exhaustive: votes below the activity window are dropped without being reported, see
-//! [`crate::simplex::types::Activity`]).
+//! [`Attester::is_attributable`](commonware_cryptography::certificate::Attester::is_attributable)
+//! indicates whether a third party can verify evidence against a signer.
+//! [`reporter::AttributableReporter`] can verify peer activity before forwarding it.
+//! It drops votes and fault proofs that cannot be attributed to a signer.
+//!
+//! Implement [`crate::Reporter`] directly to observe all exported [activity].
+//! Simplex drops votes below the activity window before reporting them.
+//!
+//! [activity]: crate::simplex::types::Activity
 //!
 //! # Verifiers and Schemes
 //!
@@ -34,6 +37,8 @@
 //!   operation                    required capability
 //!   hold a certificate           Verifier
 //!   verify a typed certificate   CertificateVerifier<D>
+//!   verify a vote                CertificateVerifier<D> + Attester
+//!   sign a vote                  CertificateVerifier<D> + StatefulSigner
 //!   run standard marshal         CertificateVerifier<D> + epoch decoder
 //!   run coding marshal           CertificateVerifier<D> + epoch decoder + Roster
 //!   run the voting engine        Scheme<D>
@@ -64,8 +69,8 @@ use commonware_codec::{Encode, Read};
 use commonware_cryptography::{
     Digest,
     certificate::{
-        Namespace as CertificateNamespace, Scheme as CertificateScheme, ScopeCfg,
-        Subject as CertificateSubject, Verifier,
+        Namespace as CertificateNamespace, ScopeCfg, StatefulSigner, Subject as CertificateSubject,
+        Verifier,
     },
 };
 use commonware_utils::{N3f1, union};
@@ -148,14 +153,15 @@ impl<D: Digest, S> CertificateVerifier<D> for S where
 {
 }
 
-/// A Simplex engine signs votes and decodes certificates for their epochs.
+/// Simplex journals local votes before publication and restores signing state on replay.
+/// It accepts both stateful and stateless signers.
 pub trait Scheme<D: Digest>:
-    CertificateVerifier<D> + CertificateScheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>
+    CertificateVerifier<D> + StatefulSigner<Certificate: Read<Cfg: ScopeCfg<Epoch>>>
 {
 }
 
 impl<D: Digest, S> Scheme<D> for S where
-    S: CertificateVerifier<D> + CertificateScheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>
+    S: CertificateVerifier<D> + StatefulSigner<Certificate: Read<Cfg: ScopeCfg<Epoch>>>
 {
 }
 

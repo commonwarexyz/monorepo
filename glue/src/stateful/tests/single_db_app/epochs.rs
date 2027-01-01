@@ -1,7 +1,7 @@
 //! The roster plan determines who signs. Marshal determines when each engine starts.
 
-use super::{Block, NAMESPACE, SYNC_BATCH_SIZE, SingleDbEngine};
-use crate::{simulate::engine::ChannelPair, stateful::db::SyncEngineConfig};
+use super::{Block, NAMESPACE, SYNC_CONFIG, SingleDbEngine};
+use crate::simulate::engine::ChannelPair;
 use commonware_actor::Feedback;
 use commonware_codec::Read;
 use commonware_consensus::{
@@ -17,7 +17,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{
     Digestible, Hasher as _, Sha256, Signer as _,
-    certificate::{Membership, Provider, Scheme, Scoped, Verifier},
+    certificate::{Membership, Provider, Roster, Scoped, Verifier},
     ed25519::{PrivateKey, PublicKey},
     sha256::Digest,
 };
@@ -28,7 +28,7 @@ use commonware_p2p::{
 };
 use commonware_runtime::{Clock as _, Handle, IoBuf, Supervisor as _, deterministic::Context};
 use commonware_utils::{
-    Acknowledgement, NZU64, NZUsize, TryCollect,
+    Acknowledgement, NZU64, TryCollect,
     acknowledgement::Exact,
     channel::mpsc,
     ordered::{BiMap, Set},
@@ -126,11 +126,7 @@ impl SingleDbEngine<EpochProvider> {
             providers,
             epochs: Some(nodes),
             enable_state_sync: true,
-            sync_config: SyncEngineConfig {
-                fetch_batch_size: SYNC_BATCH_SIZE,
-                apply_batch_size: NZU64!(64),
-                max_outstanding_requests: NZUsize!(8),
-            },
+            initial_sync_config: SYNC_CONFIG,
             retained_marshal_blocks: 256,
             elector: RoundRobin::default(),
         }
@@ -138,7 +134,7 @@ impl SingleDbEngine<EpochProvider> {
 }
 
 #[derive(Clone)]
-pub(super) struct Node<S: Scheme> {
+pub(super) struct Node<S: Verifier> {
     all: Set<PublicKey>,
     pub(super) observations: Arc<Mutex<Observations>>,
     wait_for: Arc<Mutex<Sources<S>>>,
@@ -147,7 +143,7 @@ pub(super) struct Node<S: Scheme> {
     entries: Arc<Mutex<Vec<Entry>>>,
 }
 
-impl<S: Scheme<Name = PublicKey>> Node<S> {
+impl<S: Roster<Name = PublicKey>> Node<S> {
     pub(super) async fn wait_for_crossing(&self, context: &Context) {
         let sources = std::mem::take(&mut *self.wait_for.lock());
         for source in sources {
@@ -290,7 +286,7 @@ impl Driver {
         )
     }
 
-    pub(super) async fn next<S: Scheme<Name = PublicKey>>(
+    pub(super) async fn next<S: Roster<Name = PublicKey>>(
         &mut self,
         epoch: Epoch,
         marshal: &Mailbox<S, Standard<Block>>,
@@ -348,7 +344,7 @@ pub(super) struct Inspect {
 }
 
 impl Inspect {
-    pub(super) fn wrap<S: Scheme>(
+    pub(super) fn wrap<S: Verifier>(
         pair: ChannelPair<PublicKey>,
         node: Option<&Node<S>>,
         traffic: Traffic,

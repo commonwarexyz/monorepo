@@ -33,7 +33,7 @@ pub enum Error {
     DuplicateValue,
 }
 
-use crate::{Faults, Participant, TryFromIterator};
+use crate::{Faults, NZU32, Participant, TryFromIterator};
 
 /// An ordered, deduplicated collection of items.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -259,14 +259,14 @@ pub trait Quorum {
     ///
     /// ## Panics
     ///
-    /// Panics if the number of participants exceeds `u32::MAX`.
+    /// Panics if the set is empty or its length exceeds `u32::MAX`.
     fn quorum<M: Faults>(&self) -> u32;
 
     /// Returns the maximum number of faults tolerated by this participant set.
     ///
     /// ## Panics
     ///
-    /// Panics if the number of participants exceeds `u32::MAX`.
+    /// Panics if the set is empty or its length exceeds `u32::MAX`.
     fn max_faults<M: Faults>(&self) -> u32;
 
     /// Returns the participant key at the given index.
@@ -284,11 +284,19 @@ impl<T: Ord> Quorum for Set<T> {
     type Item = T;
 
     fn quorum<M: Faults>(&self) -> u32 {
-        M::quorum(u32::try_from(self.len()).expect("too many participants"))
+        let n = self
+            .len()
+            .try_into()
+            .expect("participant count must fit in u32");
+        M::quorum(NZU32!(n))
     }
 
     fn max_faults<M: Faults>(&self) -> u32 {
-        M::max_faults(self.len())
+        let n = self
+            .len()
+            .try_into()
+            .expect("participant count must fit in u32");
+        M::max_faults(NZU32!(n))
     }
 
     fn key(&self, index: Participant) -> Option<&Self::Item> {

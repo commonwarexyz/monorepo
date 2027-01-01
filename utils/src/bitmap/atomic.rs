@@ -35,11 +35,19 @@ impl Atomic {
         Self { words, len }
     }
 
+    /// Hint the CPU to load the word containing `bit` ahead of a call to [Self::set].
+    #[inline]
+    pub fn prefetch(&self, bit: u64) {
+        let word = (bit / Self::WORD_BITS) as usize;
+        crate::prefetch::prefetch(self.words.as_ptr().wrapping_add(word));
+    }
+
     /// Set `bit` to 1.
     ///
     /// # Panics
     ///
     /// Panics if the bit doesn't exist.
+    #[inline]
     pub fn set(&self, bit: u64) {
         assert!(
             bit < self.len,

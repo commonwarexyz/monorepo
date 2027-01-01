@@ -1,76 +1,26 @@
-//! SHA3-256 (FIPS 202) backed by [commonware_cryptography_keccak].
+//! SHA3-256 (FIPS 202) with SHAKE256 for transcript noise.
 //!
 //! SHA3-256 and [Keccak256](crate::Keccak256) use different domain suffixes.
 //! Their digests have the same length and distinct types.
 //!
 //! ```
-//! use commonware_cryptography::{Hasher, Sha3_256};
+//! use commonware_cryptography::{Sha3_256, transcript::{Transcript, Version}};
 //!
-//! let mut state = Sha3_256::default();
-//! state.update(b"a").update(b"bc");
-//! let (fresh, digest) = state.finalize();
-//! assert_eq!(digest, Sha3_256::hash(&[b"abc"]));
-//! assert_eq!(fresh.finalize().1, Sha3_256::hash(&[]));
+//! let mut t = Transcript::<Sha3_256>::new(b"example", Version::V1);
+//! t.commit(b"message".as_slice());
+//! let resumed = Transcript::<Sha3_256>::resume(t.summarize(), Version::V1);
+//! assert_ne!(t.summarize(), resumed.summarize());
 //! ```
 
-use crate::Hasher;
-#[cfg(not(feature = "std"))]
-use alloc::{vec, vec::Vec};
-use bytes::BufMut;
-use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
-use commonware_cryptography_keccak as keccak;
-use commonware_formatting::Hex;
-use commonware_math::algebra::Random;
-use commonware_parallel::Strategy;
-use commonware_utils::{Array, Span, sequence::FixedBytes};
-use core::{
-    cmp::Ordering,
-    fmt::{Debug, Display},
-    ops::Deref,
-};
-use rand_core::CryptoRng;
+use commonware_codec::FixedArray;
 use zeroize::Zeroize;
 
-/// The underlying incremental SHA3-256 implementation.
-pub type CoreSha3_256 = keccak::Hasher;
+/// The underlying SHA3-256 implementation.
+pub type CoreSha3_256 = sha3::Sha3_256;
 
-/// SHA3-256 with a 32-byte digest.
-#[derive(Debug, Default)]
-pub struct Sha3_256(CoreSha3_256);
-
-impl Hasher for Sha3_256 {
-    type Digest = Digest;
-
-    #[inline]
-    fn hash(parts: &[&[u8]]) -> Digest {
-        Digest(keccak::hash_parts(parts))
-    }
-
-    #[inline]
-    fn hash_pair(left: &[&[u8]], right: &[&[u8]], _: &impl Strategy) -> (Digest, Digest) {
-        let (a, b) = keccak::hash_pair_parts(left, right);
-        (Digest(a), Digest(b))
-    }
-
-    fn hash_many<M: AsRef<[u8]> + Sync>(messages: &[M], strategy: &impl Strategy) -> Vec<Digest> {
-        crate::hash_batches(messages, 1, strategy, |batch| {
-            let mut out = vec![[0; 32]; batch.len()];
-            keccak::hash_many(batch, &mut out);
-            out.into_iter().map(Digest).collect()
-        })
-    }
-
-    #[inline]
-    fn update(&mut self, bytes: &[u8]) -> &mut Self {
-        self.0.update(bytes);
-        self
-    }
-
-    #[inline]
-    fn finalize(self) -> (Self, Digest) {
-        (Self::default(), Digest(self.0.finalize()))
-    }
-}
+/// SHA3-256 with the FIPS 202 domain suffix. Transcripts use SHAKE256 for noise.
+#[derive(Clone, Debug, Default)]
+pub struct Sha3_256(pub(super) CoreSha3_256);
 
 /// The 32 output bytes of SHA3-256 in digest order.
 #[derive(Clone, Copy, Eq, PartialEq, Hash, FixedArray, Zeroize)]
@@ -78,99 +28,14 @@ impl Hasher for Sha3_256 {
 #[repr(transparent)]
 pub struct Digest(pub [u8; 32]);
 
-impl Ord for Digest {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        FixedBytes::new(self.0).cmp(&FixedBytes::new(other.0))
-    }
-}
-
-impl PartialOrd for Digest {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[cfg(feature = "arbitrary")]
-impl<'a> arbitrary::Arbitrary<'a> for Digest {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let len = u.int_in_range(0..=256)?;
-        let data = u.bytes(len)?;
-        Ok(Sha3_256::hash(&[data]))
-    }
-}
-
-impl Write for Digest {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.0.write(buf);
-    }
-}
-
-impl Read for Digest {
-    type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let array = <[u8; 32]>::read(buf)?;
-        Ok(Self(array))
-    }
-}
-
-impl FixedSize for Digest {
-    const SIZE: usize = 32;
-}
-
-impl Span for Digest {}
-
-impl Array for Digest {}
-
-impl AsRef<[u8]> for Digest {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Deref for Digest {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Debug for Digest {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.0))
-    }
-}
-
-impl Display for Digest {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.0))
-    }
-}
-
-impl crate::Digest for Digest {
-    const EMPTY: Self = Self([0u8; 32]);
-}
-
-impl Random for Digest {
-    fn random(mut rng: impl CryptoRng) -> Self {
-        let mut array = [0u8; 32];
-        rng.fill_bytes(&mut array);
-        Self(array)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Digest as _, Keccak256};
+    use crate::{Digest as _, Hasher, Keccak256};
     use commonware_codec::{Copying, DecodeExt, Encode};
     use commonware_formatting::hex;
-    use commonware_parallel::mocks::explore;
-    use core::array;
-    use sha3::Digest as _;
 
+    /// SHA3-256 uses the FIPS 202 padding and encodes exactly 32 bytes.
     #[test]
     fn sha3_padding_and_digest_encoding() {
         // SHA3-256 and Keccak-256 share the permutation and rate but select different domains.
@@ -188,40 +53,5 @@ mod tests {
         assert!(Digest::decode(Copying(&[0u8; 33][..])).is_err());
         digest.zeroize();
         assert_eq!(digest, Digest::EMPTY);
-    }
-
-    #[test]
-    fn strategy_preserves_independent_messages() {
-        // Mix empty, aliased, short and multi-block messages in one batch.
-        let bytes: [u8; 4200] = array::from_fn(|i| (i % 251) as u8);
-        let mut messages: [&[u8]; 65] = array::from_fn(|i| &bytes[i..i + 72]);
-        messages[15] = &bytes[..4096];
-        messages[33] = &[];
-        let expected: Vec<_> = messages
-            .iter()
-            .map(|m| Digest(sha3::Sha3_256::digest(m).into()))
-            .collect();
-
-        // The caller can split the batch at any message boundary.
-        let parts = [&bytes[..135], &[], &bytes[135..4096]];
-        explore(|strategy| {
-            assert_eq!(Sha3_256::hash_across(&parts, strategy), expected[15]);
-            assert_eq!(
-                Sha3_256::hash_pair(&parts, &[], strategy),
-                (expected[15], expected[33])
-            );
-            assert_eq!(Sha3_256::hash_many(&messages, strategy), expected);
-            assert!(Sha3_256::hash_many::<&[u8]>(&[], strategy).is_empty());
-        });
-    }
-
-    #[cfg(feature = "arbitrary")]
-    mod conformance {
-        use super::*;
-        use commonware_codec::conformance::CodecConformance;
-
-        commonware_conformance::conformance_tests! {
-            CodecConformance<Digest>,
-        }
     }
 }

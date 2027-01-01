@@ -35,6 +35,7 @@ pub(super) fn clmul(a: u64, b: u64) -> u128 {
 macro_rules! impl_clmul {
     ($backend:ty) => {
         impl $crate::ClMul for $backend {
+            #[cfg_attr(not(fuzzing), inline(never))]
             fn u64_clmul<const A: usize, const B: usize>(
                 self,
                 a: Self::U64,
@@ -56,6 +57,11 @@ macro_rules! impl_clmul {
 
 pub(super) use impl_clmul;
 
+// Production fallback `EmulatedScalar` passes `inline` explicitly so bounds checks and lane
+// arithmetic fold into downstream loops. Wide emulated backends omit the inline argument so
+// they stay `#[inline]` under `cfg(fuzzing)` (for differential fuzzers) and use
+// `#[inline(never)]` otherwise to keep LLVM from expanding multi-lane array loops into
+// consumer kernels during test builds.
 macro_rules! impl_common {
     (
         $backend:ty,
@@ -65,58 +71,82 @@ macro_rules! impl_common {
         $u64_lanes:literal,
         $execute:ident
     ) => {
+        #[cfg(fuzzing)]
+        super::common::impl_common!(
+            $backend, $u8_lanes, $u16_lanes, $u32_lanes, $u64_lanes, $execute, inline
+        );
+        #[cfg(not(fuzzing))]
+        super::common::impl_common!(
+            $backend,
+            $u8_lanes,
+            $u16_lanes,
+            $u32_lanes,
+            $u64_lanes,
+            $execute,
+            inline(never)
+        );
+    };
+    (
+        $backend:ty,
+        $u8_lanes:literal,
+        $u16_lanes:literal,
+        $u32_lanes:literal,
+        $u64_lanes:literal,
+        $execute:ident,
+        $inline:meta
+    ) => {
         const _: () = $crate::core::assert_lane_relation::<$backend>();
 
         impl $crate::Simd for $backend {
-            #[inline]
+            #[$inline]
             fn clmul_u64(self, a: u64, b: u64) -> u128 {
                 super::common::clmul(a, b)
             }
 
-            #[inline]
+            #[$inline]
             fn crc32c_u8(self, crc: u32, word: u8) -> u32 {
                 super::common::crc32c(crc, &word.to_le_bytes())
             }
 
-            #[inline]
+            #[$inline]
             fn crc32c_u16(self, crc: u32, word: u16) -> u32 {
                 super::common::crc32c(crc, &word.to_le_bytes())
             }
 
-            #[inline]
+            #[$inline]
             fn crc32c_u32(self, crc: u32, word: u32) -> u32 {
                 super::common::crc32c(crc, &word.to_le_bytes())
             }
 
-            #[inline]
+            #[$inline]
             fn crc32c_u64(self, crc: u32, word: u64) -> u32 {
                 super::common::crc32c(crc, &word.to_le_bytes())
             }
 
             type U32x4 = [u32; 4];
 
-            #[inline]
+            #[$inline]
             fn u32x4_load(self, input: &[u32]) -> Self::U32x4 {
                 input[..4].try_into().unwrap()
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_store(self, value: Self::U32x4, output: &mut [u32]) {
                 output[..4].copy_from_slice(&value);
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_add(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
                 core::array::from_fn(|i| a[i].wrapping_add(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_shuffle<const MASK: i32>(self, value: Self::U32x4) -> Self::U32x4 {
                 assert!((0..256).contains(&MASK));
                 core::array::from_fn(|i| value[((MASK >> (2 * i)) & 3) as usize])
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_load_be(self, input: &[u8]) -> Self::U32x4 {
                 let input = &input[..16];
                 core::array::from_fn(|i| {
@@ -124,7 +154,7 @@ macro_rules! impl_common {
                 })
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_load_be2(self, input: &[u8]) -> Self::U32x4 {
                 let input = &input[..8];
                 [
@@ -135,7 +165,7 @@ macro_rules! impl_common {
                 ]
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_store_be(self, value: Self::U32x4, output: &mut [u8]) {
                 let output = &mut output[..16];
                 for (word, bytes) in value.into_iter().zip(output.as_chunks_mut::<4>().0) {
@@ -143,7 +173,7 @@ macro_rules! impl_common {
                 }
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_align<const N: i32>(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
                 assert!((0..=4).contains(&N));
                 core::array::from_fn(|i| {
@@ -152,13 +182,13 @@ macro_rules! impl_common {
                 })
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_blend<const MASK: i32>(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
                 assert!((0..16).contains(&MASK));
                 core::array::from_fn(|i| if MASK & (1 << i) != 0 { b[i] } else { a[i] })
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_load_le(self, input: &[u8]) -> Self::U32x4 {
                 let input = &input[..16];
                 core::array::from_fn(|i| {
@@ -166,7 +196,7 @@ macro_rules! impl_common {
                 })
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_store_le(self, value: Self::U32x4, output: &mut [u8]) {
                 let output = &mut output[..16];
                 for (word, bytes) in value.into_iter().zip(output.as_chunks_mut::<4>().0) {
@@ -174,43 +204,43 @@ macro_rules! impl_common {
                 }
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_xor(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
                 core::array::from_fn(|i| a[i] ^ b[i])
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_rotate_right<const N: u32>(self, value: Self::U32x4) -> Self::U32x4 {
                 assert!(N < 32);
                 value.map(|v| v.rotate_right(N))
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_zip_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
                 [a[0], b[0], a[1], b[1]]
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_zip_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
                 [a[2], b[2], a[3], b[3]]
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_zip64_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
                 [a[0], a[1], b[0], b[1]]
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_zip64_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
                 [a[2], a[3], b[2], b[3]]
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_unzip_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
                 [a[0], a[2], b[0], b[2]]
             }
 
-            #[inline]
+            #[$inline]
             fn u32x4_unzip_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
                 [a[1], a[3], b[1], b[3]]
             }
@@ -218,29 +248,29 @@ macro_rules! impl_common {
             type U8 = [u8; $u8_lanes];
             const U8_LANES: usize = $u8_lanes;
 
-            #[inline]
+            #[$inline]
             fn u8_load(self, input: &[u8]) -> Self::U8 {
                 let mut value = [0; Self::U8_LANES];
                 value.copy_from_slice(&input[..Self::U8_LANES]);
                 value
             }
 
-            #[inline]
+            #[$inline]
             fn u8_store(self, value: Self::U8, output: &mut [u8]) {
                 output[..Self::U8_LANES].copy_from_slice(&value);
             }
 
-            #[inline]
+            #[$inline]
             fn u8_splat(self, value: u8) -> Self::U8 {
                 [value; $u8_lanes]
             }
 
-            #[inline]
+            #[$inline]
             fn u8_xor(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| a[i] ^ b[i])
             }
 
-            #[inline]
+            #[$inline]
             fn u8_load_partial(self, input: &[u8]) -> Self::U8 {
                 assert!(input.len() <= Self::U8_LANES);
                 let mut value = [0; Self::U8_LANES];
@@ -248,75 +278,75 @@ macro_rules! impl_common {
                 value
             }
 
-            #[inline]
+            #[$inline]
             fn u8_store_partial(self, value: Self::U8, output: &mut [u8]) {
                 assert!(output.len() <= Self::U8_LANES);
                 output.copy_from_slice(&value[..output.len()]);
             }
 
-            #[inline]
+            #[$inline]
             fn u8_and(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| a[i] & b[i])
             }
 
             type U8Table = [u8; 16];
 
-            #[inline]
+            #[$inline]
             fn u8_table_load(self, table: &[u8; 16]) -> Self::U8Table {
                 *table
             }
 
-            #[inline]
+            #[$inline]
             fn u8_table_lookup(self, table: Self::U8Table, indices: Self::U8) -> Self::U8 {
                 indices.map(|index| table.get(usize::from(index)).copied().unwrap_or(0))
             }
 
-            #[inline]
+            #[$inline]
             fn u8_or(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| a[i] | b[i])
             }
 
-            #[inline]
+            #[$inline]
             fn u8_add(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| a[i].wrapping_add(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u8_sub(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| a[i].wrapping_sub(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u8_add_saturating(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| a[i].saturating_add(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u8_sub_saturating(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| a[i].saturating_sub(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u8_min(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| a[i].min(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u8_max(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| a[i].max(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u8_eq(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| if a[i] == b[i] { u8::MAX } else { 0 })
             }
 
-            #[inline]
+            #[$inline]
             fn u8_gt(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| if a[i] > b[i] { u8::MAX } else { 0 })
             }
 
-            #[inline]
+            #[$inline]
             fn u8_movemask(self, value: Self::U8) -> u64 {
                 value
                     .iter()
@@ -324,22 +354,22 @@ macro_rules! impl_common {
                     .fold(0, |mask, (i, v)| mask | (u64::from(v >> 7) << i))
             }
 
-            #[inline]
+            #[$inline]
             fn u8_any(self, value: Self::U8) -> bool {
                 value.iter().any(|v| *v != 0)
             }
 
-            #[inline]
+            #[$inline]
             fn u8_all(self, value: Self::U8) -> bool {
                 value.iter().all(|v| *v != 0)
             }
 
-            #[inline]
+            #[$inline]
             fn u8_zip_lo(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| if i % 2 == 0 { a[i / 2] } else { b[i / 2] })
             }
 
-            #[inline]
+            #[$inline]
             fn u8_zip_hi(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| {
                     let j = Self::U8_LANES + i;
@@ -347,7 +377,7 @@ macro_rules! impl_common {
                 })
             }
 
-            #[inline]
+            #[$inline]
             fn u8_unzip_even(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| {
                     let j = 2 * i;
@@ -359,7 +389,7 @@ macro_rules! impl_common {
                 })
             }
 
-            #[inline]
+            #[$inline]
             fn u8_unzip_odd(self, a: Self::U8, b: Self::U8) -> Self::U8 {
                 core::array::from_fn(|i| {
                     let j = 2 * i + 1;
@@ -371,19 +401,19 @@ macro_rules! impl_common {
                 })
             }
 
-            #[inline]
+            #[$inline]
             fn u8_shl<const N: u32>(self, value: Self::U8) -> Self::U8 {
                 assert!(N < 8);
                 value.map(|v| v << N)
             }
 
-            #[inline]
+            #[$inline]
             fn u8_shr<const N: u32>(self, value: Self::U8) -> Self::U8 {
                 assert!(N < 8);
                 value.map(|v| v >> N)
             }
 
-            #[inline]
+            #[$inline]
             fn u8_xor_fold(self, value: Self::U8) -> u8 {
                 value.into_iter().fold(0, |acc, v| acc ^ v)
             }
@@ -391,71 +421,71 @@ macro_rules! impl_common {
             type U16 = [u16; $u16_lanes];
             const U16_LANES: usize = $u16_lanes;
 
-            #[inline]
+            #[$inline]
             fn u16_load(self, input: &[u16]) -> Self::U16 {
                 let mut value = [0; Self::U16_LANES];
                 value.copy_from_slice(&input[..Self::U16_LANES]);
                 value
             }
 
-            #[inline]
+            #[$inline]
             fn u16_store(self, value: Self::U16, output: &mut [u16]) {
                 output[..Self::U16_LANES].copy_from_slice(&value);
             }
 
-            #[inline]
+            #[$inline]
             fn u16_splat(self, value: u16) -> Self::U16 {
                 [value; $u16_lanes]
             }
 
-            #[inline]
+            #[$inline]
             fn u16_add(self, a: Self::U16, b: Self::U16) -> Self::U16 {
                 core::array::from_fn(|i| a[i].wrapping_add(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u16_sub(self, a: Self::U16, b: Self::U16) -> Self::U16 {
                 core::array::from_fn(|i| a[i].wrapping_sub(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u16_mul(self, a: Self::U16, b: Self::U16) -> Self::U16 {
                 core::array::from_fn(|i| a[i].wrapping_mul(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u16_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16 {
                 core::array::from_fn(|i| ((u32::from(a[i]) * u32::from(b[i])) >> 16) as u16)
             }
 
-            #[inline]
+            #[$inline]
             fn u16_mul_add_pairs(self, a: Self::U16, b: Self::U16) -> Self::U32 {
                 let product = |j: usize| i64::from(a[j] as i16) * i64::from(b[j] as i16);
                 core::array::from_fn(|i| (product(2 * i) + product(2 * i + 1)) as u32)
             }
 
-            #[inline]
+            #[$inline]
             fn u16_min(self, a: Self::U16, b: Self::U16) -> Self::U16 {
                 core::array::from_fn(|i| a[i].min(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u16_and(self, a: Self::U16, b: Self::U16) -> Self::U16 {
                 core::array::from_fn(|i| a[i] & b[i])
             }
 
-            #[inline]
+            #[$inline]
             fn u16_xor(self, a: Self::U16, b: Self::U16) -> Self::U16 {
                 core::array::from_fn(|i| a[i] ^ b[i])
             }
 
-            #[inline]
+            #[$inline]
             fn u16_shl<const N: u32>(self, value: Self::U16) -> Self::U16 {
                 assert!(N < 16);
                 value.map(|v| v << N)
             }
 
-            #[inline]
+            #[$inline]
             fn u16_shr<const N: u32>(self, value: Self::U16) -> Self::U16 {
                 assert!(N < 16);
                 value.map(|v| v >> N)
@@ -464,19 +494,19 @@ macro_rules! impl_common {
             type U32 = [u32; $u32_lanes];
             const U32_LANES: usize = $u32_lanes;
 
-            #[inline]
+            #[$inline]
             fn u32_load(self, input: &[u32]) -> Self::U32 {
                 let mut value = [0; Self::U32_LANES];
                 value.copy_from_slice(&input[..Self::U32_LANES]);
                 value
             }
 
-            #[inline]
+            #[$inline]
             fn u32_store(self, value: Self::U32, output: &mut [u32]) {
                 output[..Self::U32_LANES].copy_from_slice(&value);
             }
 
-            #[inline]
+            #[$inline]
             fn u32_load_le(self, input: &[u8]) -> Self::U32 {
                 let input = &input[..Self::U8_LANES];
                 core::array::from_fn(|i| {
@@ -484,7 +514,7 @@ macro_rules! impl_common {
                 })
             }
 
-            #[inline]
+            #[$inline]
             fn u32_store_le(self, value: Self::U32, output: &mut [u8]) {
                 let output = &mut output[..Self::U8_LANES];
                 for (word, bytes) in value.into_iter().zip(output.as_chunks_mut::<4>().0) {
@@ -492,90 +522,90 @@ macro_rules! impl_common {
                 }
             }
 
-            #[inline]
+            #[$inline]
             fn u32_splat(self, value: u32) -> Self::U32 {
                 [value; $u32_lanes]
             }
 
-            #[inline]
+            #[$inline]
             fn u32_xor(self, a: Self::U32, b: Self::U32) -> Self::U32 {
                 core::array::from_fn(|i| a[i] ^ b[i])
             }
 
-            #[inline]
+            #[$inline]
             fn u32_add(self, a: Self::U32, b: Self::U32) -> Self::U32 {
                 core::array::from_fn(|i| a[i].wrapping_add(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u32_rotate_right<const N: u32>(self, value: Self::U32) -> Self::U32 {
                 assert!(N < 32);
                 value.map(|v| v.rotate_right(N))
             }
 
-            #[inline]
+            #[$inline]
             fn u32_sub(self, a: Self::U32, b: Self::U32) -> Self::U32 {
                 core::array::from_fn(|i| a[i].wrapping_sub(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u32_and(self, a: Self::U32, b: Self::U32) -> Self::U32 {
                 core::array::from_fn(|i| a[i] & b[i])
             }
 
-            #[inline]
+            #[$inline]
             fn u32_or(self, a: Self::U32, b: Self::U32) -> Self::U32 {
                 core::array::from_fn(|i| a[i] | b[i])
             }
 
-            #[inline]
+            #[$inline]
             fn u32_shl<const N: u32>(self, value: Self::U32) -> Self::U32 {
                 assert!(N < 32);
                 value.map(|v| v << N)
             }
 
-            #[inline]
+            #[$inline]
             fn u32_shr<const N: u32>(self, value: Self::U32) -> Self::U32 {
                 assert!(N < 32);
                 value.map(|v| v >> N)
             }
 
-            #[inline]
+            #[$inline]
             fn u32_select(self, mask: Self::U32, a: Self::U32, b: Self::U32) -> Self::U32 {
                 core::array::from_fn(|i| (mask[i] & a[i]) | (!mask[i] & b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u32_mul(self, a: Self::U32, b: Self::U32) -> Self::U32 {
                 core::array::from_fn(|i| a[i].wrapping_mul(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u32_mul_even(self, a: Self::U32, b: Self::U32) -> Self::U64 {
                 core::array::from_fn(|i| u64::from(a[2 * i]) * u64::from(b[2 * i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u32_mul_odd(self, a: Self::U32, b: Self::U32) -> Self::U64 {
                 core::array::from_fn(|i| u64::from(a[2 * i + 1]) * u64::from(b[2 * i + 1]))
             }
 
-            #[inline]
+            #[$inline]
             fn u32_min(self, a: Self::U32, b: Self::U32) -> Self::U32 {
                 core::array::from_fn(|i| a[i].min(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u32_max(self, a: Self::U32, b: Self::U32) -> Self::U32 {
                 core::array::from_fn(|i| a[i].max(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u32_permute(self, value: Self::U32, indices: Self::U32) -> Self::U32 {
                 core::array::from_fn(|i| value[indices[i] as usize % Self::U32_LANES])
             }
 
-            #[inline]
+            #[$inline]
             fn u32_permute2(self, a: Self::U32, b: Self::U32, indices: Self::U32) -> Self::U32 {
                 core::array::from_fn(|i| {
                     let index = indices[i] as usize % (2 * Self::U32_LANES);
@@ -587,29 +617,29 @@ macro_rules! impl_common {
                 })
             }
 
-            #[inline]
+            #[$inline]
             fn u64_and(self, a: Self::U64, b: Self::U64) -> Self::U64 {
                 core::array::from_fn(|i| a[i] & b[i])
             }
 
-            #[inline]
+            #[$inline]
             fn u64_or(self, a: Self::U64, b: Self::U64) -> Self::U64 {
                 core::array::from_fn(|i| a[i] | b[i])
             }
 
-            #[inline]
+            #[$inline]
             fn u64_shl<const N: u32>(self, value: Self::U64) -> Self::U64 {
                 assert!(N < 64);
                 value.map(|v| v << N)
             }
 
-            #[inline]
+            #[$inline]
             fn u64_shr<const N: u32>(self, value: Self::U64) -> Self::U64 {
                 assert!(N < 64);
                 value.map(|v| v >> N)
             }
 
-            #[inline]
+            #[$inline]
             fn u64_shl_var(self, value: Self::U64, shift: Self::U64) -> Self::U64 {
                 core::array::from_fn(|i| {
                     if shift[i] < 64 {
@@ -620,7 +650,7 @@ macro_rules! impl_common {
                 })
             }
 
-            #[inline]
+            #[$inline]
             fn u64_shr_var(self, value: Self::U64, shift: Self::U64) -> Self::U64 {
                 core::array::from_fn(|i| {
                     if shift[i] < 64 {
@@ -635,8 +665,7 @@ macro_rules! impl_common {
 
             const U64_LANES: usize = $u64_lanes;
 
-            // Expose the body to downstream loops so vector bounds checks can be eliminated.
-            #[inline]
+            #[$inline]
             fn u64_load(self, input: &[u64]) -> Self::U64 {
                 let input = &input[..Self::U64_LANES];
                 let mut value = [0; Self::U64_LANES];
@@ -646,8 +675,7 @@ macro_rules! impl_common {
                 value
             }
 
-            // Expose the body to downstream loops so vector bounds checks can be eliminated.
-            #[inline]
+            #[$inline]
             fn u64_store(self, value: Self::U64, output: &mut [u64]) {
                 let output = &mut output[..Self::U64_LANES];
                 for (i, lane) in value.into_iter().enumerate() {
@@ -655,73 +683,72 @@ macro_rules! impl_common {
                 }
             }
 
-            #[inline]
+            #[$inline]
             fn u64_splat(self, value: u64) -> Self::U64 {
                 [value; $u64_lanes]
             }
 
-            // Inline lane arithmetic into downstream loops instead of calling once per vector.
-            #[inline]
+            #[$inline]
             fn u64_add(self, a: Self::U64, b: Self::U64) -> Self::U64 {
                 core::array::from_fn(|i| a[i].wrapping_add(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u64_sub(self, a: Self::U64, b: Self::U64) -> Self::U64 {
                 core::array::from_fn(|i| a[i].wrapping_sub(b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u64_xor(self, a: Self::U64, b: Self::U64) -> Self::U64 {
                 core::array::from_fn(|i| a[i] ^ b[i])
             }
 
-            #[inline]
+            #[$inline]
             fn u64_rotate_left<const N: u32>(self, value: Self::U64) -> Self::U64 {
                 assert!(N < 64);
                 value.map(|v| v.rotate_left(N))
             }
 
-            #[inline]
+            #[$inline]
             fn u64_rotate_right<const N: u32>(self, value: Self::U64) -> Self::U64 {
                 assert!(N < 64);
                 value.map(|v| v.rotate_right(N))
             }
 
-            #[inline]
+            #[$inline]
             fn u64_andnot(self, a: Self::U64, b: Self::U64) -> Self::U64 {
                 core::array::from_fn(|i| a[i] & !b[i])
             }
 
-            #[inline]
+            #[$inline]
             fn u64_xor3(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64 {
                 core::array::from_fn(|i| a[i] ^ b[i] ^ c[i])
             }
 
-            #[inline]
+            #[$inline]
             fn u64_select(self, mask: Self::U64, a: Self::U64, b: Self::U64) -> Self::U64 {
                 core::array::from_fn(|i| (mask[i] & a[i]) | (!mask[i] & b[i]))
             }
 
-            #[inline]
+            #[$inline]
             fn u64_extract<const N: usize>(self, value: Self::U64) -> u64 {
                 assert!(N < Self::U64_LANES);
                 value[N]
             }
 
-            #[inline]
+            #[$inline]
             fn u64_insert<const N: usize>(self, mut value: Self::U64, lane: u64) -> Self::U64 {
                 assert!(N < Self::U64_LANES);
                 value[N] = lane;
                 value
             }
 
-            #[inline]
+            #[$inline]
             fn u8_as_u16(self, value: Self::U8) -> Self::U16 {
                 core::array::from_fn(|i| u16::from_le_bytes([value[2 * i], value[2 * i + 1]]))
             }
 
-            #[inline]
+            #[$inline]
             fn u16_as_u8(self, value: Self::U16) -> Self::U8 {
                 let mut bytes = [0; Self::U8_LANES];
                 for (lane, chunk) in value.into_iter().zip(bytes.as_chunks_mut::<2>().0) {
@@ -730,14 +757,14 @@ macro_rules! impl_common {
                 bytes
             }
 
-            #[inline]
+            #[$inline]
             fn u16_as_u32(self, value: Self::U16) -> Self::U32 {
                 core::array::from_fn(|i| {
                     u32::from(value[2 * i]) | u32::from(value[2 * i + 1]) << 16
                 })
             }
 
-            #[inline]
+            #[$inline]
             fn u32_as_u16(self, value: Self::U32) -> Self::U16 {
                 let mut lanes = [0; Self::U16_LANES];
                 for (word, pair) in value.into_iter().zip(lanes.as_chunks_mut::<2>().0) {
@@ -747,14 +774,14 @@ macro_rules! impl_common {
                 lanes
             }
 
-            #[inline]
+            #[$inline]
             fn u8_as_u32(self, value: Self::U8) -> Self::U32 {
                 core::array::from_fn(|i| {
                     u32::from_le_bytes(value[4 * i..4 * i + 4].try_into().unwrap())
                 })
             }
 
-            #[inline]
+            #[$inline]
             fn u32_as_u8(self, value: Self::U32) -> Self::U8 {
                 let mut bytes = [0; Self::U8_LANES];
                 for (word, chunk) in value.into_iter().zip(bytes.as_chunks_mut::<4>().0) {
@@ -763,14 +790,14 @@ macro_rules! impl_common {
                 bytes
             }
 
-            #[inline]
+            #[$inline]
             fn u8_as_u64(self, value: Self::U8) -> Self::U64 {
                 core::array::from_fn(|i| {
                     u64::from_le_bytes(value[8 * i..8 * i + 8].try_into().unwrap())
                 })
             }
 
-            #[inline]
+            #[$inline]
             fn u64_as_u8(self, value: Self::U64) -> Self::U8 {
                 let mut bytes = [0; Self::U8_LANES];
                 for (lane, chunk) in value.into_iter().zip(bytes.as_chunks_mut::<8>().0) {
@@ -779,14 +806,14 @@ macro_rules! impl_common {
                 bytes
             }
 
-            #[inline]
+            #[$inline]
             fn u32_as_u64(self, value: Self::U32) -> Self::U64 {
                 core::array::from_fn(|i| {
                     u64::from(value[2 * i]) | u64::from(value[2 * i + 1]) << 32
                 })
             }
 
-            #[inline]
+            #[$inline]
             fn u64_as_u32(self, value: Self::U64) -> Self::U32 {
                 let mut words = [0; Self::U32_LANES];
                 for (lane, pair) in value.into_iter().zip(words.as_chunks_mut::<2>().0) {
@@ -796,8 +823,7 @@ macro_rules! impl_common {
                 words
             }
 
-            // Inline nested adapters across consumer code generation units.
-            #[inline]
+            #[$inline]
             fn execute<O: $crate::Operation<Self>>(self, operation: O) -> O::Output {
                 operation.$execute(self)
             }

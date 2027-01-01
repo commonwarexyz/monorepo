@@ -120,7 +120,7 @@ use commonware_actor::Feedback;
 use commonware_codec::Codec;
 use commonware_cryptography::{
     Digested, Digestible,
-    certificate::{Roster, Scheme, Verifier},
+    certificate::{Attester, Roster, Verifier},
 };
 use commonware_macros::select;
 use commonware_runtime::{
@@ -913,7 +913,7 @@ where
 impl<E, S, A, B, ES, N> Reporter for Deferred<E, S, A, B, ES, N>
 where
     E: Send + Sync + 'static,
-    S: Scheme,
+    S: Attester,
     A: Application<E, Block = B, Context = Context<B::Digest, N>>,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     ES: Epocher,

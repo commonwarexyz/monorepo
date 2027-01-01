@@ -54,7 +54,9 @@
 //! Each call advances every state by one 64-byte block. Supply message words in big-endian
 //! order and include any padding and length field in the blocks. Start each message with [IV].
 //!
-//! [compress_many] and [compress_many_x86_v4c] group the same word of each message in a vector.
+//! [compress_scalar] advances a single state without a backend token.
+//! [compress_many], [compress_many_x86_v4c], [compress_many_x86_v4c_groups] and [PreparedBlock]
+//! group the same word of each message in a vector.
 //! [compress_neon] and [compress_sha_ni] group consecutive words of one message in a register.
 //!
 //! ```text
@@ -72,7 +74,11 @@ mod message;
 mod stream;
 
 pub use batch::hash_many;
-pub use compress::{IV, compress_many, compress_many_x86_v4c, compress_neon, compress_sha_ni};
+pub(crate) use batch::x86_v4c_min_width;
+pub use compress::{
+    IV, PreparedBlock, compress_many, compress_many_x86_v4c, compress_many_x86_v4c_groups,
+    compress_neon, compress_scalar, compress_sha_ni,
+};
 pub use message::{hash, hash_pair_parts, hash_parts};
 pub use stream::Hasher;
 

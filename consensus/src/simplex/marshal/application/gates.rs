@@ -29,11 +29,19 @@ pub(crate) enum GateOutcome {
     Recover,
 }
 
+/// A coded verifier that has checked the proposal context can store the candidate
+/// as soon as reconstruction finishes. Staged proposals and boundary re-proposals
+/// must wait for their own checks.
+struct Gate {
+    task: oneshot::Receiver<GateOutcome>,
+    store_on_delivery: bool,
+}
+
 /// The registries behind [`Gates`], sharing one lock. They are ordered by round so that
 /// pruning releases entries, and wakes the tasks parked on them, in a deterministic order.
 struct Inner<D: Digest, B> {
     /// In-flight certification gate tasks, consumed by certification.
-    certifications: BTreeMap<(Round, D), oneshot::Receiver<GateOutcome>>,
+    certifications: BTreeMap<(Round, D), Gate>,
     /// Proposals staged for their relay broadcast, consumed by the lock-in
     /// broadcast (or by certification when it arrives first).
     proposals: BTreeMap<(Round, D), Staged<B>>,
@@ -102,16 +110,48 @@ impl<D: Digest, B: Clone> Gates<D, B> {
 
     /// Registers a certification gate task for the block identified by `(round, digest)`.
     pub(crate) fn insert(&self, round: Round, digest: D, task: oneshot::Receiver<GateOutcome>) {
+        self.inner.lock().certifications.insert(
+            (round, digest),
+            Gate {
+                task,
+                store_on_delivery: false,
+            },
+        );
+    }
+
+    /// Registers a verification that can store the candidate as soon as the block arrives.
+    pub(crate) fn insert_verification(
+        &self,
+        round: Round,
+        digest: D,
+        task: oneshot::Receiver<GateOutcome>,
+    ) {
+        self.inner.lock().certifications.insert(
+            (round, digest),
+            Gate {
+                task,
+                store_on_delivery: true,
+            },
+        );
+    }
+
+    /// Only an exact match can share a write. The leader may have equivocated.
+    pub(crate) fn store_on_delivery(&self, round: Round, digest: D) -> bool {
         self.inner
             .lock()
             .certifications
-            .insert((round, digest), task);
+            .get(&(round, digest))
+            .is_some_and(|gate| gate.store_on_delivery)
     }
 
     /// Removes and returns the certification gate task for `(round, digest)`, if present.
     #[cfg(test)]
     pub(crate) fn take(&self, round: Round, digest: D) -> Option<oneshot::Receiver<GateOutcome>> {
-        self.inner.lock().certifications.remove(&(round, digest))
+        self.inner
+            .lock()
+            .certifications
+            .remove(&(round, digest))
+            .map(|gate| gate.task)
     }
 
     /// Takes the staged block and ack for `(round, digest)` at lock-in. The block becomes
@@ -200,7 +240,10 @@ impl<D: Digest, B: Clone> Gates<D, B> {
             // Certification consumes the staged entry but is not a send, so the block's sent
             // mark, if any, stays for a later stage of the same block.
             let claimed = (
-                inner.certifications.remove(&(round, digest)),
+                inner
+                    .certifications
+                    .remove(&(round, digest))
+                    .map(|gate| gate.task),
                 inner.proposals.remove(&(round, digest)),
             );
 
@@ -266,7 +309,13 @@ impl<D: Digest, B: Clone> Gates<D, B> {
         let (ack, persist) = oneshot::channel();
         {
             let mut inner = self.inner.lock();
-            inner.certifications.insert((round, digest), durable_rx);
+            inner.certifications.insert(
+                (round, digest),
+                Gate {
+                    task: durable_rx,
+                    store_on_delivery: false,
+                },
+            );
 
             // Pruning discarded the sent marks at or below the decided cutoff, so a block
             // staged there is marked sent and cannot go out a second time.
@@ -455,6 +504,22 @@ mod tests {
             tasks.take(round(1), digest).is_none(),
             "taking twice should yield None"
         );
+    }
+
+    #[test]
+    fn test_only_the_matching_verification_can_share_a_write() {
+        // The same block may be proposed again in another round.
+        let gates = TestGates::new();
+        let digest = Sha256::hash(&[b"block"]);
+        let (_tx, rx) = oneshot::channel();
+        gates.insert_verification(round(1), digest, rx);
+        assert!(gates.store_on_delivery(round(1), digest));
+        assert!(!gates.store_on_delivery(round(2), digest));
+        assert!(!gates.store_on_delivery(Round::new(Epoch::new(1), View::new(1)), digest));
+
+        // A boundary re-proposal still needs its own check.
+        gates.insert(round(1), digest, pending_task());
+        assert!(!gates.store_on_delivery(round(1), digest));
     }
 
     #[test]
@@ -668,6 +733,7 @@ mod tests {
 
             // The digest is published only after the gate and staged block are registered.
             assert_eq!(rx.await.expect("digest published"), digest);
+            assert!(!gates.store_on_delivery(round(1), digest));
             let gate = gates.take(round(1), digest).expect("gate registered");
             let (Staged { block, ack }, sent) =
                 gates.take_staged(round(1), digest).expect("block staged");

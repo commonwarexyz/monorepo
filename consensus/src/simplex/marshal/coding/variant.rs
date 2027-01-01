@@ -5,7 +5,10 @@ use crate::{
             ancestry::{AncestorStream, BlockProvider},
             coding::{
                 shards,
-                types::{CodedBlock, Shard, StoredCodedBlock, coding_config_for_participants},
+                types::{
+                    CodedBlock, Shard, StoredCodedBlock, coding_config_for_participants,
+                    try_coding_config_for_participants,
+                },
             },
             core::{
                 Buffer, CheckPayload, CommitmentFallback, ExpectedCommitment, Mailbox, Variant,
@@ -147,12 +150,13 @@ where
         let block = CodedBlock::<B, C, H>::max_encode_size(application);
 
         // A larger committee can split a block into more data shards or prove each shard with a
-        // deeper tree, so shard width can shrink or grow with the committee. Coding supports
-        // committees of at least 4, so take the widest over every size from 4 to `participants`.
+        // deeper tree, so shard width can shrink or grow with the committee. Take the widest over
+        // every committee size that coding supports, up to `participants`.
         let participants =
             u16::try_from(participants).expect("committee must have at most u16::MAX members");
-        let widest = (4..=participants)
-            .map(|n| C::max_shard_size(&coding_config_for_participants(n), block))
+        let widest = (1..=participants)
+            .filter_map(try_coding_config_for_participants)
+            .map(|config| C::max_shard_size(&config, block))
             .max()
             .expect("committee must have at least 4 members");
 

@@ -123,10 +123,31 @@ fn bench_skewed(c: &mut Criterion) {
     }
 }
 
+fn bench_alternating(c: &mut Criterion) {
+    let hasher = StandardHasher::<Sha256>::new(ForwardFold);
+    let mmr = committed::<commonware_storage::mmr::Family>(&hasher);
+    let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(WORKERS))).unwrap();
+    let mut rng = test_rng();
+
+    for n in [1_000usize, 8_192] {
+        let items: Vec<Bytes> = (0..n)
+            .map(|i| item(&mut rng, if i.is_multiple_of(2) { SMALL } else { 96 }))
+            .collect();
+        let params = format!("items={n} payload=alternating");
+        bench_workers(c, &params, "mmr", &mmr, &rayon, &items);
+    }
+
+    let varied_lens = [32, 48, 64, 80, 96, 112, 128, 144];
+    let varied: Vec<Bytes> = (0..8_192)
+        .map(|i| item(&mut rng, varied_lens[i % varied_lens.len()]))
+        .collect();
+    bench_workers(c, "items=8192 payload=varied", "mmr", &mmr, &rayon, &varied);
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default();
-    targets = bench_uniform
+    targets = bench_uniform, bench_alternating
 }
 
 criterion_group! {

@@ -2,10 +2,11 @@
 
 use super::neon::NativeNeon;
 use crate::{ArmV9, ClMul, Neon, Operation, Simd};
-#[commonware_macros::stability(ALPHA)]
-use core::arch::aarch64::{vsha512h2q_u64, vsha512hq_u64, vsha512su0q_u64, vsha512su1q_u64};
 use core::arch::{
-    aarch64::{vreinterpretq_u32_u64, vreinterpretq_u64_u32},
+    aarch64::{
+        vreinterpretq_u32_u64, vreinterpretq_u64_u32, vsha512h2q_u64, vsha512hq_u64,
+        vsha512su0q_u64, vsha512su1q_u64,
+    },
     asm,
 };
 
@@ -769,7 +770,16 @@ impl ClMul for NativeArmV9 {
 }
 
 impl Neon for NativeArmV9 {
-    #[commonware_macros::stability(ALPHA)]
+    #[inline(always)]
+    fn xor_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
+        self.0.xor_rotated_u64::<N>(a, b)
+    }
+
+    #[inline(always)]
+    fn andnot_rotated_u64<const N: u32>(self, a: u64, b: u64) -> u64 {
+        self.0.andnot_rotated_u64::<N>(a, b)
+    }
+
     #[inline]
     fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         self.0.u64_ext(a, b)
@@ -790,6 +800,16 @@ impl Neon for NativeArmV9 {
     #[inline]
     fn sha256_su1(self, a: Self::U32x4, b: Self::U32x4, c: Self::U32x4) -> Self::U32x4 {
         self.0.sha256_su1(a, b, c)
+    }
+
+    #[inline]
+    fn u32_eq(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        self.0.u32_eq(a, b)
+    }
+
+    #[inline]
+    fn u64_eq(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        self.0.u64_eq(a, b)
     }
 
     type U32Half = <NativeNeon as Neon>::U32Half;
@@ -886,28 +906,24 @@ impl Neon for NativeArmV9 {
 }
 
 impl ArmV9 for NativeArmV9 {
-    #[commonware_macros::stability(ALPHA)]
     #[inline]
     fn sha512_h(self, v: Self::U64, fg: Self::U64, de: Self::U64) -> Self::U64 {
         // SAFETY: The token guarantees SHA512H.
         unsafe { vsha512hq_u64(v, fg, de) }
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[inline]
     fn sha512_h2(self, t: Self::U64, cd: Self::U64, ab: Self::U64) -> Self::U64 {
         // SAFETY: The token guarantees SHA512H2.
         unsafe { vsha512h2q_u64(t, cd, ab) }
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[inline]
     fn sha512_su0(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         // SAFETY: The token guarantees SHA512SU0.
         unsafe { vsha512su0q_u64(a, b) }
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[inline]
     fn sha512_su1(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64 {
         // SAFETY: The token guarantees SHA512SU1.

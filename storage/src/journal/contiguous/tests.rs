@@ -2,6 +2,7 @@
 
 use super::{Batch, Contiguous, Many, fixed, variable};
 use crate::journal::{Error, contiguous::Mutable};
+use commonware_codec::Encode;
 use commonware_macros::boxed;
 use commonware_runtime::{
     Blob as _, Error as RuntimeError, ReadOptions, Runner as _, Spawner as _, Storage as _,
@@ -225,6 +226,10 @@ where
     }
     assert!(matches!(
         journal.read_many(&below).await,
+        Err(Error::ItemPruned(20))
+    ));
+    assert!(matches!(
+        journal.read_many_encoded(&below).await,
         Err(Error::ItemPruned(20))
     ));
     assert!(
@@ -484,6 +489,31 @@ where
     }
 
     journal.destroy().await.unwrap();
+}
+
+/// Check that encoded replay visits every position once with the original item bytes.
+pub(crate) async fn check_encoded_replay<B: AsRef<[u8]>>(
+    journal: &impl Contiguous,
+    range: Range<u64>,
+    buffer: NonZeroUsize,
+    expected: impl Fn(u64) -> B + Sync,
+) {
+    let mut next = range.start;
+    journal
+        .replay_encoded(
+            range.clone(),
+            buffer,
+            ReadOptions::DONT_CACHE,
+            |pos, bytes, _| {
+                assert_eq!(pos, next);
+                assert_eq!(bytes, expected(pos).as_ref());
+                next += 1;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(next, range.end);
 }
 
 /// Drain `journal.replay(range)` with `buffer`, checking that the batches tile `range` in
@@ -1134,6 +1164,10 @@ where
 
     let borrowed = [&1u64, &4, &12];
     assert_eq!(journal.read_many(&borrowed).await.unwrap(), items);
+    assert_eq!(
+        journal.read_many_encoded(&borrowed).await.unwrap(),
+        items.iter().map(Encode::encode).collect::<Vec<_>>()
+    );
     assert_eq!(
         journal.try_read_many_sync(&borrowed),
         journal.try_read_many_sync(&[1, 4, 12])

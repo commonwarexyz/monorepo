@@ -5,6 +5,7 @@
 //! to serve as a backing store for some in-memory data structure, or as a building block for a more
 //! complex construction that prescribes some meaning to items in the log.
 
+use crate::Error as StorageError;
 use commonware_codec::{CodecFixedShared, Copying, DecodeExt as _};
 use commonware_utils::Cached;
 use thiserror::Error;
@@ -76,6 +77,16 @@ pub enum Error {
     ChecksumMismatch(u32, u32),
     #[error("empty append")]
     EmptyAppend,
+}
+
+impl StorageError for Error {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Runtime(err) => err.is_closed_or_aborted(),
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            _ => false,
+        }
+    }
 }
 
 // Reusable scratch for [`decode_sync`] on items larger than [`SYNC_READ_STACK_SIZE`], grown to

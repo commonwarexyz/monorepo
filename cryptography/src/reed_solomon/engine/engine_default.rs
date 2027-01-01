@@ -1,3 +1,5 @@
+#[cfg(miri)]
+use crate::reed_solomon::engine::Naive;
 #[cfg(target_arch = "aarch64")]
 use crate::reed_solomon::engine::Neon;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -22,26 +24,38 @@ impl DefaultEngine {
     /// On `AArch64` the engine is chosen in the following order of preference:
     /// 1. `Neon`
     /// 2. [`Scalar`]
+    ///
+    /// Under Miri, selects [`Naive`] to avoid building the 8 MiB `Mul16` lookup table.
+    ///
+    /// [`Naive`]: crate::reed_solomon::engine::Naive
     pub fn new() -> Self {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(miri)]
         {
-            if super::cpu_features::avx512() {
-                return Self(Box::new(Avx512::new()));
-            }
-
-            if super::cpu_features::avx2() {
-                return Self(Box::new(Avx2::new()));
-            }
+            Self(Box::new(Naive::new()))
         }
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(not(miri))]
         {
-            if super::cpu_features::neon() {
-                return Self(Box::new(Neon::new()));
-            }
-        }
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                if super::cpu_features::avx512() {
+                    return Self(Box::new(Avx512::new()));
+                }
 
-        Self(Box::new(Scalar::new()))
+                if super::cpu_features::avx2() {
+                    return Self(Box::new(Avx2::new()));
+                }
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            {
+                if super::cpu_features::neon() {
+                    return Self(Box::new(Neon::new()));
+                }
+            }
+
+            Self(Box::new(Scalar::new()))
+        }
     }
 }
 

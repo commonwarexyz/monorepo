@@ -38,9 +38,15 @@ impl<V: VariableValue> ValueEncoding for VariableEncoding<V> {
 }
 
 /// A fixed-size, clonable value.
+///
+/// For proofs and replay to agree, decoding and re-encoding a stored value must
+/// reproduce its exact encoding, even across codec versions.
 pub trait FixedValue: CodecFixedShared + Clone + 'static {}
 impl<T: CodecFixedShared + Clone + 'static> FixedValue for T {}
 
 /// A variable-size, clonable value.
+///
+/// For proofs and replay to agree, decoding and re-encoding a stored value must
+/// reproduce its exact encoding, even across codec versions.
 pub trait VariableValue: CodecShared + Clone + 'static {}
 impl<T: CodecShared + Clone + 'static> VariableValue for T {}

@@ -7,7 +7,7 @@
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EmulatedScalar;
 
-super::common::impl_common!(EmulatedScalar, 8, 4, 2, 1, portable);
+super::common::impl_common!(EmulatedScalar, 8, 4, 2, 1, portable, inline);
 
 #[cfg(test)]
 mod tests {

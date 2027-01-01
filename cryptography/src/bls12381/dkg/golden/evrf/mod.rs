@@ -177,7 +177,7 @@ impl crate::Signer for PrivateKey {
 
     fn sign(&self, namespace: &[u8], msg: &[u8]) -> Signature {
         let pk = self.public();
-        let mut t = Transcript::new(SCHNORR_NS, Version::V1);
+        let mut t: Transcript = Transcript::new(SCHNORR_NS, Version::V1);
         t.commit(namespace).commit(msg).commit(pk.raw.as_slice());
 
         // Derive deterministic nonce from secret key + public transcript state
@@ -408,7 +408,7 @@ impl crate::Verifier for PublicKey {
         };
 
         // Recompute the challenge
-        let mut t = Transcript::new(SCHNORR_NS, Version::V1);
+        let mut t: Transcript = Transcript::new(SCHNORR_NS, Version::V1);
         t.commit(namespace)
             .commit(msg)
             .commit(self.raw.as_slice())

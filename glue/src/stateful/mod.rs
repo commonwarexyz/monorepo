@@ -70,6 +70,20 @@
 //! * When marshal's pending acknowledgement window fills, record the newest retained block as
 //!   the sync target and acknowledge the retained blocks.
 //!
+//! Each QMDB target specifies a range of operations. The joiner needs the Merkle hashes
+//! that summarize the operations before that range. A boundary proof authenticates those
+//! hashes. Suppose the next target starts at operation 10 instead of 5.
+//!
+//! ```text
+//! hashes at 5 + operations 5 through 9  -> compute hashes at 10 locally
+//! missing hashes or operations          -> request a boundary proof at 10
+//! ```
+//!
+//! If the boundary keeps moving before the proof arrives, sync can stall even when the
+//! joiner keeps up with new operations. To finish, it must reach the latest recorded
+//! target before the next update replaces it. Peers must retain enough history to
+//! answer its requests. See [`PruneConfig::retained_qmdb_blocks`].
+//!
 //! Once state sync converges at anchor `a`, the actor publishes that state for serving.
 //! It acknowledges retained blocks through `a` without running application hooks, then
 //! applies any remaining blocks in height order. It publishes this suffix when it starts
@@ -140,7 +154,8 @@ use commonware_consensus::{
     types::Epoch,
 };
 use commonware_cryptography::certificate::{ScopeCfg, Verifier};
-use commonware_storage::{merkle::Family, qmdb};
+use commonware_storage::{Error as _, merkle::Family, qmdb};
+use commonware_utils::BoxedError;
 use db::DatabaseSet;
 use std::future::Future;
 use thiserror::Error;
@@ -156,9 +171,9 @@ pub(crate) mod tests;
 
 /// Why an [`Application`] call failed to execute a block.
 ///
-/// Outside shutdown, any error while reconstructing a finalized block is fatal. The table covers
-/// [`process`](Application::process) on candidates and [`prepare`](Application::prepare) or
-/// [`propose`](Application::propose) on proposals.
+/// [`Closed`](Self::Closed) interrupts finalized reconstruction. Every other reconstruction error
+/// is fatal, even during shutdown. The table covers [`process`](Application::process) on
+/// candidates and [`prepare`](Application::prepare) or [`propose`](Application::propose) on proposals.
 ///
 /// | Error | Candidate | Proposal |
 /// | --- | --- | --- |
@@ -174,8 +189,8 @@ pub enum ExecutionError {
     #[error("stale execution: batch ancestry is no longer available")]
     Stale,
 
-    /// A read found that the database had closed (see [`db::Closed`]).
-    #[error("closed: the database is gone")]
+    /// The database closed (see [`db::Closed`]) or the runtime interrupted a storage call.
+    #[error("storage operation interrupted")]
     Closed,
 
     /// The block's execution is invalid for its inputs, for example because it declares an
@@ -186,7 +201,7 @@ pub enum ExecutionError {
 
     /// Any other storage failure.
     #[error("storage failure: {0}")]
-    Fatal(String),
+    Fatal(#[source] BoxedError),
 }
 
 impl From<db::Closed> for ExecutionError {
@@ -213,7 +228,8 @@ impl<F: Family> From<qmdb::Error<F>> for ExecutionError {
             | qmdb::Error::BelowInactivityFloor(_)
             | qmdb::Error::LocationOutOfBounds(..)
             | qmdb::Error::LocationOutOfOrder(..) => Self::Invalid(err.to_string()),
-            err => Self::Fatal(err.to_string()),
+            err if err.is_closed_or_aborted() => Self::Closed,
+            err => Self::Fatal(Box::new(err)),
         }
     }
 }
@@ -392,8 +408,8 @@ pub trait Application<E>: Clone + Send + 'static {
     ///
     /// For a [`Finality::Finalized`] block, honest voters already accepted the block as a
     /// candidate, so checks that do not affect the resulting state may be skipped. The block must
-    /// still produce its state, and [`None`] or mismatched sync targets make [`Stateful`] panic
-    /// unless it is stopping.
+    /// still produce its state. [`None`] or mismatched sync targets make [`Stateful`] panic.
+    /// Return [`ExecutionError::Closed`] if storage interrupted the call.
     ///
     /// Processing may await I/O but must finish without depending on a later finalization, even
     /// through ancestry reads. Finalizing this block waits for the call and reuses its result. A

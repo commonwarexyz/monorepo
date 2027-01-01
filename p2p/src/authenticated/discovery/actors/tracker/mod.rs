@@ -26,7 +26,7 @@ pub use reservation::Reservation;
 #[derive(Clone, Debug)]
 pub struct Config<N: Array, S> {
     pub myself: Myself<N, S>,
-    /// The suite each tracked peer set registers for each of its names, by set index, legacy
+    /// The suite each tracked peer set registers for each of its names, by set index, keyed
     /// sets included. Shared with the peer actors, which read it to verify the records of a
     /// named gossip message under the suites of its set.
     pub known: KnownSuites<N, S>,
@@ -40,6 +40,8 @@ pub struct Config<N: Array, S> {
     pub tracked_peer_sets: NonZeroUsize,
     pub peer_connection_cooldown: Duration,
     pub peer_gossip_max_count: usize,
+    /// Largest message, in bytes, that a connection carries.
+    pub max_frame_size: usize,
     pub dial_fail_limit: usize,
     pub block_duration: Duration,
 }

@@ -55,7 +55,7 @@ jobs:
         rm -rf utils/fuzz
     - name: Remove fuzz targets from Cargo.toml
       run: |
-        sed -i.bak '/fuzz/d' Cargo.toml
+        sed -i.bak '/\/fuzz"/d' Cargo.toml
     - name: Install coverage tooling
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
@@ -71,6 +71,21 @@ jobs:
         compression-level: 0
         retention-days: 1
         overwrite: true
+    # Exercise the AVX-512 backend and the AVX2 fallback.
+    # Collect the profiles here so each emulator runs once across all partitions.
+    - name: Cover x86 SIMD dispatch
+      run: |
+        bash .github/scripts/install_sde.sh
+        for model in icx skx; do
+          backend=x86_v4c
+          if [ "$model" = skx ]; then
+            backend=x86_v3
+          fi
+          COMMONWARE_SIMD_EXPECT_BACKEND="$backend" \
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/sde/sde64 -$model --" \
+            cargo +"$NIGHTLY_VERSION" llvm-cov nextest --branch --no-report -p commonware-simd --lib \
+              -E 'test(emulated::x86_v4c::) | test(=fuzz::test_selected_profile) | test(=fuzz::test_profile)'
+        done
     # Proc macros run while the tests are built, so only this job records their coverage.
     - name: Generate build coverage report
       run: cargo +"$NIGHTLY_VERSION" llvm-cov report --branch --lcov --skip-functions --output-path lcov-build.info
@@ -119,7 +134,7 @@ jobs:
         rm -rf utils/fuzz
     - name: Remove fuzz targets from Cargo.toml
       run: |
-        sed -i.bak '/fuzz/d' Cargo.toml
+        sed -i.bak '/\/fuzz"/d' Cargo.toml
     - name: Install coverage tooling
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:

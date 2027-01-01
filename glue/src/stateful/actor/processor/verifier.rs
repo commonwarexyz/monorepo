@@ -7,9 +7,7 @@
 //!                      shared by digest
 //! ```
 
-use super::{
-    Application, BuildFailure, Execution, PrepareBatchesError, ReplayPath, fail_unless_stopped,
-};
+use super::{Application, BuildFailure, Execution, PrepareBatchesError, ReplayPath};
 use crate::stateful::{ExecutionError, Input, actor::core::Proposal};
 use commonware_consensus::{
     Block, CertifiableBlock, Handoff, Heightable, Roundable,
@@ -280,7 +278,9 @@ where
             // The actor can finalize another branch after the shared flight completes
             // but before this holder polls. Only a competing finalization marks the entry.
             let discarded = flight.await.inspect_err(|error| {
-                warn!(?digest, ?error, "candidate processing failed");
+                if !matches!(error, PrepareBatchesError::Closed) {
+                    warn!(?digest, ?error, "candidate processing failed");
+                }
             })?;
             if discarded.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err(PrepareBatchesError::Invalid);
@@ -314,8 +314,8 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if the application panics, returns a fatal error during normal operation, or builds a
-    /// block with the wrong parent, round or state commitments.
+    /// Panics if the application panics, returns a fatal error, or builds a block with
+    /// the wrong parent, round or state commitments.
     pub(in crate::stateful::actor) async fn build<T: Strategy>(
         self,
         context: E,
@@ -415,12 +415,10 @@ where
                 return Err(PrepareBatchesError::Invalid);
             }
             Err(ExecutionError::Closed) => {
-                debug!(?parent, "proposal abandoned: databases are closed");
+                debug!(?parent, "storage interrupted the proposal");
                 return Err(PrepareBatchesError::Closed);
             }
-            Err(err @ ExecutionError::Fatal(_)) => {
-                fail_unless_stopped(context.stopped(), format!("build failed: {err}")).await
-            }
+            Err(err @ ExecutionError::Fatal(_)) => panic!("build failed: {err}"),
         };
 
         // Cache only a live build whose parent still belongs to the selected branch.

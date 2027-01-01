@@ -15,7 +15,7 @@ use commonware_runtime::{ContextCell, Handle, Spawner, spawn_cell};
 use std::marker::PhantomData;
 use tracing::debug;
 
-pub struct Config<S: certificate::Scheme> {
+pub struct Config<S: certificate::Attester> {
     pub scheme: S,
 }
 

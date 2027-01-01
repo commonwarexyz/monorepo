@@ -4,7 +4,7 @@
 use commonware_cryptography::{DigestOf, Hasher as _, Sha256};
 use commonware_parallel::Rayon;
 use commonware_runtime::{
-    BLOB_PAGE_SIZE, Strategizer,
+    BLOB_PAGE_SIZE, Handle, Spawner as _, Strategizer, Supervisor as _,
     buffer::paged::{CacheRef, page_size},
     tokio::Context,
 };
@@ -60,7 +60,6 @@ pub const DELETE_FREQUENCY: u32 = 10;
 pub const VARIABLE_VALUE_MAX_LEN: usize = 256;
 pub const WRITE_BUFFER_SIZE: NonZeroUsize = NZUsize!(2 * 1024 * 1024);
 pub const REPLAY_BUFFER_SIZE: NonZeroUsize = NZUsize!(2 * 1024 * 1024);
-pub const INIT_CACHE_SIZE: Option<NonZeroUsize> = Some(NZUsize!(1 << 18));
 
 pub type AnyUFixDb<F> = UFixed<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
 pub type AnyOFixDb<F> = OFixed<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
@@ -68,8 +67,8 @@ pub type AnyOFixDb<F> = OFixed<F, Context, Digest, Digest, Sha256, EightCap, Ray
 /// partitioned ordered index's cursor (get_mut/find/update) on apply.
 pub type AnyOFixP256Db<F> = OFixP256<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
 /// Ordered "any" DB with a partitioned key index (~16.8M partitions, P=3) and [FourCap]
-/// (3 + 4 = 7 prefix bytes, saving 4 bytes per entry over [EightCap]). The inline-SoA config
-/// for very large key sets (P=2 spills past ~33M entries), used by the `scale` bench.
+/// (3 + 4 = 7 prefix bytes, saving 4 bytes per entry over [EightCap]). Used by the
+/// `scale` bench for very large key sets.
 #[allow(dead_code)]
 pub type AnyOFixP3Db<F> = OFixPart<F, Context, Digest, Digest, Sha256, FourCap, 3, Rayon>;
 /// Unordered "any" DB with a partitioned key index (65,536 partitions, P=2), used by the
@@ -184,7 +183,6 @@ pub fn any_fix_cfg_full<T: Translator + Default>(
         merkle: merkle_cfg(PARTITION_FIX, ctx),
         log: fix_log_cfg(PARTITION_FIX, page_cache, items_per_blob),
         translator: T::default(),
-        init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
         init_concurrency,
     }
@@ -218,7 +216,6 @@ pub fn cur_fix_cfg_with(
         log: fix_log_cfg(PARTITION_FIX, page_cache, items_per_blob),
         grafted_metadata_partition: format!("grafted-metadata-{PARTITION_FIX}"),
         translator: EightCap,
-        init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -237,7 +234,6 @@ pub fn any_var_digest_cfg_with(
         merkle: merkle_cfg(PARTITION_VAR, ctx),
         log: var_log_cfg(PARTITION_VAR, page_cache, ((), ()), items_per_blob),
         translator: EightCap,
-        init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -259,7 +255,6 @@ pub fn cur_var_digest_cfg_with(
         log: var_log_cfg(PARTITION_VAR, page_cache, ((), ()), items_per_blob),
         grafted_metadata_partition: format!("grafted-metadata-{PARTITION_VAR}"),
         translator: EightCap,
-        init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -286,7 +281,6 @@ pub fn any_var_vec_cfg_with(
             items_per_blob,
         ),
         translator: EightCap,
-        init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -313,7 +307,6 @@ pub fn cur_var_vec_cfg_with(
         ),
         grafted_metadata_partition: format!("grafted-metadata-{PARTITION_VAR}"),
         translator: EightCap,
-        init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -342,8 +335,8 @@ pub fn keyless_cfg_with(
     }
 }
 
-/// Unauthenticated store config for variable-size values, using the shared page cache, journal
-/// layout, and init cache.
+/// Unauthenticated store config for variable-size values, using the shared page cache and
+/// journal layout.
 pub fn store_cfg(ctx: &impl Strategizer) -> StoreConfig<EightCap, VarVecCfg, Rayon> {
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     StoreConfig {
@@ -354,7 +347,6 @@ pub fn store_cfg(ctx: &impl Strategizer) -> StoreConfig<EightCap, VarVecCfg, Ray
             ITEMS_PER_BLOB,
         ),
         translator: EightCap,
-        init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
         strategy: ctx.strategy(THREADS),
         init_concurrency: NZUsize!(1),
@@ -411,13 +403,12 @@ macro_rules! define_db_variants {
 
         #[allow(unused_macros)]
         macro_rules! $timed_dispatch_name {
-            ($ctx_expr:expr, $variant_expr:expr, $iters:expr, $cache_size:expr) => {
+            ($ctx_expr:expr, $variant_expr:expr, $iters:expr) => {
                 match $variant_expr {
                     $(
                         $enum_name::$entry => {
                             let ctx = $ctx_expr;
-                            let mut cfg = $cfg(&ctx);
-                            cfg.init_cache = $cache_size;
+                            let cfg = $cfg(&ctx);
                             let start = std::time::Instant::now();
                             for _ in 0..$iters {
                                 <$db>::init(ctx.child("storage"), cfg.clone(), None).await.unwrap();
@@ -618,7 +609,8 @@ macro_rules! define_vec_variants {
 pub(crate) use define_vec_variants;
 
 /// Seed a database with `num_elements` entries, then perform `num_operations` random
-/// updates/deletes. Commits periodically when `commit_frequency` is `Some`.
+/// updates/deletes. When `commit_frequency` is `Some`, commit periodically and prefetch the
+/// operations the next batch is likely to read when advancing the inactivity floor.
 ///
 /// `seed_batch` caps how many seeds accumulate before each merkleize+apply+commit (bounding peak
 /// memory); `None` seeds in a single batch. `prune_frequency` prunes to the inactivity floor every
@@ -634,6 +626,7 @@ pub(crate) use define_vec_variants;
 /// some updates land on unseeded keys and grow the keyspace by inserting them.
 #[allow(clippy::too_many_arguments)]
 pub async fn gen_random_kv<F, M>(
+    ctx: &Context,
     mut db: M,
     num_elements: u64,
     num_operations: u64,
@@ -646,7 +639,7 @@ pub async fn gen_random_kv<F, M>(
 ) -> M
 where
     F: Family,
-    M: DbAny<Family = F, Key = Digest>,
+    M: DbAny<Family = F, Key = Digest, Merkleized: Clone>,
 {
     let mut rng = TestRng::new(42);
 
@@ -691,6 +684,7 @@ where
         let space = keyspace.unwrap_or(num_elements);
         let zipf =
             key_zipf_exponent.map(|s| Zipf::new(space as f64, s).expect("valid zipf parameters"));
+        let mut prefetch: Option<Handle<()>> = None;
         let mut batch = db.new_batch();
         for _ in 0u64..num_operations {
             let idx = match &zipf {
@@ -707,18 +701,34 @@ where
                 && rng.next_u32().is_multiple_of(freq)
             {
                 let merkleized = batch.merkleize(&db).await.unwrap();
-                db = db.apply_batch(merkleized).await.unwrap();
+                db = db.apply_batch(merkleized.clone()).await.unwrap();
+
+                // Overlap the next floor read with this commit and the next batch. Keep only
+                // one prefetch in flight and finish it before pruning or returning the database.
+                if let Some(task) = prefetch.take() {
+                    task.await.unwrap();
+                }
+                let pages = db.prefetch_child_floor(&merkleized);
+                let task = ctx
+                    .child("prefetch")
+                    .spawn(move |_| async move { pages.await.unwrap() });
                 db = db.commit().await.unwrap();
                 commits += 1;
                 if prune_frequency.is_some_and(|n| commits.is_multiple_of(n)) {
+                    task.await.unwrap();
                     let boundary = db.sync_boundary();
                     db = db.prune(boundary).await.unwrap();
+                } else {
+                    prefetch = Some(task);
                 }
                 batch = db.new_batch();
             }
         }
         let merkleized = batch.merkleize(&db).await.unwrap();
         db = db.apply_batch(merkleized).await.unwrap();
+        if let Some(task) = prefetch {
+            task.await.unwrap();
+        }
         db = db.commit().await.unwrap();
     }
 

@@ -1,9 +1,9 @@
-use super::{Records as _, types};
-use crate::Ingress;
+use super::types;
 #[cfg(test)]
 use crate::authenticated::stream::test_upgrader;
+use crate::{Ingress, authenticated::MAX_PAYLOAD_OVERHEAD};
 #[cfg(test)]
-use commonware_cryptography::{ChaCha20Poly1305, PublicKey, Signer};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, PublicKey, Signer};
 use commonware_runtime::Quota;
 use commonware_stream::Upgrader;
 #[cfg(test)]
@@ -18,6 +18,27 @@ use std::{
 /// Known peer, its ingress address, and the suite used to connect to it until a tracked peer set
 /// first names it.
 pub type Bootstrapper<N, S> = (N, Ingress, S);
+
+/// Returns the smallest [`Config::max_message_size`] that fits the peer discovery messages of peers
+/// named by `N`, in sets of at most `max_peers_per_set` identities, with signatures of at most
+/// `max_signature_size` encoded bytes.
+///
+/// Discovery sends on the network like any other component, so pass this to
+/// [`crate::max_message_size`] with the largest payloads of the application. Every node must set
+/// the same limit. Use the largest signature that any of them registers.
+///
+/// # Panics
+///
+/// Panics if the size overflows a `usize`.
+pub fn min_message_size<N: Array>(
+    max_peers_per_set: NonZeroUsize,
+    max_signature_size: usize,
+) -> usize {
+    // A connection carries messages with the framing of an application payload at the limit.
+    let max_bit_vec = Widen::widen(max_peers_per_set.get());
+    types::min_frame_size::<N>(max_bit_vec, max_signature_size)
+        - Widen::<usize>::widen(MAX_PAYLOAD_OVERHEAD)
+}
 
 /// Configuration for the peer-to-peer instance.
 ///
@@ -59,12 +80,16 @@ where
 
     /// Maximum size allowed for an application payload passed to a sender.
     ///
-    /// The largest supported value is [`crate::authenticated::max_size::<U>()`]. Peer discovery
-    /// messages share each connection with application payloads, so the network sizes its frames
-    /// for the larger of this value and the peer discovery message bound. That bound depends on
-    /// [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the maximum signature
-    /// size of the identity ([`super::Records::max_signature_size`]). This value alone bounds
-    /// application payloads.
+    /// The largest supported value is [`crate::authenticated::max_size::<U>()`].
+    ///
+    /// Peer discovery messages share each connection with application payloads and fit the same
+    /// limit. Nodes that set the same value therefore accept the same messages, whatever keys and
+    /// peer-set capacities they configure. A reply with too many address records for one message
+    /// carries a random selection.
+    ///
+    /// [`super::Network::new`] panics if this value is below [`min_message_size`], which fits one
+    /// address record and one peer-set bit vector. Before any node registers a scheme with larger
+    /// signatures, raise this value on every node.
     ///
     /// [`crate::max_message_size`] computes this value from the largest payload of each component
     /// that sends on the network. Output from wrappers such as codecs and multiplexers is part of
@@ -87,6 +112,11 @@ where
     /// The derived bound sizes every application channel's inbound mailbox and its contribution
     /// to the shared outbound router mailbox. It also limits primary peer-set bit vectors decoded
     /// from the network.
+    ///
+    /// Peers may use different values, but each value must cover the largest primary peer set any
+    /// connected peer tracks. A peer gossips the sets it tracks even if the local node has not
+    /// registered them yet, and a bit vector over the limit closes the connection. Before any peer
+    /// registers a larger set, raise this value on every node.
     pub max_peers_per_set: NonZeroUsize,
 
     /// Capacity for internal actor mailboxes.
@@ -172,25 +202,12 @@ where
     /// Maximum number of peers we will send or consider valid when receiving in a single message.
     ///
     /// This is used to prevent malicious peers from sending us a large number of peers at one time (each
-    /// of which requires a signature verification).
+    /// of which requires a signature verification). A message carries fewer peers if
+    /// [`Config::max_message_size`] cannot fit this many.
     pub peer_gossip_max_count: NonZeroUsize,
 
     /// Duration after which a blocked peer is allowed to reconnect.
     pub block_duration: Duration,
-}
-
-impl<U: super::Upgrader> Config<U> {
-    /// Returns an upper bound on the encoded size of a peer discovery message under this
-    /// configuration's [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the
-    /// maximum signature size of the identity.
-    pub(crate) fn max_gossip_size(&self) -> usize {
-        let max_peers_per_set: u64 = Widen::widen(self.max_peers_per_set.get());
-        types::max_gossip_size::<U::Name>(
-            max_peers_per_set,
-            self.peer_gossip_max_count.get(),
-            self.handshake.identity().max_signature_size(),
-        )
-    }
 }
 
 impl<U: Upgrader> Config<U>
@@ -299,7 +316,11 @@ impl<P: PublicKey> Config<SakeCups<P, ChaCha20Poly1305>> {
                 (
                     peer,
                     ingress,
-                    SakeCupsSuite::keyed::<P, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1),
+                    SakeCupsSuite::keyed::<P, _, Blake3>(
+                        sake::X25519,
+                        sake::KeyedVersion::V1,
+                        cups::Version::V1,
+                    ),
                 )
             })
             .collect();

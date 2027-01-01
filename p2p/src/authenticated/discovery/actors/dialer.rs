@@ -242,7 +242,7 @@ mod tests {
     };
     use commonware_actor::mailbox;
     use commonware_cryptography::{
-        Signer as _,
+        Blake3, Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::select;
@@ -308,9 +308,9 @@ mod tests {
                 reservation,
                 Pair {
                     own: None,
-                    peer: SakeCupsSuite::keyed::<PublicKey, _>(
+                    peer: SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
-                        sake::Legacy::V1,
+                        sake::KeyedVersion::V1,
                         cups::Version::V1,
                     ),
                 },
@@ -409,9 +409,9 @@ mod tests {
                             dial_count += 1;
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             );
                             let metadata = Metadata::Dialer(name, ingress);
@@ -574,9 +574,9 @@ mod tests {
                             dial_count += 1;
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
-                                sake::Legacy::V1,
+                                sake::KeyedVersion::V1,
                                 cups::Version::V1,
                             );
                             let metadata = Metadata::Dialer(name, ingress);

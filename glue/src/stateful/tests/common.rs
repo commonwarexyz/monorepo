@@ -1,4 +1,7 @@
-use crate::simulate::processed::ProcessedHeight;
+use crate::{
+    simulate::processed::ProcessedHeight,
+    stateful::{Application, Mailbox, db::SyncEngineConfig},
+};
 use commonware_consensus::{
     simplex::{
         elector::RoundRobin,
@@ -8,9 +11,9 @@ use commonware_consensus::{
     types::{Height, TermLength, ViewDelta},
 };
 use commonware_cryptography::{Digestible, certificate::Roster, ed25519, sha256};
-use commonware_runtime::{Quota, buffer::paged::CacheRef};
+use commonware_runtime::{Quota, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic};
 use commonware_storage::{archive::prunable, translator::TwoCap};
-use commonware_utils::{NZDuration, NZU16, NZU32, NZU64, NZUsize};
+use commonware_utils::{NZDuration, NZU16, NZU32, NZU64, NZUsize, sync::Mutex};
 use std::{
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     sync::Arc,
@@ -36,6 +39,19 @@ pub(super) const RESTART_MARSHAL_RETENTION: usize = 64;
 
 /// Operations served per QMDB sync request and fetched per batch.
 pub(super) const SYNC_BATCH_SIZE: NonZeroU64 = NZU64!(16);
+pub(super) const SYNC_CONFIG: SyncEngineConfig = SyncEngineConfig {
+    fetch_batch_size: SYNC_BATCH_SIZE,
+    apply_batch_size: NZU64!(64),
+    max_outstanding_requests: NZUsize!(8),
+};
+
+/// Keep the joiner in state sync until the scheduled crash. On restart it needs
+/// the usual fetch capacity to catch up to the advancing chain.
+pub(super) const SLOW_INITIAL_SYNC: SyncEngineConfig = SyncEngineConfig {
+    fetch_batch_size: NZU64!(1),
+    apply_batch_size: NZU64!(1),
+    max_outstanding_requests: NZUsize!(1),
+};
 
 /// Stable leaders with optimistic validation.
 ///
@@ -88,6 +104,32 @@ pub(super) fn archive_config<C>(
     }
 }
 
+/// Track blocks applied after the database subscription resolves. The actor
+/// can apply a retained suffix before the handoff is durable.
+#[derive(Clone, Default)]
+pub(super) struct Handoff(Arc<Mutex<Option<Height>>>);
+
+impl Handoff {
+    pub(super) fn watch<A: Application<deterministic::Context>>(
+        &self,
+        context: &deterministic::Context,
+        mailbox: &Mailbox<deterministic::Context, A>,
+    ) {
+        let mailbox = mailbox.clone();
+        let progress = self.0.clone();
+        context.child("handoff").spawn(move |_| async move {
+            mailbox.subscribe_databases().await;
+            *progress.lock() = Some(Height::zero());
+        });
+    }
+
+    pub(super) fn finalized(&self, height: Height) {
+        if let Some(applied) = self.0.lock().as_mut() {
+            *applied = height;
+        }
+    }
+}
+
 /// Per-validator state inspectable by test properties.
 ///
 /// Generic over the marshal variant so both single-db and multi-db engines
@@ -97,6 +139,7 @@ pub(crate) struct MockValidatorState<V: Variant, S: Roster = MockScheme<ed25519:
     pub(super) marshal: marshal::core::Mailbox<S, V>,
     pub(super) state_sync_resumed: bool,
     pub(super) state_sync_height: Option<u64>,
+    pub(super) handoff: Handoff,
     pub(super) pruning_boundary: PruningBoundary,
 }
 
@@ -119,8 +162,13 @@ where
             .map(|b| b.digest())
     }
 
-    pub(crate) const fn state_sync_height(&self) -> Option<u64> {
-        self.state_sync_height
+    pub(super) fn applied_after_sync(&self) -> Option<u64> {
+        let floor = self.state_sync_height?;
+        self.handoff
+            .0
+            .lock()
+            .map(Height::get)
+            .filter(|height| *height > floor)
     }
 
     pub(crate) const fn state_sync_resumed(&self) -> bool {

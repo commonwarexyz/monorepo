@@ -1,0 +1,1252 @@
+# Multimmit state machine
+
+The synchronous core decides what a validator can sign, publish, and finalize. The voter
+feeds results into `CoreState` and executes the commands that `Machine` returns. For a vote,
+the core waits for the journal to acknowledge the signature before allowing publication.
+
+```text
+  core                voter             signing worker      journal
+    |-- sign vote ----->|-- request --------->|                |
+    |<-- completion ----|<-- signature -------|                |
+    |-- append batch -->|-- batch containing signed vote ----->|
+    |<-- persisted -----|<-- acknowledgement after sync -------|
+    |-- publish vote -->|                                      |
+```
+
+Start with [the engine lifecycle](#public-lifecycle) to run a node,
+[producer construction](#producer-construction) to follow a block, or
+[persistence and publication](#persistence-and-publication) to follow a signature across a crash.
+The [properties guide] maps the [Multimmit specification](https://arxiv.org/abs/2607.21021v7)
+to the implementation and tests.
+
+[properties guide]: https://github.com/commonwarexyz/monorepo/blob/main/consensus/src/multimmit/docs/PROPERTIES.md
+
+## Terminology
+
+### Committee and network
+
+A committee of `n` validators tolerates `f = floor((n - 1) / 5)` faults, so `n >= 5f + 1`.
+After global stabilization time (GST), messages between correct participants arrive within
+`delta`. Validators know an upper bound `Delta >= delta`. Set the view timeout to cover
+`2 * Delta` plus local admission, scheduling, and verification time.
+
+The specification delivers messages sent before GST by GST plus `delta`. Here, those messages
+can be lost. The consensus resolver retrieves view exits, nullifications for skipped views, and
+DA certificates. A proposer reattaches the exact parent V-QC after a gap. Marshal retrieves
+blocks, history records, and L-QCs.
+
+### Blocks and votes
+
+- A **producer chain** is one participant's sequence of transaction blocks. Each signed header
+  commits to an application payload and names its parent.
+- A **leader block** proposes one anchored path per producer chain in a view. It commits to the
+  tip history inherited from its parent.
+- A **data availability (DA) vote** attests that a validator checked a block and holds it in
+  [custody](#application-verification-and-da-voting). The producer collects `n - 2f` votes for a
+  DA certificate. The highest certified block on a chain is its **certified anchor**.
+- A **vote** names a leader block and records a position and an optional extension on each chain.
+  A **novote** states that the signer did not vote in that view.
+- A **nullify** share supports skipping a view. A **nullification** combines `2f + 1` shares.
+  A validator can [nullify after voting](#timeout-and-post-vote-nullification) without signing
+  a novote.
+
+| Certificate | Signers | What it establishes |
+| --- | --- | --- |
+| View quorum certificate (V-QC) | Votes or novotes from `n - f` to `n` distinct signers, including at least `2f + 1` votes for the same leader block | Validators can leave the view. The designated votes determine the safe tips for a future proposal. |
+| Leader quorum certificate (L-QC) | Exactly `n - f` voters for one leader block | The leader block is final. Its votes determine a finalized tip on each chain. |
+
+The `2f + 1` votes needed to designate a leader block form the **designation quorum**.
+A **tip** identifies one block on a producer chain. A safe tip can anchor a later proposal.
+[Leader finality](#leader-finality) determines how much of each chain is final.
+
+### Path limits
+
+| Limit | What it bounds on one chain |
+| --- | --- |
+| Proposal depth `d` (`pipeline_depth`) | Blocks the leader appends above the proposal anchor. At zero, the proposal carries no blocks above the anchor. |
+| Pipeline window `d_DA` (`pipeline_window`) | How far ahead a producer can build and a validator can DA-vote. Defaults to `max(d, 1)` and can be wider. |
+| Extension bound `e` (`extension_bound`) | Blocks a vote can add beyond its position in the proposed path. Zero disables extensions. |
+
+Validators measure the window from the certified anchor. Producers measure it from the higher
+of the certified and finalized heights. Finality can open room for another build even if the
+producer has not yet received a newer DA certificate.
+
+At `d = 0` and `e = 0`, a block enters the order through a certificate. With payments enabled,
+`Parameters::payment_chain` classifies these chains as **payment chains**. Each ordering sweep
+visits them first. Their producers can collect a **receipt**, a DA certificate with at least
+`n - f` identifiable signers. Both FN-DSA and ML-DSA support receipts.
+
+### Runtime and storage
+
+- The **core** consists of `CoreState` and the `Machine` it drives. Each **lane** holds a
+  bounded queue of inputs. A turn spends a budget of work credits before the voter yields.
+  Ingress has its own queues.
+- A **capability** is a command the core gives the voter. A **generation** identifies the
+  lifetime that issued the work. Results from older generations are stale.
+- A **network plane** is one of the engine's four channels. A **chain plane** is a voter task
+  that checks one producer chain and offers eligible runs of DA votes to the core. A producer's
+  **DA recovery task** collects shares for its chain and assembles certificates and receipts.
+- **Custody** is the application's promise that the block is valid, available locally, and
+  recoverable after a crash. Marshal stores bodies. The application decides when to make that
+  promise.
+- **View retention** `W` (`Tuning::view_retention`) counts the views kept below the current one.
+- A **cursor** names a journal event. A **batch** holds contiguous events. Its acknowledgement
+  (`BarrierAck`) identifies the last event in the durable prefix.
+- A **snapshot** captures state at an acknowledged cursor with no staged work outstanding.
+  Its stored copy is the **checkpoint**. The journal need only retain events after that cursor.
+- The **outbox** holds signing requests and publications under stable effect IDs. A publication
+  **obligation** lasts until a later durable event makes further attempts unnecessary.
+
+## Canonical state
+
+The machine owns consensus decisions. The voter, workers, and scheduler can rebuild their
+working state from those decisions. The journal owner persists the events the machine chooses.
+
+| State | What the node tracks |
+| --- | --- |
+| Identity | Epoch, namespace, ordered committee, producer assignments, local role, protocol limits, and process generation |
+| Durability | Next and acknowledged cursors, staged ranges, signing reservations, publication obligations, and the latest eligible snapshot cursor |
+| Admission | Observation order, jobs, and the state of each artifact from observation through verification, dependency resolution, admission, or rejection |
+| Accountability | Verified claims for producer and leader blocks, votes, and novotes, candidate DA shares, and participants already quarantined |
+| Producer chains | Certified anchors and certificates, retained signed headers, custody, DA choices by height, and the contiguous suffix above each anchor |
+| Local production | Certified anchor, highest durable header choice, queue of prepared descendants, at most one build request, pacing, signing, and publication |
+| Views | Current view, proposals, voting and nullification choices, exit proofs, candidate and selected V-QCs, and the first certificates forwarded |
+| Finality | Votes retained by leader and observation order, finalized chain tips, leader floor, L-QC evidence, and tip commitment |
+
+View zero contains the synthetic genesis leader and the height-zero commitment of each
+producer chain. Voting starts in view one.
+
+On restart the core gives each chain plane its certified anchor and durable DA choices.
+The plane checks eligibility again as it receives blocks. The producer recovers its latest
+durable DA certificate, but its share pools start empty. It can lose the chance to assemble
+a [receipt](#certificates-and-receipts) if validators have stopped sending shares.
+
+Queue order, weights, byte and item charges, permits, wake flags, and retry deadlines are
+local to one process. [Resource limits](#steady-state-resource-proof) bound these tables
+and queues.
+
+## Finite epochs
+
+The application manages committee membership, networking, and the lifetime of each engine.
+Each engine runs one epoch. Set `Parameters::with_closing_view` to end an epoch. A closing
+proof identifies a candidate ending. The successor committee chooses one candidate.
+
+```text
+epoch e                              epoch e + 1
+closing L-QC A --> candidate A ----+
+                                   +--> successor L-QC selects B
+closing L-QC B --> candidate B ----+              |
+                                                 v
+application log    frozen prefix | B's payment tail | end | new blocks
+```
+
+1. **Freeze the prefix.** Entering the first closing view, even view one, stops new DA
+   reservations. The journal records the view. Signing can finish for a reservation already
+   made. Every closing leader carries the same frozen history record. Its tips take the place
+   of the proposal vector, so a follower can check the commitment after the parent retires.
+2. **Compute a candidate.** Each vote signs one report per payment chain in chain order.
+   The tally keeps the reports in signer order. A report starts at an inherited block or the
+   highest held DA certificate and lists the contiguous reserved suffix above it. An inherited
+   reference ends the walk. Only a certificate can require fetching earlier headers.
+   The [payment cut](#payment-history-at-close) takes the highest descendant of each exact
+   frozen tip covered by at least `n - 3f` signers of that L-QC.
+3. **Open the successor.** Supply the candidate logs and their dependencies to the application.
+   Pass the set it holds to `Protocol::open_successor`. All candidates share one set of view
+   slots. A leader with an anchor inherits its parent's choice. Otherwise it proposes its
+   initial preference. Both voting routes require the local log. Signed reports verify
+   independently of the logs a node holds.
+4. **Select and deliver.** A successor L-QC names the selected ending. Marshal finishes the
+   frozen prefix. `marshal::handoff::Handoff` stores both proofs before delivering the remaining
+   payments and an end marker, even for an empty epoch. Acknowledge each item after applying
+   it durably. A crash can repeat an unacknowledged item. Deduplicate writes by global position
+   and boundary proof.
+5. **Transfer signing choices.** Stop and join the old engine before sealing its partition.
+   Replay the checkpoint and journal to recover ordinary DA choices and producer reservations.
+   Sealing permanently disables new choices before completing any outstanding producer
+   signatures. Keep the seal after retiring the key and journal. For a returning validator, use
+   its last participating epoch. Match continuing chains by producer identity.
+6. **Activate the successor.** Resume its signing journal. The successor persists the imported
+   choices with its selected predecessor before signing data. Restarts use this local record.
+   Marshal opens a segment under the new committee's scheme. Output indices include the
+   earlier contributions of departed chains. Historical proofs use their own epoch's verifier,
+   even when a later committee switches back to the same signature scheme.
+
+The successor's authenticated genesis supplies one opening record. A V-QC with unchanged
+inherited tips and the opening commitment adds no link, even if the leader proposed blocks
+that lacked support. Closing descendants likewise commit to one frozen record. Nodes that
+observe different sets of closing proofs therefore agree on the record boundaries.
+
+### Joining as a secondary
+
+While epoch `e` runs, the application tracks its validators as primary peers and incoming
+members as secondaries. A secondary runs a verifier-only engine for `e` and passes activity to
+Marshal. It can assemble an L-QC from observed votes. Keep the old Marshal segments and their
+holders reachable through the resolver during the handoff, even after the old validators stop
+signing.
+
+1. Get a closing L-QC from `Activity::Proven`. If the notification was lost, use
+   `Mailbox::fetch_closing`. It returns a durable local close or asks peers for their newest
+   proof. An earlier view leaves the request open without occupying the verification slot.
+   A local close is available even if Marshal is still fetching the preceding history.
+2. Use `Request::closing` and `Closing::recover` to store that proof, finish the frozen prefix,
+   and acquire the payment bodies. Check application custody and execution dependencies.
+   Call `Bootstrap::remember` before opening the successor. Wait for selection to deliver
+   payments.
+3. Observers can assemble different quorums of `n - f` votes. Keep the first local preference.
+   Pass authenticated `Activity::CandidateRequired` events to `Bootstrap::needed`. Fetch each
+   requested L-QC by ID from the old segment and repeat step 2. Merge duplicate requests and
+   retry each ID independently so a leader that withholds data cannot block other requests.
+4. Use `Epochs::acquire` to add the acquired logs to the registered verifier. Reopen the same
+   signing partition with the returned protocol. On restart, restore all proofs named by
+   `Bootstrap::held` in order, including the bases of retained parents.
+
+#### Why the candidate set fits in `2n` slots
+
+A member reserves one speculative ID per leader before starting a fetch. A quorum reference
+bypasses that limit. An honest leader with no anchor always proposes its initial preference.
+An anchored leader inherits a choice already backed by a quorum.
+
+For `b <= f` faulty successor members, a node can see up to `n - b` initial honest choices and
+reserve up to `b` other speculative choices. Each additional candidate needs at least
+`2f + 1 - b` honest voters who held it before its first V-QC or L-QC. Each such voter spent
+one of its `b` faulty-leader slots. Across the honest voters, this gives the bound
+
+```text
+initial choices + speculative choices + additional certified choices
+    (n - b)     +          b          + (n - b) * b / (2f + 1 - b)  <=  2n
+```
+
+This bound assumes the application preserves preferences and leader assignments and admits
+additional candidates only through those requests. No certified parent needs eviction.
+
+### Catching up after missed epochs
+
+Start at the last durably adopted epoch `e`. With the paper's two-epoch committee delay,
+executing the log through `e - 1` gives the application the roster for `e + 1`. Authenticate
+both committee descriptors, including their keys and signature suites. A node can request the
+ending of `e` before it knows which digest the successor selected.
+
+1. Build a `marshal::boundary::Request` from the active protocol and the two committees.
+   Stable producer identities determine the slot mapping and how far back a carried block
+   in the witness may originate.
+2. Call `Client::acquire` at startup, when progress stalls, or when traffic from a future epoch
+   arrives. It checks the local handoff first, then requests the proof pair by old epoch on a
+   dedicated resolver channel. It retries across peer timeouts and local queue pressure.
+   Dropping the call cancels demand on that channel.
+3. Before fetching ancestry, verify the closing L-QC with the old descriptor and the witness
+   with the successor's. A witness from any successor view must name that exact close.
+4. `Boundary::recover` passes the close to the old Marshal segment. Its resolver retrieves
+   history and blocks, including bodies for the headers in the payment proof. Acknowledge
+   the last record even if it adds no blocks.
+5. Once the application has custody, open the successor with the recovered candidate. Verify
+   selection and resume delivery. Apply and acknowledge each payment and the end marker.
+   Persist the adopted checkpoint with the resulting application state. The completed log of
+   `e` determines the roster for `e + 2`.
+
+Repeat one boundary at a time. Even an application that knows all the descriptors needs the
+authenticated log of each preceding epoch.
+
+#### Serving history
+
+An archival peer publishes each durable handoff in a bounded `Archive`. Keep the original
+Marshal segment reachable, including unplaced payment blocks and the ancestors needed to
+check the cut. After restart, reopen the handoffs or republish their proof pairs with
+`Archive::restore`. The consensus engine can remain stopped. Retire each entry only when the
+application releases these obligations.
+
+The first live successor must acquire a candidate before it can vote and produce a selection
+witness. Later replay requires a reachable honest source for each retained part. Neither a
+timeout nor a peer's pruning response proves that all copies are lost.
+
+#### Recovering beyond the replay window
+
+Supply an authenticated checkpoint and matching application state. Preserve private signing
+history separately. For a missed membership epoch, call `seal_for` with the historical verifier
+and local participant slot. If the close has been pruned, pass `None` to use the stopped
+partition's durable ordered heights as the floor for both imported and native choices.
+
+This conservative floor can retain blocks already ordered. It cannot authorize a different
+choice. A seal retires one signer and says nothing about epoch finality. Retry with the same
+sealing mode. Keep the private key until sealing completes because an unfinished producer
+reservation still needs that epoch's signer.
+
+### Restarting at an epoch boundary
+
+Export the public checkpoint with `Checkpoint::from_active` and reopen it with
+`Protocol::resume`. The application authenticates it with the committee configuration.
+It identifies the adopted predecessor, initial tips, cumulative output index, and producer
+continuity. Supply the last participation of each returning signer, even after an absence
+longer than local retention.
+
+The signing record and Marshal both bind the checkpoint commitment. Changing the inherited
+index, suite, keys, or membership history changes the context in which the node can act.
+The public checkpoint suffices to verify the next transition, but cannot recover a private
+reservation. Keep the signing partition and the corresponding application bodies through
+the transfer.
+
+A node can reload a historical public verifier after retiring the private key. If the epoch
+index has retired a verifier needed for a carried block, `Epochs::verify_carried` returns
+`Missing` until the application registers it again.
+
+### Bounded signing history
+
+An ordinary DA choice fixes one block digest at a chain height. A producer also retains the
+signed header or the reservation for an unfinished signature. A DA certificate can retire a
+broadcast before the block enters the log. Finite-epoch validators therefore checkpoint these
+choices before discarding the covered journal sections.
+
+The finalized tips of a journaled L-QC give a lower bound on each later closing prefix.
+A proposed position with final support retains at least safe support in any overlapping V-QC.
+A unanimous extension retains at least designation support. The validator can forget choices
+at or below these heights once the signing floor advances. A V-QC alone cannot release them.
+
+`Tuning::carry_horizon` bounds new ordinary choices per chain above this floor. When a chain
+fills its window, builds and DA signing pause on that chain. View votes, payment chains, and
+other producers can continue.
+
+- A full chain triggers a probe for a newer L-QC without waiting for the usual view lag.
+  The validator requests the view after the signing floor even if it has the exact exit.
+- A peer with a covering L-QC serves that proof first. An exact exit ends the probe. If the
+  chain remains full, the validator can probe again in the next view.
+- A pending local L-QC assembly suppresses the probe.
+
+Choose a horizon that fits the incoming transfer and any choices already stored. Recovery
+fails if the configured limits cannot hold them.
+
+A checkpoint taken while the successor is opening records that phase. After selection,
+recovery can replace the opening tips only if no data-plane work has started and the
+producer and DA heights still match those tips. The validator keeps its view decisions.
+
+### Payment history at close
+
+`Candidate::verify` starts a backward walk over the signed reports. For each block returned by
+`wants()`, provide its header with `supply()`. Call `finish()` when all paths end. The walk keeps
+at most one outstanding position per report and chain, even when a long suffix needs many reads.
+
+On each chain the walk removes the highest outstanding block and credits its count to its exact
+parent. Every descendant has contributed by the time the walk reaches that parent. A block
+with enough support carries the highest qualifying descendant down the path. Two siblings
+cannot both qualify because `2 * (n - 3f) > n - f`. At the frozen height only the entry with
+the frozen digest can extend the log.
+
+Marshal writes the selected path's digests to disk in descending order and commits them
+before exposing the first payment. It then delivers the blocks in increasing height order
+within each old chain slot. The old slot order applies even if a producer leaves or moves.
+
+### Ordinary chains and payment references
+
+A continuing producer offers retained ordinary headers before building new payloads. It
+transfers `Sealed::signed_blocks` with the bodies. The availability vote binds the current
+epoch and slot to the original header.
+
+Before accepting custody, look up the original envelope by block digest and call
+`Epochs::verify_carried` to check its signature and lineage. The active Marshal stores the
+original body under the current epoch and slot. A returning voter can only reaffirm its old
+choice at a height. Higher choices require a current path. Carried blocks enter proposals
+through a current DA certificate. Only native headers can be reconstructed from the payload
+commitments in proposals and extensions.
+
+Payment production waits for a current-epoch L-QC. The application context and signed header
+include its ID. The first payment parent commits to the adopted cut. Verify the proof and
+ancestry, acquire the full path, and validate transactions against the state at that reference
+even if the application has executed further. The protocol omits the optional prospective
+payment lane.
+
+## Transition system
+
+The core handles each `Input` synchronously. It can reject the input, update only volatile
+scheduling state, or stage an ordered sequence of changes through the same function used for
+replay. Each turn returns typed commands. A completion must match the generation and the
+request, job, or subject that issued it.
+
+Producer inputs such as `Input::ProducerWake`, `Input::BlockBuilt`, and `Input::BlockCustodied`
+are distinct from view inputs such as `Input::TimerFired` and `Input::ResolutionCompleted`.
+One transition can consult both. A leader reads certified anchors when building a proposal,
+and finality can raise producer tip floors without an asynchronous handoff.
+
+### Public lifecycle
+
+Supply the epoch's `Protocol`, scheme, and local `Tuning` in `Config`. The scheme determines
+whether the node signs or only verifies. `Engine::open` checks the static configuration before
+accessing storage. For finite or successor epochs it also binds the local signing history and
+checks the resulting profile. It recovers the store and builds the actors. `Engine::start`
+spawns them on the four network channels.
+
+```rust,ignore
+let engine = Engine::open(
+    context.child("multimmit"),
+    Config {
+        scheme,
+        protocol,
+        tuning,
+        automaton,
+        relay,
+        reporter,
+        strategy,
+        critical_strategy,
+        blocker,
+        partition_prefix,
+        page_cache,
+        mailbox_size,
+    },
+)
+.await?;
+let mut running = engine.start(Planes {
+    data,
+    consensus,
+    certificates,
+    resolver,
+});
+running.ready().await?;
+
+let _inspection = running.inspector().inspect().await;
+running.abort();
+let _stopped = running.join().await;
+```
+
+`ready()` waits for startup or recovery to become durable. Use `inspect()` for diagnostics.
+To stop, call `abort()` and wait for `join()`. An aborted root task returns a runtime error.
+
+The [multilog example] passes both Marshal and the application to `Reporters::from`. Marshal uses
+`Activity::CertificateRecorded` to decide which bodies the engine can release. Missing a
+report can delay reclamation.
+
+[multilog example]: https://github.com/commonwarexyz/monorepo/blob/main/examples/multilog/src/node.rs
+
+### Marshal service lifecycle
+
+Marshal reconstructs one sequence of complete blocks from proofs and reports it to the
+application. Consensus tracks agreement and placement. Marshal owns the delivery position
+and the application's acknowledgements.
+
+| Activity from consensus | Use in Marshal |
+| --- | --- |
+| `Proven` | Store the verified L-QC and available history records. The certificate proves finality independently of the node's vote pool. |
+| `Placed` | Fetch blocks likely to be needed for delivery. |
+| `CertificateRecorded` | Advance the height through which Marshal may reclaim bodies when pruning. |
+
+The `Mailbox` accepts these reports without blocking consensus. Under pressure it can drop
+placement hints and older proofs. If queued history records exceed their byte budget, Marshal
+stops. Consensus itself retains a bounded suffix of unreported records. Marshal can retrieve
+missing links by commitment.
+
+#### Stores
+
+One task owns the state. Storage operations, reads, certificate checks, and peer requests run
+as jobs and return events to that task. A failed storage mutation stops the service.
+
+- **Blocks** indexes complete blocks by `BlockRef`. One segmented log holds blocks staged locally
+  or received through subscriptions and broadcast. A separate log handles bulk fetches, so
+  committing local custody never waits for fetched bytes. The fixed-width headers in the index
+  rows suffice to rebuild the index and follow parent links without reading bodies.
+- **Proofs** stores immutable L-QCs, history records, and cut entries by content. Parent links
+  connect records to the genesis or floor record. Connected records receive local ordinals.
+- **Meta** stores the acknowledged cut, floor, ordinal base, and block retention height of
+  each chain in one record.
+
+Marshal takes genesis, codec limits, and payment chains from the validated `Protocol`. Metadata
+version 3 stores ordering commitment version 4. It binds the genesis history, epoch parameters
+(including committee size, producer order, path limits, and payments), traversal version, and
+any adopted predecessor checkpoint. A mismatch on reopen stops delivery before dispatch.
+
+#### From proof to delivery
+
+```text
+acknowledged cut --> connected history records --> target L-QC's final sweep
+                              |                               |
+                              +------------ positions --------+
+                                               |
+                               follow each tip's parent links
+                                               |
+                                     durable block and proof
+                                               |
+                                 application acknowledgement
+                                               |
+                                   contiguous cut in Meta
+```
+
+1. Choose the durable L-QC with the highest connected history ordinal. At the same ordinal,
+   prefer the stronger sweep and break ties by newer view. Open the records after the
+   acknowledged cut in order, then apply the target's final sweep. A later or stronger target
+   can replace the current sweep. Subsequent openings skip heights already emitted.
+2. In each opening and sweep, visit payments first, then the proposed positions on ordinary
+   chains, then their extensions. Each pass visits a given offset on all relevant chains in
+   chain order before moving to the next offset. A payment chain is always settled. Only an
+   ordinary chain can halt a sweep.
+3. Keep at most four openings ahead of the one in progress and read records a few ordinals
+   ahead. Before advancing past an opening, determine where each L-QC at that record ends.
+   Otherwise delivery could pass an endpoint before Marshal can record its cut.
+4. Resolve each position by following parent links from its authenticated tip. Height alone
+   cannot distinguish forks. Dispatch a block when the proof, path, and body are durable and
+   the acknowledgement window has room. Report a boundary when a record closes, even if it
+   contributed no blocks.
+5. Advance over the contiguous prefix of acknowledged updates. Write each group to Meta,
+   one write at a time. Restart at the durable cut. The application can see a later update
+   twice, but cannot skip one.
+
+A restart may resume partway through an opening. If an L-QC's sweep ends at or before the
+acknowledged cut, close it there only when every chain stands at its sweep height or the
+record's tip.
+
+#### Fetching and serving
+
+When a proof lacks a connection to stored history, fetch records backward from the commitment
+in the L-QC. Each record authenticates its parent. During a gap in consensus reports, Marshal
+can ask peers for a proof after its delivered history.
+
+For a missing block, check the broadcast buffer before fetching a parent-linked range. Share
+requests with the same key or range head. Each buffer probe reserves space for a maximum-size
+block. A miss can extend that reservation with available capacity. The bulk log accounts for
+received bodies until the append finishes. Ordering, floor installation, and waiting callers
+keep demand active. Marshal repeats unanswered requests after five seconds.
+
+Custody, subscriptions, block lookups, and certificate lookups each limit distinct targets and
+duplicate replies separately. A full allowance returns `Busy`. While delivery is idle, an
+explicit block fetch can borrow the last credit. Ordering or floor installation can reclaim it
+without dropping the caller. Placement hints leave room for one maximum-size block. Proof and
+history requests need no block credit. A local subscription can use custody or the broadcast
+buffer without starting a peer fetch.
+
+The owner's event loop favors local inputs. Each iteration also serves up to eight peer
+responses and eight requests before driving the machines. A request for data in a segment
+that is opening, or in rows awaiting a durable cut, can wait within the serving limit.
+Storage progress wakes it.
+
+#### Floors and pruning
+
+A floor consists of an L-QC, its leader's history record, and the last block on each chain at
+the end of the proven order. Marshal records a cut at each such endpoint. `floor_at` returns
+the newest durable floor at or below the requested index.
+
+`install_floor` verifies the certificate, checks the boundary against the certificate's sweep,
+and authenticates each boundary block against its tip. It pauses dispatch, rechecks freshness
+against the durable acknowledgement, and stores the parts and Meta before resuming.
+
+`prune(below)` selects the newest floor at or below both `below` and the acknowledged index.
+It retains all blocks the engine may still verify. Marshal persists the base and retention
+heights in Meta before deleting obsolete data.
+
+### Startup and recovery
+
+1. **Restore the journal.** Open the newest complete version-1 checkpoint, if present, and
+   replay the contiguous suffix. Reject the wrong epoch or profile, noncanonical encodings,
+   gaps, conflicting duplicates, invalid retained artifacts, and transitions that violate the
+   [invariants](#invariants). Each view advance records its retention floor. Replay uses the
+   writer's floor even if the configured window shrank. The next live exit applies the new one.
+2. **Identify the required payloads.** Derive a sorted, bounded set of distinct
+   `(Context, payload_digest)` pairs from retained producer headers. A certificate alone adds
+   no payload. Leader blocks and view proofs stay outside this set. Fresh nodes and observers
+   have no payload obligations.
+3. **Recheck custody.** Call `Automaton::verify` for each pair before building the actors.
+   The application must recover the payload and its required ancestry. Every check must
+   return `true`. A rejection or closed channel fails recovery. Signing, production, timers,
+   proof requests, and ingress all wait for these checks.
+4. **Compact a long replay.** If the suffix spans at least one checkpoint interval, sync a
+   replacement checkpoint before rolling and pruning the journal. A crash before the sync
+   replays the old suffix. A crash after it uses the replacement. This bounds the suffix
+   even if a node repeatedly crashes between syncing a new generation and acknowledging it.
+5. **Start the actors.** Network input can fill bounded queues. The voter submits `Input::Start`
+   for a fresh node or `Input::RecoveryComplete` after replay. The core advances the process
+   generation, rebuilds scheduling and job state, restores demand for missing proofs, and
+   reissues live durable publications as the startup journal work becomes durable.
+6. **Signal readiness.** Once startup writes are acknowledged, seed the resolver with retained
+   proofs and the prune floor. Submit the initial producer wake, signal readiness, and start
+   admitting queued inputs to the live core.
+
+### Observation and admission
+
+1. `Input::Observe` assigns an identity before verification. Duplicate, out-of-window,
+   over-capacity, or contextually invalid inputs can be rejected without a durable event.
+   Each verification job records its generation, job ID, ordered tickets, and artifact IDs.
+2. `Input::Verified` checks the whole batch before applying any verdict. Ignore a stale
+   generation or retired job. A mismatched identity, count, or order on a live job is an
+   invariant error and consumes nothing.
+3. Apply verdicts in ticket order. Release reservations for invalid artifacts. For valid ones,
+   follow the admission rules for their type. An artifact waiting for a leader or an exact
+   parent V-QC stays pending.
+4. The resolver fetches missing exits, nullifications for skipped views, covering L-QCs, and
+   DA certificates above the relevant chain floors. A proposal crossing skipped views includes
+   its exact parent again because a later exit can retire the original broadcast.
+5. The core updates the affected DA, view, finality, durability, and retention indexes together.
+
+Observation order determines which competing messages a pool keeps. If the validator verifies
+two different proposals from the leader before reserving a [direct vote](#direct-vote), it
+withholds that vote. A later proposal cannot undo a signing choice it already made.
+
+### Objective equivocation
+
+The core compares claims from verified messages and certificate transcripts. Both kinds of
+quorum certificate contribute attributed votes. A V-QC can also contain novotes. Any of the
+following pairs from one signer proves a conflict.
+
+- Two producer headers at one chain height, or adjacent headers on that chain with a broken
+  parent link.
+- Two leader blocks for one view.
+- Two different votes, or a vote and a novote, for one view.
+- Two DA shares for different headers at one chain height.
+
+DA ingress checks structure before the producer verifies a quorum together. For a possible
+equivocation, the verification worker checks both individual shares before the core can use
+them as evidence. A forged half cannot implicate its purported signer. FN-DSA and ML-DSA list
+individual signatures. Retain the corresponding attestations if the application needs evidence
+of participation.
+
+The voter asks the network blocker to quarantine the signer at most once per core lifetime.
+Relaying a signed claim does not implicate the relay. Malformed, stale, unauthenticated, or
+mismatched messages, timeouts, omissions, missing dependencies, cancellation, application
+rejection, and claims requiring a separate challenge cannot establish equivocation.
+
+The evidence index is volatile. View claims expire with their views. Producer claims follow
+the certified-height floor. At capacity, the oldest header leaves first so even a stream of
+headers the application rejects cannot permanently occupy every slot.
+
+### Producer construction
+
+A producer can prepare descendants while the application stores earlier blocks. Only the
+contiguous prefix in custody can proceed to signing.
+
+```text
+height 7    build --> verify -----------------> sign
+height 8              build --> verify --> wait --> sign
+                                            ^
+                                  height 7 still pending
+```
+
+1. `Input::ProducerWake` can start a build when this node has production credit, no build
+   or custody cancellation is pending, pacing allows it, and the next height fits both the
+   [pipeline window](#path-limits) and any carry limit.
+2. `Automaton::propose` receives the context, including the parent digest. Returning a
+   commitment obliges the application to verify the same context and commitment. A declined
+   or canceled request leaves the height unsigned. The normal scheduler can retry it.
+3. Match `Input::BlockBuilt` to the generation, request, context, parent, and height. On
+   success, append the header to the bounded queue of prepared blocks. Request a custody
+   check and allow the next build to use the prepared tail.
+4. `Input::BlockCustodied` confirms permanent validity, local availability, and recovery
+   after a crash. Checks can finish out of order. A rejection, cancellation, or mismatched
+   completion cannot authorize a signature. Restart discards the unsigned, unreserved tail.
+5. Reserve each eligible header in height order. Signing can overlap journal I/O. A completed
+   signature admits the header locally and creates obligations to relay the block and publish
+   the header. The [publication rules](#persistence-and-publication) determine when the full
+   report and signed header can leave the node.
+6. Relay acceptance can determine which send the node attempts first. Retrying stops only
+   once a durable event such as a covering DA certificate supersedes the obligation.
+
+### Application verification and DA voting
+
+A chain plane checks blocks independently. The core decides which votes to reserve.
+
+```text
+authenticated header --> chain plane --> Automaton::verify
+                              |                   |
+                              +<-- custody -------+
+                              |
+                       contiguous eligible run
+                              |
+                              v
+                  core checks current choices --> reserve --> sign
+```
+
+1. After signature verification, the core records ancestry and forks. It routes the header to
+   its chain plane with `ValidatorCommand::Observe`, including observation order and whether
+   the node already has custody.
+2. The plane schedules lower heights first. Requests carry a generation and `ValidationId`.
+   Once the parent path is present, checks can overlap. A successful `Automaton::verify`
+   promises the payload and its parent are recoverable after a crash. Leave the request pending
+   while bytes are missing. `false` means permanent invalidity. Closing the channel ends the
+   request without a verdict. In both cases the header stays ineligible until settled.
+   Another signature on the same header does not start a second check.
+3. The plane uses its copy of the certified anchor and DA choices to offer a contiguous run
+   of eligible headers. The core processes the `DaVotesOffer` immediately. It checks the
+   generation, chain, ancestry, custody, anchor, and existing choices again. Stale offers
+   have no effect.
+4. Reserve at most one DA vote per `(chain, height)`, in order, with no gap or unavailable
+   predecessor and within the chain's pipeline window. Stage each choice before signing.
+   Send the share only to that chain's producer after the journal acknowledges the signed event.
+
+The voter can keep serving other chains when one plane stalls. Its mailbox drops blocks at or
+below the last anchor it sent. Beyond the queue it keeps unsettled blocks above the queued
+anchors and at most four control commands. These are the latest configuration and choices,
+and the highest anchor on either side of the choices.
+
+#### Certificates and receipts
+
+The producer's DA recovery task keeps the first share from each participant for a header.
+It checks `n - 2f` shares together on the bulk pool. If verification identifies bad shares,
+the task excludes those signers for that header. If a check fails without identifying a bad
+share, the task marks the entire quorum as tried. It retries only with at least one unmarked
+share.
+
+`CryptoCompletion::DaCertificate` returns the result to the core. The core stages
+`Change::DaCertificateAdvanced`, advances the certified anchor, and retires covered block
+and share publications and obsolete validation work. It updates the plane's anchor and choices
+and checks the next contiguous run.
+
+The producer waits for the certificate record to become durable before reporting or publishing
+it. Peers can stop sending shares once they record the certificate, so the producer may have
+no way to rebuild it after a crash.
+
+On a payment chain, the task keeps collecting late shares for headers it certified within one
+pipeline window. At `n - f` distinct shares it assembles a receipt. The voter reports
+`Activity::Receipt` once the certificate advance and any local shares are durable.
+
+Receipts are best effort. A restart loses the pools. A signer can stop sending its share after
+recording the certificate. A validator that records the certificate before voting will skip
+that height.
+
+### Certificate forwarding
+
+With `d = 0` a proposal can advance a chain only by carrying a DA certificate. With `e = 0`
+as well, a vote cannot extend it. The producer broadcasts each certificate. Forwarding gives
+future leaders another chance to receive a certificate they missed.
+
+1. At view entry, compare the chain's tip in the selected parent with the certificates held
+   above it. If a certificate held at the preceding view entry is still unplaced, the chosen
+   forwarders send the highest one they hold to the **next** leader. The current leader can
+   already be proposing.
+2. The candidates are `f + 1` consecutive participants. A candidate only sends certificates it
+   holds, skips itself as a destination, and never forwards its own chain's certificates.
+   A correct copy can arrive in that view only if a correct holder is eligible to send it.
+3. Advance the window by `f + 1` each view and by an extra `f + 1` on each pass over the
+   `n`-entry leader schedule. Within a pass, `ceil(n / (f + 1))` consecutive windows cover
+   the committee. Across that many passes every validator is a candidate before each schedule
+   position. This takes at most `n * ceil(n / (f + 1))` views.
+4. Repeat while the certificate stays above the selected tip. A leader that receives the
+   certificate just after proposing may leave it unplaced for another view.
+
+A producer retries its own durable publication until a later certificate supersedes it.
+Other validators forward received certificates through `Capability::Forward`. These hints
+carry already public evidence, so a lost attempt can wait for another view without a journal
+entry.
+
+If a payment producer withholds its certificate, a receipt holder can supply the receipt as
+a DA certificate. In a finite epoch the selected closing quorum also covers every receipt.
+
+### Proposal
+
+The scheduled leader proposes at most once per view. It selects the highest earlier view
+for which it holds a parent. Within that view it prefers the V-QC with more messages, then
+the smaller canonical encoding and finally the smaller ID. A nullification must cover each
+skipped view.
+
+For each chain, `ProposalPolicy` chooses the anchor and the path above it. Both policies use
+the same validity rules.
+
+- `Endorsed` (default) starts at the highest held DA certificate above the parent V-QC tip,
+  or at the tip itself if none is higher. Append the contiguous path the leader DA-voted for,
+  up to `d` blocks.
+- `TipAnchored` tries the path from the parent tip. If it reaches the same block within `d`,
+  omit the certificate. Otherwise use the `Endorsed` path.
+
+```text
+parent tip          certificate       proposed tip
+    A2 ----- A3 -------- A4 ------------ A5
+    |                    |               |
+    |                    +-- Endorsed ---+     one added block
+    +----------- TipAnchored ------------+     three added blocks, d >= 3
+```
+
+The leader commits to the parent history, the safe tips, and the corresponding proposed
+heights. The heights distinguish positions in the proposal from later vote extensions.
+A closing leader carries the [frozen record](#finite-epochs).
+
+The block, exact parent, and decision to attach that parent form one signing choice. Include
+a parent V-QC after a gap or when its ID differs from the one forwarded for that view.
+Otherwise the broadcast already covers it. The proposal leaves the node only after the
+journal acknowledges its signed event.
+
+#### When omitting the certificate helps
+
+FN-DSA and ML-DSA certificates carry one signature per signer. Omitting them can reduce
+both the proposal and its V-QC. A replica can already accept this proposal under the
+specification's validity rule (footnote 28). A position with `3f + 1` endorsements still has
+at least `2f + 1` correct holders. The leader-independent inclusion rule is unchanged. At
+`d = 0`, neither policy can replace a higher certificate with a path.
+
+Without the certificate, the blocks between the parent tip and certified height need support
+from voters that DA-voted the contiguous path from the tip. At least `3f + 1` pool votes must
+reach a proposed position to finalize it. In a pool of `n - f` votes, at most `n - 4f - 1`
+can fall short, counting faulty votes. That allowance is `f` when `n = 5f + 1`.
+
+The specification measures the DA window from the highest certified height below a candidate.
+Here a validator only DA-votes above its newest durable certificate. If the certificate arrives
+before the block, that validator skips the height. A lagging or restarted validator can also
+lack the path. In memory, the node retains only one pipeline window of DA choices below the
+certified floor.
+
+With `Endorsed` the certificate supplies the starting position. With `TipAnchored` missing
+votes can stop the proposal pass at the first ordinary chain short of its proposed tip.
+Later positions wait for another view. Monitor `vote_short_chains`, `proposal_certified_anchors`,
+and `placement_sweep_halts` by proposal and extension pass.
+
+#### Scheduling
+
+`LeaderSchedule` is deterministic. The protocol supplies no unique, unpredictable seed for
+each view. A V-QC depends on the selected votes, and only timed-out views can supply a
+nullification.
+
+Set `Tuning::min_view_duration` to pace a leader when nothing else limits the view rate, as in
+a single-node network. At view entry the leader arms a local timer and waits for `Input::PaceFired`
+before proposing. Recovery rearms it. Voters do not check this delay.
+
+### Direct vote
+
+1. The validator needs one authenticated proposal from the scheduled leader. Wait for pending
+   proposals in the same or an earlier input group. A later pending proposal cannot delay the
+   vote. If two different proposals have already verified, withhold the direct vote.
+2. Verify the exact earlier parent V-QC and a nullification for each skipped view. Check the
+   predecessor choice, history commitment, chain anchors, and paths against the parent's safe
+   tips and each chain's depth `d`. A receiver can accept a valid parent even if it holds a
+   higher one. Selecting the greatest view is a rule for the proposing leader.
+3. While the voting slot is open, take the longest contiguous prefix of each proposal path
+   backed by local DA votes. From that position include at most `e` further consecutive blocks
+   the validator DA-voted for. Freeze the vote body and reserve the slot before signing.
+4. A current-view V-QC gives a second route to vote. Its designation quorum includes correct
+   voters that checked the proposal. The validator can use that proof without repeating the
+   direct-route proposal checks. An opening validator still needs the chosen predecessor.
+
+### Timeout and post-vote nullification
+
+The first timer expiry freezes the choice for a validator that can still vote. If a valid
+proposal is ready, freeze its vote body. Otherwise reserve a novote and a nullify share together.
+The two requests and the stance change share one journal event.
+
+A validator that voted cannot sign a novote. It can still sign a nullify share when at least
+`2f + 1` distinct participants have opposed its vote. Count a participant once for a nullify
+share, a novote, or a vote for another leader block.
+
+```text
+                       +-- valid proposal --> vote -- 2f + 1 opposed --> nullify
+open voting slot ------+
+                       +-- timeout without a valid proposal --> novote + nullify
+```
+
+Exactly `2f + 1` distinct nullify shares form a nullification. Match the result to its frozen
+transcript and apply the [publication rules](#persistence-and-publication).
+
+### V-QC and view exit
+
+A V-QC accounts for `n - f` to `n` distinct participants. At least `2f + 1` voted for the
+designated proposal. The other participants either voted for another proposal or signed a
+novote. Each appears once. The transcript preserves the complete ballot and signer of every
+vote. Only designated votes contribute to the selected leader's tips and payment reports.
+
+1. Select messages by observation order. For each target the first local assembly freezes
+   exactly `n - f` messages so the view can exit as soon as a quorum is ready. Later assemblies
+   can include additional eligible messages up to `n`. Match each result to its own job and
+   immutable transcript.
+2. Forward the first new V-QC for a view. A larger certificate for that view can still become
+   the parent of a proposal. Attach it to that proposal if the broadcast covers another ID.
+3. A valid V-QC or nullification exits the current view. If a validator can still vote when
+   the V-QC arrives, reserve the second-route vote before advancing.
+4. `Change::ViewAdvanced` advances one view. Reset the current timers and volatile work,
+   retain the exit and necessary parent evidence, arm the next timer, and schedule the
+   local leader if due. Process queued future exits one view at a time.
+
+#### Catching up from a covering L-QC
+
+An L-QC contains enough votes to derive a V-QC. The node reuses the signature bundle without
+another verification job. It gives the derived V-QC the L-QC's place in observation order.
+It can raise its signing and view floors and adopt this anchor before retrieving the earlier
+producer history.
+
+If the node still owes the first V-QC broadcast for that current or future view, it forwards
+the derived V-QC before advancing the floor. If it already forwarded another V-QC, it attaches
+the derived certificate to any proposal that selects it. Agreement can resume in the same
+epoch while Marshal recovers the missing records for delivery.
+
+With at most `f` faulty or unavailable participants, the remaining validators can produce
+a covering L-QC. The retention floor still advances when more participants are unavailable.
+A node that missed the retired exits may then be unable to catch up.
+
+### Leader finality
+
+A pool holds the first valid vote from each participant for one leader block, in observation
+order. At `n - f` votes the node finalizes the leader locally. It can assemble the portable
+L-QC independently. The pool can grow after finalization. Later votes may extend the finalized
+prefix but cannot retract it or switch branches.
+
+#### Safe and finalized tips
+
+For each chain, rank the positions voters reached on the proposed path, greatest first.
+The two computations use different votes and thresholds.
+
+| Result | Votes | Position | Support to follow one extension branch |
+| --- | --- | --- | --- |
+| Safe tip | All votes for the designated leader in the V-QC | Rank `f + 1` | `2f + 1` |
+| Finalized tip | Votes in the leader's pool | Rank `3f + 1` | `n - f`, only after reaching the proposed tip |
+
+Use every designated vote even when the V-QC contains more than `n - f` messages. Count
+support along a single path. Two votes on different branches can support the same ancestor,
+but only votes through a particular child can advance that branch.
+
+#### When a chain is settled
+
+At the proposed tip, a chain is settled when no immediate child of the finalized tip can
+gather enough support to carry a later safe tip farther. Let `seen` be the number of voters
+in the pool and `max_child_support` the highest count for any one child, or zero if none
+has votes. The implementation checks
+
+```text
+max_child_support + (n - seen) <= f
+```
+
+Every further extension must pass through one child. Even if all unseen voters support that
+child, its count is at most `f`. Replacing up to `f` Byzantine votes still leaves at most
+`2f` votes, below the `2f + 1` needed for a safe extension. The safe-tip rule separately
+excludes branches incompatible with the finalized tip. Counting by child can settle a chain
+whose votes split across branches even when the paper's combined count `beta` is too high.
+
+#### Retention and reporting
+
+The specification's set `S` can grow without bound. Here, unfinished pools retire with their
+views. A late vote from before GST can then miss a local opportunity to finalize. Keeping the
+view open until every such pool resolves would let one faulty signer stall the epoch.
+After GST, a correct leader and a covering L-QC allow convergence within the fault bound.
+
+Assembly freezes the exact votes in an L-QC. A late certificate can advance the finalized floor
+without replacing votes the local pool retained. Report each verified L-QC with the finality it
+proves and the available history records placed since the last report. A restart can repeat
+the report. Feedback cannot hold up consensus.
+
+Tip commitments let Marshal recover missing records without replaying historical V-QCs.
+[Marshal](#marshal-service-lifecycle) constructs and delivers the paper's `Emit` sequence.
+The [specification crosswalk] and [deviations] relate these rules to the paper.
+
+[specification crosswalk]: https://github.com/commonwarexyz/monorepo/blob/main/consensus/src/multimmit/docs/PROPERTIES.md#specification-crosswalk
+[deviations]: https://github.com/commonwarexyz/monorepo/blob/main/consensus/src/multimmit/docs/PROPERTIES.md#deviations-from-the-specification
+
+### Persistence and publication
+
+The core applies each event at staging, through the same function that replays it. Later
+decisions can use a local signature before storage finishes. A peer or the application can
+receive that signature only after the journal acknowledges the event that recorded it.
+
+```text
+core          reserve ------> sign ------> record signature ------> use locally
+                 |                                |
+journal          +------ append in order ---------+--> sync --> acknowledge
+                                                                    |
+publication                                     send signed bytes <-+
+```
+
+Before a transition starts, the core reserves space for the journal commands and completions
+it can produce. An urgent event can close one batch and start the next. If capacity is short,
+the transition waits before changing state.
+
+The journal appends contiguous cursor ranges in order. One sync can cover several ranges.
+Each `Input::Persisted` must match the oldest issued batch's generation, barrier ID, and last
+cursor. Ignore a duplicate of the last acknowledgement or a result from an older generation.
+Any other mismatch is an invariant error. A failed append, sync, checkpoint, or prune stops
+the engine. Discard the failed storage instance.
+
+#### What can leave the node
+
+| Work | Earliest release |
+| --- | --- |
+| Private signing and local admission | Once the core stages the corresponding choice or result |
+| Recovered signing requests and publications | After the new generation is durable |
+| Digest-only reports | As soon as the local observation is available |
+| Forwarded proof with no pending local signature | Once its batch enters the journal queue and the resolver has custody |
+| Signed artifact, proof, or resolver copy that can expose a local signature | After the acknowledgement covering that signature |
+| Producer's DA certificate or receipt | After the certificate advance and any local shares it can expose are durable |
+
+A proof waiting for an acknowledgement also holds back later proofs that carry the next history
+records. At issue time the core records which reports, sends, resolver entries, and retirements
+each acknowledgement will release. The voter executes those instructions without inferring
+them from journal entries.
+
+#### Retries
+
+Egress retries the same bytes under a stable effect ID. Feedback controls timing. Only a
+durable event that supersedes the publication retires the obligation. Exit proofs from
+different views can remain outstanding after the forwarding index drops their entries.
+The durable outbox bounds these obligations until a higher exit supersedes them.
+
+Each producer-header or DA-vote signing row corresponds to a durable signing effect.
+The rows share the outbox limit. Enforcing a second estimate on this index could reject a
+reservation the outbox already accepted. Only signed artifacts return from the outbox as
+protocol inputs.
+
+### Snapshot and journal lifecycle
+
+A live checkpoint replaces an acknowledged journal prefix. Only the core chooses the cut.
+
+```text
+core        stop new writes --> drain --> snapshot at C ----> resume writes
+journal                                      |                  |
+                                             v                  v
+                                        roll section --> append events after C
+                                             |
+checkpoint                                   +--> store and sync --> prune through C
+```
+
+1. When a checkpoint is due, stop admitting transitions that would stage more events.
+   Bounded ingress and private work can continue. Results that require writes wait in
+   their reserved completion slots. This lets the prefix drain under continuous load.
+2. Once the last staged batch is acknowledged, copy the bounded durable state into an
+   immutable `Snapshot` at that cursor. The live core stays on the voter task.
+3. Queue the journal roll before any later append. A shared worker waits for the roll,
+   encodes the checkpoint, and stores it. New events can enter the new section while the
+   checkpoint syncs.
+4. After the sync, pause new writes briefly until the post-cut append queue drains. Queue
+   pruning of covered sections, then resume while the journal owner prunes. Keep every
+   event above the cut, including events storage has synced but the core has yet to
+   acknowledge.
+
+A crash before the checkpoint is durable leaves the old checkpoint and journal available.
+After the sync, recovery needs only the new checkpoint and the suffix above its cursor.
+Pruning therefore never removes the only durable copy of a required event.
+
+Snapshots and journal events use schema version 1. The snapshot includes the opening phase
+and ordinary choices to carry across epochs. Readers reject unsupported versions, including
+version 0. They enforce encoded size limits before allocation and decoding. Malformed,
+noncanonical, or oversized records fail the open even with a valid checksum. Preserve
+private signing history when upgrading an active validator.
+
+## Async boundaries and correlations
+
+The voter matches each result to the work that requested it. The core decides whether a late
+result is still useful. Cancellation releases only the matching reservation. A stale result
+cannot release a current permit. Treat a mismatch on a live job as an invariant error.
+
+| Work | What identifies it | What the core decides |
+| --- | --- | --- |
+| Batch verification | Generation, observation group, ordered tickets, artifact IDs and count | Which artifacts to admit and in what order |
+| Application proposal | Generation, build request, parent, and context | Which prepared header the returned digest identifies |
+| Application verification | Generation, validation or build request, header, and payload digest | Whether the block is eligible for signing |
+| Signing, assembly, and recovery | Generation, job, and subject or transcript | What to sign or assemble |
+| Journal sync | Generation, barrier ID, and last cursor | Which effects to release or retire |
+| Checkpoint and prune | Immutable snapshot and cut cursor | Which prefix the checkpoint replaces |
+| Resolution | Generation, view or chain and height, and proof kind | Which dependencies remain and which proofs to admit |
+| Timer | Generation and view or production position | Whether to time out, propose, or resume production |
+| Publication | Stable effect ID and obligation | What to send, to whom, and when to retire it |
+
+The configured execution strategies run bulk verification, certificate assembly, recovery,
+and verification of restored artifacts off the voter's serial loop. Egress selects a bounded
+number of retries from indexed deadlines each turn. Equal deadlines rotate even when the
+clock saturates. Attempts share the encoded bytes.
+
+The voter updates scalar progress as transitions run. It refreshes the per-chain metrics on
+the heartbeat to avoid allocating a new projection on every transition.
+
+## Invariants
+
+These rules apply when staging, replaying, restoring, acknowledging, and retiring state.
+The deterministic `World` checks staged and replayed state and reconstructs parent links for
+journaled DA reservations independently. The [properties guide] lists additional tests.
+
+### Consensus
+
+- **Observation.** Observation IDs and event cursors increase. Each pending completion
+  corresponds to one live reservation in its generation.
+- **Signing.** Each producer or DA slot fixes one subject per chain height. Each view admits
+  one leader proposal per leader, one vote or novote per signer, and a separate nullify
+  choice. Each assembly job fixes one transcript.
+- **Durability.** `acknowledged <= staged <= next`. Staged ranges are contiguous and have
+  reserved command and completion capacity. A signature cannot leave the node until the
+  acknowledged cursor reaches its release threshold.
+- **Publication.** Each outstanding obligation has a stable effect ID and a durable owner.
+  Transport feedback alone cannot retire it.
+- **Progress.** Certified and finalized heights, the current view, the signing floor, and the
+  leader finality floor never decrease.
+- **Availability.** DA choices form a contiguous path above the certified anchor within the
+  chain's pipeline window. Each predecessor on that path has custody and a DA choice.
+  Speculative verification alone cannot authorize the next vote.
+- **Paths.** Proposal paths and vote extensions use contiguous local DA votes. Each chain
+  has its own proposal bound `d` and extension bound `e`.
+- **Retention.** Keep every object needed by a live view, floor, dependency, job, reservation,
+  publication, or recovery proof. Retire objects only after the last dependency ends.
+- **Capacity.** Bound every queue, map, byte total, job class, finality pool, resolver wait
+  list, and unit of scheduled work. A derived index must accommodate every state its owner
+  can legally reach, including when jobs finish out of order.
+- **Application state.** Consensus tracks headers, digests, certificates, finality facts,
+  and tip commitments. Bodies, storage for the full history, delivery positions, and
+  application acknowledgements belong outside consensus snapshots and diagnostics.
+- **Reporting.** A lost report, closed receiver, or feedback from the application cannot
+  delay consensus, retain protocol state, or add a journal event.
+- **Accountability.** Quarantine requires conflicting authenticated claims from the signer.
+  The sender's identity, timing, omissions, application verdicts, and unresolved work cannot
+  replace either claim.
+
+### Marshal
+
+- **Identity.** Check an L-QC against its certificate ID, a record against its commitment,
+  and a block against its complete `BlockRef`. A body digest alone cannot identify a block.
+- **Delivery.** The target L-QC, connected records from the acknowledged cut, path from the
+  authenticated tip, and body must be durable before dispatch. A placement hint or local
+  finality observation alone cannot authorize delivery.
+- **Indices.** Every node assigns the same index to a block, even after installing a floor.
+  Add the emitted heights of active chains to the contribution of departed chains.
+- **Acknowledgements.** Only a contiguous acknowledged prefix advances the cut. Persist the
+  new base and retention heights in Meta before deleting anything they supersede.
+- **Floors.** Verify the certificate, boundary placement, and block identities before installing
+  a floor. After pausing dispatch, check freshness against the durable acknowledgement again.
+- **Peer data.** Decode within protocol limits and authenticate each response against its
+  request key before storing it. Verify peer L-QCs before use.
+- **Capacity.** Limit every queue, window, cache, and outstanding request class.
+
+## Reading resource metrics
+
+Read each capacity gauge against the limit its owner enforces. Some space is reserved for
+progress even under load. This includes a peer's share of ingress, a verification slot for a
+view proof, the timeout choices, and room for a full Marshal response. Extra verification
+workers, buffering beyond these minima, and speculative fetches can improve throughput.
+
+Owners sample usage and peaks when they service work. Ingress also tracks the largest lane
+and peer occupancy before draining a group. The core records peak bytes at admission,
+including verification results retained across yields. Local completion bytes measure memory
+in use. Job counts and item limits control admission.
+
+The resolver reports the depths of subscriptions, codec work, local requests, and verdicts
+separately from mailbox occupancy. Uncached responses have their own encoding allowance equal
+to the mailbox size. Cached responses and local proof lookups remain available when it fills.
+
+A `_saturated_total` counter records transitions to a full budget. Check rejection, drop, and
+busy counters too. A group or block may need more space than remains even before the budget
+fills. Marshal's gauges for keys and duplicate replies sum independent allowances. One request
+class can return `Busy` while another still has room.
+
+A parked local read stays local across pruning. Exact certificate fetches share the mailbox's
+target limit. Once verification starts it keeps a separate slot until completion, even when
+the last caller leaves. A missing certificate cannot hold that slot.
+
+## Steady-state resource proof
+
+The profile checks the limits derived from the [committee and path parameters](#terminology)
+before startup. The key question for each queue is what prevents a slow consumer or a faulty
+peer from creating a growing backlog.
+
+### Views and chains
+
+- The normal window covers the current view and up to `W` earlier views, plus a bounded
+  distance ahead. Each advance retires obsolete state even if leader finality stalls.
+  Recovery can briefly retain the writer's larger window until the next exit.
+- A producer can prepare at most one pipeline window above the higher of the certified and
+  finalized heights. Speculative checks consume separate permits. Each vote can extend a
+  chain by at most that chain's `e`.
+- Let `w` be a chain's pipeline window. Admit remote blocks and DA votes at most `2 * w`
+  heights above the higher of the durable certified tip and the newest held DA certificate.
+  Keep at most two verified blocks at a height. The per-participant cache budget covers
+  `w <= W + 13`. Each extra height of window adds four slots for that chain.
+- Only the producer pools DA votes for its chain. For an uncertified header it holds the
+  verified block and at most one share per signer. Honest senders retry dropped publications
+  until a certificate supersedes them.
+- On payment chains, recovery keeps a window of pools above the anchor and another of
+  certified headers awaiting receipts. Certificates have priority over receipts in the
+  shared assembly slots.
+- `ResourceLimits` bounds cached and future artifacts, dependency waiters, finality pools,
+  forwarding history, and the outbox. Profile validation reserves capacity for the live view
+  set and quorum evidence.
+- Accountability claims expire with the view and certified-height windows. Producer claims
+  use first-in, first-out eviction at the artifact limit. At most `n` identities can be
+  quarantined.
+
+### Publications
+
+Exit proofs and signing reservations share `max_outbox_effects`. The forwarding index can
+compact while a publication remains live. Every signing row for a producer header or DA
+vote corresponds to a durable signing effect.
+
+Own view messages remain outstanding until their view retires or a nullification supersedes
+them. Allow for the larger of `W + 1` and the views still in durable state. This accommodates
+a smaller retention setting on restart. Under the fault bound a nullification excludes a
+conflicting L-QC. Peers can obtain that proof by forwarding or through the resolver.
+
+DA work has three publication slots per chain height in the pipeline window, for a block,
+a vote, and a certificate. A batch takes as much of each chain's contiguous run as fits.
+A slow certificate on one chain therefore limits new DA signatures only on that chain.
+
+Retries reuse a single outbox row per obligation. Indexed deadlines and a rotating tie
+breaker bound the work per turn and keep later IDs from starving at a saturated clock.
+Recovery reports the retained ready artifacts again before live service. Reports are best
+effort and cannot hold up the protocol.
+
+### Work and ingress
+
+Reserve a permit and room for the result before issuing verification, application, signing,
+recovery, or assembly work. Each chain has `min(w, max_verification_batch)` application
+validation slots. A canceled validation keeps its slot until the plane removes the future.
+
+Ingress and voter lanes bound items and bytes. Each ingress lane divides its budget into
+`f + 1` peer shares. Even `f` peers replaying messages cannot fill the last share. Service
+rotates among peers, network planes, and data chains. Each decode reserves one maximum-size
+frame. Per-plane concurrency is the smallest of the group size, lane item limit, and number
+of full frames the byte budget can hold, with room for at least one.
+
+Consensus and certificate decodes together use at most the recommended critical worker count
+minus one. Saturation pauses new reads while control messages and completions continue.
+Bounded turns force a yield to the runtime.
+
+Ingress drops a DA vote if the claimed signer differs from the sending peer. Honest validators
+send their own shares directly. This stops a forged share from taking another signer's slot in
+the producer's pool.
+
+Inspection and proof service use bounded admission or backpressure. These queries cannot
+accumulate in a reliable mailbox's overflow. An undrained reply holds no engine state.
+
+### Resolution and retention
+
+For a chain with `d = 0` and `e = 0`, a placement above all held certificates implies a
+missing certificate. If the proposal anchor stays ahead for a full view, issue at most one
+request for that chain. Correct voters checked the anchor and each peer retains its newest
+durable certificate. Admit and verify the reply like an observed certificate.
+
+A leader block in an observed or recovered V-QC or L-QC can also supply a certificate for a
+chain with `d = 0`, even when `e > 0`. A node can therefore install the certificate after
+missing the original proposal.
+
+The resolver serves the highest durable DA certificate per chain. It receives the initial
+set at startup and new ones after acknowledgement. Queued updates keep the highest per
+chain. Adjacent `Retain` and `Prune` commands can collapse to their final effect without
+crossing other commands. The core supplies the prune floor and retained proofs at startup
+and subsequent floor advances directly.
+
+Each retained proof shares its encoded response after the first request. Decoding, uncached
+encoding, and local result construction share a worker pool bounded by the configured
+strategy's manual parallelism. When it fills, only intake of more handler work pauses.
+Control messages, best-effort queries, completions, and network service continue.
+
+Retirement checks both providers and consumers of dependencies. A retained leader keeps the
+parent facts it needs. Marshal can retrieve a missing historical record from peers by its
+authenticated commitment.
+
+### Journal and checkpoints
+
+The journal bounds both command count and unsynced bytes. Each sync covers a contiguous
+prefix. Urgent work arriving during a sync joins the next prefix. A work pass hands off
+at most one contiguous range and starts only with a reserved command slot.
+
+The checkpoint interval triggers a cut. A batch can cross the threshold, and the voter
+drains outstanding appends before taking the snapshot. A crash before the snapshot syncs
+can therefore leave more than one interval to replay. [Recovery](#startup-and-recovery)
+compacts a long suffix before the next generation starts.
+
+The cut and the request to prune take priority over new writes. Once queued, checkpoint
+storage and whole-section pruning can overlap later work. Readers enforce checkpoint and
+journal size limits before allocating or decoding. Invalid durable input stops startup
+before the engine builds its actors.
+
+### Marshal memory
+
+The ordering window holds `4 * chains * max(maximum proposal depth, 1)` positions.
+Marshal bounds cached bodies, fetch reservations, peer requests, and the feed separately.
+`Limits::within_memory` accounts first for blocks awaiting acknowledgement, responses being
+served, and journal buffers. It divides the remainder among hot bodies, fetches, staged blocks,
+and records awaiting storage.
+
+Each budget must fit at least one maximum-size block or response. Raising one to its minimum
+reduces the others. The total can exceed the requested budget if the fixed costs and minima
+alone exceed it. Read-ahead and pinning never exceed the number of maximum-size blocks the
+hot cache can hold. Indexes grow with retained records and blocks. The application bounds
+that growth by pruning.
+
+### Conditions for progress
+
+A stalled job keeps its reserved slot. It cannot create an unbounded chain of new work.
+With fixed configuration, bounded application retention, and continued network, runtime,
+storage, and application service, working memory stays bounded as views and blocks accumulate.
+
+Count crashed and unavailable validators toward the total fault bound `f`. Above it the
+resource ceilings still apply, but progress is not guaranteed. Liveness also requires every
+correct validator eventually to take durable custody of every correct producer's block and
+return `true` from `Automaton::verify`.

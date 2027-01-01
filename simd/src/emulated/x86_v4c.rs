@@ -11,8 +11,26 @@ pub struct EmulatedX86V4C;
 super::common::impl_common!(EmulatedX86V4C, 64, 32, 16, 8, x86_v4c);
 super::common::impl_clmul!(EmulatedX86V4C);
 
+fn ternary_u32<const MASK: i32, const LANES: usize>(
+    a: [u32; LANES],
+    b: [u32; LANES],
+    c: [u32; LANES],
+) -> [u32; LANES] {
+    assert!((0..256).contains(&MASK));
+    core::array::from_fn(|i| {
+        let mut result = 0;
+        for bit in 0..32 {
+            let index =
+                (((a[i] >> bit) & 1) << 2) | (((b[i] >> bit) & 1) << 1) | ((c[i] >> bit) & 1);
+            result |= ((MASK as u32 >> index) & 1) << bit;
+        }
+        result
+    })
+}
+
 impl X86V4C for EmulatedX86V4C {
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_load_be(self, input: &[u8]) -> Self::U32 {
         assert!(input.len() >= 64);
         core::array::from_fn(|i| {
@@ -26,7 +44,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_rounds2(self, a: Self::U32x4, b: Self::U32x4, k: Self::U32x4) -> Self::U32x4 {
         let [mut h, mut g, mut d, mut c] = a;
         let [mut f, mut e, mut b, mut a] = b;
@@ -49,7 +68,8 @@ impl X86V4C for EmulatedX86V4C {
         [f, e, b, a]
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_msg1(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
         let next = [a[1], a[2], a[3], b[0]];
         core::array::from_fn(|i| {
@@ -58,7 +78,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn sha256_msg2(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
         let mut r = [0u32; 4];
         for i in 0..4 {
@@ -68,21 +89,57 @@ impl X86V4C for EmulatedX86V4C {
         r
     }
 
-    #[inline]
-    fn u32_ternary<const MASK: i32>(self, a: Self::U32, b: Self::U32, c: Self::U32) -> Self::U32 {
-        assert!((0..256).contains(&MASK));
-        core::array::from_fn(|i| {
-            let mut result = 0;
-            for bit in 0..32 {
-                let index =
-                    (((a[i] >> bit) & 1) << 2) | (((b[i] >> bit) & 1) << 1) | ((c[i] >> bit) & 1);
-                result |= ((MASK as u32 >> index) & 1) << bit;
-            }
-            result
-        })
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
+    fn u32_eq_mask(self, a: Self::U32, b: Self::U32) -> u16 {
+        let mut mask = 0;
+        for i in 0..16 {
+            mask |= u16::from(a[i] == b[i]) << i;
+        }
+        mask
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
+    fn u64_eq_mask(self, a: Self::U64, b: Self::U64) -> u8 {
+        let mut mask = 0;
+        for i in 0..8 {
+            mask |= u8::from(a[i] == b[i]) << i;
+        }
+        mask
+    }
+
+    #[cfg_attr(not(fuzzing), inline(never))]
+    fn u32x4_ternary<const MASK: i32>(
+        self,
+        a: Self::U32x4,
+        b: Self::U32x4,
+        c: Self::U32x4,
+    ) -> Self::U32x4 {
+        ternary_u32::<MASK, 4>(a, b, c)
+    }
+
+    #[cfg_attr(not(fuzzing), inline(never))]
+    fn u32x4_rotate_left64<const N: u32>(self, value: Self::U32x4) -> Self::U32x4 {
+        assert!(N < 64);
+        let mut out = [0; 4];
+        for i in [0, 2] {
+            let word = u64::from(value[i]) | u64::from(value[i + 1]) << 32;
+            let rotated = word.rotate_left(N);
+            out[i] = rotated as u32;
+            out[i + 1] = (rotated >> 32) as u32;
+        }
+        out
+    }
+
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
+    fn u32_ternary<const MASK: i32>(self, a: Self::U32, b: Self::U32, c: Self::U32) -> Self::U32 {
+        ternary_u32::<MASK, 16>(a, b, c)
+    }
+
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_ternary<const MASK: i32>(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64 {
         assert!((0..256).contains(&MASK));
         core::array::from_fn(|i| {
@@ -96,7 +153,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_shuffle128(self, value: Self::U8, indices: Self::U8) -> Self::U8 {
         core::array::from_fn(|i| {
             if indices[i] & 0x80 != 0 {
@@ -107,7 +165,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_shuffle_groups<const MASK: i32>(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         assert!((0..256).contains(&MASK));
         core::array::from_fn(|i| {
@@ -120,7 +179,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_unpackhi64(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         core::array::from_fn(|i| {
             let source = i / 4 * 4 + 2 + i % 2;
@@ -128,7 +188,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_shuffle128<const MASK: i32>(self, value: Self::U32) -> Self::U32 {
         assert!((0..256).contains(&MASK));
         core::array::from_fn(|i| {
@@ -138,7 +199,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_shuffle2_128<const MASK: i32>(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         assert!((0..256).contains(&MASK));
         core::array::from_fn(|i| {
@@ -153,7 +215,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_blend128<const MASK: i32>(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         assert!((0..16).contains(&MASK));
         core::array::from_fn(|i| {
@@ -165,7 +228,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_unpacklo32(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         core::array::from_fn(|i| {
             let source = i / 4 * 4 + i % 4 / 2;
@@ -173,7 +237,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_unpackhi32(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         core::array::from_fn(|i| {
             let source = i / 4 * 4 + 2 + i % 4 / 2;
@@ -181,7 +246,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_unpacklo64(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         core::array::from_fn(|i| {
             let source = i / 4 * 4 + i % 2;
@@ -189,7 +255,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_compress(self, value: Self::U32, mask: Self::U32) -> Self::U32 {
         let mut result = [0; 16];
         let kept = value
@@ -202,11 +269,13 @@ impl X86V4C for EmulatedX86V4C {
         result
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u32_broadcast_u32x4(self, value: Self::U32x4) -> Self::U32 {
         core::array::from_fn(|i| value[i % 4])
     }
 
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u8_gf_mul(self, a: Self::U8, b: Self::U8) -> Self::U8 {
         core::array::from_fn(|i| {
             let mut a = a[i];
@@ -226,6 +295,20 @@ impl X86V4C for EmulatedX86V4C {
             product
         })
     }
+
+    #[cfg_attr(not(fuzzing), inline(never))]
+    fn u8_gf_affine<const XOR: i32>(self, value: Self::U8, matrix: Self::U64) -> Self::U8 {
+        assert!((0..256).contains(&XOR));
+        core::array::from_fn(|i| {
+            let mut result = XOR as u8;
+            for (bit, row) in matrix[i / 8].to_be_bytes().into_iter().enumerate() {
+                result ^= (((value[i] & row).count_ones() & 1) as u8) << bit;
+            }
+            result
+        })
+    }
+
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_madd52lo(self, acc: Self::U64, a: Self::U64, b: Self::U64) -> Self::U64 {
         const MASK: u64 = (1 << 52) - 1;
         core::array::from_fn(|i| {
@@ -233,6 +316,7 @@ impl X86V4C for EmulatedX86V4C {
             acc[i].wrapping_add(product as u64 & MASK)
         })
     }
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_madd52hi(self, acc: Self::U64, a: Self::U64, b: Self::U64) -> Self::U64 {
         const MASK: u64 = (1 << 52) - 1;
         core::array::from_fn(|i| {
@@ -241,7 +325,8 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn aes_enc_round(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
         let mut out = [0u8; 64];
         for lane in 0..4 {
@@ -255,7 +340,8 @@ impl X86V4C for EmulatedX86V4C {
         out
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn aes_enc_last(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
         let mut out = [0u8; 64];
         for lane in 0..4 {
@@ -269,10 +355,14 @@ impl X86V4C for EmulatedX86V4C {
         out
     }
 
-    #[inline]
+    #[cfg_attr(fuzzing, inline)]
+    #[cfg_attr(not(fuzzing), inline(never))]
     fn u64_leading_zeros(self, value: Self::U64) -> Self::U64 {
         value.map(|v| u64::from(v.leading_zeros()))
     }
+
+    #[inline]
+    fn zero_upper(self) {}
 }
 
 #[cfg(test)]
@@ -582,6 +672,45 @@ mod tests {
         assert_eq!(words(simd, b), (16..32).collect::<Vec<_>>());
     }
 
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn narrow_boolean_and_rotate() {
+        fn check<S: X86V4C>(simd: S) {
+            // Each bit of the low byte exercises a different truth table entry.
+            let a = [0x0123_45f0, 0x89ab_cdef, 0xfedc_ba98, 0x7654_3210];
+            let b = [0x1357_9bcc, 0x2468_ace0, 0x5555_5555, 0xaaaa_aaaa];
+            let c = [0xcccc_ccaa, 0x3333_3333, 0xf0f0_f0f0, 0x0f0f_0f0f];
+            let (x, y, z) = (
+                simd.u32x4_load(&a),
+                simd.u32x4_load(&b),
+                simd.u32x4_load(&c),
+            );
+            let mut out = [0; 4];
+            simd.u32x4_store(simd.u32x4_ternary::<0x96>(x, y, z), &mut out);
+            assert_eq!(out, array::from_fn(|i| a[i] ^ b[i] ^ c[i]));
+            simd.u32x4_store(simd.u32x4_ternary::<0xd2>(x, y, z), &mut out);
+            assert_eq!(out, array::from_fn(|i| a[i] ^ (!b[i] & c[i])));
+
+            // A rotation may cross a 32-bit boundary within either word.
+            macro_rules! rotations { ($($n:literal),*) => { $(
+                simd.u32x4_store(simd.u32x4_rotate_left64::<$n>(x), &mut out);
+                for i in [0, 2] {
+                    let word = u64::from(a[i]) | u64::from(a[i + 1]) << 32;
+                    let rotated = u64::from(out[i]) | u64::from(out[i + 1]) << 32;
+                    assert_eq!(rotated, word.rotate_left($n));
+                }
+            )* }; }
+            rotations!(0, 1, 31, 32, 33, 62, 63);
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u32x4_rotate_left64::<64>(x))).is_err());
+        }
+
+        check(EmulatedX86V4C);
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+        if let Some(simd) = NativeX86V4C::new() {
+            check(simd);
+        }
+    }
+
     fn u64_ternary<S: X86V4C>(simd: S) {
         let a: Vec<u64> = (0..8)
             .map(|i| 0xf0f0_cccc_aaaa_ff00u64.rotate_left(i * 9))
@@ -621,6 +750,52 @@ mod tests {
         assert_eq!(longs(simd, av), a);
         assert_eq!(longs(simd, bv), b);
         assert_eq!(longs(simd, cv), c);
+    }
+
+    fn equality_mask_cases<S: X86V4C>(simd: S) {
+        // Equality sets a bit, including at both unsigned extremes.
+        for key in [0, 1, 1 << 31, u32::MAX] {
+            let needle = simd.u32_splat(key);
+            assert_eq!(simd.u32_eq_mask(needle, needle), u16::MAX);
+        }
+        for key in [0, 1, 1 << 63, u64::MAX] {
+            let needle = simd.u64_splat(key);
+            assert_eq!(simd.u64_eq_mask(needle, needle), u8::MAX);
+        }
+
+        // Only lane i matches, even when the other lanes differ by a single bit.
+        for i in 0..16 {
+            let mut keys = [u32::MAX >> 1; 16];
+            keys[i] = u32::MAX;
+            let keys = simd.u32_load(&keys);
+            let high = simd.u32_splat(u32::MAX);
+            let low = simd.u32_splat(u32::MAX >> 1);
+            assert_eq!(simd.u32_eq_mask(keys, high), 1 << i);
+            assert_eq!(simd.u32_eq_mask(keys, low), !(1 << i));
+        }
+        for i in 0..8 {
+            let mut keys = [u64::MAX >> 1; 8];
+            keys[i] = u64::MAX;
+            let keys = simd.u64_load(&keys);
+            let high = simd.u64_splat(u64::MAX);
+            let low = simd.u64_splat(u64::MAX >> 1);
+            assert_eq!(simd.u64_eq_mask(keys, high), 1 << i);
+            assert_eq!(simd.u64_eq_mask(keys, low), !(1 << i));
+        }
+    }
+
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn equality_masks() {
+        equality_mask_cases(EmulatedX86V4C);
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[test]
+    fn native_equality_masks() {
+        if let Some(simd) = crate::native::NativeX86V4C::new() {
+            equality_mask_cases(simd);
+        }
     }
 
     fn u32_compress<S: X86V4C>(simd: S) {
@@ -716,6 +891,20 @@ mod tests {
         }
     }
 
+    /// Each 64-bit matrix acts on its own group of eight bytes.
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn gfni_affine() {
+        // Rotate the identity matrix by one more row for each group of eight bytes.
+        let simd = EmulatedX86V4C;
+        let input = core::array::from_fn(|i| (i as u8).wrapping_mul(37));
+        let rows = core::array::from_fn(|i| 0x0102_0408_1020_4080u64.rotate_left(8 * i as u32));
+
+        // Rotating rows left rotates the bits of each result byte right, before the final XOR.
+        let expected = core::array::from_fn(|i| input[i].rotate_right((i / 8) as u32) ^ 0x63);
+        assert_eq!(simd.u8_gf_affine::<0x63>(input, rows), expected);
+    }
+
     #[test]
     fn gfni_all_byte_products() {
         let simd = EmulatedX86V4C;
@@ -804,6 +993,74 @@ mod tests {
     fn native_aes_contracts() {
         if let Some(simd) = NativeX86V4C::new() {
             aes_rounds(simd);
+        }
+    }
+
+    struct ZeroUpperLiveOp {
+        w0: [u32; 16],
+        w1: [u32; 16],
+        l0: [u64; 8],
+        l1: [u64; 8],
+        q0: [u32; 4],
+        q1: [u32; 4],
+    }
+
+    impl<S: crate::Simd> crate::Operation<S> for &ZeroUpperLiveOp {
+        type Output = ([u32; 16], [u64; 8], [u32; 4]);
+
+        fn portable(self, _simd: S) -> Self::Output {
+            unreachable!("only executed on X86V4C profiles")
+        }
+
+        #[inline(always)]
+        fn x86_v4c(self, simd: S) -> Self::Output
+        where
+            S: X86V4C,
+        {
+            let vw = simd.u32_rotate_right::<11>(
+                simd.u32_add(simd.u32_load(&self.w0), simd.u32_load(&self.w1)),
+            );
+            let vl = simd.u64_xor(simd.u64_load(&self.l0), simd.u64_load(&self.l1));
+            let vq = simd.u32x4_add(simd.u32x4_load(&self.q0), simd.u32x4_load(&self.q1));
+            simd.zero_upper();
+            let mut out_w = [0u32; 16];
+            let mut out_l = [0u64; 8];
+            let mut out_q = [0u32; 4];
+            simd.u32_store(simd.u32_xor(vw, simd.u32_load(&self.w1)), &mut out_w);
+            simd.u64_store(simd.u64_add(vl, simd.u64_load(&self.l0)), &mut out_l);
+            simd.u32x4_store(simd.u32x4_xor(vq, simd.u32x4_load(&self.q1)), &mut out_q);
+            (out_w, out_l, out_q)
+        }
+    }
+
+    fn zero_upper_fixture() -> ZeroUpperLiveOp {
+        ZeroUpperLiveOp {
+            w0: array::from_fn(|i| 0x1357_9bdfu32.wrapping_mul((i + 1) as u32)),
+            w1: array::from_fn(|i| 0x2468_ace0u32.wrapping_add((i * 17) as u32)),
+            l0: array::from_fn(|i| 0x0123_4567_89ab_cdefu64.rotate_left((i * 7) as u32)),
+            l1: array::from_fn(|i| 0xfedc_ba98_7654_3210u64.wrapping_add(i as u64 * 29)),
+            q0: [0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888],
+            q1: [0x9999_aaaa, 0xbbbb_cccc, 0xdddd_eeee, 0xffff_0001],
+        }
+    }
+
+    #[test]
+    fn zero_upper_preserves_live_vectors() {
+        let op = zero_upper_fixture();
+        let (got_w, got_l, got_q) = EmulatedX86V4C.execute(&op);
+        let exp_w: [u32; 16] =
+            array::from_fn(|i| op.w0[i].wrapping_add(op.w1[i]).rotate_right(11) ^ op.w1[i]);
+        let exp_l: [u64; 8] = array::from_fn(|i| (op.l0[i] ^ op.l1[i]).wrapping_add(op.l0[i]));
+        let exp_q: [u32; 4] = array::from_fn(|i| op.q0[i].wrapping_add(op.q1[i]) ^ op.q1[i]);
+        assert_eq!((got_w, got_l, got_q), (exp_w, exp_l, exp_q));
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[test]
+    fn native_zero_upper_preserves_live_vectors() {
+        if let Some(simd) = NativeX86V4C::new() {
+            let op = zero_upper_fixture();
+            assert_eq!(simd.execute(&op), EmulatedX86V4C.execute(&op));
         }
     }
 }
