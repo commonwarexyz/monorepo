@@ -38,6 +38,107 @@ impl<D: Digest> Default for ViewClaims<D> {
     }
 }
 
+type Slot = (ChainId, Height);
+
+/// Retain the first verified header in each producer slot. A sequence number
+/// distinguishes a reinserted slot from stale entries in the eviction queue.
+struct ProducerEvidence<D: Digest> {
+    headers: BTreeMap<Slot, (TransactionBlockHeader<D>, u64)>,
+    order: VecDeque<(Slot, u64)>,
+    next_seq: u64,
+    // First height on each chain that may still contain evidence.
+    floors: Vec<Height>,
+    capacity: usize,
+}
+
+impl<D: Digest> ProducerEvidence<D> {
+    const fn new(capacity: usize) -> Self {
+        Self {
+            headers: BTreeMap::new(),
+            order: VecDeque::new(),
+            next_seq: 0,
+            floors: Vec::new(),
+            capacity,
+        }
+    }
+
+    /// Compare before eviction so even the oldest retained neighbor counts.
+    /// The caller attributes a conflict to the authenticated producer.
+    fn observe<H: Hasher<Digest = D>>(&mut self, header: &TransactionBlockHeader<D>) -> bool {
+        let chain = header.chain();
+        let height = header.height();
+        let slot = (chain, height);
+        let prior = self.headers.get(&slot);
+        let conflict = prior.is_some_and(|(prior, _)| prior != header)
+            || height
+                .previous()
+                .and_then(|previous| self.headers.get(&(chain, previous)))
+                .is_some_and(|(parent, _)| parent.digest::<H>() != header.parent())
+            || height
+                .get()
+                .checked_add(1)
+                .and_then(|next| self.headers.get(&(chain, Height::new(next))))
+                .is_some_and(|(child, _)| child.parent() != header.digest::<H>());
+
+        if self.capacity > 0 && prior.is_none() {
+            // Late evidence below a previous floor must be revisited on retirement.
+            if let Some(floor) = self.floors.get_mut(chain.index()) {
+                *floor = (*floor).min(height);
+            }
+            if self.headers.len() == self.capacity {
+                self.evict_oldest();
+            }
+            let seq = self.next_seq;
+            self.next_seq = seq.wrapping_add(1);
+            self.headers.insert(slot, (header.clone(), seq));
+            self.order.push_back((slot, seq));
+        }
+        conflict
+    }
+
+    fn evict_oldest(&mut self) {
+        while let Some((slot, seq)) = self.order.pop_front() {
+            if self
+                .headers
+                .get(&slot)
+                .is_some_and(|(_, current)| *current == seq)
+            {
+                self.headers.remove(&slot);
+                return;
+            }
+        }
+        unreachable!("each retained header has a queue entry");
+    }
+
+    /// Keep the parent of each certified tip for checking conflicting extensions.
+    fn retire(&mut self, floors: &[BlockRef<D>]) {
+        for floor in floors {
+            let chain = floor.chain();
+            let first = floor.height().previous().unwrap_or_else(Height::zero);
+            let idx = chain.index();
+            if idx >= self.floors.len() {
+                self.floors.resize(idx + 1, Height::zero());
+            }
+            if first <= self.floors[idx] {
+                continue;
+            }
+            self.floors[idx] = first;
+            self.headers
+                .extract_if((chain, Height::zero())..(chain, first), |_, _| true)
+                .for_each(drop);
+        }
+        // Amortize stale-entry compaction across retirements instead of rescanning on every tip.
+        let compact_at = self.capacity.saturating_mul(2).max(64);
+        if self.order.len() > compact_at {
+            self.order.retain(|(slot, seq)| {
+                self.headers
+                    .get(slot)
+                    .is_some_and(|(_, current)| *current == *seq)
+            });
+        }
+    }
+}
+
 /// Bounded evidence retained only long enough to compare live authenticated claims.
 ///
 /// Quarantine requires two claims by one participant that cannot both be honest. For one view,
@@ -46,12 +147,7 @@ impl<D: Digest> Default for ViewClaims<D> {
 pub(super) struct AccountabilityState<D: Digest> {
     /// The first claims of each signer in each retained view.
     views: BTreeMap<(View, Participant), ViewClaims<D>>,
-    /// The first header seen at each retained producer slot.
-    producer: BTreeMap<(ChainId, Height), TransactionBlockHeader<D>>,
-    /// Retained producer slots in insertion order.
-    producer_order: VecDeque<(ChainId, Height)>,
-    /// The maximum number of producer headers retained. A new header past it evicts the oldest.
-    producer_capacity: usize,
+    producers: ProducerEvidence<D>,
     /// Participants already reported as faulty.
     faulted: BTreeSet<Participant>,
 }
@@ -61,9 +157,7 @@ impl<D: Digest> AccountabilityState<D> {
     pub(super) const fn new(producer_capacity: usize) -> Self {
         Self {
             views: BTreeMap::new(),
-            producer: BTreeMap::new(),
-            producer_order: VecDeque::new(),
-            producer_capacity,
+            producers: ProducerEvidence::new(producer_capacity),
             faulted: BTreeSet::new(),
         }
     }
@@ -78,7 +172,9 @@ impl<D: Digest> AccountabilityState<D> {
         let mut proven = BTreeSet::new();
         match artifact {
             Artifact::TransactionBlock(block) => {
-                self.observe_producer_header::<H>(block.signer(), block.header(), &mut proven);
+                if self.producers.observe::<H>(block.header()) {
+                    proven.insert(block.signer());
+                }
             }
             Artifact::LeaderBlock(block) => {
                 let signer = block.signer();
@@ -130,57 +226,7 @@ impl<D: Digest> AccountabilityState<D> {
     /// be checked against the parent it must extend.
     pub(super) fn retire(&mut self, view: View, floors: &[BlockRef<D>]) {
         retire_prefix(&mut self.views, |(claim_view, _)| *claim_view <= view);
-        let retained = self.producer.len();
-        for floor in floors {
-            let chain = floor.chain();
-            let first = floor.height().previous().unwrap_or_else(Height::zero);
-            self.producer
-                .extract_if((chain, Height::zero())..(chain, first), |_, _| true)
-                .for_each(drop);
-        }
-        if self.producer.len() != retained {
-            self.producer_order
-                .retain(|slot| self.producer.contains_key(slot));
-        }
-    }
-
-    fn observe_producer_header<H: Hasher<Digest = D>>(
-        &mut self,
-        signer: Participant,
-        header: &TransactionBlockHeader<D>,
-        proven: &mut BTreeSet<Participant>,
-    ) {
-        let slot = (header.chain(), header.height());
-        if self
-            .producer
-            .get(&slot)
-            .is_some_and(|prior| prior != header)
-        {
-            proven.insert(signer);
-        }
-        if let Some(previous) = header.height().previous()
-            && self
-                .producer
-                .get(&(header.chain(), previous))
-                .is_some_and(|parent| parent.digest::<H>() != header.parent())
-        {
-            proven.insert(signer);
-        }
-        if let Some(next) = header.height().get().checked_add(1).map(Height::new)
-            && let Some(child) = self.producer.get(&(header.chain(), next))
-            && child.parent() != header.digest::<H>()
-        {
-            proven.insert(signer);
-        }
-        if !self.producer.contains_key(&slot) {
-            if self.producer.len() >= self.producer_capacity
-                && let Some(evicted) = self.producer_order.pop_front()
-            {
-                self.producer.remove(&evicted);
-            }
-            self.producer.insert(slot, header.clone());
-            self.producer_order.push_back(slot);
-        }
+        self.producers.retire(floors);
     }
 
     fn observe_vote(
@@ -217,6 +263,41 @@ mod tests {
     use commonware_cryptography::{Sha256, sha256};
 
     #[test]
+    fn late_header_survives_its_stale_eviction_entry() {
+        let digest = Sha256::hash(&[b"parent"]);
+        let header = |chain| {
+            TransactionBlockHeader::new(
+                Epoch::zero(),
+                ChainId::new(chain),
+                Height::new(1),
+                digest,
+                digest,
+            )
+            .unwrap()
+        };
+        let mut evidence = ProducerEvidence::new(2);
+        let floor = [BlockRef::new(ChainId::new(0), Height::new(3), digest)];
+        evidence.observe::<Sha256>(&header(0));
+        evidence.observe::<Sha256>(&header(1));
+        evidence.retire(&floor);
+        evidence.observe::<Sha256>(&header(0));
+        evidence.observe::<Sha256>(&header(2));
+        let chains: Vec<_> = evidence
+            .headers
+            .keys()
+            .map(|(chain, _)| chain.get())
+            .collect();
+        assert_eq!(chains, [0, 2]);
+        evidence.retire(&floor);
+        assert_eq!(evidence.headers.len(), 1);
+        assert!(
+            evidence
+                .headers
+                .contains_key(&(ChainId::new(2), Height::new(1)))
+        );
+    }
+
+    #[test]
     fn retirement_preserves_live_claims_and_producer_order() {
         // Seed claims at views around the retirement view, and headers on three chains inserted
         // from the highest height down.
@@ -235,14 +316,10 @@ mod tests {
                 let header =
                     TransactionBlockHeader::new(Epoch::zero(), slot.0, slot.1, digest, digest)
                         .unwrap();
-                state.producer.insert(slot, header);
+                state.producers.observe::<Sha256>(&header);
                 insertion_order.push_back(slot);
             }
         }
-        state.producer_order = insertion_order.clone();
-
-        // Retirement must keep one height below each tip and preserve the survivors' insertion
-        // order. Retiring a second time must change nothing.
         let floors = [0, 3, 6].map(Height::new);
         let tips: Vec<_> = floors
             .iter()
@@ -263,9 +340,27 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [2, u64::MAX]
             );
-            assert_eq!(state.producer_order, expected);
+            let live_order: VecDeque<_> = state
+                .producers
+                .order
+                .iter()
+                .filter(|(slot, seq)| {
+                    state
+                        .producers
+                        .headers
+                        .get(slot)
+                        .is_some_and(|(_, current)| *current == *seq)
+                })
+                .map(|(slot, _)| *slot)
+                .collect();
+            assert_eq!(live_order, expected);
             assert_eq!(
-                state.producer.keys().copied().collect::<BTreeSet<_>>(),
+                state
+                    .producers
+                    .headers
+                    .keys()
+                    .copied()
+                    .collect::<BTreeSet<_>>(),
                 expected.iter().copied().collect()
             );
         }

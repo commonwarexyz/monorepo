@@ -9,19 +9,16 @@ use commonware_cryptography::Digest;
 use std::time::SystemTime;
 use tracing::Span;
 
-/// Messages accepted by the verifier actor.
-pub(crate) enum Message<S: Scheme, D: Digest> {
-    /// Execute one machine-issued verification job.
-    Verify {
-        /// When the voter reserved this job's execution permit.
-        issued_at: SystemTime,
-        /// The caller's tracing span for this job.
-        span: Span,
-        /// The round that issued the job.
-        round: Round,
-        /// The machine-issued job.
-        job: VerifyJob<S, D>,
-    },
+/// A machine-issued job and its dispatch context, kept together until execution.
+pub(crate) struct Message<S: Scheme, D: Digest> {
+    /// When the voter reserved this job's execution permit.
+    pub(crate) issued_at: SystemTime,
+    /// The caller's tracing span for this job.
+    pub(crate) span: Span,
+    /// The round that issued the job.
+    pub(crate) round: Round,
+    /// The machine-issued job.
+    pub(crate) job: VerifyJob<S, D>,
 }
 
 // The voter reserves an execution permit for every job before sending it, so the in-flight job
@@ -55,7 +52,7 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
         job: VerifyJob<S, D>,
         issued_at: SystemTime,
     ) -> Feedback {
-        self.sender.enqueue(Message::Verify {
+        self.sender.enqueue(Message {
             issued_at,
             span,
             round,

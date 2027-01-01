@@ -170,7 +170,7 @@ impl<S: Scheme, D: Digest> VqcAggregateCompletion<S, D> {
         let validated = validate_vqc_with_votes::<H, S, D>(&certificate, config, votes)
             .map_err(|_| SchemeError::Transcript)?;
         let derived =
-            DerivedVqc::new::<H>(certificate, validated).map_err(|_| SchemeError::Transcript)?;
+            DerivedVqc::new(certificate, validated).map_err(|_| SchemeError::Transcript)?;
         Ok(Self {
             issued: job.issued,
             messages: Arc::clone(&job.messages),

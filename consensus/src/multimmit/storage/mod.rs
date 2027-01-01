@@ -11,7 +11,9 @@ mod recovery;
 mod snapshot;
 
 pub use journal::JournalError;
-pub(crate) use journal::{Config as JournalConfig, JournalRecord, SafetyJournal};
+#[cfg(test)]
+pub(crate) use journal::JournalRecord;
+pub(crate) use journal::{Config as JournalConfig, SafetyJournal};
 #[cfg(test)]
 pub(crate) use recovery::partitions;
 pub use recovery::{CoreInitializationError, OpenError};

@@ -1,4 +1,23 @@
 use super::*;
+use crate::multimmit::types::Tally;
+
+#[test]
+fn closing_tally_expands_reports_in_signer_order() {
+    let c = committee::<Old>(8);
+    let block = leader(&c, 5);
+    let leader = DigestedLeader::new::<Sha256>(&block);
+    let initial = c.config.genesis().tips()[0];
+    let votes = [1u32, 3, 5].map(|index| {
+        let header = child(&c, initial, u64::from(index));
+        let report = inherited_report::<Old>(initial, &[header]);
+        (
+            Participant::new(index),
+            vote_body(&c, leader, Some(&report)),
+        )
+    });
+    let tally = Tally::from_votes(leader, votes.iter().rev().cloned(), c.codec()).unwrap();
+    assert_eq!(tally.votes(leader, c.codec()).unwrap(), votes);
+}
 
 /// A report counts for every ancestor of its top, and the resumable verifier rejects forged
 /// ancestors without losing its place.

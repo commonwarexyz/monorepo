@@ -207,7 +207,6 @@ fn live_admission_preserves_core_local_priority_under_peer_flood() {
                 hooks: hooks.clone(),
                 ..Attachments::default()
             })
-            .limits(move |limits| limits.inflight_verifications = NonZeroUsize::new(16).unwrap())
             .start(&context)
             .await;
         let (mut peer, _) = node.peer(1, 0).await;

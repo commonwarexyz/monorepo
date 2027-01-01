@@ -790,7 +790,7 @@ fn unknown_predecessor_closing_quorum_signals_candidate_required_only_when_valid
             })
             .expect("observing an artifact must issue a verify job");
         let completion =
-            verify_job::<Sha256, _, _>(&job, &mut test_rng(), &next.verifier, &Sequential);
+            verify_job::<Sha256, _>(&job, &mut test_rng(), &next.verifier, &Sequential);
         machine
             .step(Input::Verified(completion))
             .unwrap()

@@ -12,8 +12,8 @@ use crate::{
     types::{Attributable as _, Epoch, Height, Participant, View},
 };
 #[cfg(not(target_arch = "wasm32"))]
-use commonware_codec::Encode;
-use commonware_codec::{EncodeSize as _, Write as _};
+use commonware_codec::Write as _;
+use commonware_codec::{Encode, EncodeSize as _};
 use commonware_cryptography::{Digest, Hasher};
 use core::fmt;
 #[cfg(not(target_arch = "wasm32"))]
@@ -169,19 +169,22 @@ impl<S: Scheme, D: Digest> Artifact<S, D> {
     /// Computes the identifier an artifact of `kind` wrapping `value` would carry.
     ///
     /// This identifies a borrowed proposal or certificate without cloning it into an [`Artifact`].
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn id_of<H: Hasher<Digest = D>, T: Encode>(
         kind: ArtifactKind,
         value: &T,
     ) -> ArtifactId<D> {
-        ArtifactId(artifact_digest::<H>(kind, value.encode().as_ref()))
+        super::primitives::with_encoded_bytes(value, |bytes| {
+            ArtifactId(artifact_digest::<H>(kind, bytes))
+        })
     }
 
     /// Computes a domain-separated identifier for the encoded artifact.
     pub fn id<H: Hasher<Digest = D>>(&self) -> ArtifactId<D> {
-        self.id_with_scratch::<H>(&mut Vec::new())
+        let kind = self.kind();
+        each_artifact!(self, value => Self::id_of::<H, _>(kind, value))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn id_with_scratch<H: Hasher<Digest = D>>(
         &self,
         encoded: &mut Vec<u8>,
@@ -190,6 +193,7 @@ impl<S: Scheme, D: Digest> Artifact<S, D> {
         self.id_from_canonical_encoding::<H>(encoded)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn write_canonical_encoding(&self, encoded: &mut Vec<u8>) {
         encoded.clear();
         encoded.reserve(self.encoded_len());
@@ -198,6 +202,7 @@ impl<S: Scheme, D: Digest> Artifact<S, D> {
     }
 
     /// Identifies canonical bytes already encoded for this artifact.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn id_from_canonical_encoding<H: Hasher<Digest = D>>(
         &self,
         encoded: &[u8],

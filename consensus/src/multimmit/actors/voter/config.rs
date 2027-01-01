@@ -126,8 +126,8 @@ pub(crate) struct VoterLimits {
     pub(crate) checkpoint_interval: NonZeroU64,
     /// Maximum artifacts merged into one view-critical observation batch.
     ///
-    /// Matches the ingress actor's view-critical cohort bound, so merging queued cohorts never
-    /// enlarges the batch a vote or certificate verdict waits behind.
+    /// The voter also enforces the machine's verification batch limit when merging.
+    /// Ingress reserves one extra place within that limit for an attached parent.
     pub(crate) view_cohort_items: NonZeroUsize,
 }
 

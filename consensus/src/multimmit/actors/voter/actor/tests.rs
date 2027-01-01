@@ -719,7 +719,7 @@ fn blocking_wait_admits_ready_inputs_in_priority_order() {
         let wait = driver.telemetry.metrics.vqc_latency.clone();
         driver
             .crypto
-            .submit(permit, wait, Span::none(), &Span::none(), |_| {
+            .submit(permit, 1, wait, Span::none(), &Span::none(), |_| {
                 Err(SchemeError::VerifierOnly)
             });
         if driver.egress.next_attempt().is_none_or(|at| at > now) {
@@ -734,7 +734,7 @@ fn blocking_wait_admits_ready_inputs_in_priority_order() {
         driver.timers.set_heartbeat(now);
         let job = verification_job(&committee, driver.tasks.generation(), 4321);
         let completion =
-            verify::<Sha256, _, _>(&job, &mut test_rng(), &committee.verifier, &Sequential);
+            verify::<Sha256, _>(&job, &mut test_rng(), &committee.verifier, &Sequential);
         assert!(
             completions
                 .completed(Completed {
@@ -912,7 +912,7 @@ fn critical_verification_resumes_in_order_and_stale_completions_keep_live_permit
         assert!(driver.finish_task(held).unwrap());
         driver.schedule_pending_verifications().unwrap();
         for id in [1, 2] {
-            let verifier::Message::Verify { job, .. } = verifier_rx.try_recv().unwrap();
+            let verifier::Message { job, .. } = verifier_rx.try_recv().unwrap();
             assert_eq!(job.issued().id(), JobId::new(id));
         }
         assert!(verifier_rx.try_recv().is_err());
@@ -923,7 +923,7 @@ fn critical_verification_resumes_in_order_and_stale_completions_keep_live_permit
         for (issuer, id) in [(Generation::new(generation.get() + 1), 1), (generation, 3)] {
             let job = verification_job(&committee, issuer, id);
             let completion =
-                verify::<Sha256, _, _>(&job, &mut test_rng(), &committee.verifier, &Sequential);
+                verify::<Sha256, _>(&job, &mut test_rng(), &committee.verifier, &Sequential);
             driver
                 .handle_runtime_event(RuntimeEvent::Verification(Completed {
                     span: Span::none(),
@@ -993,7 +993,7 @@ fn critical_verification_dispatches_under_bulk_permit_saturation() {
         let message = verifier_rx.try_recv().expect(
             "critical verification must reach the verifier while producer permits remain held",
         );
-        let verifier::Message::Verify { span, job, .. } = message;
+        let verifier::Message { span, job, .. } = message;
         span.in_scope(|| info!("verification dispatched"));
         assert!(job.view_critical());
         assert_eq!(job.items().len(), 1);
@@ -1163,7 +1163,7 @@ impl Startup<'_> {
                         machine.enqueue(Input::TimerFired(timer)).unwrap();
                     }
                     Capability::Verify(job) => {
-                        let completion = verify::<Sha256, _, _>(
+                        let completion = verify::<Sha256, _>(
                             &job,
                             &mut test_rng(),
                             &self.committee.verifier,

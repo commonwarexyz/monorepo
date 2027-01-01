@@ -242,7 +242,6 @@ fn take_at<T>(items: &mut VecDeque<(usize, T)>, index: usize) -> Option<T> {
 impl<S: Scheme, D: Digest> VerificationCompletion<S, D> {
     /// Creates a completion with verdicts alone. Use [`Self::with_validated`] to include
     /// certificate derivations and evidence of DA equivocation.
-    #[cfg(any(test, feature = "mocks"))]
     pub(crate) const fn new(issued: Issued<JobId>, verdicts: Vec<Verdict<D>>) -> Self {
         Self {
             issued,

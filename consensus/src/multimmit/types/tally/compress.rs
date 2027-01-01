@@ -3,9 +3,7 @@
 use super::{Deviation, ExtensionDeviation, PositionDeviation, Tally};
 use crate::multimmit::{
     scheme::Scheme,
-    types::{
-        ChainId, CodecConfig, DigestedLeader, Error, Extension, LeaderBlock, Position, VoteBody,
-    },
+    types::{ChainId, CodecConfig, DigestedLeader, Error, Extension, Position, VoteBody},
 };
 use commonware_codec::Encode;
 use commonware_cryptography::{Digest, certificate::Signers};
@@ -53,11 +51,16 @@ impl<D: Digest> Tally<D> {
         }
 
         // Describe each vote against the reference extensions and the distinct replacement paths.
+        let tips: Vec<_> = block
+            .proposals()
+            .iter()
+            .map(|proposal| proposal.payloads().len() as u32)
+            .collect();
         let reference_extensions = canonical_reference(
-            block,
+            &tips,
             votes
                 .iter()
-                .map(|(_, body)| (body.positions(), body.extensions())),
+                .map(|(_, body)| (body.positions(), body.extensions(), 1)),
         );
         let extension_paths: Vec<_> = votes
             .iter()
@@ -75,7 +78,7 @@ impl<D: Digest> Tally<D> {
                 deviation_for(
                     *signer,
                     body,
-                    block,
+                    &tips,
                     &reference_extensions,
                     &extension_paths,
                 )
@@ -105,23 +108,23 @@ impl<D: Digest> Tally<D> {
     }
 }
 
-/// Returns how `body` differs from `leader`'s proposal tips and `reference`, or `None` when it
+/// Returns how `body` differs from the proposal `tips` and `reference`, or `None` when it
 /// is a standard vote.
 ///
 /// Every nonempty extension that differs from the reference must be one of `paths`.
-fn deviation_for<S: Scheme, D: Digest>(
+fn deviation_for<D: Digest>(
     signer: Participant,
     body: &VoteBody<D>,
-    leader: &LeaderBlock<S, D>,
+    tips: &[u32],
     reference: &[Extension<D>],
     paths: &[Extension<D>],
 ) -> Option<Deviation> {
     let positions = body
         .positions()
         .iter()
-        .zip(leader.proposals())
+        .zip(tips)
         .enumerate()
-        .filter(|(_, (position, proposal))| position.get() < proposal.payloads().len() as u32)
+        .filter(|(_, (position, tip))| position.get() < **tip)
         .map(|(chain, (position, _))| PositionDeviation::new(ChainId::new(chain as u32), *position))
         .collect::<Vec<_>>();
     let extensions = body
@@ -149,21 +152,21 @@ fn deviation_for<S: Scheme, D: Digest>(
 /// Selects the reference extension vector, the most common among votes at every proposal tip.
 ///
 /// When no vote is at every tip, the most common among all votes is selected. Ties go to the
-/// smallest encoding.
-pub(super) fn canonical_reference<'a, S: Scheme, D: Digest>(
-    leader: &LeaderBlock<S, D>,
-    votes: impl IntoIterator<Item = (&'a [Position], &'a [Extension<D>])>,
+/// smallest encoding. Each vote carries its multiplicity so identical votes need only be counted once.
+pub(super) fn canonical_reference<'a, D: Digest>(
+    tips: &[u32],
+    votes: impl IntoIterator<Item = (&'a [Position], &'a [Extension<D>], usize)>,
 ) -> Vec<Extension<D>> {
     let mut standard_candidates = BTreeMap::<&[Extension<D>], usize>::new();
     let mut all_candidates = BTreeMap::<&[Extension<D>], usize>::new();
-    for (positions, extensions) in votes {
-        *all_candidates.entry(extensions).or_default() += 1;
+    for (positions, extensions, count) in votes {
+        *all_candidates.entry(extensions).or_default() += count;
         let at_tips = positions
             .iter()
-            .zip(leader.proposals())
-            .all(|(position, proposal)| position.get() == proposal.payloads().len() as u32);
+            .zip(tips)
+            .all(|(position, tip)| position.get() == *tip);
         if at_tips {
-            *standard_candidates.entry(extensions).or_default() += 1;
+            *standard_candidates.entry(extensions).or_default() += count;
         }
     }
 

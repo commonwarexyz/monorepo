@@ -21,6 +21,20 @@ struct Paths<D: Digest> {
 }
 
 impl<D: Digest> Tally<D> {
+    fn check_vote_context<S: Scheme>(
+        &self,
+        block: &LeaderBlock<S, D>,
+        config: CodecConfig,
+    ) -> Result<(), Error> {
+        if block.proposals().len() != config.chains()
+            || self.reference_extensions.len() != config.chains()
+            || self.signers.len() != config.participants()
+        {
+            return Err(Error::Context);
+        }
+        Ok(())
+    }
+
     /// Expands one signer's vote body for `leader`.
     pub fn vote<S: Scheme>(
         &self,
@@ -28,21 +42,62 @@ impl<D: Digest> Tally<D> {
         signer: Participant,
         config: CodecConfig,
     ) -> Result<VoteBody<D>, Error> {
-        let block = leader.block();
-        if block.proposals().len() != config.chains()
-            || self.reference_extensions.len() != config.chains()
-            || self.signers.len() != config.participants()
-        {
-            return Err(Error::Context);
-        }
+        self.check_vote_context(leader.block(), config)?;
         let index = self
             .signers
             .iter()
             .position(|candidate| candidate == signer)
             .ok_or(Error::Participants)?;
-        let paths = self.expand(block, signer, config)?;
-        let vote = VoteBody::for_leader(leader, paths.positions, paths.extensions, config)?;
-        if config.closing(block.view()) {
+        let body = self.vote_body(leader, signer, config)?;
+        self.with_report(body, index, config)
+    }
+
+    /// Expands every signer's vote body for `leader`, in signer order.
+    ///
+    /// Each body is the one [`Self::vote`] returns for that signer.
+    pub(crate) fn votes<S: Scheme>(
+        &self,
+        leader: DigestedLeader<'_, S, D>,
+        config: CodecConfig,
+    ) -> Result<Vec<(Participant, VoteBody<D>)>, Error> {
+        self.check_vote_context(leader.block(), config)?;
+        let mut votes = Vec::with_capacity(self.signers.count());
+        let mut deviations = self.deviations.iter().peekable();
+        let mut standard: Option<VoteBody<D>> = None;
+        for (index, signer) in self.signers.iter().enumerate() {
+            let shared = deviations.next_if(|d| d.signer() == signer).is_none();
+            let body = if shared && let Some(body) = &standard {
+                body.clone()
+            } else {
+                let body = self.vote_body(leader, signer, config)?;
+                if shared {
+                    standard = Some(body.clone());
+                }
+                body
+            };
+            votes.push((signer, self.with_report(body, index, config)?));
+        }
+        Ok(votes)
+    }
+
+    fn vote_body<S: Scheme>(
+        &self,
+        leader: DigestedLeader<'_, S, D>,
+        signer: Participant,
+        config: CodecConfig,
+    ) -> Result<VoteBody<D>, Error> {
+        let paths = self.expand(leader.block(), signer, config)?;
+        VoteBody::for_leader(leader, paths.positions, paths.extensions, config)
+    }
+
+    /// Closing votes share the ballot paths but each carries its own report in signer order.
+    fn with_report(
+        &self,
+        vote: VoteBody<D>,
+        index: usize,
+        config: CodecConfig,
+    ) -> Result<VoteBody<D>, Error> {
+        if config.closing(vote.view()) {
             Ok(vote.with_reports(self.reports.get(index).ok_or(Error::Transcript)?.clone()))
         } else {
             Ok(vote)
@@ -187,23 +242,42 @@ impl<D: Digest> Tally<D> {
             return Err(Error::Transcript);
         }
 
-        // Every expanded vote is valid for the leader, and the reference is the canonical choice.
-        let expanded = self
-            .signers
+        // Expand and validate the common vote once, retaining its full weight in the
+        // choice of reference. A tally may consist entirely of deviations.
+        let tips: Vec<_> = leader
+            .proposals()
             .iter()
-            .map(|signer| self.expand(leader, signer, config))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|proposal| proposal.payloads().len() as u32)
+            .collect();
+        let shared = self.signers.count() - self.deviations.len();
+        let mut expanded = Vec::with_capacity(self.deviations.len() + usize::from(shared > 0));
+        if shared > 0 {
+            expanded.push((
+                Paths {
+                    positions: tips.iter().copied().map(Position::new).collect(),
+                    extensions: self.reference_extensions.clone(),
+                },
+                shared,
+            ));
+        }
+        for deviation in &self.deviations {
+            expanded.push((self.expand(leader, deviation.signer, config)?, 1));
+        }
         if expanded
             .iter()
-            .any(|paths| !paths_valid_for(leader, &paths.positions, &paths.extensions))
+            .any(|(paths, _)| !paths_valid_for(leader, &paths.positions, &paths.extensions))
         {
             return Err(Error::Transcript);
         }
         if canonical_reference(
-            leader,
-            expanded
-                .iter()
-                .map(|paths| (paths.positions.as_slice(), paths.extensions.as_slice())),
+            &tips,
+            expanded.iter().map(|(paths, count)| {
+                (
+                    paths.positions.as_slice(),
+                    paths.extensions.as_slice(),
+                    *count,
+                )
+            }),
         ) != self.reference_extensions
         {
             return Err(Error::Transcript);

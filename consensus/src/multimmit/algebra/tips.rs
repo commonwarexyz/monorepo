@@ -16,7 +16,7 @@ use crate::multimmit::{
 use commonware_cryptography::{Digest, Hasher};
 use commonware_utils::Participant;
 use core::mem::size_of;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Incremental extraction state for one sticky leader vote pool.
 ///
@@ -36,6 +36,7 @@ pub(crate) struct PoolExtractor<D: Digest> {
     best_supported: Vec<Option<BlockRef<D>>>,
     max_child_support: Vec<BTreeMap<BlockRef<D>, usize>>,
     ancestry: PathIndex<D>,
+    edge_cache: super::path::EdgeCache<D>,
     len: usize,
 }
 
@@ -66,6 +67,7 @@ impl<D: Digest> PoolExtractor<D> {
             best_supported: vec![None; config.chains()],
             max_child_support: vec![BTreeMap::new(); config.chains()],
             ancestry,
+            edge_cache: super::path::EdgeCache::new(config.chains()),
             len: 0,
         })
     }
@@ -94,10 +96,11 @@ impl<D: Digest> PoolExtractor<D> {
             return Err(Error::Vote);
         }
 
-        let paths = VotePaths::new::<H, S>(
+        let paths = VotePaths::new_cached::<H, S>(
             DigestedLeader::with_digest(leader, self.leader),
             &self.proposals,
             body,
+            &mut self.edge_cache,
         )?;
         paths.validate_extensions(&self.ancestry)?;
 
@@ -595,22 +598,25 @@ impl<D: Digest> PreparedVotes<D> {
         }
 
         let proposals = ProposalPaths::new::<H, S>(leader)?;
-        let mut signers = BTreeSet::new();
-        let mut prepared = Vec::new();
+        let mut edge_cache = super::path::EdgeCache::new(proposals.len());
+        let mut signers_seen = vec![false; config.participants()];
+        let mut prepared = Vec::with_capacity(config.view_quorum());
         for (signer, body) in votes {
-            if usize::from(signer) >= config.participants() {
+            let signer_idx = usize::from(signer);
+            if signer_idx >= config.participants() {
                 return Err(Error::Signer);
             }
-            if !signers.insert(signer) {
+            if signers_seen[signer_idx] {
                 return Err(Error::Quorum);
             }
+            signers_seen[signer_idx] = true;
             if prepared.len() == config.participants() {
                 return Err(Error::Quorum);
             }
             if body.validate(config).is_err() {
                 return Err(Error::Vote);
             }
-            let paths = VotePaths::new::<H, S>(digested, &proposals, body)?;
+            let paths = VotePaths::new_cached::<H, S>(digested, &proposals, body, &mut edge_cache)?;
             prepared.push(PreparedVote {
                 positions: body.positions().to_vec(),
                 paths,
@@ -663,6 +669,8 @@ impl<D: Digest> PreparedVotes<D> {
         base: BlockRef<D>,
         threshold: usize,
     ) -> Result<BlockRef<D>, Error> {
+        // Even a single vote can contribute a distinct block at every
+        // height above the base. Bound the cost of each update logarithmically.
         let mut support = BTreeMap::<BlockRef<D>, usize>::new();
         for vote in &self.votes {
             let mut path = vote.chain(&self.proposals, chain)?;

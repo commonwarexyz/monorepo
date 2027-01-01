@@ -256,8 +256,6 @@ pub(crate) struct ActorLimits {
     pub(crate) ingress: IngressLimits,
     /// Observation cohorts the ingress actor may queue for the voter.
     pub(crate) observation_capacity: NonZeroUsize,
-    /// Verification jobs the verifier runs concurrently.
-    pub(crate) inflight_verifications: NonZeroUsize,
     /// How long the resolver waits for a view proof before requesting it again.
     pub(crate) fetch_timeout: NonZeroDuration,
     /// Retry, heartbeat, and checkpoint policy of the voter.
@@ -277,8 +275,6 @@ impl ActorLimits {
             ingress: IngressLimits::from_profile::<S, D>(profile),
             observation_capacity: NonZeroUsize::new(resources.max_verification_batch())
                 .expect("verification batch must be non-zero"),
-            inflight_verifications: NonZeroUsize::new(resources.max_inflight_verifications())
-                .expect("inflight verifications must be non-zero"),
             // A view proof that does not arrive within one view is requested again.
             fetch_timeout: NonZeroDuration::new(profile.tuning().view_timeout)
                 .expect("validated view timeout must be non-zero"),
@@ -363,7 +359,6 @@ where
             scheme: config.scheme.clone(),
             strategy: config.strategy.clone(),
             critical_strategy: config.critical_strategy.clone(),
-            inflight_jobs: limits.inflight_verifications,
             mailbox_size: config.mailbox_size,
         },
     );

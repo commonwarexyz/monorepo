@@ -334,7 +334,13 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
                     return self.commands.enqueue(DaCommand::Settled);
                 }
                 let settled = Height::new(height.get().saturating_sub(self.sent.receipt_window));
-                self.receipts.retain(|h, _| *h > settled);
+                while self
+                    .receipts
+                    .first_key_value()
+                    .is_some_and(|(&h, _)| h <= settled)
+                {
+                    self.receipts.pop_first();
+                }
                 DaCommand::Anchor { height, settled }
             }
         };
