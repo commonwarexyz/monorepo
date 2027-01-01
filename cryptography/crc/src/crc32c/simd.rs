@@ -13,6 +13,12 @@
 use super::{POLYNOMIAL, TABLE, portable};
 use commonware_simd::{ClMul, Neon, Operation, Simd, X86V4C, dispatch};
 
+// WebAssembly has neither CRC instructions nor carry-less multiplication.
+// Its wider vectors would select bit-by-bit emulation over the slicing table.
+const fn use_table<S: Simd>() -> bool {
+    cfg!(target_arch = "wasm32") || S::U64_LANES == 1
+}
+
 // Bytes per CRC stream in one stripe.
 const CHUNK: usize = 32;
 
@@ -42,7 +48,7 @@ impl<S: Simd, F: FnOnce() -> u32, D: AsRef<[u8]>> Operation<S> for Update<F, D> 
     fn portable(self, simd: S) -> u32 {
         let crc = (self.0)();
         let data = self.1.as_ref();
-        if S::U64_LANES == 1 {
+        if use_table::<S>() {
             portable(crc, data)
         } else if data.len() < NARROW_MIN {
             short(simd, crc, data)
@@ -107,7 +113,7 @@ impl<S: Simd> Operation<S> for Parts<'_> {
         // handle the bytes here to avoid a call for every field.
         let mut crc = u32::MAX;
         for &part in self.0 {
-            crc = if S::U64_LANES == 1 {
+            crc = if use_table::<S>() {
                 portable(crc, part)
             } else if let Ok(word) = part.try_into() {
                 simd.crc32c_u64(crc, u64::from_le_bytes(word))

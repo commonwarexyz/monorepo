@@ -69,6 +69,8 @@ commonware_macros::stability_scope!(ALPHA {
     use subtle::ConstantTimeEq;
     use zeroize::Zeroize;
 
+    const WASM_SIMD128: bool = cfg!(all(target_arch = "wasm32", target_feature = "simd128"));
+
     /// The default BLAKE3 digest length in bytes (32).
     pub const OUT_LEN: usize = 32;
 
@@ -155,7 +157,8 @@ commonware_macros::stability_scope!(ALPHA {
     /// Computes the BLAKE3 hash of input.
     #[inline]
     pub fn hash(input: &[u8]) -> Hash {
-        if input.len() <= CHUNK_LEN {
+        // SIMD128 shares the scalar chunk kernel across full and partial blocks.
+        if !WASM_SIMD128 && input.len() <= CHUNK_LEN {
             if input.len() == BLOCK_LEN {
                 let block: &[u8; BLOCK_LEN] = input.try_into().unwrap();
                 return Hash(commonware_simd::dispatch(
@@ -1373,6 +1376,15 @@ commonware_macros::stability_scope!(ALPHA {
             let init_vals = vals.clone();
             hash_chains(&prefix, &mut adrs, &mut vals, 3, 12);
 
+            // A pair and a four-lane group with one trailing chain must agree with the full batch.
+            for count in [2, 5] {
+                let mut addresses = init_adrs[..count].to_vec();
+                let mut values = init_vals[..count].to_vec();
+                hash_chains(&prefix, &mut addresses, &mut values, 3, 12);
+                assert_eq!(values, vals[..count]);
+                assert_eq!(addresses, adrs[..count]);
+            }
+
             // Recompute each step independently and check both the value and the final address.
             for lane in 0..19 {
                 let mut cur = init_vals[lane];
@@ -1530,7 +1542,7 @@ commonware_macros::stability_scope!(ALPHA {
         }
 
         #[test]
-        fn hash_many_equal_prefix_32_on_longer_slices() {
+        fn hash_many_equal_on_longer_slices() {
             // Give each input a distinct suffix beyond the requested 32 bytes.
             let storage: Vec<[u8; 48]> = (0..18usize)
                 .map(|i| array::from_fn(|j| (i * 19 + j * 7) as u8))
@@ -1539,9 +1551,11 @@ commonware_macros::stability_scope!(ALPHA {
             let mut out = vec![[0u8; 32]; refs.len()];
 
             // Only the requested prefix contributes to each digest.
-            hash_many_equal(&refs, 32, &mut out);
-            for (buf, got) in storage.iter().zip(&out) {
-                assert_eq!(*got, *blake3::hash(&buf[..32]).as_bytes());
+            for len in [32, 0] {
+                hash_many_equal(&refs, len, &mut out);
+                for (buf, got) in storage.iter().zip(&out) {
+                    assert_eq!(*got, *blake3::hash(&buf[..len]).as_bytes());
+                }
             }
         }
 

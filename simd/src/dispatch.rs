@@ -62,8 +62,8 @@ macro_rules! dispatch {
         /// The x86-64-v3 backend runs [`Operation::portable`] with 256-bit vectors.
         /// It requires AVX2, SSE4.2, and PCLMULQDQ.
         ///
-        /// On `wasm32`, a build with `simd128` always selects the WebAssembly SIMD128
-        /// backend, which runs [`Operation::portable`] with 128-bit vectors.
+        /// On `wasm32`, ALPHA builds with `simd128` run [`Operation::portable`] with
+        /// 128-bit vectors. BETA builds use the scalar backend.
         ///
         /// With `std`, x86-64 and AArch64 check CPU features at runtime. Otherwise they
         /// use the features enabled at compile time. Child operations that use the same

@@ -10,7 +10,7 @@ use commonware_cryptography::hash::{LaneKernel, find_counter, run_chains, run_lo
 use commonware_cryptography_blake3::{KeyedBlocks, KeyedCounterBlocks};
 use commonware_cryptography_keccak as keccak;
 use commonware_cryptography_sha2::sha256;
-use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
+use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch, emulated::EmulatedScalar};
 #[cfg(feature = "std")]
 use std::vec;
 use zeroize::Zeroize as _;
@@ -3326,7 +3326,7 @@ impl<S: ArmV9, const WORDS: usize> GearKernel for Sha3ArmV9Gear<S, WORDS> {
     }
 }
 
-/// SHA3-256 uses one width per backend and refills lanes until all chains finish.
+/// Refill SHA3-256 lanes as chains finish.
 struct Sha3GearOp<'a> {
     jobs: &'a mut [ChainJob],
     active: &'a mut [usize],
@@ -3342,6 +3342,19 @@ impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
         match self.n {
             16 => {
                 let mut gear = Sha3PortableGear::<S, 2>::new(simd);
+
+                // W2048 has eleven chains. Hand the last live chain to the scalar
+                // kernel when no other job can fill the second Wasm lane.
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                if S::U64_LANES == 2 {
+                    let left = run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 2);
+                    if left > 0 {
+                        let mut tail = Sha3PortableGear::<_, 2>::new(EmulatedScalar);
+                        run_gear_lpt(&mut tail, self.jobs, self.active, left, 1);
+                    }
+                    return;
+                }
+
                 run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
             }
             24 => {
@@ -3383,10 +3396,31 @@ pub(crate) fn sha3_run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&m
     if jobs.is_empty() {
         return;
     }
-    if table.is_some() {
-        dispatch(Sha3ChainsOp { jobs, n, table });
+
+    // Each chain owns one column. Keep the full row stride when writing the
+    // unpaired column with the scalar kernel.
+    if let Some((table, stride)) = table {
+        let mut jobs = jobs;
+        if cfg!(all(target_arch = "wasm32", target_feature = "simd128"))
+            && !jobs.len().is_multiple_of(2)
+        {
+            let (pairs, tail) = jobs.split_at_mut(jobs.len() - 1);
+            EmulatedScalar.execute(Sha3ChainsOp {
+                jobs: tail,
+                n,
+                table: Some((&mut table[pairs.len()..], stride)),
+            });
+            jobs = pairs;
+        }
+        dispatch(Sha3ChainsOp {
+            jobs,
+            n,
+            table: Some((table, stride)),
+        });
         return;
     }
+
+    // Without a table, a lane can take another job as soon as its chain ends.
     with_lpt_schedule(jobs, |jobs, active, n_active| {
         dispatch(Sha3GearOp {
             jobs,
@@ -4077,17 +4111,30 @@ mod tests {
                 assert_eq!(&got_emul[..n], &cur[..n]);
             }
 
-            // Equal lengths make every row of the precomputed table observable.
-            let mut tbl_jobs = make_jobs(12, n, true);
-            for j in &mut tbl_jobs {
-                j.start_pos = 0;
-                j.steps = 5;
+            // Check all table rows with and without a trailing unpaired chain.
+            for stride in [11, 12] {
+                let mut tbl_jobs = make_jobs(stride, n, true);
+                for j in &mut tbl_jobs {
+                    j.start_pos = 0;
+                    j.steps = 5;
+                }
+                let (tips, expected) = check_dispatch(&RunSha3Chains {
+                    jobs: &tbl_jobs,
+                    n,
+                    with_table: true,
+                });
+
+                // The two schedules must reach the same tip for each chain.
+                let mut table = vec![u32::MAX; expected.len()];
+                let mut without_table = tbl_jobs.clone();
+                sha3_run_chains(&mut tbl_jobs, n, Some((&mut table, stride)));
+                sha3_run_chains(&mut without_table, n, None);
+                assert_eq!(table, expected);
+                for (i, tip) in tips.iter().enumerate() {
+                    assert_eq!(&tbl_jobs[i].val, tip);
+                    assert_eq!(&without_table[i].val, tip);
+                }
             }
-            check_dispatch(&RunSha3Chains {
-                jobs: &tbl_jobs,
-                n,
-                with_table: true,
-            });
 
             // The first matching salt counter must be independent of the batch width.
             // For W512, prefix 8741 hits counter 71 (lane 7 of 8, lane 3 of 4, lane 2 of 3, lane 1

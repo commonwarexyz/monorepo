@@ -1,8 +1,8 @@
 use super::{
     IV, check_length,
-    message::{compress_blocks, init, leave, load},
+    message::{compress_blocks, dispatch, init, leave, load},
 };
-use commonware_simd::{Operation, Simd, dispatch};
+use commonware_simd::{Operation, Simd};
 use core::fmt;
 use zeroize::Zeroize;
 

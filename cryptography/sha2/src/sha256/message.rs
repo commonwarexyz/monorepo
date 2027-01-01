@@ -1,9 +1,21 @@
 //! Keep chaining words in the selected instruction layout for the life of a message.
 
 use super::{IV, check_length, compress, stream::hash_general};
-use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+pub(super) use commonware_simd::dispatch;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use commonware_simd::emulated::EmulatedScalar;
+use commonware_simd::{Neon, Operation, Simd, X86V4C};
 #[cfg(test)]
 use core::array;
+
+// A single SHA-256 stream has no vector rounds on Wasm. Keep the chaining
+// words in the same scalar layout as the compressor.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn dispatch<O: Operation<EmulatedScalar>>(op: O) -> O::Output {
+    EmulatedScalar.execute(op)
+}
 
 pub(super) type State<S> = [<S as Simd>::U32x4; 2];
 pub(super) type Block<S> = [<S as Simd>::U32x4; 4];

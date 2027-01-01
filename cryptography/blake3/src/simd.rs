@@ -12,9 +12,23 @@ use crate::compress::{
 };
 use commonware_simd::{
     ArmV9, Neon, Operation, Simd, X86V4C, dispatch,
+    emulated::EmulatedScalar,
     transpose::{store_transpose_16x8, transpose_16x16},
 };
 use core::num::NonZeroUsize;
+
+// Keep individual blocks on the scalar backend even inside a Wasm vector batch.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) const fn single(_: impl Simd) -> EmulatedScalar {
+    EmulatedScalar
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+pub(super) const fn single<S: Simd>(simd: S) -> S {
+    simd
+}
 
 /// Maximum number of 32-bit lanes in one vector.
 pub(super) const MAX_LANES: usize = 16;
@@ -5336,7 +5350,7 @@ impl Hash2ChunksOp<'_> {
         )
     }
 
-    // Both Arm profiles hash two chunks individually. Share one copy of the scalar rounds.
+    // The Arm and Wasm SIMD128 backends share the scalar rounds for a pair of chunks.
     #[inline(never)]
     fn hash_two_chunks_scalar(self) -> [u8; 32] {
         let (a, b) = self.input.split_at(1024);
@@ -5356,6 +5370,10 @@ impl<S: Simd> Operation<S> for Hash2ChunksOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) -> [u8; 32] {
+        if crate::WASM_SIMD128 {
+            return self.hash_two_chunks_scalar();
+        }
+
         let mut cvs = [[0u8; 32]; 2];
         hash_chunks_in_portable(
             simd,
@@ -5826,6 +5844,9 @@ fn compress_parents_in_portable<S: Simd>(
     }
 
     if idx < count {
+        if crate::WASM_SIMD128 {
+            return compress_parents_scalar(key, &pairs[idx..], flags, &mut out[idx..]);
+        }
         let iv0 = simd.u32x4_load(&IV[0..4]);
         let key0 = simd.u32x4_load(&key[0..4]);
         let key1 = simd.u32x4_load(&key[4..8]);
@@ -6862,9 +6883,10 @@ impl<S: Simd> Operation<S> for HashSliceOp<'_> {
                 return stack[0];
             }
         }
-        let iv0 = simd.u32x4_load(&IV[0..4]);
-        let key0 = simd.u32x4_load(&self.key[0..4]);
-        let key1 = simd.u32x4_load(&self.key[4..8]);
+        let one = single(simd);
+        let iv0 = one.u32x4_load(&IV[0..4]);
+        let key0 = one.u32x4_load(&self.key[0..4]);
+        let key1 = one.u32x4_load(&self.key[4..8]);
         walk_tree_in_profile!(
             batch_chunks: 16,
             batch_log2: 4,
@@ -6875,7 +6897,7 @@ impl<S: Simd> Operation<S> for HashSliceOp<'_> {
             hash_chunks: |all, len, base, out| hash_chunks_in_portable(simd, self.key, &all[..len], base, self.flags, out),
             hash_single: |chunk, counter| hash_single_chunk_u32x4(simd, self.key, chunk, counter, self.flags, false),
             compress_parents: |pairs, fl, out| compress_parents_in_portable(simd, self.key, pairs, fl, out),
-            compress_parent_one: |blk, fl| compress_parent_one_u32x4(simd, key0, key1, iv0, blk, fl),
+            compress_parent_one: |blk, fl| compress_parent_one_u32x4(one, key0, key1, iv0, blk, fl),
         )
     }
 
@@ -7771,6 +7793,7 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany64AsRefOp<'_, T> {
         }
 
         if idx < len {
+            let simd = single(simd);
             let iv0 = simd.u32x4_load(&IV[0..4]);
             let key0 = simd.u32x4_load(&IV[0..4]);
             let key1 = simd.u32x4_load(&IV[4..8]);
@@ -8218,6 +8241,7 @@ impl<S: Simd> Operation<S> for HashPair1BlockOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) -> ([u8; 32], [u8; 32]) {
+        let simd = single(simd);
         let iv0 = simd.u32x4_load(&IV[0..4]);
         let iv1 = simd.u32x4_load(&IV[4..8]);
         let flags = CHUNK_START | CHUNK_END | ROOT;
@@ -8311,6 +8335,7 @@ impl<S: Simd> Operation<S> for HashPair2BlocksOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) -> ([u8; 32], [u8; 32]) {
+        let simd = single(simd);
         let iv0 = simd.u32x4_load(&IV[0..4]);
         let iv1 = simd.u32x4_load(&IV[4..8]);
         let (lc0, lc1) = compress_block_u32x4(simd, iv0, iv1, iv0, self.left0, 0, 64, CHUNK_START);
@@ -8494,6 +8519,13 @@ pub(crate) fn hash_many_equal_single_chunk(inputs: &[&[u8]], len: usize, outputs
     if inputs.is_empty() {
         return;
     }
+
+    // Every zero-length prefix has the same digest.
+    if crate::WASM_SIMD128 && len == 0 {
+        outputs.fill(crate::hash(&[]).0);
+        return;
+    }
+
     if len == 64 && inputs.len() >= 32 {
         let done = hash_many_64_as_ref(inputs, outputs);
         if done == inputs.len() {
@@ -9251,14 +9283,21 @@ pub(crate) fn fill_xof_blocks(
     if out.is_empty() {
         return;
     }
-    dispatch(FillXofBlocksOp {
+
+    // Two or three blocks can fill a scalar pair but leave a Wasm vector short.
+    let op = FillXofBlocksOp {
         cv,
         block,
         block_len,
         flags: flags | ROOT,
         base_counter,
         out,
-    });
+    };
+    if crate::WASM_SIMD128 && op.out.len() < 4 * crate::BLOCK_LEN {
+        EmulatedScalar.execute(op);
+    } else {
+        dispatch(op);
+    }
 }
 
 #[inline(never)]
@@ -9535,7 +9574,7 @@ impl<S: Simd> Operation<S> for FillXofBlocksOp<'_> {
                 .try_into()
                 .unwrap();
             compress_xof_u32x4(
-                simd,
+                single(simd),
                 self.cv,
                 self.block,
                 self.base_counter + blk_idx as u64,
@@ -9747,13 +9786,21 @@ pub(crate) fn hash_chains_64_16(
     if vals.is_empty() {
         return;
     }
-    dispatch(HashChainsOp {
+
+    // Two chains fill the scalar backend. With three, one padded Wasm vector
+    // saves a second pass. A lone chain uses the scalar tail below.
+    let op = HashChainsOp {
         prefix,
         adrs,
         vals,
         start_step,
         steps,
-    });
+    };
+    if crate::WASM_SIMD128 && op.vals.len() == EmulatedScalar::U32_LANES {
+        EmulatedScalar.execute(op);
+    } else {
+        dispatch(op);
+    }
 }
 
 struct HashChainsOp<'a> {
@@ -9767,7 +9814,12 @@ struct HashChainsOp<'a> {
 impl<S: Simd> Operation<S> for HashChainsOp<'_> {
     type Output = ();
 
-    #[inline(always)]
+    // Keep the two-lane and four-lane loops out of the same Wasm function.
+    #[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), inline(never))]
+    #[cfg_attr(
+        not(all(target_arch = "wasm32", target_feature = "simd128")),
+        inline(always)
+    )]
     fn portable(self, simd: S) {
         let count = self.vals.len();
         let lanes = S::U32_LANES;
@@ -9810,6 +9862,9 @@ impl<S: Simd> Operation<S> for HashChainsOp<'_> {
 
         while lanes > 1 && idx < count {
             let take = (count - idx).min(lanes);
+            if crate::WASM_SIMD128 && take == 1 {
+                break;
+            }
             let mut m = [zero; 16];
             for w in 0..4 {
                 m[w] = simd.u32_splat(prefix_w[w]);

@@ -7,6 +7,16 @@ use core::ops::Range;
 
 #[inline(always)]
 pub fn xor<S: Simd>(simd: S, dest: &mut [Chunk], src: &[Chunk]) {
+    // A fixed chunk lets Wasm unroll four vector XORs per loop iteration.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    for (x, y) in dest.iter_mut().zip(src) {
+        for i in (0..CHUNK_BYTES).step_by(S::U8_LANES) {
+            let value = simd.u8_xor(simd.u8_load(&x[i..]), simd.u8_load(&y[i..]));
+            simd.u8_store(value, &mut x[i..]);
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     for (x, y) in dest
         .as_flattened_mut()
         .chunks_exact_mut(S::U8_LANES)

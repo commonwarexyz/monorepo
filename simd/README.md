@@ -65,11 +65,12 @@ alone selects the scalar backend. If the CPU also supports PCLMULQDQ, pass
 `-C target-feature=+avx2,+pclmulqdq` to select the 256-bit backend.
 Rust enables SSE4.2 with AVX2.
 
-On `wasm32`, building with `-C target-feature=+simd128` selects the
+At ALPHA on `wasm32`, building with `-C target-feature=+simd128` selects the
 **WebAssembly SIMD128** backend at compile time for both `std` and `no_std`.
 Like x86-64-v3, it runs `Operation::portable`, using 128-bit `v128` vectors.
 Builds without `simd128` select scalar emulation and emit no SIMD instructions,
-so engines without SIMD can load them.
+so engines without SIMD can load them. BETA builds use scalar dispatch on
+WebAssembly even when the compiler can emit SIMD instructions.
 
 ## Usage
 
@@ -266,8 +267,8 @@ different backends share a register representation.
 
 At the outer boundary, `dispatch` selects a native backend supported by the
 host, falling back to scalar emulation. On x86-64 it tries x86v4c and then
-x86-64-v3. On AArch64 it tries Armv9 and then NEON. On `wasm32`, a build with
-`simd128` always selects WebAssembly SIMD128.
+x86-64-v3. On AArch64 it tries Armv9 and then NEON. On `wasm32`, ALPHA builds with
+`simd128` select WebAssembly SIMD128.
 The default `std` feature enables runtime CPU feature detection on x86-64 and
 AArch64. Without `std`, native backends require their features to be enabled at
 compile time.

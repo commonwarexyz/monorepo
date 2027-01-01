@@ -279,7 +279,11 @@ pub(crate) fn compress_cv_scalar_32b(
 }
 
 /// Compresses up to one chunk (1024 bytes) with scalar integer operations.
-#[inline(always)]
+// On Wasm, let the callers share the unrolled rounds for single chunks and batch tails.
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_feature = "simd128")),
+    inline(always)
+)]
 pub(crate) fn hash_single_chunk_scalar(
     key: &[u32; 8],
     input: &[u8],
@@ -824,6 +828,11 @@ pub(crate) fn hash_single_chunk_u32x4<S: Simd>(
     flags: u32,
     is_root: bool,
 ) -> [u8; 32] {
+    // Scalar Wasm rotations avoid shuffling lanes between half-rounds.
+    if crate::WASM_SIMD128 {
+        return hash_single_chunk_scalar(key, input, chunk_counter, flags, is_root);
+    }
+
     let mut cv0 = simd.u32x4_load(&key[0..4]);
     let mut cv1 = simd.u32x4_load(&key[4..8]);
     let iv0 = simd.u32x4_load(&IV[0..4]);
@@ -1047,6 +1056,7 @@ impl<S: Simd> Operation<S> for CompressBlockOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) -> [u8; 32] {
+        let simd = crate::simd::single(simd);
         let cv0 = simd.u32x4_load(&self.key[0..4]);
         let cv1 = simd.u32x4_load(&self.key[4..8]);
         let iv0 = simd.u32x4_load(&IV[0..4]);
@@ -1135,6 +1145,7 @@ impl<S: Simd> Operation<S> for CompressPairRootOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) -> [u8; 32] {
+        let simd = crate::simd::single(simd);
         let cv0 = simd.u32x4_load(&IV[0..4]);
         let cv1 = simd.u32x4_load(&IV[4..8]);
         let m0 = simd.u32x4_load_le(&self.left[0..16]);
@@ -1190,6 +1201,7 @@ impl<S: Simd> Operation<S> for CompressRoot2BlocksOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) -> [u8; 32] {
+        let simd = crate::simd::single(simd);
         let cv0 = simd.u32x4_load(&IV[0..4]);
         let cv1 = simd.u32x4_load(&IV[4..8]);
         let iv0 = cv0;

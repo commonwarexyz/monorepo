@@ -422,7 +422,21 @@ fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
     a[0] = words.xor(a[0], words.constant(constant));
 }
 
+// Wasm uses the canonical layout. Running two rounds at a time on a local
+// copy lets LLVM keep the state in Wasm locals across loop iterations.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn rounds<W: Words>(words: W, state: &mut [W::Word; WORDS]) {
+    let mut a = *state;
+    for &[first, second] in ROUND_CONSTANTS.as_chunks::<2>().0 {
+        round(words, &mut a, first);
+        round(words, &mut a, second);
+    }
+    *state = a;
+}
+
 /// Applies all 24 rounds in order.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn rounds<W: Words>(words: W, a: &mut [W::Word; WORDS]) {
     // Enter the register layout once for the whole permutation.
