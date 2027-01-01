@@ -2960,6 +2960,171 @@ mod tests {
         );
     }
 
+    /// Checks that attestation verification, assembly, and vote decoding reject corrupted,
+    /// duplicate, unregistered, and out-of-range inputs, and that registrations round-trip.
+    #[test]
+    fn attestation_verification_and_assembly_reject_invalid_inputs() {
+        let strategy = Sequential;
+        let ns = b"quasi-invalid-inputs";
+        let subject = TestSubject {
+            tag: b"finalize",
+            digest: Sha256Digest::from([0x33; 32]),
+        };
+
+        // Build a 4-validator committee where validator 3 is unregistered.
+        let (full_map, trees) =
+            build_committee::<QuasiBlake3Q16, SlotMajor64>(4, 4, 706, &strategy);
+        let ids: Vec<EdPublicKey> = full_map.keys().iter().cloned().collect();
+        let roots: Vec<EpochRoots<QuasiBlake3Q16, SlotMajor64>> = full_map
+            .values()
+            .iter()
+            .map(|r| r.clone().unwrap())
+            .collect();
+
+        // EpochRoots::new must enforce the configured root count, and EpochRegistration must
+        // round-trip through the codec.
+        assert!(
+            EpochRoots::<QuasiBlake3Q16, SlotMajor64>::new(roots[0].label, Vec::new()).is_none()
+        );
+        let rebuilt =
+            EpochRoots::<QuasiBlake3Q16, SlotMajor64>::new(roots[0].label, roots[0].roots.clone())
+                .expect("matching root count must construct EpochRoots");
+        assert_eq!(rebuilt, roots[0]);
+        let reg_sk = EdPrivateKey::from_seed(505);
+        let reg = EpochRegistration::<EdPublicKey, QuasiBlake3Q16, SlotMajor64>::sign(
+            &reg_sk, b"reg-rt", 9, rebuilt,
+        );
+        let decoded_reg =
+            EpochRegistration::<EdPublicKey, QuasiBlake3Q16, SlotMajor64>::decode(reg.encode())
+                .expect("encoded EpochRegistration must decode");
+        assert_eq!(decoded_reg, reg);
+
+        let partial_map = Map::try_from([
+            (ids[0].clone(), Some(roots[0].clone())),
+            (ids[1].clone(), Some(roots[1].clone())),
+            (ids[2].clone(), Some(roots[2].clone())),
+            (ids[3].clone(), None),
+        ])
+        .unwrap();
+        let verifier =
+            QuorumVerifier::<EdPublicKey, QuasiBlake3Q16, SlotMajor64>::new(ns, partial_map)
+                .unwrap();
+
+        let mut tree_iter = trees.into_iter();
+        let mut s0 = verifier.slot_signer(tree_iter.next().unwrap()).unwrap();
+        let mut s1 = verifier.slot_signer(tree_iter.next().unwrap()).unwrap();
+        let mut s2 = verifier.slot_signer(tree_iter.next().unwrap()).unwrap();
+        let mut s3_full = SlotSigner::<EdPublicKey, QuasiBlake3Q16, SlotMajor64, TestNs>::new(
+            ns,
+            &full_map,
+            tree_iter.next().unwrap(),
+        )
+        .unwrap();
+
+        let valid0 = s0.sign(0, subject).unwrap();
+        let valid1 = s1.sign(0, subject).unwrap();
+        let other_subject = TestSubject {
+            tag: b"finalize",
+            digest: Sha256Digest::from([0x44; 32]),
+        };
+        let wrong_msg2 = s2.sign(0, other_subject).unwrap();
+        let unreg3 = s3_full.sign(0, subject).unwrap();
+
+        // Decoding a vote with an out-of-range slot must fail.
+        let mut oob_wire = valid0.encode_mut();
+        oob_wire[..4].copy_from_slice(&(SlotMajor64::SLOTS as u32).to_be_bytes());
+        assert!(VoteSignature::<QuasiBlake3Q16, SlotMajor64>::decode(oob_wire.freeze()).is_err());
+
+        // Build valid, corrupted, unregistered, out-of-range-slot, and undecodable attestations.
+        let att0: Attestation<QuorumVerifier<EdPublicKey, QuasiBlake3Q16, SlotMajor64>> =
+            Attestation {
+                signer: s0.index(),
+                signature: valid0.into(),
+            };
+        let mut oob_sig = valid1;
+        oob_sig.slot = SlotMajor64::SLOTS as u32;
+        let att1_oob: Attestation<QuorumVerifier<EdPublicKey, QuasiBlake3Q16, SlotMajor64>> =
+            Attestation {
+                signer: s1.index(),
+                signature: oob_sig.into(),
+            };
+        let att2_bad: Attestation<QuorumVerifier<EdPublicKey, QuasiBlake3Q16, SlotMajor64>> =
+            Attestation {
+                signer: s2.index(),
+                signature: wrong_msg2.into(),
+            };
+        let att3_unreg: Attestation<QuorumVerifier<EdPublicKey, QuasiBlake3Q16, SlotMajor64>> =
+            Attestation {
+                signer: s3_full.index(),
+                signature: unreg3.into(),
+            };
+        let mut bad_att_wire = att0.encode_mut();
+        let slot_offset = att0.signer.encode_size();
+        bad_att_wire[slot_offset..slot_offset + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let att0_undecodable = Attestation::<
+            QuorumVerifier<EdPublicKey, QuasiBlake3Q16, SlotMajor64>,
+        >::decode(bad_att_wire.freeze())
+        .unwrap();
+        assert!(att0_undecodable.signature.get().is_none());
+
+        // Single-vote verification rejects undecodable and out-of-range votes.
+        let mut rng = test_rng();
+        assert!(!verifier.verify_attestation(&mut rng, subject, &att0_undecodable, &strategy));
+        assert!(!verifier.verify_attestation(&mut rng, subject, &att1_oob, &strategy));
+
+        // Batch verification handles empty input and classifies every invalid case.
+        let empty_ver = verifier.verify_attestations(&mut rng, subject, [], &strategy);
+        assert!(empty_ver.verified.is_empty());
+        assert!(empty_ver.invalid.is_empty());
+
+        let batch = verifier.verify_attestations(
+            &mut rng,
+            subject,
+            [
+                att0.clone(),
+                att1_oob.clone(),
+                att2_bad,
+                att3_unreg,
+                att0_undecodable.clone(),
+            ],
+            &strategy,
+        );
+        assert_eq!(batch.verified.len(), 1);
+        assert_eq!(batch.verified[0].signer, Participant::new(0));
+        assert_eq!(
+            batch.invalid,
+            vec![
+                Participant::new(0),
+                Participant::new(1),
+                Participant::new(2),
+                Participant::new(3),
+            ]
+        );
+
+        // Assembly rejects duplicate signers, undecodable signatures, and out-of-range slots.
+        assert_eq!(
+            verifier.assemble(
+                NonEmpty::try_new([att0.clone(), att0].into_iter()).unwrap(),
+                &strategy,
+            ),
+            Err(AssemblyError::DuplicateSigner(Participant::new(0)))
+        );
+        assert_eq!(
+            verifier.assemble(
+                NonEmpty::try_new([att0_undecodable].into_iter()).unwrap(),
+                &strategy,
+            ),
+            Err(AssemblyError::MalformedSignature(Participant::new(0)))
+        );
+        assert_eq!(
+            verifier.assemble(
+                NonEmpty::try_new([att1_oob].into_iter()).unwrap(),
+                &strategy,
+            ),
+            Err(AssemblyError::MalformedSignature(Participant::new(1)))
+        );
+    }
+
     /// Checks committees where some validators did not register.
     ///
     /// Unregistered validators must commit as empty leaves and cannot sign, duplicate roots must

@@ -1019,6 +1019,10 @@ mod tests {
                 sig_table
             );
             assert!(pk_only.verify(label, counter, syms, &sig_table));
+            assert_eq!(
+                sig_table.recover_public_key(label, counter, syms),
+                Some(pk_only.clone())
+            );
 
             // A wrong counter, label, node or symbol length must fail.
             assert!(!pk_only.verify(label, counter + 1, syms, &sig_table));
@@ -1032,6 +1036,18 @@ mod tests {
             let mut wrong_len = syms.clone();
             wrong_len.push(0);
             assert!(!pk_only.verify(label, counter, &wrong_len, &sig_table));
+            assert!(
+                sig_table
+                    .recover_public_key(label, counter, &wrong_len)
+                    .is_none()
+            );
+            assert_eq!(
+                PreparedKey::<V>::generate(&seed, label, counter).sign(&wrong_len),
+                Err(Error::InvalidSymbolCount {
+                    expected: V::D,
+                    actual: wrong_len.len(),
+                })
+            );
             assert!(PreparedKey::<V>::sign_stateless(&seed, label, counter, &wrong_len).is_err());
 
             // Raising the first symbol or lowering the last must fail.

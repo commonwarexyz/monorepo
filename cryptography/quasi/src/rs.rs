@@ -320,6 +320,11 @@ mod tests {
         assert_eq!(cw.symbols(), d_nz);
         assert_eq!(cw.domain(), domain_size(n_nz));
 
+        // The slice-writing encoder must match the owned codeword buffer byte for byte.
+        let mut raw_all = vec![0u8; symbols * cw.domain().get()];
+        encode_all(&digest, n_nz, d_nz, &mut raw_all);
+        assert_eq!(raw_all, cw.data);
+
         // Encoding one participant must match reading it from the full codeword.
         let mut from_cw = vec![0u8; symbols];
         let mut from_party = vec![0u8; symbols];
