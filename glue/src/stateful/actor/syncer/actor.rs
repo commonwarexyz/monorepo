@@ -379,7 +379,7 @@ mod tests {
             _block: &Self::Block,
             _batches: &TestMerkleized,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
-        ) {
+        ) -> Result<Self::Captured, ExecutionError> {
             unreachable!("WedgeApp only serves the syncer harness")
         }
 
@@ -389,7 +389,7 @@ mod tests {
             _block: &Self::Block,
             _captured: Self::Captured,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
-        ) {
+        ) -> Result<(), ExecutionError> {
             unreachable!("WedgeApp only serves the syncer harness")
         }
     }

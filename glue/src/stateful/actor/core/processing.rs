@@ -435,9 +435,9 @@ mod tests {
         tests::{
             fixtures,
             mocks::{
-                DbCall, FlushControl, GatedStrategy, TestApp, TestBlock, TestDatabases, TestDb,
-                TestMerkleized, TestScheme, TestUnmerkleized, TestVariant, anchor, digested,
-                test_databases,
+                AppCall, DbCall, FlushControl, GatedStrategy, TestApp, TestBlock, TestDatabases,
+                TestDb, TestMerkleized, TestScheme, TestUnmerkleized, TestVariant, anchor,
+                digested, test_databases,
             },
         },
     };
@@ -594,7 +594,8 @@ mod tests {
             _block: &Self::Block,
             _batches: &TestMerkleized,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
-        ) {
+        ) -> Result<Self::Captured, ExecutionError> {
+            Ok(())
         }
 
         async fn finalized(
@@ -603,7 +604,8 @@ mod tests {
             _block: &Self::Block,
             _captured: Self::Captured,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
-        ) {
+        ) -> Result<(), ExecutionError> {
+            Ok(())
         }
     }
 
@@ -670,7 +672,8 @@ mod tests {
             _block: &Self::Block,
             _batches: &TestMerkleized,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
-        ) {
+        ) -> Result<Self::Captured, ExecutionError> {
+            Ok(())
         }
 
         async fn finalized(
@@ -679,7 +682,8 @@ mod tests {
             _block: &Self::Block,
             _captured: Self::Captured,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
-        ) {
+        ) -> Result<(), ExecutionError> {
+            Ok(())
         }
     }
 
@@ -815,9 +819,9 @@ mod tests {
             block: &Self::Block,
             _batches: &TestMerkleized,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
-        ) -> Self::Captured {
+        ) -> Result<Self::Captured, ExecutionError> {
             self.capture_calls.fetch_add(1, Ordering::SeqCst);
-            block.height()
+            Ok(block.height())
         }
 
         async fn finalized(
@@ -826,13 +830,14 @@ mod tests {
             _block: &Self::Block,
             height: Self::Captured,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
-        ) {
+        ) -> Result<(), ExecutionError> {
             self.applied_finalizations.lock().push(height);
             let gate = self.finalized_gate.lock().take();
             if let Some(mut gate) = gate {
                 let _ = gate.started.send(());
                 let _ = (&mut gate.release).await;
             }
+            Ok(())
         }
     }
 
@@ -2578,7 +2583,7 @@ mod tests {
             // Interrupt the first candidate's storage call while the actor stays live.
             let (called, entered) = oneshot::channel();
             let called = Mutex::new(Some(called));
-            let app = TestApp::default().with_process_hook(move || {
+            let app = TestApp::default().with_hook(AppCall::Process, move || {
                 if let Some(called) = called.lock().take() {
                     called.send(()).unwrap();
                     return Err(qmdb::Error::<mmr::Family>::Runtime(RuntimeError::Aborted).into());
@@ -2616,11 +2621,14 @@ mod tests {
     #[case::closed(|| RuntimeError::Closed)]
     #[case::aborted(|| RuntimeError::Aborted)]
     #[case::failed(|| RuntimeError::ReadFailed)]
-    fn interrupted_finalized_read(#[case] error: fn() -> RuntimeError) {
+    fn interrupted_finalized_read(
+        #[case] error: fn() -> RuntimeError,
+        #[values(AppCall::Process, AppCall::Capture, AppCall::Finalized)] call: AppCall,
+    ) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             // A real read error can arrive in the same poll that signals shutdown.
             let stop = context.child("stop");
-            let app = TestApp::default().with_process_hook(move || {
+            let app = TestApp::default().with_hook(call, move || {
                 if !error().is_closed_or_aborted() {
                     let _ = stop.child("signal").stop(0, None).now_or_never();
                 }
@@ -2634,11 +2642,14 @@ mod tests {
             let block = TestBlock::child(&TestBlock::new(0, 0), 1);
             let _ = mailbox.report(Update::Block(digested(block), ack));
 
-            // Neither exit may apply the block or acknowledge it to Marshal.
+            // Only the last hook sees applied state. No failed call may acknowledge it.
             let result = std::panic::AssertUnwindSafe(processing.run())
                 .catch_unwind()
                 .await;
-            assert_eq!(control.applied.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                control.applied.load(Ordering::Relaxed),
+                usize::from(call == AppCall::Finalized)
+            );
             assert!(receipt.await.is_err());
             if error().is_closed_or_aborted() {
                 result.expect("interruption must stop processing quietly");
@@ -2665,11 +2676,12 @@ mod tests {
                 let _ = stop.child("signal").stop(0, None).now_or_never();
                 Err(ExecutionError::Fatal("injected".into()))
             };
-            let app = if build {
-                TestApp::default().with_build_hook(fail)
+            let call = if build {
+                AppCall::Propose
             } else {
-                TestApp::default().with_process_hook(fail)
+                AppCall::Process
             };
+            let app = TestApp::default().with_hook(call, fail);
             let (mut mailbox, _guards, processing) =
                 application_processing(&context, "execution-failure", app, test_databases()).await;
 
@@ -3012,7 +3024,7 @@ mod tests {
             let (entered, started) = oneshot::channel();
             let entered = Mutex::new(Some(entered));
             let release = Arc::new(AtomicBool::new(false));
-            let app = TestApp::default().with_build_hook({
+            let app = TestApp::default().with_hook(AppCall::Propose, {
                 let release = release.clone();
                 move || {
                     if let Some(entered) = entered.lock().take() {
@@ -3076,7 +3088,7 @@ mod tests {
         runner.start(|context| async move {
             let (started, entered) = oneshot::channel();
             let started = Mutex::new(Some(started));
-            let app = TestApp::default().with_build_hook(move || {
+            let app = TestApp::default().with_hook(AppCall::Propose, move || {
                 started.lock().take().unwrap().send(()).unwrap();
                 panic!("injected build panic");
             });
@@ -3144,7 +3156,7 @@ mod tests {
             let (release, gate) = std::sync::mpsc::channel();
             let cleanup = Mutex::new(Some((started, gate)));
             let app = TestApp::default()
-                .with_build_hook(move || {
+                .with_hook(AppCall::Propose, move || {
                     let (building, wait) = build.lock().take().unwrap();
                     building.send(()).unwrap();
                     wait.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -3244,7 +3256,7 @@ mod tests {
             // The actor polls the application only through the child handle.
             let (started, entered) = oneshot::channel();
             let started = Mutex::new(Some(started));
-            let app = TestApp::default().with_build_hook(move || {
+            let app = TestApp::default().with_hook(AppCall::Propose, move || {
                 started.lock().take().unwrap().send(()).unwrap();
                 if fatal {
                     return Err(ExecutionError::Fatal("injected build failure".into()));
