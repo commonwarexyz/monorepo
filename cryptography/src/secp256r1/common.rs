@@ -145,7 +145,7 @@ impl PublicKeyInner {
 
     /// aws-lc-rs can decompress keys, but since we already have the key parsed
     /// in memory, extracting the uncompressed form directly is faster.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub fn to_uncompressed(&self) -> [u8; 65] {
         let encoded = self.key.to_sec1_point(false);
         encoded.as_bytes().try_into().unwrap()

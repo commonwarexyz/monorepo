@@ -9,7 +9,7 @@ use super::common::{
     CURVE_NAME, PRIVATE_KEY_LENGTH, PUBLIC_KEY_LENGTH, PrivateKeyInner, PublicKeyInner,
     impl_private_key_wrapper, impl_public_key_wrapper,
 };
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
@@ -20,7 +20,7 @@ use core::{
     hash::{Hash, Hasher},
     ops::Deref,
 };
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 use p256::ecdsa::signature::Verifier;
 use p256::{ecdsa::signature::Signer, elliptic_curve::scalar::IsHigh};
 
@@ -79,7 +79,7 @@ impl crate::Verifier for PublicKey {
 }
 
 impl PublicKey {
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     #[inline(always)]
     fn verify_inner(&self, namespace: Option<&[u8]>, msg: &[u8], sig: &Signature) -> bool {
         let payload = namespace.map_or(Cow::Borrowed(msg), |namespace| {
@@ -88,7 +88,7 @@ impl PublicKey {
         self.0.key.verify(&payload, &sig.signature).is_ok()
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[inline(always)]
     fn verify_inner(&self, namespace: Option<&[u8]>, msg: &[u8], sig: &Signature) -> bool {
         let payload = namespace.map_or(Cow::Borrowed(msg), |namespace| {

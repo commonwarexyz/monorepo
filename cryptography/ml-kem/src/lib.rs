@@ -134,7 +134,7 @@ commonware_macros::stability_scope!(ALPHA {
 });
 
 commonware_macros::stability_scope!(BETA, cfg(all(
-    any(feature = "std", test),
+    feature = "std",
     any(target_arch = "x86_64", target_arch = "aarch64")
 )) {
     mod aws_lc;
@@ -144,7 +144,7 @@ commonware_macros::stability_scope!(BETA, cfg(all(
 // The shared types are available whenever at least one backend is enabled.
 commonware_macros::stability_scope!(BETA, cfg(any(
     all(
-        any(feature = "std", test),
+        feature = "std",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
     not(commonware_stability_BETA)
