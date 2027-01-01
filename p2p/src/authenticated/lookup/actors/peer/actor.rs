@@ -5,15 +5,13 @@ use crate::authenticated::{
     data::EncodedData,
     lookup::{metrics, types},
     relay::{Receivers, Relay},
-    throttle::Throttle,
+    throttle::{Throttle, control_quota},
 };
 use commonware_codec::Decode;
 use commonware_macros::select_loop;
-use commonware_runtime::{
-    Clock, Metrics, Quota, RateLimiter, Spawner, telemetry::metrics::CounterFamily,
-};
+use commonware_runtime::{Clock, Metrics, RateLimiter, Spawner, telemetry::metrics::CounterFamily};
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{Array, Widen, channel::oneshot, time::SYSTEM_TIME_PRECISION};
+use commonware_utils::{Array, Widen, channel::oneshot};
 use rand_core::CryptoRng;
 use std::{future, time::Duration};
 use tracing::debug;
@@ -85,10 +83,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
             rate_limited,
         );
 
-        // Use half the ping frequency for rate limiting to allow for timing
-        // jitter at message boundaries.
-        let half = (self.ping_frequency / 2).max(SYSTEM_TIME_PRECISION);
-        let ping_rate = Quota::with_period(half).unwrap();
+        let ping_rate = control_quota(self.ping_frequency);
         let limiter = RateLimiter::new(ping_rate, self.context.child("ping_rate_limiter"));
         let label = metrics::Message::new_ping(&peer);
         let mut ping_throttle = Throttle::new(limiter, received, rate_limited, &label);
@@ -149,7 +144,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                 match msg {
                     types::Message::Data(data) => inbox.deliver(data).await?,
                     types::Message::Ping => {
-                        ping_throttle.receive(true).await;
+                        ping_throttle.receive().await;
 
                         // We ignore ping messages, they are only used to keep
                         // the connection alive
@@ -183,8 +178,8 @@ mod tests {
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_runtime::{
-        Error as RuntimeError, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic,
-        mocks, reschedule, telemetry::metrics::MetricsExt as _,
+        Error as RuntimeError, IoBuf, IoBufs, Quota, Runner, Spawner, Supervisor as _,
+        deterministic, mocks, reschedule, telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{SakeCups, SakeCupsSuite, Upgrader as _, cups, sake, utils::Timeout};
     use commonware_utils::{NZDuration, NZUsize, channel::mpsc};
@@ -648,6 +643,56 @@ mod tests {
                 matches!(result, Err(Error::DecodeFailed(_))),
                 "Expected DecodeFailed error, got: {result:?}"
             );
+        });
+    }
+
+    /// Checks that two pings pass immediately. The quota refills one cell every 15 seconds,
+    /// so the third ping and the data behind it wait for the first refill.
+    #[test]
+    fn test_ping_quota_admits_a_burst_of_two() {
+        deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
+            let peer = PrivateKey::from_seed(1).public_key();
+            let cfg = default_peer_config(context.child("config"));
+            let (peer_actor, _mailbox, _relay) =
+                Actor::<deterministic::Context, PublicKey>::new(context.child("actor"), cfg);
+            let mut channels = create_channels(context.child("channels"));
+            let (_sender, mut app_rx) = channels.register(
+                0,
+                Quota::per_second(NonZeroU32::new(100).unwrap()),
+                context.child("channel"),
+            );
+            let (sender, _batches, _release) = GatedSender::new();
+            let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+            let _handle = context.child("peer").spawn(move |_| {
+                peer_actor.run(peer, (sender, ChannelReceiver(inbound_rx)), channels)
+            });
+            let ping = || {
+                inbound_tx
+                    .send(types::Message::Ping.encode().into())
+                    .unwrap()
+            };
+            let data = || {
+                let frame = types::Message::Data(Data {
+                    channel: 0,
+                    message: IoBuf::from(b"data".as_slice()),
+                });
+                inbound_tx.send(frame.encode().into()).unwrap();
+            };
+
+            // Both pings fit in the burst, so neither delays the data.
+            let start = context.current();
+            ping();
+            ping();
+            data();
+            AppReceiver::recv(&mut app_rx).await.unwrap();
+            assert!(context.current() < start + Duration::from_secs(1));
+
+            // A third ping waits for the cell that refills 15 seconds after the first.
+            ping();
+            data();
+            AppReceiver::recv(&mut app_rx).await.unwrap();
+            assert!(context.current() >= start + Duration::from_secs(15));
+            assert!(context.current() < start + Duration::from_secs(16));
         });
     }
 
