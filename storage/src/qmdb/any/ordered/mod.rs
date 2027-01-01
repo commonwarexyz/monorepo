@@ -1512,6 +1512,47 @@ mod test {
         current
     );
 
+    /// The same child must emit identical operations whether its parents are pending or applied.
+    #[test]
+    fn test_pending_links_match_applied_parents_mmb() {
+        use any::test::{assert_same, colliding_digest, hold_batch, variable_db_config};
+
+        deterministic::Runner::default().start(|ctx| async move {
+            type TestDb = any::ordered::variable::Db<
+                mmb::Family,
+                Context,
+                Digest,
+                Digest,
+                Sha256,
+                OneCap,
+                Sequential,
+            >;
+            let config = variable_db_config::<OneCap>("pending-links");
+            let db = TestDb::init(ctx.child("db"), config, None).await.unwrap();
+            let a = colliding_digest(1, 10);
+            let b = colliding_digest(1, 11);
+            let d = colliding_digest(2, 10);
+            let h = colliding_digest(3, 10);
+            let first = hold_batch(&db, db.new_batch(), &[(a, Some(a)), (d, Some(d))]).await;
+            let parent = hold_batch(&db, first.new_batch(), &[(a, Some(h))]).await;
+
+            // Deleting D or inserting B rewrites A → D with A's newest value.
+            // Inserting H rewrites the wraparound link D → A.
+            let edits = [(d, None), (b, Some(b)), (h, Some(b))];
+            let mut pending = Vec::new();
+            for edit in edits {
+                pending.push(hold_batch(&db, parent.new_batch(), &[edit]).await);
+            }
+
+            let db = db.apply_batch(parent).await.unwrap();
+            for (edit, child) in edits.into_iter().zip(pending) {
+                let applied = hold_batch(&db, db.new_batch(), &[edit]).await;
+                assert_same(&db, &child, &applied);
+            }
+            db.destroy().await.unwrap();
+        });
+    }
+
     #[test]
     fn test_neighbors_variable_length_keys() {
         deterministic::Runner::default().start(|context| async move {
