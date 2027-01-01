@@ -521,6 +521,23 @@ pub struct VoteSignature<V: QuorumVariant, E: EpochConfig> {
     _epoch: PhantomData<E>,
 }
 
+impl<V: QuorumVariant, E: EpochConfig> VoteSignature<V, E> {
+    /// Constructs a vote signature for `slot` in `0..E::SLOTS`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot >= E::SLOTS`.
+    pub fn new(slot: u32, signature: V::Signature, path: E::Path<V::PublicKey>) -> Self {
+        assert!(Widen::widen(slot) < E::SLOTS, "slot out of range");
+        Self {
+            slot,
+            signature,
+            path,
+            _epoch: PhantomData,
+        }
+    }
+}
+
 impl<V: QuorumVariant, E: EpochConfig> Write for VoteSignature<V, E> {
     fn write(&self, buf: &mut impl BufMut) {
         self.slot.write(buf);
@@ -615,7 +632,7 @@ impl<V: QuorumVariant, E: EpochConfig> Certificate<V, E> {
     }
 
     /// Returns the shared slot if every vote carries the same in-range slot.
-    fn common_slot(&self) -> Option<u32> {
+    pub fn common_slot(&self) -> Option<u32> {
         let first = self.signatures.first()?.slot;
         if Widen::widen(first) >= E::SLOTS {
             return None;
@@ -2104,6 +2121,26 @@ macro_rules! impl_certificate_quasi {
                 self.generic
                     .verify_certificate::<$faults>(subject, certificate, proof, strategy)
             }
+
+            /// Batch-verifies `Certificate`s paired with separately held `CertificateProof`s.
+            pub fn verify_proofs<'a, D, I>(
+                &self,
+                certificates: I,
+                strategy: &impl $crate::consensus::__private::commonware_parallel::Strategy,
+            ) -> $crate::consensus::__private::Vec<bool>
+            where
+                D: $crate::consensus::__private::commonware_cryptography::Digest,
+                I: ::core::iter::IntoIterator<
+                    Item = (
+                        <Self as $crate::consensus::__private::commonware_cryptography::certificate::Verifier>::Subject<'a, D>,
+                        &'a $crate::consensus::Certificate<V, E>,
+                        &'a $crate::consensus::CertificateProof<P, V, E>,
+                    ),
+                >,
+            {
+                self.generic
+                    .verify_certificates::<$faults, _, _>(certificates, strategy)
+            }
         }
 
         impl<
@@ -2395,12 +2432,32 @@ mod tests {
             light_cert.proof.encode().len()
                 <= LightVerifier::<EdPublicKey, V, E>::max_proof_size(n as u32)
         );
+        assert_eq!(light_cert.certificate.common_slot(), Some(0));
+        let first_vote = &light_cert.certificate.signatures()[0];
+        assert_eq!(
+            VoteSignature::<V, E>::new(
+                first_vote.slot,
+                first_vote.signature.clone(),
+                first_vote.path.clone(),
+            ),
+            *first_vote
+        );
         assert!(lv.verify_proof(
             subject,
             &light_cert.certificate,
             &light_cert.proof,
             &strategy
         ));
+        assert_eq!(
+            lv.verify_proofs(
+                [
+                    (subject, &light_cert.certificate, &light_cert.proof),
+                    (bad_subject, &light_cert.certificate, &light_cert.proof),
+                ],
+                &strategy,
+            ),
+            [true, false]
+        );
         assert!(lv.verify_certificate(&mut rng, subject, &light_cert, &strategy));
         assert!(!lv.verify_certificate(&mut rng, bad_subject, &light_cert, &strategy));
     }
