@@ -3,7 +3,6 @@
 use super::*;
 use bytes::BytesMut;
 use commonware_codec::Write as _;
-use std::collections::HashSet;
 
 fn codec() -> CodecConfig {
     CodecConfig::new(1, 1, PathLimits::new(1, 0)).unwrap()
@@ -137,17 +136,23 @@ fn every_subject_kind_signs_under_its_own_namespace() {
         ),
         (
             (&super::super::DaSubject::new(&header)).namespace(&derived),
-            b"base_DA_VOTE",
+            b"base_DA",
         ),
         (
             (&super::super::NullifySubject::new(round)).namespace(&derived),
             b"base_NULLIFY",
         ),
     ];
-    let mut distinct = HashSet::new();
-    for (namespace, expected) in namespaces {
+    for (index, (namespace, expected)) in namespaces.iter().enumerate() {
         assert_eq!(namespace, expected);
-        assert!(distinct.insert(namespace.to_vec()));
+
+        // Bases of any two deployments derive disjoint namespaces only while no suffix ends with
+        // another.
+        let suffix = &namespace[b"base".len()..];
+        for (other, _) in &namespaces[..index] {
+            let other = &other[b"base".len()..];
+            assert!(!suffix.ends_with(other) && !other.ends_with(suffix));
+        }
     }
 }
 
