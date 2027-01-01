@@ -1,23 +1,13 @@
 //! A single durable record stored in one metadata partition.
 
 use super::Error;
-use commonware_codec::{Codec, EncodeSize, FixedSize as _};
-use commonware_cryptography_crc as crc32;
+use commonware_codec::Codec;
 use commonware_runtime::Handle;
 use commonware_storage::{
     Context,
     metadata::{self, Metadata},
 };
 use commonware_utils::sequence::Unit;
-use std::num::NonZeroUsize;
-
-/// Returns the size of the metadata blob that stores `value` as its only row.
-pub(crate) fn blob_size<S: EncodeSize>(value: &S) -> Option<usize> {
-    u64::SIZE
-        .checked_add(Unit::SIZE)?
-        .checked_add(value.encode_size())?
-        .checked_add(crc32::Digest::SIZE)
-}
 
 /// One durable value in its own metadata partition.
 ///
@@ -25,8 +15,6 @@ pub(crate) fn blob_size<S: EncodeSize>(value: &S) -> Option<usize> {
 /// the record without a handle, and every later operation returns [`Error::Poisoned`].
 pub(crate) struct DurableRecord<E: Context, S: Codec> {
     metadata: Option<Metadata<E, Unit, S>>,
-    /// Largest blob a staged value may produce, if bounded.
-    max_bytes: Option<NonZeroUsize>,
 }
 
 impl<E: Context, S: Codec> DurableRecord<E, S> {
@@ -35,7 +23,6 @@ impl<E: Context, S: Codec> DurableRecord<E, S> {
         context: E,
         partition: String,
         codec_config: S::Cfg,
-        max_bytes: Option<NonZeroUsize>,
     ) -> Result<Self, Error> {
         let metadata = Metadata::init(
             context,
@@ -47,7 +34,6 @@ impl<E: Context, S: Codec> DurableRecord<E, S> {
         .await?;
         Ok(Self {
             metadata: Some(metadata),
-            max_bytes,
         })
     }
 
@@ -56,28 +42,8 @@ impl<E: Context, S: Codec> DurableRecord<E, S> {
         Ok(self.metadata.as_ref().ok_or(Error::Poisoned)?.get(&Unit))
     }
 
-    /// Returns whether `value` fits the configured blob bound.
-    ///
-    /// Callers that must reject an oversized value without side effects check it before
-    /// mutating anything. Staging an oversized value is an [`Error::Inconsistent`] failure.
-    pub(crate) fn fits(&self, value: &S) -> bool {
-        self.max_bytes
-            .is_none_or(|max| blob_size(value).is_some_and(|size| size <= max.get()))
-    }
-
-    fn require_fit(&self, value: &S) -> Result<(), Error> {
-        if self.fits(value) {
-            Ok(())
-        } else {
-            Err(Error::Inconsistent(
-                "record exceeds its configured size bound",
-            ))
-        }
-    }
-
     /// Replaces the value in memory without starting durability.
     pub(crate) fn stage(&mut self, value: S) -> Result<(), Error> {
-        self.require_fit(&value)?;
         self.metadata
             .as_mut()
             .ok_or(Error::Poisoned)?
@@ -87,7 +53,6 @@ impl<E: Context, S: Codec> DurableRecord<E, S> {
 
     /// Replaces the value and waits until it is durable.
     pub(crate) async fn put_sync(&mut self, value: S) -> Result<(), Error> {
-        self.require_fit(&value)?;
         let metadata = self.metadata.take().ok_or(Error::Poisoned)?;
         self.metadata = Some(metadata.put_sync(Unit, value).await?);
         Ok(())
@@ -106,21 +71,15 @@ impl<E: Context, S: Codec> DurableRecord<E, S> {
 mod tests {
     use super::*;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::NZUsize;
 
     #[test]
-    fn values_persist_and_the_size_bound_rejects_before_mutation() {
+    fn staged_and_synced_values_persist() {
         deterministic::Runner::default().start(|context| async move {
             // A synced value, then a staged value synced later, both persist.
-            let bound = NonZeroUsize::new(blob_size(&7u64).unwrap()).unwrap();
-            let mut record = DurableRecord::<_, u64>::init(
-                context.child("first"),
-                "durable_record".into(),
-                (),
-                Some(bound),
-            )
-            .await
-            .unwrap();
+            let mut record =
+                DurableRecord::<_, u64>::init(context.child("first"), "durable_record".into(), ())
+                    .await
+                    .unwrap();
             assert_eq!(record.get().unwrap(), None);
             record.put_sync(7).await.unwrap();
             record.stage(9).unwrap();
@@ -129,42 +88,11 @@ mod tests {
             assert_eq!(record.get().unwrap(), Some(&9));
             drop(record);
 
-            // A value over the bound is rejected before anything changes.
-            let mut record = DurableRecord::<_, (u64, u64)>::init(
-                context.child("reopen"),
-                "durable_record_pair".into(),
-                ((), ()),
-                Some(bound),
-            )
-            .await
-            .unwrap();
-            assert!(!record.fits(&(1, 2)));
-            assert!(matches!(
-                record.put_sync((1, 2)).await,
-                Err(Error::Inconsistent(_))
-            ));
-            assert_eq!(record.get().unwrap(), None);
-
-            // Without a bound, the same value is stored.
-            let mut unbounded = DurableRecord::<_, (u64, u64)>::init(
-                context.child("unbounded"),
-                "durable_record_unbounded".into(),
-                ((), ()),
-                None,
-            )
-            .await
-            .unwrap();
-            unbounded.put_sync((1, 2)).await.unwrap();
-
             // Reopening the first partition finds the last synced value.
-            let reopened = DurableRecord::<_, u64>::init(
-                context.child("second"),
-                "durable_record".into(),
-                (),
-                Some(NZUsize!(1024)),
-            )
-            .await
-            .unwrap();
+            let reopened =
+                DurableRecord::<_, u64>::init(context.child("second"), "durable_record".into(), ())
+                    .await
+                    .unwrap();
             assert_eq!(reopened.get().unwrap(), Some(&9));
         });
     }

@@ -34,7 +34,7 @@ use commonware_resolver::Resolver;
 use commonware_runtime::{Handle, Spawner};
 use commonware_storage::Context;
 use commonware_utils::{Array, channel::mpsc, sync::Mutex};
-use std::{num::NonZeroUsize, sync::Arc};
+use std::sync::Arc;
 use tracing::{error, warn};
 
 /// Binds the indexed stream to the genesis, epoch profile, and adopted checkpoint.
@@ -221,9 +221,6 @@ where
         return Err(OpenError::Ordering);
     }
 
-    // Manifests name every segment, so a generous bound keeps a manifest decodable even when
-    // retention lags far behind.
-    let max_segments = NonZeroUsize::new(1 << 20).expect("segment bound must be nonzero");
     let blocks = Box::pin(Blocks::open(
         context.child("blocks"),
         blocks::Config {
@@ -232,7 +229,6 @@ where
             body_codec: body_codec.clone(),
             epoch: genesis.epoch(),
             segment_capacity: limits.blocks_per_segment,
-            max_segments,
         },
         state.retained.clone(),
     ))
@@ -244,7 +240,6 @@ where
             buffers,
             codec,
             segment_capacity: limits.proofs_per_segment,
-            max_segments,
         },
         state.base,
         state.floor,
