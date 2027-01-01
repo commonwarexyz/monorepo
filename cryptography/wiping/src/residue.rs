@@ -1,16 +1,22 @@
 //! Finds the bytes of freed blocks that depend on a secret.
 
-use crate::recorder::{FILL, STACK, freed};
+use crate::recorder::{FILL, STACK, freed, read};
 use commonware_utils::{TestRng, sync::Mutex};
 use rand_core::Rng as _;
 use std::{
     array,
     collections::{BTreeSet, HashSet},
+    fs,
     hash::Hash,
     hint::black_box,
     panic::{catch_unwind, resume_unwind},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
+#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+use std::{os::unix::thread::JoinHandleExt as _, sync::mpsc, thread};
 use zeroize::Zeroizing;
 
 /// Number of secrets that a check compares.
@@ -235,7 +241,7 @@ fn part(bytes: &[u8], at: usize) -> Option<[u8; PART]> {
 /// Why [residue_in_noise] skips a word.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// Each value is an address or a small number.
+    /// Each value is an address, a small number or the stack guard of the process.
     Address,
     /// One half of each other value is public or never changes. Holds the values.
     Half(BTreeSet<String>),
@@ -276,7 +282,7 @@ pub struct Noisy {
 ///     anything else                                   inconclusive
 /// ```
 ///
-/// See [plain] for what counts as an address or a small number.
+/// See [plain] for what counts as plain.
 ///
 /// What a skipped word holds is not checked. The check finds regressions in the owners of a secret. It
 /// does not show that the skipped words hold no secret, and bytes that are laid out for it can carry a
@@ -370,7 +376,34 @@ fn hex(word: &[u8]) -> String {
         .collect()
 }
 
-/// Returns whether a word is an address or a number below [SMALL].
+/// The stack guard of the process, a random number that code from a C compiler puts into its frames.
+///
+/// glibc takes it from the random bytes that the kernel gives to each process, and clears the byte at
+/// the lowest address. It does so on every architecture. Other C libraries clear another byte, so
+/// there the guard is not known.
+static STACK_GUARD: LazyLock<Option<usize>> = LazyLock::new(|| {
+    /// Type of the entry with the address of the random bytes, `AT_RANDOM` in `getauxval(3)`.
+    const RANDOM: usize = 25;
+
+    if !cfg!(target_env = "gnu") {
+        return None;
+    }
+    let entries = fs::read("/proc/self/auxv").unwrap();
+    let mut words = entries
+        .as_chunks()
+        .0
+        .iter()
+        .copied()
+        .map(usize::from_ne_bytes);
+    while words.next()? != RANDOM {
+        words.next()?;
+    }
+    let mut guard: [u8; WORD] = read(words.next()?, WORD).unwrap().try_into().unwrap();
+    guard[0] = 0;
+    Some(usize::from_ne_bytes(guard))
+});
+
+/// Returns whether a word is an address, a number below [SMALL] or the [STACK_GUARD].
 fn plain(word: &[u8]) -> bool {
     // The binary, the heap and the stack each have their own region.
     static BINARY: u8 = 0;
@@ -380,11 +413,11 @@ fn plain(word: &[u8]) -> bool {
         (&raw const word).addr(),
     ];
     word.try_into()
-        .is_ok_and(|word| is_plain(usize::from_ne_bytes(word), &known))
+        .is_ok_and(|word| is_plain(usize::from_ne_bytes(word), &known, *STACK_GUARD))
 }
 
-/// Works like [plain] for a process with these addresses. Only the upper bits of an address are compared.
-/// It can take these forms:
+/// Works like [plain] for a process with these addresses and this stack guard. Only the upper bits of
+/// an address are compared. It can take these forms, and the guard only one:
 ///
 /// ```text
 ///     00007f5a6c004b40    as it is
@@ -393,9 +426,12 @@ fn plain(word: &[u8]) -> bool {
 ///     02007f5a6c004b40    before such a tag
 ///     00000007f5a6c004    without its low 12 bits, as glibc stores the end of a list of free blocks
 ///     aaaaaaaaaaaaae9b    as a distance that the recorder marked
+///
+///     9b8374bc6d8fa200    the guard as it is, all eight bytes
 /// ```
-fn is_plain(word: usize, known: &[usize]) -> bool {
-    word.cast_signed().unsigned_abs() < SMALL
+fn is_plain(word: usize, known: &[usize], guard: Option<usize>) -> bool {
+    Some(word) == guard
+        || word.cast_signed().unsigned_abs() < SMALL
         || word ^ usize::from_ne_bytes([FILL; WORD]) <= STACK
         || [
             word >> REGION,
@@ -791,11 +827,72 @@ fn addresses_of_a_region_can_have_other_upper_bits() {
         2 << 56 | 0x7eff_b800_0030,
         0x7eff_b800_0030 >> 12,
     ] {
-        assert!(is_plain(word, &known), "{word:x}");
+        assert!(is_plain(word, &known, None), "{word:x}");
     }
     for word in [0x7dff_b800_0030, 0x8100_0400_0030] {
-        assert!(!is_plain(word, &known), "{word:x}");
+        assert!(!is_plain(word, &known, None), "{word:x}");
     }
+}
+
+/// No other number counts, and no part of the guard.
+#[test]
+fn only_the_whole_stack_guard_is_plain() {
+    let known = [0x5615_0400_0030, 0x7f00_0400_0030];
+    let guard = 0x9b83_74bc_6d8f_a200;
+    let is_plain = |word| is_plain(word, &known, Some(guard));
+    assert!(is_plain(guard));
+    for bit in 0..usize::BITS {
+        assert!(!is_plain(guard ^ 1 << bit), "{bit}");
+    }
+    for word in [
+        guard >> 8,
+        guard << 8 | 1,
+        guard >> 12,
+        guard >> 32,
+        guard << 32,
+    ] {
+        assert!(!is_plain(word), "{word:x}");
+    }
+}
+
+/// On x86-64, the handle of a thread is the address of its control block. glibc keeps the guard there,
+/// 40 bytes from the start.
+#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+fn stack_guard_is_the_one_of_the_process() {
+    let (stop, stopped) = mpsc::channel::<()>();
+    let thread = thread::spawn(move || stopped.recv());
+    let guard = read(thread.as_pthread_t() as usize + 40, WORD).unwrap();
+    drop(stop);
+    assert!(thread.join().unwrap().is_err());
+    assert_eq!(STACK_GUARD.unwrap().to_ne_bytes(), guard[..]);
+}
+
+/// A key whose lowest byte is zero looks like a guard, and is none.
+#[cfg(target_env = "gnu")]
+#[test]
+fn noise_skips_the_stack_guard_and_no_key_like_it() {
+    let runs = AtomicUsize::new(0);
+    let word = |value: usize| {
+        black_box(vec![[value, 0][earlier_passes(&runs) % 2]]);
+    };
+    let guard = STACK_GUARD.unwrap();
+    let skipped = Skipped {
+        size: 8,
+        offset: 0,
+        kind: Kind::Address,
+    };
+    let noisy = Noisy {
+        found: vec![],
+        skipped: vec![skipped],
+    };
+    let changes = Inconclusive::Contents { block: 0, size: 8 };
+    assert_eq!(residue_in_noise(nothing, |_| word(guard)), Ok(noisy));
+    assert_eq!(residue(nothing, |_| word(guard)), Err(changes));
+
+    let key = |seed: Seed| usize::from_ne_bytes(*bytes(seed).first_chunk().unwrap());
+    let found = residue_in_noise(nothing, |seed| word(key(seed) & !0xff));
+    assert_eq!(found, Err(Inconclusive::Contents { block: 0, size: 8 }));
 }
 
 /// Each run frees the key of the run before it. The order of the runs differs between passes, so a key

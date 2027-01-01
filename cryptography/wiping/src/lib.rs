@@ -59,9 +59,11 @@
 //! the check above would call the case inconclusive. `residue::residue_in_noise` accepts it and has
 //! further limits:
 //!
-//! - It skips a word that differs between runs with one secret if each value of it is an address or a
-//!   small number, if one of its halves never changes, or if each other value has a half that is
-//!   public for its secret.
+//! - It skips a word that differs between runs with one secret if each value of it is an address, a
+//!   small number or the stack guard of the process, if one of its halves never changes, or if each
+//!   other value has a half that is public for its secret.
+//! - The stack guard is one random number of 64 bits per process, which C code leaves on the stack.
+//!   A secret equals it only by chance. A secret choice between the guard and an address goes unseen.
 //! - What a skipped word holds is not checked. A case bounds the number of such words, and not what
 //!   they hold. The check finds regressions in the owners of a secret. It is no proof that the skipped
 //!   words hold none.
