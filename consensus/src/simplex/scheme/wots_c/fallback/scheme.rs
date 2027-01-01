@@ -1,7 +1,7 @@
 //! Sign and verify Simplex votes under one epoch's WOTS+C and fallback registrations.
 
 use super::{
-    Certificate, Fallback, Part, Policy, Proof, ROSTER_DOMAIN, Registration, Route, namespaces,
+    Certificate, Fallback, Part, Policy, Proof, Registration, Route, namespaces, roster_commitment,
     shared,
 };
 use crate::{
@@ -101,6 +101,16 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
         Self::new(base, epoch, policy, participants, None)
     }
 
+    /// Returns the epoch authenticated by this scheme.
+    pub const fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    /// Returns the slot allocation policy authenticated by this scheme.
+    pub const fn policy(&self) -> Policy {
+        self.policy
+    }
+
     /// The next counter slot, including after exhaustion. Returns `None` for assigned schedules,
     /// verifiers and signers without a WOTS+C tree.
     pub fn next_slot(&self) -> Option<u64> {
@@ -124,7 +134,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
         let roster = BiMap::try_from(participants.map_values(|_, r| r.fallback.clone())).ok()?;
         let wots_roots = participants.map_values_into(|_, r| r.wots);
         let registered_wots = wots_roots.values().iter().filter(|r| r.is_some()).count();
-        let digest = shared::roster_commitment::<V::Hasher>(ROSTER_DOMAIN, &roster);
+        let digest = roster_commitment::<V>(&roster);
         let (wots_ns, fallback_ns) = namespaces::<V, E>(base, epoch, policy, &digest);
 
         // The policy gives at most one signer ownership of the local WOTS+C tree.

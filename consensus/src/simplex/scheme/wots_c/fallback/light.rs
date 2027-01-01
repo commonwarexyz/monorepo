@@ -1,13 +1,16 @@
 //! The checkpoint binds both sets of keys in the same identity order. A light proof carries
 //! the fallback roster exactly when it includes a fallback signature.
 
-use super::{Certificate, Part, Policy, ROSTER_DOMAIN, Route, Scheme, namespaces, shared};
+use super::{
+    Certificate, Part, Policy, ROSTER_DOMAIN, Registration, Route, Scheme, namespaces,
+    roster_commitment, shared,
+};
 use crate::{
     simplex::{scheme::Namespace, types::Subject},
     types::Epoch,
 };
 use commonware_cryptography::{
-    Digest, PublicKey, Signer,
+    Digest, PublicKey, Signer, Verifier as CryptoVerifier,
     certificate::{UnboundedCodec, Verifier, individual},
 };
 use commonware_cryptography_wots_c::{
@@ -15,15 +18,25 @@ use commonware_cryptography_wots_c::{
     consensus::{self, EpochCommitment, EpochConfig, EpochSuperTree},
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{N3f1, Widen, ordered::BiMap};
+use commonware_utils::{
+    N3f1, Widen,
+    ordered::{BiMap, Map},
+};
 use rand_core::CryptoRng;
 use std::marker::PhantomData;
+
+/// Full consensus certificate consumed by [Prover::prove].
+pub type FullCertificate<V, E, F> = Certificate<
+    consensus::Certificate<V, E>,
+    individual::Certificate<<F as CryptoVerifier>::Signature>,
+>;
 
 /// Self-contained light certificate combining WOTS+C and optional fallback proofs.
 pub type LightCertificate<P, V, E, F> =
     Certificate<consensus::LightCertificate<P, V, E>, shared::Proof<P, F>>;
 
 /// Produces light proofs for both parts of the same epoch.
+#[derive(Clone, Debug)]
 pub struct Prover<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> {
     wots: EpochSuperTree<P, V, E>,
     roster: BiMap<P, F>,
@@ -40,12 +53,33 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
 }
 
 impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Prover<P, V, E, F> {
+    /// Builds a prover directly from public epoch registrations without requiring a signing key.
+    ///
+    /// Returns `None` if the committee is empty, exceeds `u32::MAX`, or contains duplicate
+    /// WOTS+C root sets or fallback keys.
+    pub fn new(
+        participants: Map<P, Registration<V, E, F>>,
+        strategy: &impl Strategy,
+    ) -> Option<Self> {
+        let roster = BiMap::try_from(participants.map_values(|_, r| r.fallback.clone())).ok()?;
+        let wots_roots = participants.map_values_into(|_, r| r.wots);
+        let wots = EpochSuperTree::build(&wots_roots, strategy)?;
+        Some(Self { wots, roster })
+    }
+
+    /// Returns the underlying WOTS+C epoch super-tree.
+    pub const fn wots(&self) -> &EpochSuperTree<P, V, E> {
+        &self.wots
+    }
+
+    /// Returns the ordered `(identity, fallback key)` roster.
+    pub const fn roster(&self) -> &BiMap<P, F> {
+        &self.roster
+    }
+
     /// Authenticate both commitments with the epoch, allocation policy and suites.
     pub fn checkpoint(&self) -> (EpochCommitment<V::Digest>, V::Digest) {
-        (
-            self.wots.commitment(),
-            shared::roster_commitment::<V::Hasher>(ROSTER_DOMAIN, &self.roster),
-        )
+        (self.wots.commitment(), roster_commitment::<V>(&self.roster))
     }
 
     /// Attaches membership evidence without checking signatures or quorum.
@@ -54,10 +88,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Prover<P, V, E, F> 
     /// empty, has the wrong committee width, or has a mismatched signature count.
     pub fn prove(
         &self,
-        certificate: Certificate<
-            consensus::Certificate<V, E>,
-            individual::Certificate<F::Signature>,
-        >,
+        certificate: FullCertificate<V, E, F>,
     ) -> Option<LightCertificate<P, V, E, F>> {
         let (wots, fallback) = certificate.into_parts();
         let wots = match wots {
@@ -119,6 +150,21 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V,
             _key: PhantomData,
         }
     }
+
+    /// Returns the epoch authenticated by this verifier.
+    pub const fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    /// Returns the slot allocation policy authenticated by this verifier.
+    pub const fn policy(&self) -> Policy {
+        self.policy
+    }
+
+    /// Returns the trusted WOTS+C commitment and fallback roster digest.
+    pub const fn checkpoint(&self) -> (EpochCommitment<V::Digest>, V::Digest) {
+        (self.wots.commitment(), self.roster_digest)
+    }
 }
 
 impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> UnboundedCodec
@@ -138,37 +184,61 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Verifier
 
     fn verify_certificate<R: CryptoRng, D: Digest>(
         &self,
-        _rng: &mut R,
+        rng: &mut R,
         subject: Subject<'_, D>,
         certificate: &Self::Certificate,
         strategy: &impl Strategy,
     ) -> bool {
-        let Some(route) = Route::new::<E, _>(self.policy, self.epoch, subject) else {
-            return false;
-        };
-        let (wots, fallback) = certificate.parts();
-        if !route.accepts_certificate(
-            self.wots.commitment().participants,
-            wots.map(|c| &c.certificate),
-            fallback.map(|f| f.certificate().signers()),
-        ) {
-            return false;
+        self.verify_certificates(rng, &[(subject, certificate)], strategy)[0]
+    }
+
+    fn verify_certificates<'a, R: CryptoRng, D: Digest>(
+        &self,
+        _rng: &mut R,
+        certificates: &[(Subject<'a, D>, &'a Self::Certificate)],
+        strategy: &impl Strategy,
+    ) -> Vec<bool> {
+        let participants = self.wots.commitment().participants;
+        let mut valid = vec![false; certificates.len()];
+        let mut indices = Vec::new();
+        let mut batch = Vec::new();
+
+        // Check each certificate's route, slots, quorum and fallback part, then batch WOTS+C.
+        for (i, (subject, certificate)) in certificates.iter().enumerate() {
+            let Some(route) = Route::new::<E, _>(self.policy, self.epoch, *subject) else {
+                continue;
+            };
+            let (wots, fallback) = certificate.parts();
+            if !route.accepts_certificate(
+                participants,
+                wots.map(|c| &c.certificate),
+                fallback.map(|f| f.certificate().signers()),
+            ) {
+                continue;
+            }
+            if let Some(proof) = fallback
+                && !self.verify_fallback(*subject, proof)
+            {
+                continue;
+            }
+            if let Some(c) = wots {
+                indices.push(i);
+                batch.push((*subject, &c.certificate, &c.proof));
+            } else {
+                valid[i] = true;
+            }
         }
 
-        // Check each part against the same committee and signed subject.
-        if let Some(proof) = fallback
-            && !self.verify_fallback(subject, proof)
-        {
-            return false;
+        if !batch.is_empty() {
+            let results = self
+                .wots
+                .generic
+                .verify_certificates::<Part, _, _>(batch, strategy);
+            for (index, ok) in indices.into_iter().zip(results) {
+                valid[index] = ok;
+            }
         }
-        wots.is_none_or(|c| {
-            self.wots.generic.verify_certificate::<Part>(
-                subject,
-                &c.certificate,
-                &c.proof,
-                strategy,
-            )
-        })
+        valid
     }
 
     fn max_certificate_size(participants: u32) -> usize {

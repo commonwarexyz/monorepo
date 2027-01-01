@@ -51,7 +51,7 @@ pub(super) mod stateless {
 }
 
 /// Commits to the ordered `(identity, fallback key)` pairs under `domain`.
-pub(super) fn roster_commitment<H: Hasher>(
+pub fn roster_commitment<H: Hasher>(
     domain: &[u8],
     roster: &BiMap<impl PublicKey, impl PublicKey>,
 ) -> H::Digest {
@@ -61,7 +61,7 @@ pub(super) fn roster_commitment<H: Hasher>(
 /// Checks that each present signer bitmap matches `participants` and is
 /// non-empty, that both bitmaps are disjoint, and that their union reaches an
 /// `N3f1` quorum.
-pub(super) fn has_quorum(
+pub fn has_quorum(
     participants: NonZeroU32,
     primary: Option<&Signers>,
     fallback: Option<&Signers>,
@@ -170,7 +170,7 @@ impl<P: PublicKey, F: PublicKey> Proof<P, F> {
     ///
     /// Returns `None` if the bitmap has the wrong width, is empty, or does not match the
     /// signature count.
-    pub(super) fn new(
+    pub fn new(
         roster: BiMap<P, F>,
         certificate: individual::Certificate<F::Signature>,
     ) -> Option<Self> {
@@ -212,7 +212,7 @@ impl<P: PublicKey, F: PublicKey> Proof<P, F> {
 
     /// Checks the roster against `roster_digest` and verifies the fallback votes
     /// under it.
-    pub(super) fn verify<H: Hasher, D: Digest>(
+    pub fn verify<H: Hasher, D: Digest>(
         &self,
         roster_domain: &[u8],
         roster_digest: &H::Digest,

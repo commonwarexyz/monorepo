@@ -74,8 +74,8 @@ use commonware_cryptography_wots_c::{
     Variant,
     consensus::{self, EpochConfig, EpochRoots},
 };
-use commonware_utils::Widen;
-pub use light::{LightCertificate, LightVerifier, Prover};
+use commonware_utils::{Widen, ordered::BiMap};
+pub use light::{FullCertificate, LightCertificate, LightVerifier, Prover};
 pub use proof::{Certificate, Proof};
 pub use scheme::Scheme;
 
@@ -87,6 +87,11 @@ const PRIMARY_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_FALLBACK_PR
 
 /// Derives the namespace for votes signed by fallback keys.
 const SECONDARY_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_WOTS_C_FALLBACK_SECONDARY";
+
+/// Commits to the ordered `(identity, fallback key)` pairs for a WOTS+C fallback epoch.
+pub fn roster_commitment<V: Variant>(roster: &BiMap<impl PublicKey, impl PublicKey>) -> V::Digest {
+    shared::roster_commitment::<V::Hasher>(ROSTER_DOMAIN, roster)
+}
 
 /// Derives the WOTS+C and fallback namespaces for one epoch.
 fn namespaces<V: Variant, E: EpochConfig>(
