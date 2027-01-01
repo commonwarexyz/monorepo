@@ -342,7 +342,8 @@ mod tests {
     use super::*;
     use commonware_formatting::from_hex;
 
-    // A PRNG must lose its state when it is wiped, and a new seed must replace all of it.
+    // A PRNG must lose its state when it is wiped, and must not return buffered output after a new
+    // seed.
     #[test]
     fn prng_wipes_and_reseeds() {
         let mut prng = SHAKE256_PRNG::new(b"first");

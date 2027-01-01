@@ -13,7 +13,7 @@ use super::{
     },
 };
 use crate::fn_dsa::{
-    DomainContext, HashIdentifier, PRNG, PointHash, codec, compute_mu, hash_to_point,
+    DomainContext, HASH_ID_EXTMU, HashIdentifier, PRNG, PointHash, codec, hash_to_point,
     kgen::{
         mp31::{P0, REV10, mp_add, mp_mmul, mp_norm, mp_set},
         poly::mp_mkgmigm,
@@ -671,6 +671,15 @@ impl<P: PRNG> SignScratch<P> {
             encoded: [0; signature_size(10) - S2_OFFSET],
         }
     }
+
+    /// Writes the signature of the accepted attempt.
+    fn write_signature(&self, logn: u32, sig: &mut [u8]) {
+        let len = signature_size(logn);
+        assert_eq!(sig.len(), len);
+        sig[0] = 0x30 + (logn as u8);
+        sig[1..S2_OFFSET].copy_from_slice(&self.nonce);
+        sig[S2_OFFSET..].copy_from_slice(&self.encoded[..len - S2_OFFSET]);
+    }
 }
 
 impl<P: PRNG> Zeroize for SignScratch<P> {
@@ -680,29 +689,13 @@ impl<P: PRNG> Zeroize for SignScratch<P> {
     }
 }
 
-/// Encodes `s2` in `encoded` and writes the signature to `sig` if it fits. Otherwise `sig` does not
-/// change, so nothing of a rejected attempt reaches the caller.
-fn encode_signature(
-    logn: u32,
-    nonce: &[u8; 40],
-    s2: &[i16],
-    encoded: &mut [u8],
-    sig: &mut [u8],
-) -> bool {
-    if !codec::comp_encode(s2, encoded) {
-        return false;
-    }
-    sig[0] = 0x30 + (logn as u8);
-    sig[1..S2_OFFSET].copy_from_slice(nonce);
-    sig[S2_OFFSET..].copy_from_slice(encoded);
-    true
-}
-
-/// Signs with the seed in `scratch`.
+/// Signs with the seed in `scratch` and returns whether an attempt was accepted. Its nonce and its
+/// encoding stay in `scratch`.
+///
+/// The attempts have no access to the signature of the caller, so nothing of a rejected one reaches it.
 struct SignOp<'a, P: PRNG> {
     logn: u32,
     mu: &'a [u8; 64],
-    sig: &'a mut [u8],
     basis: &'a [u64],
     lattice: &'a [u32],
     tree: &'a [u64],
@@ -718,7 +711,6 @@ impl<S: Simd, P: PRNG> Operation<S> for SignOp<'_, P> {
             simd,
             self.logn,
             self.mu,
-            self.sig,
             self.basis,
             self.lattice,
             self.tree,
@@ -739,7 +731,6 @@ fn sign_inner<S: Simd, P: PRNG>(
     simd: S,
     logn: u32,
     mu: &[u8; 64],
-    sig: &mut [u8],
     basis: &[u64],
     lattice: &[u32],
     tree: &[u64],
@@ -747,7 +738,6 @@ fn sign_inner<S: Simd, P: PRNG>(
     scratch: &mut SignScratch<P>,
 ) -> bool {
     let n = 1usize << logn;
-    assert_eq!(sig.len(), signature_size(logn));
     let SignScratch {
         hash: _,
         seed,
@@ -820,7 +810,7 @@ fn sign_inner<S: Simd, P: PRNG>(
         }
 
         // Accept only if the second component fits in the signature.
-        if encode_signature(logn, nonce, s2, encoded, sig) {
+        if codec::comp_encode(s2, encoded) {
             return true;
         }
     }
@@ -863,14 +853,13 @@ macro_rules! sign_key_impl {
                 let ok = dispatch(SignOp {
                     logn: $logn,
                     mu,
-                    sig,
                     basis: &self.basis,
                     lattice: &self.lattice,
                     tree: &self.tree,
                     polynomials: &mut polynomials,
                     scratch,
                 });
-                ok.then_some(())
+                ok.then(|| scratch.write_signature($logn, sig))
             }
         }
 
@@ -942,21 +931,17 @@ macro_rules! sign_key_impl {
             fn sign_shared(
                 &self,
                 rnd: &[u8; 40],
-                ctx: &DomainContext<'_>,
+                _: &DomainContext<'_>,
                 id: &HashIdentifier<'_>,
                 hv: &[u8],
                 sig: &mut [u8],
             ) -> Option<()> {
-                // An external message representative is already bound to the verifying key and
-                // context.
-                let hashed;
-                let mu = if id.0.len() == 1 && id.0[0] == 0xFE {
-                    hv.try_into()
-                        .expect("a message representative has 64 bytes")
-                } else {
-                    hashed = compute_mu(&self.hashed_vrfy_key, ctx, id, hv);
-                    &hashed
-                };
+                // The caller hashes the message. Its representative is already bound to the verifying
+                // key and the context.
+                assert_eq!(id.0, HASH_ID_EXTMU.0);
+                let mu = hv
+                    .try_into()
+                    .expect("a message representative has 64 bytes");
                 self.sign_with(&mut SignScratch::blank(), rnd, mu, sig)
             }
 
@@ -981,7 +966,7 @@ mod tests {
         *,
     };
     use crate::fn_dsa::{
-        DOMAIN_NONE, HASH_ID_RAW,
+        DOMAIN_NONE, HASH_ID_RAW, compute_mu,
         kgen::{KeyPairGenerator, KeyPairGeneratorStandard, KeyPairGeneratorWeak},
         sign::{SigningKeyStandard, SigningKeyWeak, decode_inner},
         sign_key_size,
@@ -1200,13 +1185,13 @@ mod tests {
             assert!(simd.execute(SignOp {
                 logn,
                 mu: &mu,
-                sig: &mut sig,
                 basis: &target,
                 lattice: &lattice,
                 tree: &tree,
                 polynomials: &mut polynomials,
                 scratch: &mut scratch,
             }));
+            scratch.write_signature(logn, &mut sig);
             (sk, vk, sig)
         }
     }
@@ -1354,6 +1339,8 @@ mod tests {
 
                 let mut sig = [0xA5u8; signature_size($logn)];
                 assert_eq!(sign(&key, &mut sig).unwrap(), Some(()));
+
+                // The signature is too short for the accepted attempt.
                 assert!(sign(&key, &mut sig[1..]).is_err());
 
                 // With a zero basis the first component is the target, which is too long.
@@ -1365,16 +1352,5 @@ mod tests {
         }
         check!(KeyPairGenerator512, SigningKey512, 9);
         check!(KeyPairGenerator1024, SigningKey1024, 10);
-    }
-
-    /// A second component that is too long for a signature must not reach the caller.
-    #[test]
-    fn rejected_encoding_leaves_the_signature_unchanged() {
-        let mut encoded = [0u8; signature_size(9) - S2_OFFSET];
-        let mut sig = [0xA5u8; signature_size(9)];
-        let s2 = [300i16; 512];
-        assert!(!encode_signature(9, &[1; 40], &s2, &mut encoded, &mut sig));
-        assert!(encoded != [0; signature_size(9) - S2_OFFSET]);
-        assert_eq!(sig, [0xA5; signature_size(9)]);
     }
 }

@@ -43,8 +43,11 @@
 //!
 //! The small `FLR` add and multiply routines request inlining. `SHAKE::extract` copies aligned
 //! output in whole words and the `SHAKE256_PRNG` reads are inline. Values with a `blank` function
-//! start as zeros, are filled in place and are zeroized by their owner. SHAKE engines and `PRNG`
-//! instances cannot be copied.
+//! start without a secret and are filled in place. SHAKE engines and `PRNG` instances cannot be
+//! copied.
+//!
+//! The signer and the key generator of the `simd` module zeroize these values. The scalar ones of
+//! this module are the reference for tests and do not zeroize their working values.
 //!
 //! Tests use [`commonware_formatting::from_hex`] and compare the value, reference and assignment
 //! forms of `FLR` operators. The vendored code follows workspace formatting with the lint

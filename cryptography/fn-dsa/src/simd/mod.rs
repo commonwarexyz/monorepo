@@ -49,7 +49,8 @@ use zeroize::{Zeroize, optimization_barrier};
 
 /// Working values that a kernel keeps in memory, such as the lanes of a vector.
 ///
-/// The caller provides them blank and the kernel wipes them. One store clears all of them.
+/// The caller provides them blank and the kernel wipes them. One assignment and a barrier clear all of
+/// them.
 #[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Buffer<T, const N: usize>(pub(crate) [T; N]);
 

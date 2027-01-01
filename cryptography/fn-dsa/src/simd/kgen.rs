@@ -1787,26 +1787,29 @@ mod tests {
         dispatch(InvLanes);
     }
 
-    fn check_generator_wiped<KG>(logn: u32)
-    where
-        KG: KeyPairGenerator + PartialEq,
-    {
-        // A short key makes the encoder panic after the secret polynomials exist.
-        for missing in [0, 1] {
-            let mut generator = KG::default();
-            let mut sign_key = vec![0u8; sign_key_size(logn) - missing];
-            let mut vrfy_key = vec![0u8; vrfy_key_size(logn)];
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                generator.keygen(logn, &[7; 32], &mut sign_key, &mut vrfy_key);
-            }));
-            assert_eq!(result.is_err(), missing == 1);
-            assert!(generator == KG::default());
-        }
-    }
-
+    /// The working values must be blank after a key and after a panic.
     #[test]
     fn generator_wipes_its_working_values() {
-        check_generator_wiped::<KeyPairGenerator512>(9);
-        check_generator_wiped::<KeyPairGenerator1024>(10);
+        macro_rules! check {
+            ($generator:ident, $logn:literal) => {
+                // A short key makes the generator panic before it overwrites the old values.
+                for missing in [0, 1] {
+                    let mut generator = $generator::blank();
+                    generator.rng.seed(b"old");
+                    generator.tmp_i8[0] = 1;
+                    assert!(generator != $generator::blank());
+
+                    let mut sign_key = vec![0u8; sign_key_size($logn) - missing];
+                    let mut vrfy_key = vec![0u8; vrfy_key_size($logn)];
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        generator.keygen($logn, &[7; 32], &mut sign_key, &mut vrfy_key);
+                    }));
+                    assert_eq!(result.is_err(), missing == 1);
+                    assert!(generator == $generator::blank());
+                }
+            };
+        }
+        check!(KeyPairGenerator512, 9);
+        check!(KeyPairGenerator1024, 10);
     }
 }

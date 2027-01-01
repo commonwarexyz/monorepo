@@ -127,7 +127,13 @@ pub struct PrivateKey<V: Variant> {
 /// Keys expanded from one seed.
 ///
 /// They stay in the block of one [Secret], which wipes all of it, also the bytes between the
-/// fields. The pointer in the public key leads to public values only.
+/// fields. Two pointers lead out of the block:
+///
+/// ```text
+///     [ seed ptr | signer: basis, lattice, tree | public key ptr, bytes ]     wiped
+///         |                                         |
+///       [ seed ]  wiped by its own Secret         [ decoded public key ]      public
+/// ```
 struct Keys<V: Variant> {
     /// Seed retained for private key encoding.
     seed: Secret<[u8; SEED_LENGTH]>,
@@ -141,16 +147,18 @@ struct Keys<V: Variant> {
 
 impl<V: Variant> PrivateKey<V> {
     /// Expands `seed` with fn-dsa's key generation.
-    fn expand(seed: &[u8; SEED_LENGTH]) -> Self {
+    fn expand(seed: Secret<[u8; SEED_LENGTH]>) -> Self {
         let mut signing_key = Zeroizing::new(vec![0u8; sign_key_size(V::LOGN)]);
         let mut public_key = vec![0u8; vrfy_key_size(V::LOGN)];
-        V::Generator::default().keygen(V::LOGN, seed, &mut signing_key, &mut public_key);
+        seed.expose(|seed| {
+            V::Generator::default().keygen(V::LOGN, seed, &mut signing_key, &mut public_key);
+        });
         let public_key = PublicKey::decode(public_key)
             .expect("fn-dsa must generate a well formed public key of its degree");
 
         // Expand the key where it stays, because a move would leave a copy behind.
         let mut keys = Secret::new(Keys {
-            seed: Secret::new(*seed),
+            seed,
             signer: V::SigningKey::blank(),
             public_key,
         });
@@ -206,9 +214,9 @@ impl<V: Variant> Signer for PrivateKey<V> {
 
 impl<V: Variant> Random for PrivateKey<V> {
     fn random(mut rng: impl CryptoRng) -> Self {
-        let mut seed = Zeroizing::new([0u8; SEED_LENGTH]);
-        rng.fill_bytes(&mut *seed);
-        Self::expand(&seed)
+        let mut seed = Secret::new([0u8; SEED_LENGTH]);
+        seed.expose_mut(|seed| rng.fill_bytes(seed));
+        Self::expand(seed)
     }
 }
 
@@ -223,8 +231,10 @@ impl<V: Variant> Read for PrivateKey<V> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let seed = Zeroizing::new(<[u8; SEED_LENGTH]>::read(buf)?);
-        Ok(Self::expand(&seed))
+        let mut seed = Secret::new([0u8; SEED_LENGTH]);
+        seed.expose_mut(|seed| buf.try_copy_to_slice(seed))
+            .map_err(|_| CodecError::EndOfBuffer)?;
+        Ok(Self::expand(seed))
     }
 }
 
@@ -256,8 +266,9 @@ impl<V: Variant> Display for PrivateKey<V> {
 #[cfg(feature = "arbitrary")]
 impl<V: Variant> arbitrary::Arbitrary<'_> for PrivateKey<V> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let seed = Zeroizing::new(u.arbitrary::<[u8; SEED_LENGTH]>()?);
-        Ok(Self::expand(&seed))
+        let mut seed = Secret::new([0u8; SEED_LENGTH]);
+        seed.expose_mut(|seed| u.fill_buffer(seed))?;
+        Ok(Self::expand(seed))
     }
 }
 
