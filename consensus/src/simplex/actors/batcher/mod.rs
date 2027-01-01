@@ -8144,17 +8144,10 @@ mod tests {
                 let Certificate::Notarization(shrunk_n) = shrunk else {
                     panic!("certificate must be a notarization");
                 };
-                assert_eq!(
-                    shrunk_n
-                        .certificate
-                        .wots
-                        .as_ref()
-                        .unwrap()
-                        .signatures()
-                        .len(),
-                    4
-                );
-                assert!(shrunk_n.certificate.fallback.is_none());
+                assert!(matches!(
+                    &shrunk_n.certificate,
+                    wots_fallback::Certificate::Wots(wots) if wots.signatures().len() == 4
+                ));
                 assert!(shrunk_n.verify(&mut context, &verifier, &Sequential));
             }
 
@@ -8213,17 +8206,10 @@ mod tests {
                 let Certificate::Finalization(shrunk_f) = shrunk else {
                     panic!("certificate must be a finalization");
                 };
-                assert_eq!(
-                    shrunk_f
-                        .certificate
-                        .wots
-                        .as_ref()
-                        .unwrap()
-                        .signatures()
-                        .len(),
-                    4
-                );
-                assert!(shrunk_f.certificate.fallback.is_none());
+                assert!(matches!(
+                    &shrunk_f.certificate,
+                    wots_fallback::Certificate::Wots(wots) if wots.signatures().len() == 4
+                ));
                 assert!(shrunk_f.verify(&mut context, &verifier, &Sequential));
             }
 
@@ -8350,19 +8336,11 @@ mod tests {
                 } = msg
                 {
                     assert_eq!(null.round, view2);
-                    assert_eq!(
-                        null.certificate.wots.as_ref().unwrap().signatures().len(),
-                        3
-                    );
-                    assert_eq!(
-                        null.certificate
-                            .fallback
-                            .as_ref()
-                            .unwrap()
-                            .signatures()
-                            .len(),
-                        2
-                    );
+                    assert!(matches!(
+                        &null.certificate,
+                        wots_fallback::Certificate::Hybrid(wots, fb)
+                            if wots.signatures().len() == 3 && fb.signatures().len() == 2
+                    ));
                     assert!(null.verify::<_, Sha256Digest>(&mut context, &v7, &Sequential));
                     got_shrunk = true;
                 }

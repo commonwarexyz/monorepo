@@ -647,11 +647,12 @@ fn wots_c_stream_and_votes_survive_restart() {
                 world.check_certificate(&provider, OBSERVER, &finalization),
                 Committee::WotsC
             );
-            let Certificate::WotsC(proof) = &finalization.certificate else {
-                panic!("expected a WOTS+C certificate");
+            let Certificate::WotsC(
+                commonware_consensus::simplex::scheme::wots_c::fallback::Certificate::Wots(wots),
+            ) = &finalization.certificate
+            else {
+                panic!("expected a pure WOTS+C certificate");
             };
-            assert!(proof.fallback.is_none());
-            let wots = proof.wots.as_ref().unwrap();
             let scheme = provider.verifier(finalization.epoch()).unwrap();
             let restarted = scheme
                 .participants()

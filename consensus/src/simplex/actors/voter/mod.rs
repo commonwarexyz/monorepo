@@ -15131,8 +15131,10 @@ mod tests {
                 Some(wots_fallback::Proof::Wots(s)) if s.slot == 0
             ));
             let (_, notarization) = build_notarization(&others, &first.proposal);
-            assert!(notarization.certificate.wots.is_some());
-            assert!(notarization.certificate.fallback.is_none());
+            assert!(matches!(
+                notarization.certificate,
+                wots_fallback::Certificate::Wots(_)
+            ));
             assert!(notarization.verify(&mut context, &verifier, &Sequential));
 
             // Certification of the same proposal spends the next saved key.

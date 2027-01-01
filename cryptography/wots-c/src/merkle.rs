@@ -476,9 +476,12 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
 
     /// Restores a full tree from its seed and registered roots.
     ///
-    /// Returns `None` if `roots` does not hold `E::NUM_ROOTS` entries, any root is an empty
-    /// commitment, or the first subtree does not match its root. Signers check each later subtree
-    /// when they use it.
+    /// Returns `None` if any root is an empty commitment or the first subtree does not match its
+    /// root. Signers check each later subtree when they use it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `roots.len() != E::NUM_ROOTS`.
     pub fn from_roots(
         seed: [u8; SEED_LEN],
         label: Label,
@@ -489,9 +492,12 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
 
     /// Restores a tree with signing limited to the first `active_roots` subtrees.
     ///
-    /// Returns `None` if `roots` does not hold `E::NUM_ROOTS` entries, `active_roots` exceeds that
-    /// count, an active root is an empty commitment, or the first subtree does not match its root.
-    /// Signers check each later subtree when they use it.
+    /// Returns `None` if an active root is an empty commitment or the first subtree does not match
+    /// its root. Signers check each later subtree when they use it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `roots.len() != E::NUM_ROOTS` or `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn from_roots_prefix(
         seed: [u8; SEED_LEN],
         label: Label,
@@ -514,9 +520,15 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
                 "NUM_ROOTS must be a power of two"
             );
         }
-        if roots.len() != E::NUM_ROOTS || active_roots == 0 || active_roots > E::NUM_ROOTS {
-            return None;
-        }
+        assert_eq!(
+            roots.len(),
+            E::NUM_ROOTS,
+            "roots length must equal E::NUM_ROOTS"
+        );
+        assert!(
+            active_roots >= 1 && active_roots <= E::NUM_ROOTS,
+            "active_roots must be in 1..=E::NUM_ROOTS"
+        );
         if (0..active_roots).any(|r| roots[r] == empty_subtree_root::<K>(&label, r as u32)) {
             return None;
         }
@@ -1697,8 +1709,13 @@ impl<P: IdentityPublicKey, H: Hasher> AlignedSuperTreeCore<P, H> {
     /// Builds an aligned commitment over `identities` with optional per-validator registrations.
     /// Unregistered positions hash to empty chunk leaves.
     ///
-    /// Returns `None` if the committee is empty or exceeds `u32::MAX`, a registration has the wrong
-    /// shape, `num_roots` is not a power of two, or a tree would exceed allocation bounds.
+    /// Returns `None` if the committee is empty or exceeds `u32::MAX`, `num_roots` exceeds
+    /// `u32::MAX`, or a tree would exceed allocation bounds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `registrations.len() != identities.len()`, `num_roots` is not a power of two,
+    /// `node_len == 0`, or any registration has the wrong root count or node width.
     #[allow(clippy::too_many_arguments)]
     pub fn build<K: AsRef<[u8]> + Sync>(
         identities: Vec<P>,
@@ -1709,19 +1726,31 @@ impl<P: IdentityPublicKey, H: Hasher> AlignedSuperTreeCore<P, H> {
         domains: SuperTreeDomains,
         strategy: &impl Strategy,
     ) -> Option<Self> {
-        // Check the shape of every registration.
+        // Enforce caller-controlled structural invariants.
         let n = identities.len();
-        if registrations.len() != n || !num_roots.is_power_of_two() || node_len == 0 {
-            return None;
-        }
+        assert_eq!(
+            registrations.len(),
+            n,
+            "registrations length must match identities"
+        );
+        assert!(
+            num_roots.is_power_of_two(),
+            "num_roots must be a power of two"
+        );
+        assert!(node_len > 0, "node_len must be non-zero");
         for entry in registrations {
-            if let Some((_, participant_roots)) = entry
-                && (participant_roots.len() != num_roots
-                    || participant_roots
+            if let Some((_, participant_roots)) = entry {
+                assert_eq!(
+                    participant_roots.len(),
+                    num_roots,
+                    "registration root count must match num_roots"
+                );
+                assert!(
+                    participant_roots
                         .iter()
-                        .any(|root| root.as_ref().len() != node_len))
-            {
-                return None;
+                        .all(|root| root.as_ref().len() == node_len),
+                    "registered root width must match node_len"
+                );
             }
         }
 

@@ -90,8 +90,8 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
 
     /// Builds a read-only verifier from the epoch's authenticated registrations.
     ///
-    /// Returns `None` if the committee is empty, two participants share a root set or fallback key,
-    /// or the layout has fewer than two slots.
+    /// Returns `None` if the committee is empty or two participants share a root set or fallback
+    /// key.
     pub fn verifier(
         base: &[u8],
         epoch: Epoch,
@@ -115,11 +115,12 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
         participants: Map<P, Registration<V, E, K::PublicKey>>,
         local: Option<(Option<EpochTree<V, E>>, K)>,
     ) -> Option<Self> {
+        const {
+            assert!(E::SLOTS >= 2, "fallback scheme requires at least two slots");
+        }
+
         // Both inner schemes share the same ordered committee indices.
         let committee_size = NonZeroU32::new(participants.len().try_into().ok()?)?;
-        if E::SLOTS < 2 {
-            return None;
-        }
         let roster = BiMap::try_from(participants.map_values(|_, r| r.fallback.clone())).ok()?;
         let wots_roots = participants.map_values_into(|_, r| r.wots);
         let registered_wots = wots_roots.values().iter().filter(|r| r.is_some()).count();
@@ -217,8 +218,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
             .then(|| {
                 let signers = Signers::new(n, wots.iter().map(|(s, _)| *s))?;
                 let signatures = wots.into_iter().map(|(_, s)| s).collect();
-                Ok(consensus::Certificate::new(signers, signatures)
-                    .expect("signers must be non-empty and match the signatures"))
+                Ok(consensus::Certificate::new(signers, signatures))
             })
             .transpose()?;
         let fallback_cert = (!fallback.is_empty())
@@ -229,10 +229,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Scheme<P, V, E, K> {
             })
             .transpose()?;
 
-        Ok(Certificate {
-            wots: wots_cert,
-            fallback: fallback_cert,
-        })
+        Ok(Certificate::from_parts(wots_cert, fallback_cert))
     }
 }
 
@@ -284,10 +281,10 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Verifier for Scheme<P,
             let Some(route) = Route::new::<E, _>(self.policy, self.epoch, *subject) else {
                 continue;
             };
-            let fallback = certificate.fallback.as_ref();
+            let (wots, fallback) = certificate.parts();
             if !route.accepts_certificate(
                 self.committee_size,
-                certificate.wots.as_ref(),
+                wots,
                 fallback.map(individual::Certificate::signers),
             ) {
                 continue;
@@ -297,7 +294,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Verifier for Scheme<P,
             {
                 continue;
             }
-            if let Some(c) = &certificate.wots {
+            if let Some(c) = wots {
                 indices.push(i);
                 batch.push((*subject, c));
             } else {
@@ -317,7 +314,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Verifier for Scheme<P,
     }
 
     fn max_certificate_size(participants: u32) -> usize {
-        2usize
+        1usize
             .saturating_add(Wots::<P, V, E>::max_certificate_size(participants))
             .saturating_add(Fallback::<P, K>::max_certificate_size(participants))
     }
@@ -586,25 +583,19 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
         certificate: &Self::Certificate,
     ) -> bool {
         let quorum: usize = Widen::widen(N3f1::quorum(self.committee_size));
-        let wots_count = certificate
-            .wots
-            .as_ref()
-            .map_or(0, |w| w.signatures().len());
+        let (wots, fallback) = certificate.parts();
+        let wots_count = wots.map_or(0, |w| w.signatures().len());
         let Some(route) = Route::new::<E, _>(self.policy, self.epoch, subject) else {
             return false;
         };
-        let total = wots_count
-            + certificate
-                .fallback
-                .as_ref()
-                .map_or(0, |f| f.signatures().len());
+        let total = wots_count + fallback.map_or(0, |f| f.signatures().len());
         if total > quorum {
             return true;
         }
 
         // An exact quorum can only improve by replacing fallback votes with WOTS+C votes from a
         // registered validator not already present in the WOTS+C part.
-        if certificate.fallback.is_none() || wots_count >= self.registered_wots {
+        if fallback.is_none() || wots_count >= self.registered_wots {
             return false;
         }
         route.policy == Policy::Counter || route.assigned.is_some()
@@ -631,8 +622,9 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
         };
 
         // Start from the WOTS+C signatures in the certificate.
+        let (cert_wots, cert_fallback) = certificate.parts();
         let mut wots_map: BTreeMap<Participant, VoteSignature<V, E>> = BTreeMap::new();
-        if let Some(w) = &certificate.wots {
+        if let Some(w) = cert_wots {
             for (signer, sig) in w.signers().iter().zip(w.signatures().iter()) {
                 wots_map.insert(signer, sig.clone());
             }
@@ -694,7 +686,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
         let needed_fallback = quorum.saturating_sub(wots_map.len());
         let fallback_entries: Vec<(Participant, Lazy<K::Signature>)> = if needed_fallback == 0 {
             Vec::new()
-        } else if let Some(fb) = &certificate.fallback {
+        } else if let Some(fb) = cert_fallback {
             fb.signers()
                 .iter()
                 .zip(fb.signatures().iter())
@@ -709,14 +701,8 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer> Attester for Scheme<P,
             wots_map.into_iter().take(quorum).collect();
 
         // Keep the original unless the result has fewer fallback signatures or fewer in total.
-        let old_wots = certificate
-            .wots
-            .as_ref()
-            .map_or(0, |w| w.signatures().len());
-        let old_fb = certificate
-            .fallback
-            .as_ref()
-            .map_or(0, |f| f.signatures().len());
+        let old_wots = cert_wots.map_or(0, |w| w.signatures().len());
+        let old_fb = cert_fallback.map_or(0, |f| f.signatures().len());
         if wots_entries.len() + fallback_entries.len() < quorum
             || (fallback_entries.len() >= old_fb
                 && wots_entries.len() + fallback_entries.len() >= old_wots + old_fb)

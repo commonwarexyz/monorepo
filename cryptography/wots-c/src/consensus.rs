@@ -390,16 +390,22 @@ pub struct EpochRoots<V: Variant, E: EpochConfig> {
 }
 
 impl<V: Variant, E: EpochConfig> EpochRoots<V, E> {
-    /// Constructs `EpochRoots` after verifying the root count matches `E::NUM_ROOTS`.
-    pub fn new(label: Label, roots: Vec<PublicKey<V>>) -> Option<Self> {
-        if roots.len() != E::NUM_ROOTS {
-            return None;
-        }
-        Some(Self {
+    /// Constructs `EpochRoots` from `label` and `E::NUM_ROOTS` subtree roots.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `roots.len() != E::NUM_ROOTS`.
+    pub fn new(label: Label, roots: Vec<PublicKey<V>>) -> Self {
+        assert_eq!(
+            roots.len(),
+            E::NUM_ROOTS,
+            "roots length must equal E::NUM_ROOTS"
+        );
+        Self {
             label,
             roots,
             _epoch: PhantomData,
-        })
+        }
     }
 
     /// Returns the `E::NUM_ROOTS` Merkle subtree roots.
@@ -596,9 +602,12 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
 
     /// Restores a tree with signing limited to the first `active_roots` subtrees.
     ///
-    /// Returns `None` if `active_roots` exceeds `E::NUM_ROOTS`, an active root is an empty
-    /// commitment, or the first subtree does not match its registered root. Later subtrees are
-    /// checked as in [Self::from_roots].
+    /// Returns `None` if an active root is an empty commitment or the first subtree does not match
+    /// its registered root. Later subtrees are checked as in [Self::from_roots].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn from_roots_prefix(
         seed: [u8; SEED_LEN],
         roots: EpochRoots<V, E>,
@@ -705,15 +714,23 @@ pub struct Certificate<V: Variant, E: EpochConfig> {
 }
 
 impl<V: Variant, E: EpochConfig> Certificate<V, E> {
-    /// Pairs each set bit in `signers` with a vote signature, in ascending participant order.
+    /// Pairs each set bit in `signers` with a vote signature in ascending participant order.
     ///
-    /// Returns `None` if `signers` is empty or its count differs from the number of signatures.
-    pub fn new(signers: Signers, signatures: Vec<VoteSignature<V, E>>) -> Option<Self> {
+    /// # Panics
+    ///
+    /// Panics if `signers` is empty or `signatures.len() != signers.count()`.
+    pub fn new(signers: Signers, signatures: Vec<VoteSignature<V, E>>) -> Self {
         let count = signers.count();
-        (count != 0 && signatures.len() == count).then_some(Self {
+        assert!(count != 0, "certificate must have at least one signer");
+        assert_eq!(
+            signatures.len(),
+            count,
+            "signature count must match signer count"
+        );
+        Self {
             signers,
             signatures,
-        })
+        }
     }
 
     /// Returns the bitmap of participants who signed this certificate.
@@ -748,13 +765,17 @@ impl<V: Variant, E: EpochConfig> Read for Certificate<V, E> {
     fn read_cfg(buf: &mut impl Buf, max_participants: &usize) -> Result<Self, CodecError> {
         // The bitmap determines how many signatures must follow.
         let signers = Signers::read_cfg(buf, max_participants)?;
+        let count = signers.count();
+        if count == 0 {
+            return Err(CodecError::Invalid(
+                "wots_c::consensus::Certificate",
+                "empty signers",
+            ));
+        }
 
         // Check that all fixed-size signatures fit before allocating their vector.
-        let signatures = read_fixed_vec(buf, signers.count(), &())?;
-        Self::new(signers, signatures).ok_or(CodecError::Invalid(
-            "wots_c::consensus::Certificate",
-            "empty signers",
-        ))
+        let signatures = read_fixed_vec(buf, count, &())?;
+        Ok(Self::new(signers, signatures))
     }
 }
 
@@ -1521,17 +1542,23 @@ pub struct SignerProof<P: IdentityPublicKey, V: Variant, E: EpochConfig> {
 }
 
 impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> SignerProof<P, V, E> {
-    /// Returns a proof if `roots_path` has one sibling per level of the signer's root tree.
-    pub fn new(identity: P, label: Label, roots_path: Vec<PublicKey<V>>) -> Option<Self> {
-        if roots_path.len() != roots_tree_depth::<E>() {
-            return None;
-        }
-        Some(Self {
+    /// Constructs a signer proof with one sibling per level of the signer's root tree.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `roots_path.len() != roots_tree_depth::<E>()`.
+    pub fn new(identity: P, label: Label, roots_path: Vec<PublicKey<V>>) -> Self {
+        assert_eq!(
+            roots_path.len(),
+            roots_tree_depth::<E>(),
+            "roots_path length must equal roots tree depth"
+        );
+        Self {
             identity,
             label,
             roots_path,
             _epoch: PhantomData,
-        })
+        }
     }
 
     /// Returns the Merkle path from the vote's subtree root `R_r` to this validator's root hash.
@@ -1763,9 +1790,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
         strategy: &impl Strategy,
     ) -> Option<Self> {
         let n = participants.len();
-        if roots.len() != n {
-            return None;
-        }
+        assert_eq!(roots.len(), n, "roots length must match participant count");
         let count = check_committee_size(n)?;
         let padded = n.checked_next_power_of_two()?;
         if padded
@@ -2404,9 +2429,11 @@ pub mod aligned {
             roots: &[Option<EpochRoots<V, E>>],
             strategy: &impl Strategy,
         ) -> Option<Self> {
-            if participants.len() != roots.len() {
-                return None;
-            }
+            assert_eq!(
+                participants.len(),
+                roots.len(),
+                "roots length must match participant count"
+            );
             let identities: Vec<P> = participants.iter().cloned().collect();
             let registrations: Vec<_> = roots
                 .iter()

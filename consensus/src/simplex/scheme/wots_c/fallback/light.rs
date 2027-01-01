@@ -59,15 +59,16 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Prover<P, V, E, F> 
             individual::Certificate<F::Signature>,
         >,
     ) -> Option<LightCertificate<P, V, E, F>> {
-        let wots = match certificate.wots {
+        let (wots, fallback) = certificate.into_parts();
+        let wots = match wots {
             Some(c) => Some(self.wots.prove_certificate(c)?),
             None => None,
         };
-        let fallback = match certificate.fallback {
+        let fallback = match fallback {
             Some(c) => Some(shared::Proof::new(self.roster.clone(), c)?),
             None => None,
         };
-        Some(Certificate { wots, fallback })
+        Some(Certificate::from_parts(wots, fallback))
     }
 }
 
@@ -98,26 +99,25 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> LightVerifier<P, V,
     }
 
     /// Opens a trusted checkpoint produced by [Prover::checkpoint].
-    /// Returns `None` if the tree has fewer than two slots.
     pub fn new(
         base: &[u8],
         epoch: Epoch,
         policy: Policy,
         checkpoint: (EpochCommitment<V::Digest>, V::Digest),
-    ) -> Option<Self> {
-        if E::SLOTS < 2 {
-            return None;
+    ) -> Self {
+        const {
+            assert!(E::SLOTS >= 2, "fallback scheme requires at least two slots");
         }
         let (commitment, roster_digest) = checkpoint;
         let (wots_ns, fallback_ns) = namespaces::<V, E>(base, epoch, policy, &roster_digest);
-        Some(Self {
+        Self {
             epoch,
             policy,
             wots: super::super::LightVerifier::new(&wots_ns, commitment),
             roster_digest,
             fallback_ns: Namespace::new(&fallback_ns),
             _key: PhantomData,
-        })
+        }
     }
 }
 
@@ -146,8 +146,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Verifier
         let Some(route) = Route::new::<E, _>(self.policy, self.epoch, subject) else {
             return false;
         };
-        let wots = certificate.wots.as_ref();
-        let fallback = certificate.fallback.as_ref();
+        let (wots, fallback) = certificate.parts();
         if !route.accepts_certificate(
             self.wots.commitment().participants,
             wots.map(|c| &c.certificate),
@@ -174,7 +173,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Verifier
 
     fn max_certificate_size(participants: u32) -> usize {
         let wots = super::super::LightVerifier::<P, V, E>::max_certificate_size(participants);
-        2usize
+        1usize
             .saturating_add(wots)
             .saturating_add(shared::Proof::<P, F>::max_encode_size(participants))
     }

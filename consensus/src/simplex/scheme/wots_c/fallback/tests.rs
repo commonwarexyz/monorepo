@@ -60,7 +60,6 @@ fn wots_certificate(
             })
             .collect(),
     )
-    .unwrap()
 }
 
 fn timeout(view: u64) -> Subject<'static, Hash> {
@@ -122,7 +121,9 @@ fn fallback_uses_the_selected_hash<V: Variant, H: Hasher<Digest = V::Digest>>(
     // Verify the last WOTS+C vote directly against its tree.
     let vote = schemes[0].sign_after(timeout(1), 0).unwrap();
     let cert = verifier.assemble(non_empty![vote], &Sequential).unwrap();
-    let proof = prover.prove(cert).unwrap().wots.unwrap();
+    let Certificate::Wots(proof) = prover.prove(cert).unwrap() else {
+        panic!("expected a pure WOTS+C light certificate");
+    };
     let wots = wots_c::LightVerifier::<ed25519::PublicKey, V, Tree>::new(&primary, tree);
     assert!(wots.verify_certificate(&mut rng, timeout(1), &proof, &Sequential));
 
@@ -206,7 +207,7 @@ fn certificates_verify_across_views_and_reject_mismatched_subjects() {
         schemes, verifier, ..
     } = committee(Policy::Assigned);
     let prover = verifier.prover(&Sequential).unwrap();
-    let light = Light::new(NS, EPOCH, Policy::Assigned, prover.checkpoint()).unwrap();
+    let light = Light::new(NS, EPOCH, Policy::Assigned, prover.checkpoint());
     let mut rng = test_rng();
 
     // Assemble WOTS+C votes in view 8 and fallback votes in views 1 and 9.
@@ -263,7 +264,7 @@ fn certificates_verify_across_views_and_reject_mismatched_subjects() {
 
     // Substituting the fallback registration changes the authenticated signing context.
     let (commitment, _) = prover.checkpoint();
-    let wrong = Light::new(NS, EPOCH, Policy::Assigned, (commitment, Digest::EMPTY)).unwrap();
+    let wrong = Light::new(NS, EPOCH, Policy::Assigned, (commitment, Digest::EMPTY));
     let proof = prover.prove(fb9).unwrap();
     assert!(!wrong.verify_certificate(&mut rng, timeout(9), &proof, &Sequential));
 }
@@ -301,7 +302,7 @@ fn wrong_assigned_slot_is_rejected() {
     // The bad vote must fail on its own, and optimistic assembly must report its signer.
     let good = schemes[3].sign_after(subject, 0).unwrap();
     let prover = verifier.prover(&Sequential).unwrap();
-    let light = Light::new(NS, EPOCH, Policy::Assigned, prover.checkpoint()).unwrap();
+    let light = Light::new(NS, EPOCH, Policy::Assigned, prover.checkpoint());
     let bad = &wrong_slot[0];
     assert!(!verifier.verify_attestation(&mut rng, subject, bad, &Sequential));
     let checked = verifier
@@ -438,7 +439,7 @@ fn counter_counts_each_identity_once_across_both_schemes() {
     } = partial_committee(Policy::Counter, 2);
     let mut rng = test_rng();
     let prover = verifier.prover(&Sequential).unwrap();
-    let light = Light::new(NS, EPOCH, Policy::Counter, prover.checkpoint()).unwrap();
+    let light = Light::new(NS, EPOCH, Policy::Counter, prover.checkpoint());
 
     // Validators 0 and 1 registered WOTS+C roots, and validators 2 and 3 registered only fallback
     // keys. A quorum of two WOTS+C votes and one fallback vote must verify on the full and light
@@ -503,26 +504,29 @@ fn counter_counts_each_identity_once_across_both_schemes() {
     ));
 
     // Bypass assembly to check overlapping signers, a missing vote and invalid signatures.
+    let Certificate::Hybrid(mixed_wots, mixed_fb) = &mixed else {
+        panic!("expected a hybrid certificate");
+    };
     let other = schemes[0].fallback.sign(subject).unwrap();
-    let mut overlap = mixed.clone();
-    overlap.fallback = Some(
+    let overlap = Certificate::Hybrid(
+        mixed_wots.clone(),
         verifier
             .fallback
             .assemble(non_empty![other], &Sequential)
             .unwrap(),
     );
-    let mut short = mixed.clone();
-    short.fallback = None;
-    let mut wrong = mixed.clone();
-    let old_wots = wrong.wots.as_ref().unwrap();
-    let mut bad_sigs = old_wots.signatures().to_vec();
+    let short = Certificate::Wots(mixed_wots.clone());
+    let mut bad_sigs = mixed_wots.signatures().to_vec();
     bad_sigs[0].slot ^= 1;
-    wrong.wots = Some(consensus::Certificate::new(old_wots.signers().clone(), bad_sigs).unwrap());
-    let mut bad_fallback = mixed.clone();
+    let wrong = Certificate::Hybrid(
+        consensus::Certificate::new(mixed_wots.signers().clone(), bad_sigs),
+        mixed_fb.clone(),
+    );
     let wrong_view = Subject::Notarize {
         proposal: &proposal(2),
     };
-    bad_fallback.fallback = Some(
+    let bad_fallback = Certificate::Hybrid(
+        mixed_wots.clone(),
         verifier
             .fallback
             .assemble(
@@ -572,7 +576,7 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
     // Without WOTS+C registrations, every validator must sign with its fallback key from view 1.
     let zero = partial_committee(policy, 0);
     let prover = zero.verifier.prover(&Sequential).unwrap();
-    let light = Light::new(NS, EPOCH, policy, prover.checkpoint()).unwrap();
+    let light = Light::new(NS, EPOCH, policy, prover.checkpoint());
     let subject = timeout(1);
     let votes: Vec<_> = zero.schemes[..3]
         .iter()
@@ -587,30 +591,26 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
         .verifier
         .assemble(non_empty![@votes], &Sequential)
         .unwrap();
-    assert!(cert.wots.is_none());
-    assert!(cert.fallback.is_some());
+    assert!(matches!(cert, Certificate::Fallback(_)));
 
     // An exact fallback quorum cannot shrink when no validator registered WOTS+C roots.
     assert!(!zero.verifier.is_shrinkable(subject, &cert));
 
     // A fallback certificate above quorum must still shrink.
-    let over_fb = Certificate {
-        wots: None,
-        fallback: Some(
-            zero.verifier
-                .fallback
-                .assemble(
-                    non_empty![
-                        zero.schemes[0].fallback.sign(subject).unwrap(),
-                        zero.schemes[1].fallback.sign(subject).unwrap(),
-                        zero.schemes[2].fallback.sign(subject).unwrap(),
-                        zero.schemes[3].fallback.sign(subject).unwrap(),
-                    ],
-                    &Sequential,
-                )
-                .unwrap(),
-        ),
-    };
+    let over_fb = Certificate::Fallback(
+        zero.verifier
+            .fallback
+            .assemble(
+                non_empty![
+                    zero.schemes[0].fallback.sign(subject).unwrap(),
+                    zero.schemes[1].fallback.sign(subject).unwrap(),
+                    zero.schemes[2].fallback.sign(subject).unwrap(),
+                    zero.schemes[3].fallback.sign(subject).unwrap(),
+                ],
+                &Sequential,
+            )
+            .unwrap(),
+    );
     assert!(zero.verifier.is_shrinkable(subject, &over_fb));
     assert!(
         zero.verifier
@@ -620,8 +620,7 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
         zero.verifier
             .shrink(&mut rng, subject, over_fb, [], [], &Sequential);
     assert!(invalid.is_empty());
-    assert!(shrunk_fb.wots.is_none());
-    assert_eq!(shrunk_fb.fallback.as_ref().unwrap().signatures().len(), 3);
+    assert!(matches!(&shrunk_fb, Certificate::Fallback(fb) if fb.signatures().len() == 3));
     assert!(
         zero.verifier
             .verify_certificate(&mut rng, subject, &shrunk_fb, &Sequential)
@@ -653,10 +652,7 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
         Err(AssemblyError::MalformedSignature(p)) if p == Participant::new(2)
     ));
     let forged_wots = wots_certificate(4, &[v0, v1, fake_wots_from_2]);
-    let forged_cert = Certificate {
-        wots: Some(forged_wots),
-        fallback: None,
-    };
+    let forged_cert = Certificate::Wots(forged_wots);
     assert!(
         !partial
             .verifier
@@ -665,7 +661,7 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
     let partial_prover = partial.verifier.prover(&Sequential).unwrap();
     assert!(partial_prover.prove(forged_cert.clone()).is_none());
     let full_prover = full.verifier.prover(&Sequential).unwrap();
-    let partial_light = Light::new(NS, EPOCH, policy, partial_prover.checkpoint()).unwrap();
+    let partial_light = Light::new(NS, EPOCH, policy, partial_prover.checkpoint());
     let full_light_proof = full_prover.prove(forged_cert).unwrap();
     assert!(!partial_light.verify_certificate(&mut rng, subject, &full_light_proof, &Sequential));
 
@@ -808,7 +804,7 @@ fn assembly_prefers_wots_and_skips_fallback(#[case] policy: Policy) {
         schemes, verifier, ..
     } = committee(policy);
     let prover = verifier.prover(&Sequential).unwrap();
-    let light = Light::new(NS, EPOCH, policy, prover.checkpoint()).unwrap();
+    let light = Light::new(NS, EPOCH, policy, prover.checkpoint());
     let mut rng = test_rng();
     let subject = timeout(1);
 
@@ -824,11 +820,10 @@ fn assembly_prefers_wots_and_skips_fallback(#[case] policy: Policy) {
             &Sequential,
         )
         .unwrap();
-    assert_eq!(cert.wots.as_ref().unwrap().signatures().len(), 3);
-    assert!(cert.fallback.is_none());
+    assert!(matches!(&cert, Certificate::Wots(w) if w.signatures().len() == 3));
     assert!(verifier.verify_certificate(&mut rng, subject, &cert, &Sequential));
     let proof = prover.prove(cert).unwrap();
-    assert!(proof.fallback.is_none());
+    assert!(matches!(proof, Certificate::Wots(_)));
     assert!(light.verify_certificate(&mut rng, subject, &proof, &Sequential));
 
     // Two WOTS+C votes and two fallback votes must keep both WOTS+C votes and one fallback vote.
@@ -839,8 +834,10 @@ fn assembly_prefers_wots_and_skips_fallback(#[case] policy: Policy) {
             &Sequential,
         )
         .unwrap();
-    assert_eq!(mixed.wots.as_ref().unwrap().signatures().len(), 2);
-    assert_eq!(mixed.fallback.as_ref().unwrap().signatures().len(), 1);
+    assert!(matches!(
+        &mixed,
+        Certificate::Hybrid(w, fb) if w.signatures().len() == 2 && fb.signatures().len() == 1
+    ));
     assert!(verifier.verify_certificate(&mut rng, subject, &mixed, &Sequential));
     assert!(verifier.is_shrinkable(subject, &mixed));
 
@@ -858,8 +855,7 @@ fn assembly_prefers_wots_and_skips_fallback(#[case] policy: Policy) {
         .unwrap_or_else(|_| {
             panic!("a WOTS+C quorum must assemble without checking fallback votes")
         });
-    assert_eq!(fast.wots.as_ref().unwrap().signatures().len(), 3);
-    assert!(fast.fallback.is_none());
+    assert!(matches!(&fast, Certificate::Wots(w) if w.signatures().len() == 3));
     assert!(verifier.verify_certificate(&mut rng, subject, &fast, &Sequential));
 
     // With an invalid WOTS+C vote, optimistic assembly must still report a result for every pending
@@ -879,8 +875,10 @@ fn assembly_prefers_wots_and_skips_fallback(#[case] policy: Policy) {
     let recovered = verifier
         .assemble(non_empty![@err.verified], &Sequential)
         .unwrap();
-    assert_eq!(recovered.wots.as_ref().unwrap().signatures().len(), 2);
-    assert_eq!(recovered.fallback.as_ref().unwrap().signatures().len(), 1);
+    assert!(matches!(
+        &recovered,
+        Certificate::Hybrid(w, fb) if w.signatures().len() == 2 && fb.signatures().len() == 1
+    ));
     assert!(verifier.verify_certificate(&mut rng, subject, &recovered, &Sequential));
 
     // When all pending votes are fallback and one is invalid, optimistic assembly must report
@@ -921,7 +919,7 @@ fn shrink_prefers_wots_and_reports_invalid(#[case] policy: Policy) {
         schemes, verifier, ..
     } = committee(policy);
     let prover = verifier.prover(&Sequential).unwrap();
-    let light = Light::new(NS, EPOCH, policy, prover.checkpoint()).unwrap();
+    let light = Light::new(NS, EPOCH, policy, prover.checkpoint());
     let mut rng = test_rng();
     let subject = timeout(1);
 
@@ -955,11 +953,10 @@ fn shrink_prefers_wots_and_reports_invalid(#[case] policy: Policy) {
         &Sequential,
     );
     assert!(invalid.is_empty());
-    assert_eq!(shrunk.wots.as_ref().unwrap().signatures().len(), 3);
-    assert!(shrunk.fallback.is_none());
+    assert!(matches!(&shrunk, Certificate::Wots(w) if w.signatures().len() == 3));
     assert!(verifier.verify_certificate(&mut rng, subject, &shrunk, &Sequential));
     let light_proof = prover.prove(shrunk).unwrap();
-    assert!(light_proof.fallback.is_none());
+    assert!(matches!(light_proof, Certificate::Wots(_)));
     assert!(light.verify_certificate(&mut rng, subject, &light_proof, &Sequential));
 
     // One verified and one pending WOTS+C vote must replace two of three fallback signatures.
@@ -975,11 +972,10 @@ fn shrink_prefers_wots_and_reports_invalid(#[case] policy: Policy) {
     let (partial_shrunk, invalid) =
         verifier.shrink(&mut rng, subject, all_fb, [w3.clone()], [&w1], &Sequential);
     assert!(invalid.is_empty());
-    assert_eq!(partial_shrunk.wots.as_ref().unwrap().signatures().len(), 2);
-    assert_eq!(
-        partial_shrunk.fallback.as_ref().unwrap().signatures().len(),
-        1
-    );
+    assert!(matches!(
+        &partial_shrunk,
+        Certificate::Hybrid(w, fb) if w.signatures().len() == 2 && fb.signatures().len() == 1
+    ));
     assert!(verifier.verify_certificate(&mut rng, subject, &partial_shrunk, &Sequential));
     assert!(light.verify_certificate(
         &mut rng,
@@ -990,18 +986,19 @@ fn shrink_prefers_wots_and_reports_invalid(#[case] policy: Policy) {
 
     // A certificate with a WOTS+C quorum and a surplus fallback signature must shrink without local
     // votes.
-    let bloated = Certificate {
-        wots: pure.wots.clone(),
-        fallback: Some(
-            verifier
-                .fallback
-                .assemble(
-                    non_empty![schemes[3].fallback.sign(subject).unwrap()],
-                    &Sequential,
-                )
-                .unwrap(),
-        ),
+    let Certificate::Wots(pure_wots) = &pure else {
+        panic!("expected a pure WOTS+C certificate");
     };
+    let bloated = Certificate::Hybrid(
+        pure_wots.clone(),
+        verifier
+            .fallback
+            .assemble(
+                non_empty![schemes[3].fallback.sign(subject).unwrap()],
+                &Sequential,
+            )
+            .unwrap(),
+    );
     assert!(verifier.verify_certificate(&mut rng, subject, &bloated, &Sequential));
     assert!(verifier.is_shrinkable(subject, &bloated));
     let (trimmed, invalid) = verifier.shrink(&mut rng, subject, bloated, [], [], &Sequential);
@@ -1009,16 +1006,12 @@ fn shrink_prefers_wots_and_reports_invalid(#[case] policy: Policy) {
     assert_eq!(trimmed, pure);
 
     // A certificate with four WOTS+C signatures must shrink to the quorum of three.
-    let bloated_wots = Certificate {
-        wots: Some(wots_certificate(4, &[w0, w1, w2, w3])),
-        fallback: None,
-    };
+    let bloated_wots = Certificate::Wots(wots_certificate(4, &[w0, w1, w2, w3]));
     assert!(verifier.is_shrinkable(subject, &bloated_wots));
     let (trimmed_wots, invalid) =
         verifier.shrink(&mut rng, subject, bloated_wots, [], [], &Sequential);
     assert!(invalid.is_empty());
-    assert_eq!(trimmed_wots.wots.as_ref().unwrap().signatures().len(), 3);
-    assert!(trimmed_wots.fallback.is_none());
+    assert!(matches!(&trimmed_wots, Certificate::Wots(w) if w.signatures().len() == 3));
 
     // An invalid pending WOTS+C vote must be reported and leave the certificate unchanged. The
     // pending fallback vote must be ignored.
@@ -1124,6 +1117,10 @@ fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
     assert!(matches!(
         <SlhScheme as Attester>::Signature::decode(Bytes::from_static(&[2])),
         Err(Error::InvalidEnum(2))
+    ));
+    assert!(matches!(
+        <SlhScheme as Verifier>::Certificate::decode_cfg(Bytes::from_static(&[3]), &1),
+        Err(Error::InvalidEnum(3))
     ));
 
     // Size bounds saturate at u32::MAX participants.
