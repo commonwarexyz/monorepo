@@ -11,7 +11,7 @@
 //! ```
 
 use super::{POLYNOMIAL, TABLE, portable};
-use commonware_simd::{ClMul, Neon, Operation, Simd, X86V4C, dispatch};
+use commonware_simd::{ClMul, Neon, Operation, Simd, X86V4C, dispatch, emulated::EmulatedScalar};
 
 // Bytes per CRC stream in one stripe.
 const CHUNK: usize = 32;
@@ -49,6 +49,12 @@ impl<S: Simd, F: FnOnce() -> u32, D: AsRef<[u8]>> Operation<S> for Update<F, D> 
         } else {
             narrow(simd, crc, data)
         }
+    }
+
+    // Wasm implements both CRC and carry-less multiplication in software.
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        portable((self.0)(), self.1.as_ref())
     }
 
     #[inline(always)]
@@ -120,6 +126,11 @@ impl<S: Simd> Operation<S> for Parts<'_> {
             };
         }
         !crc
+    }
+
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
     }
 }
 

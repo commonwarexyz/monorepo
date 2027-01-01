@@ -1,6 +1,6 @@
 //! Scalar and row-wise SIMD compression for individual BLAKE3 blocks and chunks.
 
-use commonware_simd::{ArmV9, Neon, Operation, Simd};
+use commonware_simd::{ArmV9, Neon, Operation, Simd, emulated::EmulatedScalar};
 
 /// Initial chaining value for unkeyed hashing and context key derivation.
 pub(crate) const IV: [u32; 8] = [
@@ -798,8 +798,8 @@ pub(crate) fn compress_xof_u32x4_arm_v9<S: ArmV9>(
     simd.u32x4_store_le(simd.u32x4_xor(r3, cv1), &mut out[48..64]);
 }
 
-/// Hashes one chunk of up to 1024 bytes. The x86 path works on rows of four words. Arm uses scalar
-/// arithmetic for the serial chain of blocks.
+/// Hashes one chunk of up to 1024 bytes. The portable path uses rows of four words.
+/// The Arm and Wasm overrides use scalar arithmetic for the serial chain of blocks.
 pub(crate) struct HashSingleChunkOp<'a> {
     pub key: &'a [u32; 8],
     pub input: &'a [u8],
@@ -918,6 +918,19 @@ pub(crate) fn hash_single_chunk_u32x4<S: Simd>(
     out
 }
 
+impl HashSingleChunkOp<'_> {
+    #[inline(always)]
+    fn scalar(self) -> [u8; 32] {
+        hash_single_chunk_scalar(
+            self.key,
+            self.input,
+            self.chunk_counter,
+            self.flags,
+            self.is_root,
+        )
+    }
+}
+
 impl<S: Simd> Operation<S> for HashSingleChunkOp<'_> {
     type Output = [u8; 32];
 
@@ -933,18 +946,18 @@ impl<S: Simd> Operation<S> for HashSingleChunkOp<'_> {
         )
     }
 
+    // Share one copy of the unrolled scalar rounds across roots and batch tails.
+    #[inline(never)]
+    fn wasm(self, _: S) -> Self::Output {
+        self.scalar()
+    }
+
     #[inline(always)]
     fn neon(self, _simd: S) -> [u8; 32]
     where
         S: Neon,
     {
-        hash_single_chunk_scalar(
-            self.key,
-            self.input,
-            self.chunk_counter,
-            self.flags,
-            self.is_root,
-        )
+        self.scalar()
     }
 }
 
@@ -1004,6 +1017,13 @@ impl<S: Simd> Operation<S> for HashSingleChunkBlocksRootOp<'_> {
     }
 
     #[inline(always)]
+    fn wasm(self, simd: S) -> Self::Output {
+        simd.execute(HashSingleChunkRootOp {
+            input: self.blocks.as_flattened(),
+        })
+    }
+
+    #[inline(always)]
     fn neon(self, _simd: S) -> [u8; 32]
     where
         S: Neon,
@@ -1023,6 +1043,17 @@ impl<S: Simd> Operation<S> for HashSingleChunkRootOp<'_> {
     #[inline(always)]
     fn portable(self, simd: S) -> [u8; 32] {
         hash_single_chunk_u32x4(simd, &IV, self.input, 0, 0, true)
+    }
+
+    #[inline(always)]
+    fn wasm(self, simd: S) -> Self::Output {
+        simd.execute(HashSingleChunkOp {
+            key: &IV,
+            input: self.input,
+            chunk_counter: 0,
+            flags: 0,
+            is_root: true,
+        })
     }
 
     #[inline(always)]
@@ -1067,6 +1098,11 @@ impl<S: Simd> Operation<S> for CompressBlockOp<'_> {
     }
 
     #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
+    }
+
+    #[inline(always)]
     fn neon(self, _simd: S) -> [u8; 32]
     where
         S: Neon,
@@ -1091,6 +1127,9 @@ impl<S: Simd> Operation<S> for CompressBlock64RootOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) -> [u8; 32] {
+        if S::U32_LANES < 4 {
+            return hash_single_chunk_scalar(&IV, self.block, 0, 0, true);
+        }
         let cv0 = simd.u32x4_load(&IV[0..4]);
         let cv1 = simd.u32x4_load(&IV[4..8]);
         let (o0, o1) = compress_block_u32x4(
@@ -1107,6 +1146,11 @@ impl<S: Simd> Operation<S> for CompressBlock64RootOp<'_> {
         simd.u32x4_store_le(o0, &mut out[0..16]);
         simd.u32x4_store_le(o1, &mut out[16..32]);
         out
+    }
+
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
     }
 
     #[inline(always)]
@@ -1161,6 +1205,11 @@ impl<S: Simd> Operation<S> for CompressPairRootOp<'_> {
     }
 
     #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
+    }
+
+    #[inline(always)]
     fn neon(self, _simd: S) -> [u8; 32]
     where
         S: Neon,
@@ -1208,6 +1257,11 @@ impl<S: Simd> Operation<S> for CompressRoot2BlocksOp<'_> {
         simd.u32x4_store_le(o0, &mut out[0..16]);
         simd.u32x4_store_le(o1, &mut out[16..32]);
         out
+    }
+
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
     }
 
     #[inline(always)]

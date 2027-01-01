@@ -208,6 +208,15 @@ impl<S: Simd> Operation<S> for Pair<'_> {
     }
 
     #[inline(always)]
+    fn wasm(self, simd: S) {
+        self.run(
+            simd,
+            #[inline(always)]
+            |[a, b]| permute_pair(simd, a, b),
+        );
+    }
+
+    #[inline(always)]
     fn x86_v4c(self, simd: S)
     where
         S: X86V4C,
@@ -265,6 +274,14 @@ impl<S: Simd> Operation<S> for PermuteGroup<'_> {
     }
 
     #[inline(always)]
+    fn wasm(self, simd: S) {
+        let [a, b] = self.0 else {
+            unreachable!("a Wasm permutation group must contain two states");
+        };
+        permute_pair(simd, a, b);
+    }
+
+    #[inline(always)]
     fn x86_v4c(self, simd: S)
     where
         S: X86V4C,
@@ -311,6 +328,12 @@ impl<S: Simd, M: AsRef<[u8]>> Operation<S> for Many<'_, M> {
     #[inline(always)]
     fn portable(self, simd: S) {
         self.run::<S, LANES>(simd, S::U64_LANES);
+    }
+
+    // Size the array for a pair to avoid initializing and wiping unused states.
+    #[inline(always)]
+    fn wasm(self, simd: S) {
+        self.run::<S, 2>(simd, 2);
     }
 
     #[inline(always)]
@@ -384,6 +407,17 @@ fn gather_word<S: Simd>(
         *word = state.state[i];
     }
     simd.u64_load(row)
+}
+
+/// Permutes two states on a backend with exactly two `u64` lanes.
+#[inline(never)]
+fn permute_pair<S: Simd>(simd: S, a: &mut Shake<RATE>, b: &mut Shake<RATE>) {
+    let mut pair = core::array::from_fn(|i| simd.u64_load(&[a.state[i], b.state[i]]));
+    permute_many(simd, &mut pair);
+    for (i, vector) in pair.into_iter().enumerate() {
+        a.state[i] = simd.u64_extract::<0>(vector);
+        b.state[i] = simd.u64_extract::<1>(vector);
+    }
 }
 
 /// Each vector holds one word from every message. Ignore the unused lanes of the last group.

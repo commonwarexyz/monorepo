@@ -4,7 +4,7 @@
 //! operations with scalar compression. The portable kernels use the active SIMD width.
 
 use crate::compress::{
-    CHUNK_END, CHUNK_START, HashSingleChunkOp, IV, PARENT, ROOT,
+    CHUNK_END, CHUNK_START, HashSingleChunkOp, HashSingleChunkRootOp, IV, PARENT, ROOT,
     compress_2_interleaved_u32x4_arm_v9, compress_2_interleaved_u32x4_neon, compress_block_u32x4,
     compress_cv_scalar, compress_xof_u32x4, compress_xof_u32x4_arm_v9, hash_single_chunk_scalar,
     hash_single_chunk_u32x4, le_bytes_from_words_32, round_scalar_idx, unroll_rounds,
@@ -12,6 +12,7 @@ use crate::compress::{
 };
 use commonware_simd::{
     ArmV9, Neon, Operation, Simd, X86V4C, dispatch,
+    emulated::EmulatedScalar,
     transpose::{store_transpose_16x8, transpose_16x16},
 };
 use core::num::NonZeroUsize;
@@ -5252,14 +5253,13 @@ fn hash_chunks_in_portable<S: Simd>(
     }
 
     while idx < n_chunks {
-        out_cvs[idx] = hash_single_chunk_u32x4(
-            simd,
+        out_cvs[idx] = simd.execute(HashSingleChunkOp {
             key,
-            &chunks[idx],
-            base_counter + idx as u64,
+            input: &chunks[idx],
+            chunk_counter: base_counter + idx as u64,
             flags,
-            false,
-        );
+            is_root: false,
+        });
         idx += 1;
     }
 }
@@ -5336,7 +5336,7 @@ impl Hash2ChunksOp<'_> {
         )
     }
 
-    // Both Arm profiles hash two chunks individually. Share one copy of the scalar rounds.
+    // Share one copy of the scalar rounds across both Arm profiles and Wasm.
     #[inline(never)]
     fn hash_two_chunks_scalar(self) -> [u8; 32] {
         let (a, b) = self.input.split_at(1024);
@@ -5366,6 +5366,11 @@ impl<S: Simd> Operation<S> for Hash2ChunksOp<'_> {
             &mut cvs,
         );
         self.parent(simd, &cvs)
+    }
+
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        self.hash_two_chunks_scalar()
     }
 
     #[inline(always)]
@@ -5533,14 +5538,13 @@ impl<S: Simd> Operation<S> for Hash8ChunksOp<'_> {
             simd.u32x4_store_le(p1b, &mut root_pair[48..64]);
             return compress_parent_one_u32x4(simd, key0, key1, iv0, &root_pair, final_flags);
         }
-        HashSliceOp {
+        simd.execute(HashSliceOp {
             key: self.key,
             input: self.input,
             base_counter: self.base_counter,
             flags: self.flags,
             is_root: self.is_root,
-        }
-        .portable(simd)
+        })
     }
 
     #[inline(always)]
@@ -5658,14 +5662,13 @@ impl<S: Simd> Operation<S> for Hash16ChunksOp<'_> {
             simd.u32x4_store_le(p1b, &mut root_pair[48..64]);
             return compress_parent_one_u32x4(simd, key0, key1, iv0, &root_pair, final_flags);
         }
-        HashSliceOp {
+        simd.execute(HashSliceOp {
             key: self.key,
             input: self.input,
             base_counter: self.base_counter,
             flags: self.flags,
             is_root: self.is_root,
-        }
-        .portable(simd)
+        })
     }
 
     #[inline(always)]
@@ -6880,6 +6883,42 @@ impl<S: Simd> Operation<S> for HashSliceOp<'_> {
     }
 
     #[inline(always)]
+    fn wasm(self, simd: S) -> Self::Output {
+        if self.input.len() <= 1024 {
+            return simd.execute(HashSingleChunkOp {
+                key: self.key,
+                input: self.input,
+                chunk_counter: self.base_counter,
+                flags: self.flags,
+                is_root: self.is_root,
+            });
+        }
+        walk_tree_in_profile!(
+            batch_chunks: 16,
+            batch_log2: 4,
+            input: self.input,
+            base_counter: self.base_counter,
+            flags: self.flags,
+            is_root: self.is_root,
+            hash_chunks: |all, len, base, out| hash_chunks_in_portable(simd, self.key, &all[..len], base, self.flags, out),
+            hash_single: |chunk, counter| simd.execute(HashSingleChunkOp {
+                key: self.key,
+                input: chunk,
+                chunk_counter: counter,
+                flags: self.flags,
+                is_root: false,
+            }),
+            compress_parents: |pairs, fl, out| simd.execute(CompressPairsOp {
+                key: self.key,
+                pairs,
+                flags: fl,
+                out_cvs: out,
+            }),
+            compress_parent_one: |blk, fl| le_bytes_from_words_32(&compress_cv_scalar(self.key, blk, 0, 64, fl)),
+        )
+    }
+
+    #[inline(always)]
     fn x86_v4c(self, simd: S) -> [u8; 32]
     where
         S: X86V4C,
@@ -7278,6 +7317,15 @@ impl<S: Simd> Operation<S> for CompressPairsOp<'_> {
     }
 
     #[inline(always)]
+    fn wasm(self, simd: S) {
+        let (groups, tail) = self.pairs.as_chunks::<4>();
+        let pairs = groups.as_flattened();
+        let (out, rest) = self.out_cvs.split_at_mut(pairs.len());
+        compress_parents_in_portable(simd, self.key, pairs, self.flags, out);
+        compress_parents_scalar(self.key, tail, self.flags, rest);
+    }
+
+    #[inline(always)]
     fn x86_v4c(self, simd: S)
     where
         S: X86V4C,
@@ -7513,6 +7561,17 @@ impl<S: Simd> Operation<S> for HashMany32Op<'_> {
     }
 
     #[inline(always)]
+    fn wasm(self, simd: S) {
+        let (groups, tail) = self.inputs.as_chunks::<4>();
+        let inputs = groups.as_flattened();
+        let (outputs, rest) = self.outputs.split_at_mut(inputs.len());
+        HashMany32Op { inputs, outputs }.portable(simd);
+        for (input, dst) in tail.iter().zip(rest) {
+            *dst = simd.execute(HashSingleChunkRootOp { input });
+        }
+    }
+
+    #[inline(always)]
     fn x86_v4c(self, simd: S)
     where
         S: X86V4C,
@@ -7694,11 +7753,9 @@ struct HashMany64AsRefOp<'a, T: AsRef<[u8]>> {
     outputs: &'a mut [[u8; 32]],
 }
 
-impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany64AsRefOp<'_, T> {
-    type Output = usize;
-
+impl<T: AsRef<[u8]>> HashMany64AsRefOp<'_, T> {
     #[inline(always)]
-    fn portable(self, simd: S) -> usize {
+    fn run<S: Simd>(self, simd: S, tail: impl Simd) -> usize {
         let len = self.inputs.len().min(self.outputs.len());
         let fl = CHUNK_START | CHUNK_END | ROOT;
         let mut idx = 0usize;
@@ -7771,20 +7828,34 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany64AsRefOp<'_, T> {
         }
 
         if idx < len {
-            let iv0 = simd.u32x4_load(&IV[0..4]);
-            let key0 = simd.u32x4_load(&IV[0..4]);
-            let key1 = simd.u32x4_load(&IV[4..8]);
+            let iv0 = tail.u32x4_load(&IV[0..4]);
+            let key0 = tail.u32x4_load(&IV[0..4]);
+            let key1 = tail.u32x4_load(&IV[4..8]);
             while idx < len {
                 let Ok(blk): Result<&[u8; 64], _> = self.inputs[idx].as_ref().try_into() else {
                     break;
                 };
-                let (o0, o1) = compress_block_u32x4(simd, key0, key1, iv0, blk, 0, 64, fl);
-                simd.u32x4_store_le(o0, &mut self.outputs[idx][0..16]);
-                simd.u32x4_store_le(o1, &mut self.outputs[idx][16..32]);
+                let (o0, o1) = compress_block_u32x4(tail, key0, key1, iv0, blk, 0, 64, fl);
+                tail.u32x4_store_le(o0, &mut self.outputs[idx][0..16]);
+                tail.u32x4_store_le(o1, &mut self.outputs[idx][16..32]);
                 idx += 1;
             }
         }
         idx
+    }
+}
+
+impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany64AsRefOp<'_, T> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> usize {
+        self.run(simd, simd)
+    }
+
+    #[inline(always)]
+    fn wasm(self, simd: S) -> usize {
+        self.run(simd, EmulatedScalar)
     }
 
     #[inline(always)]
@@ -8235,6 +8306,11 @@ impl<S: Simd> Operation<S> for HashPair1BlockOp<'_> {
     }
 
     #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
+    }
+
+    #[inline(always)]
     fn neon(self, simd: S) -> ([u8; 32], [u8; 32])
     where
         S: Neon,
@@ -8342,6 +8418,11 @@ impl<S: Simd> Operation<S> for HashPair2BlocksOp<'_> {
         simd.u32x4_store_le(ra0, &mut out_r[0..16]);
         simd.u32x4_store_le(ra1, &mut out_r[16..32]);
         (out_l, out_r)
+    }
+
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
     }
 
     #[inline(always)]
@@ -8929,6 +9010,30 @@ impl<S: Simd> Operation<S> for HashManyShortOp<'_> {
     }
 
     #[inline(always)]
+    fn wasm(self, simd: S) {
+        if self.len == 0 {
+            self.outputs
+                .fill(simd.execute(HashSingleChunkRootOp { input: &[] }));
+            return;
+        }
+
+        let (groups, tail) = self.inputs.as_chunks::<4>();
+        let inputs = groups.as_flattened();
+        let (outputs, rest) = self.outputs.split_at_mut(inputs.len());
+        HashManyShortOp {
+            inputs,
+            len: self.len,
+            outputs,
+        }
+        .portable(simd);
+        for (input, dst) in tail.iter().zip(rest) {
+            *dst = simd.execute(HashSingleChunkRootOp {
+                input: &input[..self.len],
+            });
+        }
+    }
+
+    #[inline(always)]
     fn x86_v4c(self, simd: S)
     where
         S: X86V4C,
@@ -9363,11 +9468,9 @@ struct FillXofBlocksOp<'a> {
     out: &'a mut [u8],
 }
 
-impl<S: Simd> Operation<S> for FillXofBlocksOp<'_> {
-    type Output = ();
-
+impl FillXofBlocksOp<'_> {
     #[inline(always)]
-    fn portable(self, simd: S) {
+    fn run<S: Simd>(self, simd: S, tail: impl Simd) {
         let total_blocks = self.out.len() / 64;
         let lanes = S::U32_LANES;
         let mut blk_idx = 0usize;
@@ -9535,7 +9638,7 @@ impl<S: Simd> Operation<S> for FillXofBlocksOp<'_> {
                 .try_into()
                 .unwrap();
             compress_xof_u32x4(
-                simd,
+                tail,
                 self.cv,
                 self.block,
                 self.base_counter + blk_idx as u64,
@@ -9544,6 +9647,25 @@ impl<S: Simd> Operation<S> for FillXofBlocksOp<'_> {
                 dst,
             );
             blk_idx += 1;
+        }
+    }
+}
+
+impl<S: Simd> Operation<S> for FillXofBlocksOp<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        self.run(simd, simd);
+    }
+
+    #[inline(always)]
+    fn wasm(self, simd: S) {
+        // The scalar backend can process a pair even when there are fewer than four blocks.
+        if self.out.len() < S::U32_LANES * crate::BLOCK_LEN {
+            EmulatedScalar.execute(self);
+        } else {
+            self.run(simd, EmulatedScalar);
         }
     }
 
@@ -9764,11 +9886,9 @@ struct HashChainsOp<'a> {
     steps: u32,
 }
 
-impl<S: Simd> Operation<S> for HashChainsOp<'_> {
-    type Output = ();
-
+impl HashChainsOp<'_> {
     #[inline(always)]
-    fn portable(self, simd: S) {
+    fn run<S: Simd>(self, simd: S, min_batch: usize) {
         let count = self.vals.len();
         let lanes = S::U32_LANES;
         let prefix_w = [
@@ -9808,7 +9928,7 @@ impl<S: Simd> Operation<S> for HashChainsOp<'_> {
         let vflags = simd.u32_splat(CHUNK_START | CHUNK_END | ROOT);
         let mut idx = 0usize;
 
-        while lanes > 1 && idx < count {
+        while lanes > 1 && count - idx >= min_batch {
             let take = (count - idx).min(lanes);
             let mut m = [zero; 16];
             for w in 0..4 {
@@ -9876,6 +9996,25 @@ impl<S: Simd> Operation<S> for HashChainsOp<'_> {
             self.adrs[idx][28..32].copy_from_slice(&final_step);
             self.vals[idx].copy_from_slice(&block[48..64]);
             idx += 1;
+        }
+    }
+}
+
+impl<S: Simd> Operation<S> for HashChainsOp<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        self.run(simd, 1);
+    }
+
+    #[inline(always)]
+    fn wasm(self, simd: S) {
+        // Two chains fill both scalar lanes. Process a lone chain without padding a vector.
+        if self.vals.len() == EmulatedScalar::U32_LANES {
+            EmulatedScalar.execute(self);
+        } else {
+            self.run(simd, 2);
         }
     }
 
@@ -9976,7 +10115,10 @@ impl<S: Simd> Operation<S> for HashChainsOp<'_> {
 mod tests {
     use super::*;
     use commonware_invariants::minifuzz;
-    use commonware_simd::{check_dispatch, emulated::EmulatedX86V4C};
+    use commonware_simd::{
+        check_dispatch,
+        emulated::{EmulatedArmV9, EmulatedWasmSimd128, EmulatedX86V4C},
+    };
     use core::array;
 
     fn pattern(len: usize) -> Vec<u8> {
@@ -10225,8 +10367,10 @@ mod tests {
             }
         }
 
-        // Interrupt a run of 64-byte inputs with a shorter message.
-        for (count, mismatch_at) in [(32usize, None), (64, None), (64, Some(40))] {
+        // First short input    Full blocks on Wasm    Full blocks on Armv9
+        // 40                   10 * 4                 4 * 9 + 4
+        // 41                   10 * 4 + 1             4 * 9 + 5
+        for (count, mismatch_at) in [(32usize, None), (64, None), (64, Some(40)), (64, Some(41))] {
             let mut msgs: Vec<Vec<u8>> = (0..count)
                 .map(|i| (0..64).map(|j| ((i * 19 + j * 5) & 0xff) as u8).collect())
                 .collect();
@@ -10246,20 +10390,24 @@ mod tests {
                 }
             }
 
-            // A backend can stop before the mismatched input to avoid a partial group. Check the
-            // returned prefix on that path. A uniform batch must agree across all backends.
+            // Unwritten outputs must stay zero.
+            let run = &RunMany64(&msgs);
+            let mut expected = vec![[0; 32]; count];
+            for i in 0..mismatch_at.unwrap_or(count) {
+                expected[i] = *blake3::hash(&msgs[i]).as_bytes();
+            }
+
+            // Some backends stop before a partial group. Armv9 and Wasm finish the entire prefix.
             if let Some(mismatch) = mismatch_at {
-                let (done, out) = dispatch(&RunMany64(&msgs));
+                let (done, out) = dispatch(run);
                 assert!(done <= mismatch);
-                for i in 0..done {
-                    assert_eq!(out[i], *blake3::hash(&msgs[i]).as_bytes());
-                }
+                assert_eq!(out[..done], expected[..done]);
+
+                let expected = (mismatch, expected);
+                assert_eq!(EmulatedArmV9.execute(run), expected);
+                assert_eq!(EmulatedWasmSimd128.execute(run), expected);
             } else {
-                let (done, out) = check_dispatch(&RunMany64(&msgs));
-                assert_eq!(done, count);
-                for (m, got) in msgs.iter().zip(&out) {
-                    assert_eq!(*got, *blake3::hash(m).as_bytes());
-                }
+                assert_eq!(check_dispatch(run), (count, expected));
             }
         }
 
@@ -10374,6 +10522,9 @@ mod tests {
         let block: [u8; 64] = array::from_fn(|i| (i * 7 + 3) as u8);
         for (out_len, base_counter) in [
             (64usize, 0u64),
+            (128, 0),
+            (192, 0),
+            (256, 0),
             (320, 0),
             (1088, (1u64 << 32) - 3),
             (2112, 0),
@@ -10427,7 +10578,9 @@ mod tests {
                 (a, v)
             }
         }
-        check_dispatch(&RunChains(&prefix, &adrs, &vals));
+        for count in [1, 2, 3, 4, 5, 19] {
+            check_dispatch(&RunChains(&prefix, &adrs[..count], &vals[..count]));
+        }
     }
 
     struct RunHashSlice<'a> {

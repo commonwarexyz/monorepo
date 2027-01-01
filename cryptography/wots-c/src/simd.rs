@@ -10,7 +10,7 @@ use commonware_cryptography::hash::{LaneKernel, find_counter, run_chains, run_lo
 use commonware_cryptography_blake3::{KeyedBlocks, KeyedCounterBlocks};
 use commonware_cryptography_keccak as keccak;
 use commonware_cryptography_sha2::sha256;
-use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
+use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch, emulated::EmulatedScalar};
 #[cfg(feature = "std")]
 use std::vec;
 use zeroize::Zeroize as _;
@@ -405,8 +405,7 @@ impl Grind<'_> {
         }
         let offsets = simd.u32_load(&LANE_OFFSETS);
 
-        // Interleave two independent compression groups on NEON/Armv9 (8 blocks = 32 digests)
-        // for 16-byte nodes. AVX-512 16-byte grinds use Blake3GrindOp::x86_v4c_16 directly.
+        // For 16-byte nodes, two four-lane groups produce 32 candidate digests from eight blocks.
         if SLOTS == 4 && PREFIX == 3 && S::U32_LANES == 4 {
             return self.blake3_x2::<S, PREFIX>(simd, key, prefix, offsets);
         }
@@ -652,6 +651,16 @@ impl<S: Simd> Operation<S> for Blake3GrindOp<'_> {
             24 => self.0.blake3::<S, 2, 5>(simd),
             32 => self.0.blake3::<S, 2, 7>(simd),
             _ => unreachable!("unsupported WOTS+C node length"),
+        }
+    }
+
+    // For W16, reducing the batch from 32 salts to eight limits work past the first match.
+    #[inline(always)]
+    fn wasm(self, simd: S) -> Self::Output {
+        if self.0.w == 16 {
+            EmulatedScalar.execute(self)
+        } else {
+            self.portable(simd)
         }
     }
 }
@@ -904,7 +913,7 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
 
     #[inline(always)]
     fn portable(mut self, simd: S) {
-        // Two independent groups can share the same AVX-512 or NEON instruction schedule.
+        // Interleave two full groups of independent chains.
         let lanes = S::U32_LANES;
         let mut rest = self.jobs;
         let mut base = 0;
@@ -963,7 +972,8 @@ const _: () = assert!(UNIFORM_GROUP_JOBS <= STACK_SCHEDULE_JOBS);
 /// Minimum steps on the `min_live`-th longest job to use a wide gear with a short queue.
 const MIN_WIDE_BURST: u32 = 8;
 
-/// Marginal-cost crossover for 8-lane vs 4-lane NEON BLAKE3 (`ceil(4 * t8 / t4)`).
+/// Minimum live chains for two four-lane BLAKE3 groups, based on the NEON cost ratio
+/// `ceil(4 * t8 / t4)`.
 const BLAKE3_X8_MIN_LIVE: usize = 6;
 
 /// Marginal-cost crossover for 32-lane vs 16-lane AVX-512 BLAKE3 (`ceil(16 * t32 / t16)`).
@@ -2155,8 +2165,7 @@ impl<T: Copy> Sha256MidCache<T> {
     }
 }
 
-/// Word-parallel SHA-256 across `GROUPS` SIMD groups (32 or 16 lanes on AVX-512, eight on AVX2,
-/// and two on scalar).
+/// Word-parallel SHA-256 across `GROUPS` groups of `S::U32_LANES` chains each.
 struct Sha256WordGear<'c, S: Simd, const WORDS: usize, const GROUPS: usize, C> {
     simd: S,
     compress: C,
@@ -2852,6 +2861,16 @@ impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
         self.run(simd)
     }
 
+    // For W16, check each candidate before computing the next permutation.
+    #[inline(always)]
+    fn wasm(self, simd: S) -> Self::Output {
+        if self.0.w == 16 {
+            self.run(EmulatedScalar)
+        } else {
+            self.run(simd)
+        }
+    }
+
     #[inline(always)]
     fn x86_v4c(self, simd: S) -> Self::Output
     where
@@ -3111,6 +3130,23 @@ impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
     }
 
     #[inline(always)]
+    fn wasm(mut self, simd: S) {
+        // Each chain owns a column. Offset the last column but keep the full row stride.
+        if !self.jobs.len().is_multiple_of(2)
+            && let Some((table, stride)) = &mut self.table
+        {
+            let (pairs, tail) = self.jobs.split_at_mut(self.jobs.len() - 1);
+            EmulatedScalar.execute(Sha3ChainsOp {
+                jobs: tail,
+                n: self.n,
+                table: Some((&mut table[pairs.len()..], *stride)),
+            });
+            self.jobs = pairs;
+        }
+        self.portable(simd);
+    }
+
+    #[inline(always)]
     fn arm_v9(self, simd: S)
     where
         S: ArmV9,
@@ -3326,7 +3362,7 @@ impl<S: ArmV9, const WORDS: usize> GearKernel for Sha3ArmV9Gear<S, WORDS> {
     }
 }
 
-/// SHA3-256 uses one width per backend and refills lanes until all chains finish.
+/// Refills SHA3-256 lanes as chains finish.
 struct Sha3GearOp<'a> {
     jobs: &'a mut [ChainJob],
     active: &'a mut [usize],
@@ -3353,6 +3389,21 @@ impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
                 run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
             }
             _ => unreachable!("unsupported WOTS+C node length"),
+        }
+    }
+
+    #[inline(always)]
+    fn wasm(self, simd: S) {
+        if self.n != 16 {
+            return self.portable(simd);
+        }
+
+        // The scalar pass handles a lone chain or a short queue skipped by the two-lane pass.
+        let mut gear = Sha3PortableGear::<S, 2>::new(simd);
+        let left = run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 2);
+        if left > 0 {
+            let mut tail = Sha3PortableGear::<_, 2>::new(EmulatedScalar);
+            run_gear_lpt(&mut tail, self.jobs, self.active, left, 1);
         }
     }
 
@@ -4080,17 +4131,30 @@ mod tests {
                 assert_eq!(&got_emul[..n], &cur[..n]);
             }
 
-            // Equal lengths make every row of the precomputed table observable.
-            let mut tbl_jobs = make_jobs(12, n, true);
-            for j in &mut tbl_jobs {
-                j.start_pos = 0;
-                j.steps = 5;
+            // Equal chain lengths fill every row. An odd stride leaves one unpaired column.
+            for stride in [11, 12] {
+                let mut tbl_jobs = make_jobs(stride, n, true);
+                for j in &mut tbl_jobs {
+                    j.start_pos = 0;
+                    j.steps = 5;
+                }
+                let (tips, expected) = check_dispatch(&RunSha3Chains {
+                    jobs: &tbl_jobs,
+                    n,
+                    with_table: true,
+                });
+
+                // The two schedules must reach the same tip for each chain.
+                let mut table = vec![u32::MAX; expected.len()];
+                let mut without_table = tbl_jobs.clone();
+                sha3_run_chains(&mut tbl_jobs, n, Some((&mut table, stride)));
+                sha3_run_chains(&mut without_table, n, None);
+                assert_eq!(table, expected);
+                for (i, tip) in tips.iter().enumerate() {
+                    assert_eq!(&tbl_jobs[i].val, tip);
+                    assert_eq!(&without_table[i].val, tip);
+                }
             }
-            check_dispatch(&RunSha3Chains {
-                jobs: &tbl_jobs,
-                n,
-                with_table: true,
-            });
 
             // The first matching salt counter must be independent of the batch width.
             // For W512, prefix 8741 hits counter 71 (lane 7 of 8, lane 3 of 4, lane 2 of 3, lane 1

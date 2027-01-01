@@ -2,7 +2,7 @@ use super::{
     IV, check_length,
     message::{compress_blocks, init, leave, load},
 };
-use commonware_simd::{Operation, Simd, dispatch};
+use commonware_simd::{Operation, Simd, dispatch, emulated::EmulatedScalar};
 use core::fmt;
 use zeroize::Zeroize;
 
@@ -41,6 +41,11 @@ impl<S: Simd> Operation<S> for Blocks<'_> {
         let [lo, hi] = leave(simd, state[0]);
         simd.u32x4_store(lo, self.0);
         simd.u32x4_store(hi, &mut self.0[4..]);
+    }
+
+    #[inline(always)]
+    fn wasm(self, _: S) {
+        EmulatedScalar.execute(self)
     }
 }
 
