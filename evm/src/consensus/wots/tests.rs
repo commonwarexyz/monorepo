@@ -68,9 +68,12 @@ fn boundary_proves_mixed_votes_and_preserves_the_local_counter() {
         .prove(certificate)
         .unwrap();
     let mut verify = |chain_id, checkpoint| {
-        Light::new(&namespace(chain_id), epoch, Policy::Counter, checkpoint)
-            .unwrap()
-            .verify_certificate(&mut rng, subject, &proof, &Sequential)
+        Light::new(&namespace(chain_id), epoch, Policy::Counter, checkpoint).verify_certificate(
+            &mut rng,
+            subject,
+            &proof,
+            &Sequential,
+        )
     };
     assert!(verify(DEFAULT_CHAIN_ID, checkpoint));
     assert!(!verify(DEFAULT_CHAIN_ID + 1, checkpoint));
