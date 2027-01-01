@@ -515,6 +515,18 @@ impl Private {
         Self { scalar }
     }
 
+    /// Returns the sum of the scalars, which is computed in the storage of the result.
+    #[cfg(feature = "std")]
+    pub(crate) fn sum<'a>(scalars: impl IntoIterator<Item = &'a Scalar>) -> Self {
+        let mut sum = Secret::new(Scalar::zero());
+        sum.expose_mut(|sum| {
+            for scalar in scalars {
+                *sum += scalar;
+            }
+        });
+        Self { scalar: sum }
+    }
+
     /// Temporarily exposes the inner scalar to a closure.
     ///
     /// See [`Secret::expose`](crate::Secret::expose) for more details.

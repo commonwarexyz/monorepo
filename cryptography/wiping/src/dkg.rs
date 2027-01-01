@@ -2,7 +2,7 @@
 
 use crate::{
     recorder::freed,
-    residue::{Inconclusive, Public, Residue, Seed, residue},
+    residue::{Inconclusive, Public, Residue, Seed, nothing, residue, residue_beside},
 };
 use commonware_codec::{Copying, Decode as _, DecodeExt as _, Encode as _};
 use commonware_cryptography::{
@@ -10,7 +10,7 @@ use commonware_cryptography::{
     bls12381::{
         dkg::{
             feldman_desmedt::{
-                Dealer, DealerLog, DealerMessageError, DealerPrivMsg, DealerPubMsg, Error,
+                Dealer, DealerMessageError, DealerPrivMsg, DealerPubMsg, Error, Failure,
                 FinalizeError, Info, Logs, Output, Player, PlayerAck, Reveal, SignedDealerLog,
                 deal, observe,
             },
@@ -46,41 +46,28 @@ const N: u32 = 7;
 /// Players that a dealer may reveal the share of.
 const REVEALS: usize = 2;
 
-/// Dealers whose logs a player needs.
+/// Dealers whose logs a player needs, and coefficients of a commitment.
 const REQUIRED: usize = 5;
+
+/// The dealer that no player answers. It is the first one, so that every selection meets its log.
+const OMITTED: usize = 0;
+
+/// Another dealer.
+const DEALER: usize = 1;
 
 type Pk = ed25519::PublicKey;
 type Sk = ed25519::PrivateKey;
 
-/// The block of a commitment to a polynomial with `coefficients` coefficients.
+/// Returns the blocks of `size` coordinates that dropping `value` frees.
 ///
-/// It holds the published points, but in projective form, as the products with the secret
-/// coefficients left them. What this form reveals is not analysed.
-const fn commitment(coefficients: usize) -> Residue {
-    Residue {
-        size: coefficients * size_of::<G1>(),
-        bytes: coefficients * size_of::<G1>(),
-    }
-}
-
-/// Checks that `run` frees `count` copies of the one large block of points in `published`.
-fn assert_commitments<T: Send>(
-    coefficients: usize,
-    count: usize,
-    published: T,
-    run: impl FnOnce() + Send,
-) {
-    let size = commitment(coefficients).size;
-    let mut points = freed(|| drop(black_box(published)));
-    points.retain(|block| block.len() == size);
-    let [points] = &points[..] else {
-        panic!("one commitment is published");
-    };
-    let blocks = freed(run);
-    assert_eq!(
-        blocks.iter().filter(|block| *block == points).count(),
-        count
-    );
+/// A commitment is published, but its block has the points in projective form, as the products with
+/// the secret coefficients left them. What this form reveals is not analysed. The cases recompute
+/// the value for every secret and take out one block for each copy, which must have its exact bytes.
+fn commitments<T: Send>(coefficients: usize, value: T) -> Vec<Vec<u8>> {
+    let mut blocks = freed(|| drop(black_box(value)));
+    blocks.retain(|block| block.len() == coefficients * size_of::<G1>());
+    assert!(!blocks.is_empty());
+    blocks
 }
 
 fn keys<S: Signer>(n: u32) -> Vec<S> {
@@ -112,9 +99,8 @@ struct Dealing {
     /// The encoding of the private message of each player.
     private: Vec<Vec<u8>>,
     acks: Vec<PlayerAck<Pk>>,
-    /// The log, which reveals the share of the first [REVEALS] players.
-    ///
-    /// Nobody answers the last dealer, so its log omits the results.
+    /// The log, which reveals the share of the first [REVEALS] players. That of dealer [OMITTED]
+    /// has no results.
     log: SignedDealerLog<MinPk, Pk>,
 }
 
@@ -156,9 +142,8 @@ impl Round {
             shares,
             dealings: Vec::new(),
         };
-        let mut rng = TestRng::new(start);
         for at in 0..N as usize {
-            let (mut dealer, public, private) = round.start(&mut rng, at);
+            let (mut dealer, public, private) = round.start(at);
             let public = DealerPubMsg::decode_cfg(public.encode(), &NZU32!(N)).unwrap();
             let mut acks = Vec::new();
             for (at_player, (player, message)) in private.iter().enumerate() {
@@ -167,7 +152,7 @@ impl Round {
                     .dealer_message::<N3f1>(round.dealer(at), public.clone(), message.clone())
                     .unwrap()
                     .unwrap();
-                if at_player >= REVEALS && at + 1 < N as usize {
+                if at_player >= REVEALS && at != OMITTED {
                     dealer
                         .receive_player_ack(player.clone(), ack.clone())
                         .unwrap();
@@ -188,7 +173,7 @@ impl Round {
                 log,
             });
         }
-        round.logs.pre_verify(&mut rng, &Sequential);
+        round.logs.pre_verify(&mut TestRng::new(0), &Sequential);
         round
     }
 
@@ -203,7 +188,6 @@ impl Round {
     #[allow(clippy::type_complexity)]
     fn start(
         &self,
-        rng: &mut Seed,
         at: usize,
     ) -> (
         Dealer<MinPk, Sk>,
@@ -214,22 +198,23 @@ impl Round {
             .shares
             .as_ref()
             .map(|shares| shares.value(at).unwrap().clone());
-        Dealer::start::<N3f1>(rng, self.info.clone(), self.keys[at].clone(), share).unwrap()
+        // Each dealer has a seed of its own.
+        let mut rng = TestRng::new(self.start * 100 + at as u64);
+        Dealer::start::<N3f1>(&mut rng, self.info.clone(), self.keys[at].clone(), share).unwrap()
     }
 
-    /// Runs the first dealer. The players from `REVEALS` on answer, or nobody does.
-    fn deal(&self, answers: bool) -> SignedDealerLog<MinPk, Pk> {
-        let (mut dealer, public, private) = self.start(&mut TestRng::new(self.start), 0);
-        black_box((public, &private));
-        if answers {
-            let acks = &self.dealings[0].acks;
+    /// Runs a dealer, and returns its message and its log.
+    fn deal(&self, at: usize) -> (DealerPubMsg<MinPk>, SignedDealerLog<MinPk, Pk>) {
+        let (mut dealer, public, private) = self.start(at);
+        if at != OMITTED {
+            let acks = &self.dealings[at].acks;
             for ((player, _), ack) in private.iter().zip(acks).skip(REVEALS) {
                 dealer
                     .receive_player_ack(player.clone(), ack.clone())
                     .unwrap();
             }
         }
-        dealer.finalize::<N3f1>()
+        (public, dealer.finalize::<N3f1>())
     }
 
     /// Decodes the private message of a dealer for a player.
@@ -295,27 +280,24 @@ fn trusted(mut seed: Seed) -> (Output<MinPk, Pk>, Map<Pk, Share>) {
 
 #[test]
 fn trusted_deal() {
-    let found = residue(
+    let found = residue_beside(
+        |seed| commitments(REQUIRED, trusted(seed).0),
         |seed| vec![trusted(seed).0.encode().to_vec()],
         |seed| {
             black_box(trusted(seed));
         },
     );
-    assert_eq!(found, Ok(vec![commitment(REQUIRED)]));
-    let (output, _) = trusted(TestRng::new(0));
-    assert_commitments(REQUIRED, 1, output, || {
-        black_box(trusted(TestRng::new(0)));
-    });
+    assert_eq!(found, CLEAN);
 }
 
 /// A sharing holds no bytes that nobody wrote, because these can come from the stack.
 ///
-/// Without a cached value it has one null pointer for each player.
+/// Without a cached value it has two null pointers for each player.
 #[test]
 fn unused_cells() {
     let (output, _) = trusted(TestRng::new(0));
     let blocks = freed(|| drop(black_box(output)));
-    let cells = N as usize * size_of::<usize>();
+    let cells = N as usize * 2 * size_of::<usize>();
     assert_eq!(
         blocks
             .iter()
@@ -325,34 +307,68 @@ fn unused_cells() {
     );
 }
 
-/// A dealer leaves its commitment twice, once in the message and once in the log.
+/// Runs the dealer `AT` of a round. It leaves its commitment in the message and in the log.
+fn dealing<const AT: usize>(rounds: &'static [Round], published: Public, public: Public) {
+    let found = residue_beside(published, public, |seed| {
+        black_box(rounds[index(seed)].deal(AT));
+    });
+    assert_eq!(found, CLEAN);
+}
+
+/// The dealer publishes the shares of two players and has the acknowledgements of the others.
 #[test]
 fn dealer() {
-    for (reshare, answers) in [(false, false), (false, true), (true, true)] {
-        let rounds: &'static [Round] = if reshare { &RESHARE } else { &FRESH };
-        fn public(rounds: &'static [Round], seed: Seed) -> Vec<Vec<u8>> {
-            let round = &rounds[index(seed)];
-            let mut public = round.observe();
-            public.push(round.deal(true).encode().to_vec());
-            public.push(round.deal(false).encode().to_vec());
-            public
-        }
-        let public = if reshare {
-            |seed| public(&RESHARE, seed)
-        } else {
-            |seed| public(&FRESH, seed)
-        };
-        let run = |seed| {
-            let round = &rounds[index(seed)];
-            black_box(round.deal(answers));
-        };
-        let found = residue(public, run);
-        let expected = vec![commitment(REQUIRED), commitment(REQUIRED)];
-        assert_eq!(found, Ok(expected), "reshare {reshare} answers {answers}");
+    dealing::<DEALER>(
+        &FRESH,
+        |seed| commitments(REQUIRED, FRESH[index(seed)].deal(DEALER)),
+        |seed| FRESH[index(seed)].observe(),
+    );
+    dealing::<DEALER>(
+        &RESHARE,
+        |seed| commitments(REQUIRED, RESHARE[index(seed)].deal(DEALER)),
+        |seed| RESHARE[index(seed)].observe(),
+    );
+}
 
-        let (_, message, _) = rounds[0].start(&mut TestRng::new(rounds[0].start), 0);
-        assert_commitments(REQUIRED, 2, message, || run(TestRng::new(0)));
-    }
+/// Returns what the dealer publishes that no player answers. This includes no share.
+fn omitted(round: &Round) -> Vec<Vec<u8>> {
+    let dealing = &round.dealings[OMITTED];
+    vec![
+        dealing.public.encode().to_vec(),
+        dealing.log.encode().to_vec(),
+    ]
+}
+
+#[test]
+fn dealer_without_answers() {
+    dealing::<OMITTED>(
+        &FRESH,
+        |seed| commitments(REQUIRED, FRESH[index(seed)].deal(OMITTED)),
+        |seed| omitted(&FRESH[index(seed)]),
+    );
+    dealing::<OMITTED>(
+        &RESHARE,
+        |seed| commitments(REQUIRED, RESHARE[index(seed)].deal(OMITTED)),
+        |seed| omitted(&RESHARE[index(seed)]),
+    );
+}
+
+/// The share of any player of this dealer is secret.
+#[test]
+fn check_finds_a_share_that_was_not_revealed() {
+    let found = residue(
+        |seed| omitted(&FRESH[index(seed)]),
+        |seed| {
+            black_box(FRESH[index(seed)].dealings[OMITTED].private[0].clone());
+        },
+    );
+    assert_eq!(
+        found,
+        Ok(vec![Residue {
+            size: 32,
+            bytes: 32
+        }])
+    );
 }
 
 /// The result for a player has no space for a signature while the dealer has none.
@@ -374,7 +390,8 @@ fn dealer_without_signatures() {
         black_box(private);
         (message, dealer.finalize::<N3f1>())
     }
-    let found = residue(
+    let found = residue_beside(
+        |seed| commitments(3, start(seed)),
         |seed| {
             let (message, log) = start(seed);
             vec![message.encode().to_vec(), log.encode().to_vec()]
@@ -383,27 +400,52 @@ fn dealer_without_signatures() {
             black_box(start(seed));
         },
     );
-    assert_eq!(found, Ok(vec![commitment(3), commitment(3)]));
-
-    // Each result is a tag and a pointer to the share.
-    let blocks = freed(|| {
-        black_box(start(TestRng::new(0)));
-    });
-    let result = 2 * size_of::<usize>();
-    let results = blocks.iter().filter(|block| {
-        let tag = 1usize.to_ne_bytes();
-        block.len() == 4 * result && block.chunks(result).all(|result| result.starts_with(&tag))
-    });
-    assert_eq!(results.count(), 1);
+    assert_eq!(found, CLEAN);
 }
 
-/// A log without results has a null pointer in place of them.
+/// Writes secret bytes to the stack, where values with unused space can take them from.
+#[inline(never)]
+fn soil(secret: u64) {
+    let mut bytes = [0u8; 1 << 14];
+    TestRng::new(secret).fill_bytes(&mut bytes);
+    black_box(&mut bytes);
+}
+
+/// Selecting logs keeps the outcome of each check. Neither that of a usable log nor that of one
+/// without results has unused space, and neither has the log.
+///
+/// The first dealers have no results here, so the selection checks every log and fails.
 #[test]
-fn omitted_results() {
-    assert_eq!(
-        size_of::<DealerLog<MinPk, Pk>>(),
-        size_of::<DealerPubMsg<MinPk>>() + size_of::<usize>()
-    );
+fn unavailable_logs() {
+    let round = &FRESH[0];
+    let dealing = &round.dealings[OMITTED];
+    let found = residue(nothing, |mut seed| {
+        let secret = seed.next_u64();
+        let mut logs = Logs::<MinPk, Pk, N3f1>::new(round.info.clone());
+        for at in 0..3 {
+            soil(secret);
+            let encoded = dealing.log.encode();
+            soil(secret);
+            let log = SignedDealerLog::<MinPk, Pk>::decode_cfg(encoded, &NZU32!(N)).unwrap();
+            let (_, log) = log.check(&round.info).unwrap();
+            soil(secret);
+            logs.record(round.dealer(at), log);
+        }
+        soil(secret);
+        logs.pre_verify(&mut TestRng::new(0), &Sequential);
+        soil(secret);
+        logs.pre_verify(&mut TestRng::new(0), &Sequential);
+        let failure = observe(&mut TestRng::new(0), logs, &Sequential).unwrap_err();
+        let Failure::InsufficientLogs {
+            faults,
+            unavailable,
+            ..
+        } = &failure;
+        assert!(faults.is_empty());
+        assert_eq!(unavailable.len(), N as usize);
+        black_box(failure);
+    });
+    assert_eq!(found, CLEAN);
 }
 
 /// Gives the player the message of every dealer twice, and one that does not match.
@@ -469,7 +511,10 @@ fn restarted_player() {
             };
             let (player, _) = resume(0).unwrap();
             black_box(finalize(round, player).unwrap());
-            assert!(matches!(resume(1), Err(Error::MissingPlayerDealing)));
+            assert!(matches!(
+                resume(DEALER + 1),
+                Err(Error::MissingPlayerDealing)
+            ));
 
             let mut player = round.player(PLAYER);
             let public = round.dealings[0].public.clone();
@@ -494,7 +539,7 @@ fn revealed_player() {
         |seed| {
             let round = &FRESH[index(seed)];
             let mut player = round.player(0);
-            for at in 1..round.dealings.len() {
+            for at in DEALER + 1..round.dealings.len() {
                 let public = round.dealings[at].public.clone();
                 player
                     .dealer_message::<N3f1>(round.dealer(at), public, round.message(at, 0))
@@ -528,15 +573,10 @@ fn wiped(blocks: &[Vec<u8>], size: usize) -> usize {
         .count()
 }
 
-/// Players of the Golden rounds. More than four, so that a vector without a reservation grows.
-const GOLDEN: u32 = 5;
-
-/// Coefficients of a dealing in a Golden round.
-const GOLDEN_QUORUM: usize = 4;
-
 /// A Golden round without proofs.
 struct GoldenRound {
-    index: u64,
+    /// The randomness of the dealers starts from this number.
+    start: u64,
     keys: Vec<golden::PrivateKey>,
     info: golden::Info,
     shares: Option<Vec<Share>>,
@@ -545,9 +585,9 @@ struct GoldenRound {
 }
 
 impl GoldenRound {
-    fn new(index: u64, reshare: bool) -> Self {
-        let mut rng = TestRng::new(200);
-        let mut keys: Vec<_> = (0..GOLDEN)
+    fn new(start: u64, reshare: bool) -> Self {
+        let mut rng = TestRng::new(2_000_000);
+        let mut keys: Vec<_> = (0..N)
             .map(|_| golden::PrivateKey::random(&mut rng))
             .collect();
         keys.sort_by_key(|key| key.public());
@@ -555,20 +595,20 @@ impl GoldenRound {
 
         // An output of a round is made from its published parts.
         let (previous, shares) = if reshare {
-            let mut rng = TestRng::new(300 + index);
+            let mut rng = TestRng::new(1_000_000 + start);
             let mode = Mode::NonZeroCounter;
             let (output, shares) =
                 deal::<MinPk, _, N3f1>(&mut rng, mode, participants.clone()).unwrap();
             let encoded = (
                 (Summary::random(&mut rng), output.public().clone()),
                 (
-                    NZU32!(GOLDEN_QUORUM as u32),
+                    NZU32!(REQUIRED as u32),
                     participants.clone(),
                     participants.clone(),
                 ),
             )
                 .encode();
-            let cfg = (NZU32!(GOLDEN), ModeVersion::v0());
+            let cfg = (NZU32!(N), ModeVersion::v0());
             let output = golden::Output::decode_cfg(encoded, &cfg).unwrap();
             (Some(output), Some(shares.values().to_vec()))
         } else {
@@ -584,13 +624,13 @@ impl GoldenRound {
         )
         .unwrap();
         let mut round = Self {
-            index,
+            start,
             keys,
             info,
             shares,
             dealings: Vec::new(),
         };
-        let mut rng = TestRng::new(index);
+        let mut rng = TestRng::new(start);
         for at in 0..round.keys.len() {
             let dealing = round.deal(&mut rng, at).encoded();
             round.dealings.push(dealing[..].into());
@@ -603,11 +643,11 @@ impl GoldenRound {
         fuzz::deal_unproven(rng, &self.info, &self.keys[at], share).unwrap()
     }
 
-    /// Decodes the dealings that the dealers publish.
+    /// Decodes the dealings of the dealers that a player selects.
     fn received(&self) -> BTreeMap<golden::PublicKey, fuzz::Unproven> {
         let mut received = BTreeMap::new();
-        for (key, dealing) in self.keys.iter().zip(&self.dealings) {
-            let dealing = fuzz::Unproven::decode(dealing.to_vec().into(), NZU32!(GOLDEN));
+        for (key, dealing) in self.keys.iter().zip(&self.dealings).take(REQUIRED) {
+            let dealing = fuzz::Unproven::decode(dealing.to_vec().into(), NZU32!(N)).unwrap();
             received.insert(key.public(), dealing);
         }
         received
@@ -623,34 +663,29 @@ impl GoldenRound {
     }
 }
 
+/// Returns one round for each secret. The choice of the start is that of [rounds].
 fn golden_rounds(reshare: bool) -> Vec<GoldenRound> {
-    (0..8)
-        .map(|index| GoldenRound::new(index, reshare))
+    (40..48)
+        .map(|start| GoldenRound::new(start, reshare))
         .collect()
 }
 
 static GOLDEN_FRESH: LazyLock<Vec<GoldenRound>> = LazyLock::new(|| golden_rounds(false));
 static GOLDEN_RESHARE: LazyLock<Vec<GoldenRound>> = LazyLock::new(|| golden_rounds(true));
 
-/// Returns what the hashes of public values for the masks leave.
+/// Returns the blocks that hashing public values for the masks frees.
 ///
 /// The number of attempts that a hash takes depends on the nonce, and stays in a block. It has too
-/// few values for the public list. `pair` returns the dealer and the player of a mask.
-fn golden_hashes(
-    public: Public,
-    rounds: &'static [GoldenRound],
-    pair: fn(usize) -> (usize, usize),
-) -> Vec<Residue> {
-    let hashes = residue(public, |seed| {
-        let round = &rounds[index(seed)];
-        let keys: Vec<_> = round.keys.iter().map(|key| key.public()).collect();
-        let dealings = round.received();
-        for (dealer, player) in (0..keys.len()).map(pair) {
-            let nonce = dealings[&keys[dealer]].nonce();
-            fuzz::hash(&keys[dealer], &keys[player], &nonce);
-        }
-    });
-    hashes.unwrap()
+/// few values for the public list. `pairs` holds the dealer and the player of each mask.
+fn hashes(round: &GoldenRound, pairs: impl Iterator<Item = (usize, usize)>) -> Vec<Vec<u8>> {
+    let keys: Vec<_> = round.keys.iter().map(|key| key.public()).collect();
+    let dealings = round.received();
+    let mut blocks = Vec::new();
+    for (dealer, player) in pairs {
+        let nonce = dealings[&keys[dealer]].nonce();
+        blocks.extend(freed(|| fuzz::hash(&keys[dealer], &keys[player], &nonce)));
+    }
+    blocks
 }
 
 /// The proof of a dealing is not part of this. `zk` checks it on small circuits.
@@ -658,26 +693,33 @@ fn golden_hashes(
 fn golden_dealer() {
     fn run(rounds: &'static [GoldenRound], seed: Seed) -> fuzz::Unproven {
         let round = &rounds[index(seed)];
-        round.deal(&mut TestRng::new(round.index), 0)
+        round.deal(&mut TestRng::new(round.start), 0)
     }
-    fn check(public: Public, rounds: &'static [GoldenRound]) {
-        let mut expected = golden_hashes(public, rounds, |player| (0, player));
-        expected.push(commitment(GOLDEN_QUORUM));
-        let found = residue(public, |seed| {
+    fn published(rounds: &'static [GoldenRound], seed: Seed) -> Vec<Vec<u8>> {
+        let round = &rounds[index(seed)];
+        let mut published = hashes(round, (0..round.keys.len()).map(|player| (0, player)));
+        published.extend(commitments(
+            REQUIRED,
+            round.deal(&mut TestRng::new(round.start), 0),
+        ));
+        published
+    }
+    fn check(published: Public, public: Public, rounds: &'static [GoldenRound]) {
+        let found = residue_beside(published, public, |seed| {
             black_box(run(rounds, seed));
         });
-        assert_eq!(found, Ok(expected));
+        assert_eq!(found, CLEAN);
     }
-    check(|seed| GOLDEN_FRESH[index(seed)].observe(), &GOLDEN_FRESH);
     check(
+        |seed| published(&GOLDEN_FRESH, seed),
+        |seed| GOLDEN_FRESH[index(seed)].observe(),
+        &GOLDEN_FRESH,
+    );
+    check(
+        |seed| published(&GOLDEN_RESHARE, seed),
         |seed| GOLDEN_RESHARE[index(seed)].observe(),
         &GOLDEN_RESHARE,
     );
-
-    let published = run(&GOLDEN_FRESH, TestRng::new(0));
-    assert_commitments(GOLDEN_QUORUM, 1, published, || {
-        black_box(run(&GOLDEN_FRESH, TestRng::new(0)));
-    });
 }
 
 #[test]
@@ -687,19 +729,29 @@ fn golden_player() {
         let share = fuzz::recover_unproven(&round.info, &round.keys[1], round.received());
         black_box(share);
     }
-    fn check(public: Public, rounds: &'static [GoldenRound]) {
-        let expected = golden_hashes(public, rounds, |dealer| (dealer, 1));
-        assert_eq!(residue(public, |seed| run(rounds, seed)), Ok(expected));
+    fn published(rounds: &'static [GoldenRound], seed: Seed) -> Vec<Vec<u8>> {
+        hashes(
+            &rounds[index(seed)],
+            (0..REQUIRED).map(|dealer| (dealer, 1)),
+        )
     }
-    check(|seed| GOLDEN_FRESH[index(seed)].observe(), &GOLDEN_FRESH);
+    fn check(published: Public, public: Public, rounds: &'static [GoldenRound]) {
+        let found = residue_beside(published, public, |seed| run(rounds, seed));
+        assert_eq!(found, CLEAN);
+    }
     check(
+        |seed| published(&GOLDEN_FRESH, seed),
+        |seed| GOLDEN_FRESH[index(seed)].observe(),
+        &GOLDEN_FRESH,
+    );
+    check(
+        |seed| published(&GOLDEN_RESHARE, seed),
         |seed| GOLDEN_RESHARE[index(seed)].observe(),
         &GOLDEN_RESHARE,
     );
 
-    // One vector holds the shares of all dealers. The masked shares in the dealings have the same
-    // size and wipe themselves as well.
-    let shares = GOLDEN as usize * size_of::<Scalar>();
+    // One vector holds the shares of the selected dealers.
+    let shares = REQUIRED * size_of::<Scalar>();
     let round = &GOLDEN_FRESH[0];
     let decoded = freed(|| {
         black_box(round.received());
@@ -714,7 +766,7 @@ fn check_finds_a_share() {
     let found = residue(
         |seed| FRESH[index(seed)].observe(),
         |seed| {
-            black_box(FRESH[index(seed)].message(0, PLAYER).encode());
+            black_box(FRESH[index(seed)].message(DEALER, PLAYER).encode());
         },
     );
     assert_eq!(

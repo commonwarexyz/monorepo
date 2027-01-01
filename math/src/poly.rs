@@ -14,7 +14,6 @@ use core::{
     mem::needs_drop,
     num::NonZeroU32,
     ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign},
-    slice,
 };
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
@@ -254,7 +253,8 @@ impl<K: Random> Poly<K> {
     {
         // Clone instead of a move, so that a parameter with a destructor wipes itself.
         let mut coeffs = Vec::with_capacity(degree as usize + 1);
-        coeffs.extend_from_slice(slice::from_ref(&constant));
+        #[allow(clippy::redundant_clone)]
+        coeffs.push(constant.clone());
         for _ in 0..degree {
             coeffs.push(K::random(&mut rng));
         }

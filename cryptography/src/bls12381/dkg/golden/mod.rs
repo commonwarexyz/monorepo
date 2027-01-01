@@ -421,6 +421,19 @@ impl Info {
         }
     }
 
+    /// Draws the polynomial and the nonce of the dealer `me`, which must be part of the round.
+    fn draw(
+        &self,
+        rng: &mut impl CryptoRng,
+        me: &PublicKey,
+        share: Option<&Share>,
+    ) -> Result<(Poly<Scalar>, Summary), Error> {
+        self.dealer_index(me)?;
+        let share = self.unwrap_or_random_share(&mut *rng, share)?;
+        let poly = Poly::new_with_constant(&mut *rng, self.degree(), share);
+        Ok((poly, Summary::random(rng)))
+    }
+
     const fn num_players(&self) -> NonZeroU32 {
         // Will not panic because `Info::new` rejects empty player sets.
         NZU32!(self.players.len() as u32)
@@ -474,15 +487,9 @@ pub fn deal(
 ) -> Result<SignedDealerLog, Error> {
     check_setup(setup, info)?;
 
-    let me_pub = me.public();
-
     // Error early if this dealer shouldn't be a part of the DKG.
-    info.dealer_index(&me_pub)?;
-
-    let share = info.unwrap_or_random_share(&mut *rng, share.as_ref())?;
-    let poly = Poly::new_with_constant(&mut *rng, info.degree(), share);
-
-    let nonce = Summary::random(&mut *rng);
+    let me_pub = me.public();
+    let (poly, nonce) = info.draw(&mut *rng, &me_pub, share.as_ref())?;
     let (masks, commitments) = me.vrf_batch_checked(
         &mut *rng,
         setup,
@@ -658,11 +665,7 @@ fn recover(
     strategy: &impl Strategy,
 ) -> Private {
     let Some(weights) = weights else {
-        let mut sum = Scalar::zero();
-        for share in dealings.values() {
-            sum += share;
-        }
-        return Private::new(sum);
+        return Private::sum(dealings.values());
     };
     Private::new(
         weights
@@ -744,9 +747,12 @@ pub mod fuzz {
         }
 
         /// Decodes a dealing for at most `players` players.
-        pub fn decode(encoded: Bytes, players: NonZeroU32) -> Self {
+        pub fn decode(
+            encoded: Bytes,
+            players: NonZeroU32,
+        ) -> Result<Self, commonware_codec::Error> {
             use commonware_codec::Decode as _;
-            Self(Dealing::decode_cfg(encoded, &(players, ModeVersion::v0())).unwrap())
+            Dealing::decode_cfg(encoded, &(players, ModeVersion::v0())).map(Self)
         }
     }
 
@@ -757,23 +763,26 @@ pub mod fuzz {
         me: &PrivateKey,
         share: Option<Share>,
     ) -> Result<Unproven, Error> {
-        let share = info.unwrap_or_random_share(&mut *rng, share.as_ref())?;
-        let poly = Poly::new_with_constant(&mut *rng, info.degree(), share);
-        let nonce = Summary::random(&mut *rng);
-        let mut masks = Vec::with_capacity(info.players.len());
+        let (poly, nonce) = info.draw(rng, &me.public(), share.as_ref())?;
+        let mut values = Vec::with_capacity(info.players.len());
         for player in &info.players {
-            masks.push(send(me, player, &nonce));
+            values.push(send(me, player, &nonce));
         }
-        let masks = Map::from_parts(info.players.clone(), masks).unwrap();
+        let masks = evrf::outputs(info.players.clone(), &values);
         Dealing::reckon(info, nonce, poly, masks).map(Unproven)
     }
 
     /// Does what [play] does with the dealings that it selected.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of dealings is not the one that [play] selects.
     pub fn recover_unproven(
         info: &Info,
         me: &PrivateKey,
         dealings: BTreeMap<PublicKey, Unproven>,
     ) -> Private {
+        assert_eq!(dealings.len(), info.required_commitments().get() as usize);
         let dealings: BTreeMap<_, _> = dealings
             .into_iter()
             .map(|(dealer, dealing)| (dealer, dealing.0))
@@ -1649,6 +1658,67 @@ mod tests {
         Plan::new(1, 1, 0)
             .run(&TEST_SETUP, 42, &Sequential)
             .expect("plan should succeed");
+    }
+
+    /// The functions without a proof share the draws, the dealing and the result with the real ones.
+    #[cfg(feature = "fuzz")]
+    #[test]
+    fn unproven_round_matches() {
+        use commonware_utils::TestRng;
+
+        let me = PrivateKey::random(&mut TestRng::new(0));
+        let me_pub = me.public();
+        let players: Set<_> = [me_pub.clone()].try_into().unwrap();
+        let mut previous: Option<(Output<PublicKey>, Share)> = None;
+        for round in 0..2 {
+            let (output, share) = previous.take().unzip();
+            let info = Info::new::<N3f1>(
+                TEST_NAMESPACE,
+                round,
+                output,
+                players.clone(),
+                players.clone(),
+            )
+            .unwrap();
+            let seed = 1 + round;
+
+            // The dealing in the log is the one that the function without a proof returns.
+            let (_, log) = deal(
+                &mut TestRng::new(seed),
+                &TEST_SETUP,
+                &info,
+                &me,
+                share.clone(),
+                &Sequential,
+            )
+            .unwrap()
+            .identify(&info)
+            .unwrap();
+            let unproven = fuzz::deal_unproven(&mut TestRng::new(seed), &info, &me, share).unwrap();
+            assert_eq!(unproven.encoded(), log.dealing.encode());
+
+            // Both recover the same share.
+            let private =
+                fuzz::recover_unproven(&info, &me, BTreeMap::from([(me_pub.clone(), unproven)]));
+            let logs = BTreeMap::from([(me_pub.clone(), log)]);
+            let (output, share) = play(
+                &mut TestRng::new(seed),
+                &TEST_SETUP,
+                &info,
+                logs,
+                &me,
+                &Sequential,
+            )
+            .unwrap();
+            assert!(share.private == private);
+            previous = Some((output, share));
+        }
+
+        // Neither accepts a dealer from outside of the round.
+        let info = Info::new::<N3f1>(TEST_NAMESPACE, 0, None, players.clone(), players).unwrap();
+        let stranger = PrivateKey::random(&mut TestRng::new(9));
+        let dealt = fuzz::deal_unproven(&mut TestRng::new(0), &info, &stranger, None);
+        assert!(matches!(dealt, Err(Error::UnknownDealer(_))));
     }
 
     #[test_group("slow")]
