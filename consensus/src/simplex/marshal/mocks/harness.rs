@@ -6252,7 +6252,11 @@ pub async fn assert_cached_finalization<H: TestHarness>(
         .await
         .unwrap();
     assert_eq!(
-        cache.get_finalization_for(H::digest(block)).await.as_ref(),
+        cache
+            .get_finalization_for(H::digest(block))
+            .await
+            .unwrap()
+            .as_ref(),
         Some(finalization),
         "the finalization must be in the cache before marshal starts"
     );
