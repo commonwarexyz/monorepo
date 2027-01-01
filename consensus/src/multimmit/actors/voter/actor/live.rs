@@ -320,6 +320,7 @@ where
                     })?;
                     if serviced.final_chunk {
                         self.correlation.consumed(serviced.ticket).at(root)?;
+                        self.app.consume_custody(serviced.ticket);
                     }
                     let span = self.round_span();
                     span.in_scope(|| self.maybe_checkpoint()).at(&span)?;
@@ -613,11 +614,11 @@ where
                 if !self.finish_task(permit)? {
                     return Ok(());
                 }
-                let custody = self.app.finish_custody(id)?;
-                if matches!(custody, Custody::CancelRequested) != cancel_requested {
-                    return Err(TaskError::Accounting.into());
-                }
                 if cancel_requested {
+                    let custody = self.app.finish_custody(id)?;
+                    if !matches!(custody, Custody::CancelRequested) {
+                        return Err(TaskError::Accounting.into());
+                    }
                     let cancellation = CustodyCancellation::new(Issued::new(id, generation));
                     self.track_transition(
                         |core| core.enqueue(Input::CustodyCancelled(cancellation)),
@@ -627,16 +628,23 @@ where
                 }
                 match verdict {
                     Some(true) => {}
-                    Some(false) => return Err(Fatal::Automaton),
-                    None => return Err(Fatal::Closed),
+                    Some(false) => {
+                        let _ = self.app.finish_custody(id);
+                        return Err(Fatal::Automaton);
+                    }
+                    None => {
+                        let _ = self.app.finish_custody(id);
+                        return Err(Fatal::Closed);
+                    }
                 }
                 let completed = info_span!(parent: &trace.span, "multimmit.voter.custody.complete");
                 completed.in_scope(|| {
                     let completion = CustodyCompletion::new(Issued::new(id, generation), header);
-                    self.track_transition(
+                    let ticket = self.track_transition(
                         |core| core.enqueue(Input::BlockCustodied(completion)),
                         &trace.root,
                     )?;
+                    self.app.mark_custody_queued(id, ticket)?;
                     Ok(())
                 })
             }
@@ -644,9 +652,9 @@ where
                 if !self.finish_task(permit)? {
                     return Ok(());
                 }
-                if matches!(
+                if !matches!(
                     self.app.finish_custody(cancellation.issued().id())?,
-                    Custody::Running(_)
+                    Custody::CancelRequested
                 ) {
                     return Err(TaskError::Accounting.into());
                 }

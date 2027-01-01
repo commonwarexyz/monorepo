@@ -19,7 +19,7 @@ use crate::{
             job::Issued,
             producer::{
                 BuildCompletion, BuildOutcome, CustodyCancellation, CustodyCompletion,
-                ProductionTimer,
+                CustodyOutcome, ProductionTimer,
             },
             resolution::{CertificateCompletion, Refusal, ResolutionCompletion, ViewRequirement},
             scheduler::WorkKey,
@@ -123,11 +123,16 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         &mut self,
         completion: CustodyCompletion<H::Digest>,
     ) -> Result<Step<S, H::Digest>, StepError> {
-        if !self.chain.complete_custody(completion)? {
-            return Ok(Step::stale());
-        }
+        let status = match self
+            .chain
+            .complete_custody(completion, self.durable.state.generation)?
+        {
+            CustodyOutcome::Stale => return Ok(Step::stale()),
+            CustodyOutcome::SettledCancellation => StepStatus::StaleCompletion,
+            CustodyOutcome::Accepted => StepStatus::Accepted,
+        };
         self.wake_components();
-        Ok(Step::from(StepStatus::Accepted))
+        Ok(Step::from(status))
     }
 
     pub(super) fn complete_custody_cancellation(

@@ -496,7 +496,8 @@ impl<H: Hasher, S: Scheme> Driver<H, S> {
     /// # Panics
     ///
     /// Panics if the newest checkpoint cut and the events after it recover another state than the
-    /// whole journal does.
+    /// whole journal does, or if the journal holds every event the machine applied and recovers
+    /// another state than the machine reached.
     pub fn crash_and_restore(&mut self) -> Result<Step<S, H::Digest>, DriverError> {
         let replay = |checkpoint: &Snapshot<S, H::Digest>, covered| {
             let mut machine = Machine::<H, S>::restore(self.profile.clone(), checkpoint.clone())?;
@@ -506,6 +507,10 @@ impl<H: Hasher, S: Scheme> Driver<H, S> {
             Ok::<_, ReplayError>(machine)
         };
         let mut machine = replay(&self.checkpoint, 0)?;
+        let live = self.machine.live_snapshot_for_test();
+        if live.cursor() == self.journal_cursor() {
+            assert!(machine.live_snapshot_for_test() == live);
+        }
         if let Some((cut, covered)) = &self.cut {
             let compacted = replay(cut, *covered)?;
             assert!(compacted.live_snapshot_for_test() == machine.live_snapshot_for_test());
