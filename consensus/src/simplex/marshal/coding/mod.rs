@@ -2147,7 +2147,8 @@ mod tests {
                 (),
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             drop(
                 cache
                     .put_finalization(round, block.digest(), &finalization)

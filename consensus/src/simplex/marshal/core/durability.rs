@@ -8,7 +8,7 @@ use crate::types::{Height, Round};
 use commonware_runtime::Handle;
 use commonware_storage::Error as StorageError;
 use futures::{FutureExt as _, future::BoxFuture, stream::FuturesUnordered, try_join};
-use std::{collections::BTreeMap, future::Future};
+use std::{collections::BTreeMap, fmt::Display, future::Future};
 use tracing::{Instrument as _, debug, info_span};
 
 /// Applies marshal's fatal policy when awaiting a durable-sync [`Handle`].
@@ -67,19 +67,25 @@ pub(super) fn written<T>(
     result: Result<T, impl StorageError>,
     name: &'static str,
 ) -> Result<T, Interrupted> {
-    match result {
-        Ok(store) => Ok(store),
-        Err(err) if err.is_closed_or_aborted() => {
-            debug!(name, "runtime shutdown before write completed");
-            Err(Interrupted)
+    result.map_err(storage_error(format_args!("failed to write {name}")))
+}
+
+/// Classify errors while each store still exposes its own error type.
+pub(super) fn storage_error<E: StorageError>(
+    operation: impl Display,
+) -> impl FnOnce(E) -> Interrupted {
+    move |error| {
+        if error.is_closed_or_aborted() {
+            return Interrupted;
         }
-        Err(err) => panic!("failed to write {name}: {err}"),
+        panic!("{operation}: {error}");
     }
 }
 
 /// A storage operation or application acknowledgement was interrupted.
-#[derive(Debug)]
-pub(crate) struct Interrupted;
+#[derive(Debug, thiserror::Error)]
+#[error("marshal interrupted")]
+pub struct Interrupted;
 
 /// A report is durable only once every write it covers succeeds.
 pub(super) async fn observe(

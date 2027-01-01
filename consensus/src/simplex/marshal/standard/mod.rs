@@ -174,6 +174,7 @@ mod tests {
     use std::{
         collections::BTreeMap,
         marker::PhantomData,
+        net::Ipv4Addr,
         num::{NonZeroU32, NonZeroU64, NonZeroUsize},
         panic::AssertUnwindSafe,
         sync::{
@@ -821,6 +822,7 @@ mod tests {
             (),
         )
         .await
+        .unwrap()
     }
 
     // Writes a block directly into the cache's per-epoch notarized storage,
@@ -2118,6 +2120,29 @@ mod tests {
         });
     }
 
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6793.
+    /// An epoch scan failure stops startup with its cause before any archive opens.
+    #[test]
+    #[should_panic(expected = "verified-metadata: io error: injected storage fault")]
+    fn issue_6793_regression() {
+        deterministic::Runner::default().start(|context| async move {
+            let faults = context.storage();
+            let cache = init_seed_cache(context, "scan").await;
+            faults.set_scan_rate(Some(probability!(1.0)));
+            cache.load_persisted_epochs().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn closed_epoch_scan_interrupts_startup() {
+        deterministic::Runner::default().orchestrate(|world| async move {
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let cache = init_seed_cache(host.context(), "scan").await;
+            host.crash();
+            assert!(cache.load_persisted_epochs().await.is_err());
+        });
+    }
+
     // Verifies that cache::Manager::load_persisted_epochs re-opens epoch
     // archives from disk, making blocks written in a prior session findable
     // via find_block after restart.
@@ -2147,7 +2172,8 @@ mod tests {
                     (),
                     (),
                 )
-                .await;
+                .await
+                .unwrap();
                 let (_mgr, handle) = mgr.put_notarized(round, digest, &block).await.unwrap();
                 handle.await.expect("failed to sync block");
             }
@@ -2160,14 +2186,15 @@ mod tests {
                 (),
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(
                 mgr.find_block_matching(digest, |_| true).await,
                 None,
                 "cache should not find block before loading persisted epochs"
             );
 
-            mgr = mgr.load_persisted_epochs().await;
+            mgr = mgr.load_persisted_epochs().await.unwrap();
             assert_eq!(
                 mgr.find_block_matching(digest, |_| true)
                     .await
@@ -2255,7 +2282,7 @@ mod tests {
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let mut cache = init_seed_cache(context, PREFIX).await;
             cache.restore_view_floor(recorded);
-            cache = cache.load_persisted_epochs().await;
+            cache = cache.load_persisted_epochs().await.unwrap();
             let next = Round::new(epoch.next(), View::new(5));
             let rounds = VIEWS.map(|view| Round::new(epoch, View::new(view)));
             for round in rounds.into_iter().chain([next]) {
@@ -2308,7 +2335,8 @@ mod tests {
             let cache = init_seed_cache(storage.child("restart"), prefix)
                 .await
                 .load_persisted_epochs()
-                .await;
+                .await
+                .unwrap();
             assert!(cache.find_block_matching(digest, |_| true).await.is_some());
             let cache = cache.prune_by_view(floor).await;
             assert!(cache.find_block_matching(digest, |_| true).await.is_none());
@@ -2384,7 +2412,8 @@ mod tests {
                     (),
                     (),
                 )
-                .await;
+                .await
+                .unwrap();
                 let _mgr = mgr.put_finalization(round, digest, &finalization).await;
             }
 
@@ -2394,8 +2423,9 @@ mod tests {
                 (),
                 (),
             )
-            .await;
-            let mgr = mgr.load_persisted_epochs().await;
+            .await
+            .unwrap();
+            let mgr = mgr.load_persisted_epochs().await.unwrap();
             assert!(
                 mgr.get_finalization_for(digest).await.is_some(),
                 "cached finalization must survive restart"
@@ -2510,7 +2540,8 @@ mod tests {
                     (),
                     (),
                 )
-                .await;
+                .await
+                .unwrap();
                 let _mgr = mgr
                     .put_finalization(far_round, far.digest(), &far_finalization)
                     .await;
@@ -2524,8 +2555,10 @@ mod tests {
                 (),
             )
             .await
+            .unwrap()
             .load_persisted_epochs()
-            .await;
+            .await
+            .unwrap();
             assert_eq!(opened_cache_epochs(&context, "reopen"), vec![64]);
 
             // A late notarization for skipped epoch 10 opens that epoch's cache.
@@ -2553,8 +2586,10 @@ mod tests {
                 (),
             )
             .await
+            .unwrap()
             .load_persisted_epochs()
-            .await;
+            .await
+            .unwrap();
             assert_eq!(opened_cache_epochs(&context, "again"), vec![10, 64]);
             assert!(mgr.get_notarization(old_round).await.is_some());
             assert!(mgr.get_finalization_for(far.digest()).await.is_some());
@@ -2626,7 +2661,8 @@ mod tests {
                         (),
                         (),
                     )
-                    .await;
+                    .await
+                    .unwrap();
                     let _mgr = mgr.put_finalization(round, digest, &finalization).await;
                 }
 
@@ -2664,8 +2700,10 @@ mod tests {
                     (),
                 )
                 .await
+                .unwrap()
                 .load_persisted_epochs()
-                .await;
+                .await
+                .unwrap();
                 assert_eq!(opened_cache_epochs(&context, "reopen"), vec![64]);
 
                 // A prune past the epoch finishes retiring it.
@@ -2739,6 +2777,7 @@ mod tests {
                         (),
                     )
                     .await
+                    .unwrap()
                     .put_finalization(round, digest, &finalization)
                     .await;
 
@@ -2770,8 +2809,10 @@ mod tests {
                     (),
                 )
                 .await
+                .unwrap()
                 .load_persisted_epochs()
                 .await
+                .unwrap()
                 .prune_by_view(pruned)
                 .await;
                 for partition in partitions {
@@ -2831,7 +2872,8 @@ mod tests {
                     (),
                     (),
                 )
-                .await;
+                .await
+                .unwrap();
                 let (mgr, handle) = mgr
                     .put_notarization(round, digest, &notarization)
                     .await
@@ -2847,8 +2889,9 @@ mod tests {
                 (),
                 (),
             )
-            .await;
-            let mgr = mgr.load_persisted_epochs().await;
+            .await
+            .unwrap();
+            let mgr = mgr.load_persisted_epochs().await.unwrap();
             assert!(
                 mgr.get_notarization(round).await.is_some(),
                 "notarization covered by the barrier must be durable"

@@ -50,6 +50,8 @@ pub(crate) mod cache;
 mod certified;
 mod delivery;
 pub(crate) mod durability;
+#[commonware_macros::stability(ALPHA)]
+pub use durability::Interrupted;
 mod floor;
 pub use floor::{Cutoff, Floor, Processed};
 mod staged;
