@@ -3986,9 +3986,7 @@ mod tests {
                 .await
                 .expect("Failed to initialize archive");
 
-            // Same key stored at two different indices. Distinct values only
-            // to make it observable which entry wins; a real caller would
-            // store the same value (e.g. the same block) at both indices.
+            // Two encodings of the same object can share a key across indices.
             let key = test_key("dupe-key");
             archive = archive.put(2, key.clone(), &20).await.unwrap();
             archive = archive.put(5, key.clone(), &50).await.unwrap();
@@ -3999,9 +3997,33 @@ mod tests {
             assert!(archive.get(Identifier::Key(&key)).await.unwrap().is_some());
             assert!(archive.has(Identifier::Key(&key)).await.unwrap());
 
+            // Limit the count without merging records that share a key.
+            assert_eq!(archive.count_key_candidates(&key, 1), 1);
+            assert_eq!(archive.count_key_candidates(&key, 2), 2);
+
+            // A selective lookup can reach either value in any index order.
+            for expected in [20, 50] {
+                let selected = archive
+                    .find_map_by_key(&key, None, |value| (value == expected).then_some(value))
+                    .await
+                    .unwrap();
+                assert_eq!(selected, Some(expected));
+            }
+
+            // Restricting the lookup must exclude another index under the same key.
+            assert_eq!(
+                archive.find_map_by_key(&key, Some(5), Some).await.unwrap(),
+                Some(50)
+            );
+            assert_eq!(
+                archive.find_map_by_key(&key, Some(4), Some).await.unwrap(),
+                None
+            );
+
             // Prune the earlier index (section 2). The later index must be
             // the sole surviving answer.
             archive = archive.prune(3).await.unwrap();
+            assert_eq!(archive.count_key_candidates(&key, 2), 1);
             let got = archive.get(Identifier::Key(&key)).await.unwrap();
             assert_eq!(
                 got,
@@ -4010,8 +4032,17 @@ mod tests {
             );
             assert!(archive.has(Identifier::Key(&key)).await.unwrap());
 
+            assert_eq!(
+                archive
+                    .find_map_by_key(&key, None, |value| (value == 20).then_some(value))
+                    .await
+                    .unwrap(),
+                None
+            );
+
             // Prune past the later index too, so nothing survives.
             let archive = archive.prune(6).await.unwrap();
+            assert_eq!(archive.count_key_candidates(&key, 2), 0);
             assert_eq!(archive.get(Identifier::Key(&key)).await.unwrap(), None);
             assert!(!archive.has(Identifier::Key(&key)).await.unwrap());
         });
