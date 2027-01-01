@@ -54,14 +54,6 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         self.inner.leaves()
     }
 
-    /// Retain the live ancestors past the parent, up to the first dropped weak link.
-    ///
-    /// The batch holds its parent itself. Holding these keeps the records of committed ancestors
-    /// with the merkleized batch. Uncommitted ancestors' records stay with it regardless.
-    pub(crate) fn retain_ancestors(&self) -> Vec<Arc<batch::MerkleizedBatch<F, D, S>>> {
-        self.inner.retain_ancestors()
-    }
-
     /// Consume this batch and produce an immutable [`batch::MerkleizedBatch`] with computed root.
     pub fn merkleize(
         self,

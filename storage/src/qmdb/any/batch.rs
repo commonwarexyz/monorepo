@@ -3067,8 +3067,7 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
     /// holds that ancestor's writes and every older layer's, and an older retained diff could
     /// return a value the database has since overwritten.
     ///
-    /// A reachable applied ancestor can still answer reads from memory. Keep
-    /// every diff for bounded initialization, which can reopen an earlier tip.
+    /// A reachable applied ancestor can still answer reads from memory.
     fn read_diffs(&self, db_size: Location<F>) -> impl Iterator<Item = &DiffSlice<U::Key, F>> {
         let mut reachable = iter::once_with(|| self.ancestors()).flatten();
         iter::once(self.diff.as_slice()).chain(
@@ -9794,8 +9793,9 @@ pub(crate) mod tests {
         });
     }
 
-    /// Reopening at the seed restores an earlier tip. Applying the child
-    /// must replay the grandparent before replacing the grandparent's write.
+    /// A staged read through a reachable, already applied grandparent resolves to the grandparent's
+    /// write, which the child records as the location it replaces. The child applies to the
+    /// database at the grandparent's tip.
     macro_rules! staged_read_through_reachable_applied_grandparent {
         ($name:ident, $db:ty) => {
             #[test]
@@ -9804,7 +9804,7 @@ pub(crate) mod tests {
                 runner.start(|context| async move {
                     type TestDb = $db;
                     let config = fixed_db_config::<OneCap>("reachable-applied-grandparent");
-                    let db = TestDb::init(context.child("initial"), config.clone(), None)
+                    let db = TestDb::init(context.child("initial"), config, None)
                         .await
                         .unwrap();
                     let v = |n: u8| Sha256::fill(n);
@@ -9851,14 +9851,8 @@ pub(crate) mod tests {
                     assert!(write.parent_loc().is_some_and(|loc| loc < boundary));
                     assert_eq!(entry.parent_loc(), Some(grandparent_loc));
 
-                    // Return the database to the chain's recorded boundary and apply the child
-                    // there. That applies the grandparent and the parent as well.
-                    let db = db.commit().await.unwrap();
-                    drop(db);
-                    let db = TestDb::init(context.child("reinit"), config, Some(boundary))
-                        .await
-                        .unwrap();
-                    assert_eq!(db.bounds().end, boundary);
+                    // Apply the child to the database at the grandparent's tip. That applies the
+                    // parent as well.
                     assert_eq!(child.get(&key, &db).await.unwrap(), Some(v(21)));
                     let db = db.apply_batch(child).await.unwrap();
                     assert_eq!(db.get(&key).await.unwrap(), Some(v(21)));
