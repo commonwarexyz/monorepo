@@ -399,8 +399,8 @@ impl<H: StretchFamily, P: Parameters> QuorumVariant for Sugar<H, P> {
         soundness::is_sound(
             participants,
             slots,
-            NonZeroU32::new(P::WORD_BITS).expect("WORD_BITS must be at least one"),
-            NonZeroU32::new(P::STRETCH_STEPS).expect("STRETCH_STEPS must be at least one"),
+            const { NonZeroU32::new(P::WORD_BITS).expect("WORD_BITS must be at least one") },
+            const { NonZeroU32::new(P::STRETCH_STEPS).expect("STRETCH_STEPS must be at least one") },
             P::MIN_OVERLAP,
             P::SPLIT_MARGIN_BITS,
         )
@@ -667,7 +667,7 @@ fn derive_positions<V: Variant>(
     let rank = raw & mask;
     unrank::positions(
         rank,
-        NonZeroUsize::new(V::L).expect("a Sugar profile must have at least one chain"),
+        const { NonZeroUsize::new(V::L).expect("a Sugar profile must have at least one chain") },
         V::W,
         V::VERIFY_STEPS,
         out,
