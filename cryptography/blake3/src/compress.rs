@@ -1127,6 +1127,9 @@ impl<S: Simd> Operation<S> for CompressBlock64RootOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) -> [u8; 32] {
+        if S::U32_LANES < 4 {
+            return hash_single_chunk_scalar(&IV, self.block, 0, 0, true);
+        }
         let cv0 = simd.u32x4_load(&IV[0..4]);
         let cv1 = simd.u32x4_load(&IV[4..8]);
         let (o0, o1) = compress_block_u32x4(
@@ -1146,8 +1149,8 @@ impl<S: Simd> Operation<S> for CompressBlock64RootOp<'_> {
     }
 
     #[inline(always)]
-    fn wasm(self, simd: S) -> Self::Output {
-        simd.execute(HashSingleChunkRootOp { input: self.block })
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
     }
 
     #[inline(always)]
