@@ -368,7 +368,7 @@ pub struct EpochTreeCore<K: EpochKeyEngine, E: EpochConfig> {
     /// Registered subtree roots, padded with empty commitments past `active_roots`.
     roots: Vec<K::PublicKey>,
     /// Number of leading subtrees backed by real keys from `seed`.
-    active_roots: NonZeroUsize,
+    active_roots: usize,
     /// Lets height-zero signing skip key recovery against `roots`. Non-zero-height subtrees always
     /// verify their root whenever rebuilt.
     verified_roots: bool,
@@ -381,6 +381,11 @@ pub struct EpochTreeCore<K: EpochKeyEngine, E: EpochConfig> {
 }
 
 impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
+    /// Builds all subtrees in parallel using `strategy`.
+    pub fn build_parallel(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
+        Self::build_roots(seed, label, E::NUM_ROOTS, strategy)
+    }
+
     /// Builds `active_roots` subtrees and fills unused entries with distinct empty commitments.
     ///
     /// # Panics
@@ -392,10 +397,25 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
         active_roots: NonZeroUsize,
         strategy: &impl Strategy,
     ) -> Self {
-        let count = active_roots.get();
+        Self::build_roots(seed, label, active_roots.get(), strategy)
+    }
+
+    /// Builds the first `active_roots` subtrees and pads the rest with empty commitments.
+    fn build_roots(
+        seed: [u8; SEED_LEN],
+        label: Label,
+        active_roots: usize,
+        strategy: &impl Strategy,
+    ) -> Self {
+        const {
+            assert!(
+                E::NUM_ROOTS.is_power_of_two(),
+                "NUM_ROOTS must be a power of two"
+            );
+        }
         assert!(
-            count <= E::NUM_ROOTS,
-            "active_roots must not exceed E::NUM_ROOTS"
+            active_roots >= 1 && active_roots <= E::NUM_ROOTS,
+            "active_roots must be in 1..=E::NUM_ROOTS"
         );
 
         let mut roots = Vec::with_capacity(E::NUM_ROOTS);
@@ -404,10 +424,11 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
         if E::SUBTREE_HEIGHT == 0 {
             // With one slot per root, each public key is its own root, so derive the keys in
             // batches.
-            let chunks = strategy.map_collect_vec((0..count).step_by(KEYGEN_LEAF_CHUNK), |start| {
-                let len = (count - start).min(KEYGEN_LEAF_CHUNK);
-                K::public_keys_batch(&seed, label, Widen::widen(start), len)
-            });
+            let chunks =
+                strategy.map_collect_vec((0..active_roots).step_by(KEYGEN_LEAF_CHUNK), |start| {
+                    let len = (active_roots - start).min(KEYGEN_LEAF_CHUNK);
+                    K::public_keys_batch(&seed, label, Widen::widen(start), len)
+                });
             for chunk in chunks {
                 roots.extend(chunk);
             }
@@ -421,8 +442,8 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             {
                 initial_subtree = FlatSubtree::<K, E>::build(&seed, label, 0);
                 roots.push(initial_subtree.root());
-                if count > 1 {
-                    let tail_roots = strategy.map_collect_vec(1..count, |r| {
+                if active_roots > 1 {
+                    let tail_roots = strategy.map_collect_vec(1..active_roots, |r| {
                         compute_subtree_root::<K, E>(&seed, label, r)
                     });
                     roots.extend(tail_roots);
@@ -430,15 +451,13 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             }
             #[cfg(not(feature = "std"))]
             {
-                roots.extend(
-                    strategy.map_collect_vec(0..count, |r| {
-                        compute_subtree_root::<K, E>(&seed, label, r)
-                    }),
-                );
+                roots.extend(strategy.map_collect_vec(0..active_roots, |r| {
+                    compute_subtree_root::<K, E>(&seed, label, r)
+                }));
             }
         }
 
-        for r in count..E::NUM_ROOTS {
+        for r in active_roots..E::NUM_ROOTS {
             roots.push(empty_subtree_root::<K>(&label, r as u32));
         }
 
@@ -455,6 +474,19 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
         }
     }
 
+    /// Restores a full tree from its seed and registered roots.
+    ///
+    /// Returns `None` if `roots` does not hold `E::NUM_ROOTS` entries, any root is an empty
+    /// commitment, or the first subtree does not match its root. Signers check each later subtree
+    /// when they use it.
+    pub fn from_roots(
+        seed: [u8; SEED_LEN],
+        label: Label,
+        roots: Vec<K::PublicKey>,
+    ) -> Option<Self> {
+        Self::from_roots_count(seed, label, roots, E::NUM_ROOTS)
+    }
+
     /// Restores a tree with signing limited to the first `active_roots` subtrees.
     ///
     /// Returns `None` if `roots` does not hold `E::NUM_ROOTS` entries, `active_roots` exceeds that
@@ -466,11 +498,26 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
         roots: Vec<K::PublicKey>,
         active_roots: NonZeroUsize,
     ) -> Option<Self> {
-        let count = active_roots.get();
-        if roots.len() != E::NUM_ROOTS || count > E::NUM_ROOTS {
+        Self::from_roots_count(seed, label, roots, active_roots.get())
+    }
+
+    /// Restores a tree for the first `active_roots` subtrees after validating the root list.
+    fn from_roots_count(
+        seed: [u8; SEED_LEN],
+        label: Label,
+        roots: Vec<K::PublicKey>,
+        active_roots: usize,
+    ) -> Option<Self> {
+        const {
+            assert!(
+                E::NUM_ROOTS.is_power_of_two(),
+                "NUM_ROOTS must be a power of two"
+            );
+        }
+        if roots.len() != E::NUM_ROOTS || active_roots == 0 || active_roots > E::NUM_ROOTS {
             return None;
         }
-        if (0..count).any(|r| roots[r] == empty_subtree_root::<K>(&label, r as u32)) {
+        if (0..active_roots).any(|r| roots[r] == empty_subtree_root::<K>(&label, r as u32)) {
             return None;
         }
 
@@ -483,7 +530,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             label,
             roots,
             active_roots,
-            verified_roots: E::SUBTREE_HEIGHT > 0 || count == 1,
+            verified_roots: E::SUBTREE_HEIGHT > 0 || active_roots == 1,
             #[cfg(feature = "std")]
             initial_subtree,
             #[cfg(not(feature = "std"))]
@@ -502,13 +549,13 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
     }
 
     /// Returns the number of active subtrees backed by real keys.
-    pub const fn active_roots(&self) -> NonZeroUsize {
+    pub const fn active_roots(&self) -> usize {
         self.active_roots
     }
 
     /// Returns the maximum number of signing slots available in this tree.
     pub const fn max_slots(&self) -> usize {
-        self.active_roots.get() * slots_per_root::<E>()
+        self.active_roots * slots_per_root::<E>()
     }
 }
 
@@ -705,7 +752,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> SignerState<K, E> {
     /// Opens signing state for `index` from `tree`.
     fn new(index: Participant, tree: EpochTreeCore<K, E>) -> Self {
         let max_slots = u32::try_from(tree.max_slots()).expect("the slot count must fit in u32");
-        let active_roots = tree.active_roots.get();
+        let active_roots = tree.active_roots;
         #[cfg(feature = "std")]
         let sliding = Mutex::new(SlidingState::new(tree.initial_subtree, active_roots));
         Self {

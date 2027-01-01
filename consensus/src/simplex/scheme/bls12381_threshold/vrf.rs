@@ -1185,32 +1185,6 @@ impl<N: Array, V: Variant> certificate::Attester for Scheme<N, V> {
     fn is_batchable() -> bool {
         true
     }
-
-    fn is_shrinkable<D: Digest>(
-        &self,
-        _subject: Subject<'_, D>,
-        _certificate: &Self::Certificate,
-    ) -> bool {
-        false
-    }
-
-    fn shrink<'a, R, D, I, J>(
-        &self,
-        _rng: &mut R,
-        _subject: Subject<'_, D>,
-        certificate: Self::Certificate,
-        _pending: I,
-        _verified: J,
-        _strategy: &impl Strategy,
-    ) -> (Self::Certificate, Vec<Participant>)
-    where
-        R: CryptoRng,
-        D: Digest,
-        I: IntoIterator<Item = Attestation<Self>>,
-        J: IntoIterator<Item = &'a Attestation<Self>>,
-    {
-        (certificate, Vec::new())
-    }
 }
 
 impl<N: Array, V: Variant> certificate::Signer for Scheme<N, V> {

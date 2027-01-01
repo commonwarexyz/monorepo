@@ -855,7 +855,6 @@ macro_rules! impl_certificate_individual {
             fn is_batchable() -> bool {
                 $crate::impl_certificate_individual!(@mode $mode, single { false } batch { true })
             }
-
         }
 
         impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Signer

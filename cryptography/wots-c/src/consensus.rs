@@ -561,9 +561,9 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
 
     /// Builds all subtrees, using `strategy` to generate them in parallel.
     pub fn build_parallel(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
-        let active_roots =
-            NonZeroUsize::new(E::NUM_ROOTS).expect("NUM_ROOTS must be a power of two");
-        Self::build_prefix(seed, label, active_roots, strategy)
+        Self {
+            core: EpochTreeCore::build_parallel(seed, label, strategy),
+        }
     }
 
     /// Builds `active_roots` subtrees and fills unused entries with distinct empty commitments.
@@ -589,9 +589,9 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     /// registered root. Signers check each later subtree when they use it, and a mismatch disables
     /// the signer.
     pub fn from_roots(seed: [u8; SEED_LEN], roots: EpochRoots<V, E>) -> Option<Self> {
-        let active_roots =
-            NonZeroUsize::new(E::NUM_ROOTS).expect("NUM_ROOTS must be a power of two");
-        Self::from_roots_prefix(seed, roots, active_roots)
+        Some(Self {
+            core: EpochTreeCore::from_roots(seed, roots.label, roots.roots)?,
+        })
     }
 
     /// Restores a tree with signing limited to the first `active_roots` subtrees.
@@ -619,7 +619,7 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     }
 
     /// Returns the number of active subtrees backed by real WOTS+C keys.
-    pub const fn active_roots(&self) -> NonZeroUsize {
+    pub const fn active_roots(&self) -> usize {
         self.core.active_roots()
     }
 
