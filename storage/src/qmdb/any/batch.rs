@@ -9,7 +9,7 @@ use crate::{
     index::{Ordered as OrderedIndex, Unordered as UnorderedIndex},
     journal::{
         authenticated,
-        contiguous::{Contiguous, Mutable},
+        contiguous::{Contiguous, Mutable, variable},
     },
     merkle::{Family, Location, Proof},
     qmdb::{
@@ -657,6 +657,10 @@ type AncestorBatch<F, H, U, S> = Arc<MerkleizedBatch<F, H, U, S>>;
 
 /// Result of merkleizing a batch.
 type MerkleizeResult<F, H, U, S> = Result<Arc<MerkleizedBatch<F, H, U, S>>, crate::qmdb::Error<F>>;
+
+/// The merkleized batch and any pending encoding job.
+type WithEncoding<F, H, U, S, Job> =
+    Result<(Arc<MerkleizedBatch<F, H, U, S>>, Option<Job>), crate::qmdb::Error<F>>;
 
 /// Batch-infrastructure state used during merkleization.
 ///
@@ -1405,7 +1409,14 @@ where
         mut floor: Location<F>,
         metadata: Option<U::Value>,
         db: Compatible<'_, Db<F, E, C, I, H, U, S, N>>,
-    ) -> MerkleizeResult<F, H, U, S>
+        encoder: Option<variable::Encoder>,
+    ) -> WithEncoding<
+        F,
+        H,
+        U,
+        S,
+        impl Future<Output = Result<(), crate::journal::Error>> + Send + 'static,
+    >
     where
         E: Context,
         C: Contiguous<Item = Operation<F, U>>,
@@ -1453,11 +1464,9 @@ where
         let leaves = commit_loc + 1;
         let inactive_peaks = F::inactive_peaks(leaves, floor);
 
-        // Leaf and node hashing dominate merkleization, so run them as one job through the
-        // strategy (see `Journal::merkleize`).
-        let (journal, root) = db
+        let (journal, root, encoding) = db
             .log
-            .merkleize(self.journal_batch, ops, inactive_peaks)
+            .merkleize_with_encoding(self.journal_batch, ops, inactive_peaks, encoder)
             .await?;
         if let Some(job) = diff_sort {
             diff = job.await;
@@ -1498,7 +1507,7 @@ where
                 "retained diffs must have retained operations"
             );
         }
-        Ok(batch)
+        Ok((batch, encoding))
     }
 }
 
@@ -2460,7 +2469,9 @@ where
         // Advance the floor and emit any deferred decisions.
         let (floor, decided) = m.walk(&mut walked, policy, prefetched, source, db).await?;
         walked.emit(decided);
-        m.finish(walked, floor, metadata, db).await
+        m.finish(walked, floor, metadata, db, None)
+            .await
+            .map(|(batch, _)| batch)
     }
 }
 
@@ -2537,11 +2548,33 @@ where
     /// updates also skip the index probe) and walking the floor with `policy` over the candidates
     /// `source` supplies under the [`Candidates`] contract.
     pub(crate) async fn walk_floor_and_merkleize<T: Candidates<F>, P>(
-        mut self,
+        self,
         staged_updates: StagedUpdates<F, update::Ordered<K, V>>,
         source: T,
         policy: &mut P,
     ) -> MerkleizeResult<F, H, update::Ordered<K, V>, S>
+    where
+        P: Policy<F, K, V::Value>,
+    {
+        self.walk_floor_and_merkleize_with(staged_updates, source, policy, None)
+            .await
+            .map(|(batch, _)| batch)
+    }
+
+    /// Optionally prepare the journal append alongside hashing.
+    pub(crate) async fn walk_floor_and_merkleize_with<T: Candidates<F>, P>(
+        mut self,
+        staged_updates: StagedUpdates<F, update::Ordered<K, V>>,
+        source: T,
+        policy: &mut P,
+        encoder: Option<variable::Encoder>,
+    ) -> WithEncoding<
+        F,
+        H,
+        update::Ordered<K, V>,
+        S,
+        impl Future<Output = Result<(), crate::journal::Error>> + Send + 'static,
+    >
     where
         P: Policy<F, K, V::Value>,
     {
@@ -2558,7 +2591,7 @@ where
         let (floor, decided) = m.walk(&mut walked, policy, prefetched, source, db).await?;
         let decided = m.repair_links(&walked, decided, db).await?;
         walked.emit(decided);
-        m.finish(walked, floor, metadata, db).await
+        m.finish(walked, floor, metadata, db, encoder).await
     }
 
     /// Emit ordered mutations with their successors in the resulting key set.

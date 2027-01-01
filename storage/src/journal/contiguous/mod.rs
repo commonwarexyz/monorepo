@@ -416,6 +416,21 @@ pub trait Mutable: Contiguous + Sized {
         items: Many<'_, Self::Item>,
     ) -> impl std::future::Future<Output = Result<(Self, u64), Error>> + Send;
 
+    /// Append entries encoded by a variable journal, returning the last appended position.
+    ///
+    /// Journals that do not support this format return `None` without writing anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal and the encoded entries disagree on whether
+    /// compression is enabled, or if the append fails.
+    fn try_append_prepared(
+        self,
+        _prepared: variable::PreparedAppend<Self::Item>,
+    ) -> impl Future<Output = Result<(Self, Option<u64>), Error>> + Send {
+        std::future::ready(Ok((self, None)))
+    }
+
     /// Prune items at positions strictly less than `min_position`.
     ///
     /// Returns `true` if any blobs were removed, `false` otherwise.

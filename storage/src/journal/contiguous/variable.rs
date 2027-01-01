@@ -39,7 +39,7 @@ use crate::{
 };
 use bytes::{Bytes, BytesMut};
 use commonware_codec::{
-    Buf, Codec, CodecShared, Copying, DecodeExt, Read, Viewing, varint::MAX_U32_VARINT_SIZE,
+    Buf, Codec, CodecShared, Copying, DecodeExt, Encode, Read, Viewing, varint::MAX_U32_VARINT_SIZE,
 };
 use commonware_macros::boxed;
 use commonware_runtime::{
@@ -87,6 +87,64 @@ pub struct PreparedAppend<V> {
     item_starts: Vec<usize>,
     compressed: bool,
     _marker: PhantomData<V>,
+}
+
+/// Settings needed to encode a variable journal batch without borrowing the journal.
+pub(crate) struct Encoder(Option<u8>);
+
+impl Encoder {
+    /// Prepare an immutable slice for a deferred append.
+    pub(in crate::journal) fn prepare<V: Encode>(
+        self,
+        items: &[V],
+    ) -> Result<PreparedAppend<V>, Error> {
+        self.encode::<true, _>(Many::Flat(items))
+    }
+
+    fn encode<const COMPACT: bool, V: Encode>(
+        self,
+        items: Many<'_, V>,
+    ) -> Result<PreparedAppend<V>, Error> {
+        let Self(compression) = self;
+        let mut encoded = Vec::new();
+        let mut item_starts = Vec::with_capacity(items.len());
+        let mut encode = |item: &V| {
+            item_starts.push(encoded.len());
+            encode_frame_into(compression, item, &mut encoded)
+        };
+        match items {
+            Many::Flat(items) => {
+                for item in items {
+                    encode(item)?;
+                }
+            }
+            Many::Nested(nested_items) => {
+                for items in nested_items {
+                    for item in *items {
+                        encode(item)?;
+                    }
+                }
+            }
+        }
+
+        // Deferred batches (COMPACT) may be held across unrelated work, so shrink a buffer
+        // that compression left mostly unused (see PREPARED_SPARE_LIMIT). Do it here, while
+        // the buffer is still a local. Doing it on the returned PreparedAppend in
+        // Journal::prepare_append adds a struct copy to every call, including uncompressed ones.
+        if COMPACT && compression.is_some() {
+            let (len, capacity) = (encoded.len(), encoded.capacity());
+            if capacity - len > PREPARED_SPARE_LIMIT && len <= capacity / 4 {
+                encoded.shrink_to_fit();
+            }
+        }
+
+        Ok(PreparedAppend {
+            encoded,
+            item_starts,
+            compressed: compression.is_some(),
+            _marker: PhantomData,
+        })
+    }
 }
 
 /// Provides an owned buffer for reading and reclaims the scratch unless retained fields share it.
@@ -2073,44 +2131,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         &self,
         items: Many<'_, V>,
     ) -> Result<PreparedAppend<V>, Error> {
-        let mut encoded = Vec::new();
-        let mut item_starts = Vec::with_capacity(items.len());
-        let mut encode = |item: &V| {
-            item_starts.push(encoded.len());
-            encode_frame_into(self.compression, item, &mut encoded)
-        };
-        match items {
-            Many::Flat(items) => {
-                for item in items {
-                    encode(item)?;
-                }
-            }
-            Many::Nested(nested_items) => {
-                for items in nested_items {
-                    for item in *items {
-                        encode(item)?;
-                    }
-                }
-            }
-        }
-
-        // Deferred batches (COMPACT) may be held across unrelated work, so shrink a buffer
-        // that compression left mostly unused (see PREPARED_SPARE_LIMIT). Do it here, while
-        // the buffer is still a local. Doing it on the returned PreparedAppend in
-        // Journal::prepare_append adds a struct copy to every call, including uncompressed ones.
-        if COMPACT && self.compression.is_some() {
-            let (len, capacity) = (encoded.len(), encoded.capacity());
-            if capacity - len > PREPARED_SPARE_LIMIT && len <= capacity / 4 {
-                encoded.shrink_to_fit();
-            }
-        }
-
-        Ok(PreparedAppend {
-            encoded,
-            item_starts,
-            compressed: self.compression.is_some(),
-            _marker: PhantomData,
-        })
+        Encoder(self.compression).encode::<COMPACT, _>(items)
     }
 
     /// See [Journal::append_prepared].
@@ -2865,6 +2886,12 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
         Ok((self, position))
     }
 
+    /// Capture the encoding settings without retaining a borrow of the journal.
+    #[commonware_macros::stability(ALPHA)]
+    pub(crate) fn encoder(&self) -> Encoder {
+        Encoder(self.0.compression)
+    }
+
     /// Encode `items` into a buffer that can be appended later with [`Self::append_prepared`].
     ///
     /// This lets callers serialize borrowed items synchronously, release those borrows, and
@@ -3063,6 +3090,14 @@ impl<E: Context, V: CodecShared> Mutable for Journal<E, V> {
 
     async fn append_many(self, items: Many<'_, Self::Item>) -> Result<(Self, u64), Error> {
         Self::append_many(self, items).await
+    }
+
+    async fn try_append_prepared(
+        self,
+        prepared: PreparedAppend<V>,
+    ) -> Result<(Self, Option<u64>), Error> {
+        let (journal, position) = self.append_prepared(prepared).await?;
+        Ok((journal, Some(position)))
     }
 
     async fn prune(self, min_position: u64) -> Result<(Self, bool), Error> {
@@ -5515,6 +5550,20 @@ mod tests {
     }
 
     #[test_traced]
+    fn test_prepared_append_rejects_compression_mismatch() {
+        deterministic::Runner::default().start(|context| async move {
+            let journal = Journal::<_, u64>::init(context, initialization_cfg("prepared", 10))
+                .await
+                .unwrap();
+            let prepared = Encoder(Some(1)).prepare(&[42u64]).unwrap();
+            assert!(matches!(
+                journal.try_append_prepared(prepared).await,
+                Err(Error::InvalidConfiguration(_))
+            ));
+        });
+    }
+
+    #[test_traced]
     fn test_variable_prepared_compressed_capacity() {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
@@ -5565,6 +5614,12 @@ mod tests {
                 }
                 assert_eq!(prepared.encoded, expected);
                 assert_eq!(prepared.item_starts, starts);
+
+                // An encoder sent to a worker must use the journal's compression settings.
+                let detached = journal.encoder().prepare(&batch).unwrap();
+                assert!(detached.compressed);
+                assert_eq!(detached.encoded, expected);
+                assert_eq!(detached.item_starts, starts);
 
                 let len = prepared.encoded.len();
                 let spare = prepared.encoded.capacity() - len;

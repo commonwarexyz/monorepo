@@ -2,6 +2,8 @@
 //!
 //! Wraps the [`any::batch`] API.
 
+#[commonware_macros::stability(ALPHA)]
+use crate::journal::contiguous::variable;
 pub use crate::qmdb::any::batch::Slot;
 use crate::{
     Context,
@@ -187,6 +189,42 @@ impl<R: Readable, B: Readable<Family = R::Family, Digest = R::Digest>> Readable
 /// Result of merkleizing a batch.
 type MerkleizeResult<F, H, U, const N: usize, S> =
     Result<Arc<MerkleizedBatch<F, H, U, N, S>>, Error<F>>;
+
+#[commonware_macros::stability(ALPHA)]
+type VariableDb<F, E, I, H, U, const N: usize, S> =
+    super::db::Db<F, E, variable::Journal<E, Operation<F, U>>, I, H, U, N, S>;
+
+#[commonware_macros::stability(ALPHA)]
+async fn merkleize_prepared<F, E, I, H, K, V, const N: usize, S>(
+    inner: any::batch::UnmerkleizedBatch<F, H, update::Ordered<K, V>, S>,
+    staged: any::batch::StagedUpdates<F, update::Ordered<K, V>>,
+    db: &VariableDb<F, E, I, H, update::Ordered<K, V>, N, S>,
+    parent: &Arc<GenericMerkleizedBatch<F, H::Digest, S>>,
+    bitmap: BitmapView<'_, N>,
+) -> MerkleizeResult<F, H, update::Ordered<K, V>, N, S>
+where
+    F: Graftable,
+    E: Context,
+    I: crate::index::Ordered<Value = Location<F>> + 'static,
+    H: Hasher,
+    K: Key,
+    V: ValueEncoding,
+    S: Strategy,
+    Operation<F, update::Ordered<K, V>>: Codec,
+{
+    let prepared = inner.prepare(&db.any)?;
+    let (inner, encoding) = prepared
+        .walk_floor_and_merkleize_with(
+            staged,
+            &bitmap,
+            &mut Proportional,
+            Some(db.any.log.journal.encoder()),
+        )
+        .await?;
+    let batch = compute_current_layer(inner, db, parent, bitmap).await?;
+    encoding.expect("requested journal encoding").await?;
+    Ok(batch)
+}
 
 /// A speculative batch of mutations whose root digest has not yet been computed,
 /// in contrast to [`MerkleizedBatch`].
@@ -598,6 +636,50 @@ where
             .await?;
         compute_current_layer(inner, db, &grafted_parent, bitmap_parent).await
     }
+
+    /// Like [Self::merkleize], also encode this batch's journal entries while computing the root.
+    ///
+    /// Apply the result with [apply_batch](super::db::Db::apply_batch). Clones share one
+    /// encoding. Applying this batch takes its encoding and reuses it if no ancestors are
+    /// pending. Otherwise the journal encodes and appends the whole pending chain in one call.
+    /// Applying a descendant leaves this batch's encoding alive until its last clone drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns a merkleization or encoding error without changing the database.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `slots` holds one entry per staged read.
+    #[commonware_macros::stability(ALPHA)]
+    #[tracing::instrument(
+        name = "qmdb.current.ordered.batch.merkleize_prepared.staged",
+        level = "info",
+        skip_all,
+        fields(slots = slots.len() as u64, unstaged = unstaged.len() as u64),
+    )]
+    pub async fn merkleize_prepared<E, I>(
+        self,
+        slots: Vec<Slot<V::Value>>,
+        unstaged: Vec<(K, Option<V::Value>)>,
+        db: &VariableDb<F, E, I, H, update::Ordered<K, V>, N, S>,
+    ) -> MerkleizeResult<F, H, update::Ordered<K, V>, N, S>
+    where
+        E: Context,
+        I: crate::index::Ordered<Value = Location<F>> + 'static,
+    {
+        let Self {
+            inner,
+            grafted_parent,
+            bitmap_parent,
+        } = self;
+        let any = inner.compatible(&db.any).map_err(|_| Error::StaleBatch)?;
+        let bitmap_parent =
+            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
+                .ok_or(Error::StaleBatch)?;
+        let (inner, staged) = inner.resolve_updates(slots, unstaged, db.any.strategy());
+        merkleize_prepared(inner, staged, db, &grafted_parent, bitmap_parent).await
+    }
 }
 
 // Unordered merkleize.
@@ -725,6 +807,42 @@ where
             .walk_floor_and_merkleize(Vec::new(), &bitmap_parent, policy)
             .await?;
         compute_current_layer(inner, db, &grafted_parent, bitmap_parent).await
+    }
+
+    /// Like [Self::merkleize], also encode this batch's journal entries while computing the root.
+    ///
+    /// Apply the result with [apply_batch](super::db::Db::apply_batch). Clones share one
+    /// encoding. Applying this batch takes its encoding and reuses it if no ancestors are
+    /// pending. Otherwise the journal encodes and appends the whole pending chain in one call.
+    /// Applying a descendant leaves this batch's encoding alive until its last clone drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns a merkleization or encoding error without changing the database.
+    #[commonware_macros::stability(ALPHA)]
+    #[tracing::instrument(
+        name = "qmdb.current.ordered.batch.merkleize_prepared",
+        level = "info",
+        skip_all
+    )]
+    pub async fn merkleize_prepared<E, I>(
+        self,
+        db: &VariableDb<F, E, I, H, update::Ordered<K, V>, N, S>,
+    ) -> MerkleizeResult<F, H, update::Ordered<K, V>, N, S>
+    where
+        E: Context,
+        I: crate::index::Ordered<Value = Location<F>> + 'static,
+    {
+        let Self {
+            inner,
+            grafted_parent,
+            bitmap_parent,
+        } = self;
+        let any = inner.compatible(&db.any).map_err(|_| Error::StaleBatch)?;
+        let bitmap_parent =
+            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
+                .ok_or(Error::StaleBatch)?;
+        merkleize_prepared(inner, Vec::new(), db, &grafted_parent, bitmap_parent).await
     }
 }
 

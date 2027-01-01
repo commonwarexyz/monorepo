@@ -114,6 +114,213 @@ mod test {
         CurrentTest::<F>::init(context, cfg, None).await.unwrap()
     }
 
+    #[test_traced]
+    fn test_merkleize_prepared_matches_speculation() {
+        use crate::qmdb::{any::test::counter, current::batch::Slot};
+        use commonware_cryptography::Hasher as _;
+        use commonware_runtime::{Runner as _, Supervisor as _};
+
+        deterministic::Runner::default().start(|ctx| async move {
+            let key = |i: u32| Sha256::hash(&[&i.to_be_bytes()]);
+            let mut db = open_db::<mmb::Family>(ctx.child("combined"), "combined".into()).await;
+            let all: Vec<_> = (0..300).map(key).collect();
+            for round in 0..24u32 {
+                let fill = |i: u32| key(300 + round * 700 + i);
+                let mut source = db.new_batch();
+                for j in 0..65u32 {
+                    source = source.write(key((round * 7 + j) % 300), Some(fill(j)));
+                }
+                let p = source.merkleize(&db).await.unwrap();
+                let q = p
+                    .new_batch()
+                    .write(key(5), None)
+                    .write(key(256), Some(fill(3)))
+                    .merkleize(&db)
+                    .await
+                    .unwrap();
+                let parent = match round % 4 {
+                    0 => None,
+                    1 => Some(p.clone()),
+                    _ => Some(q.clone()),
+                };
+                let make = || {
+                    parent
+                        .as_ref()
+                        .map_or_else(|| db.new_batch(), |b| b.new_batch())
+                };
+                let (mut reference, mut trial) = (make(), make());
+                if round % 4 == 3 {
+                    db = db.apply_batch(p.clone()).await.unwrap();
+                }
+
+                let mut keys: Vec<_> = (0..151).map(|i| key((round * 13 + i * 5) % 300)).collect();
+                keys.push(keys[0]);
+                for (i, &k) in keys.iter().enumerate() {
+                    let op = if i % 7 == 0 {
+                        None
+                    } else {
+                        Some(fill(i as u32))
+                    };
+                    reference = reference.write(k, op);
+                    if (round / 4) % 2 == 0 {
+                        trial = trial.write(k, op);
+                    }
+                }
+                let expected = reference.merkleize(&db).await.unwrap();
+                let values = expected.get_many(&all, &db).await.unwrap();
+                let old_root = db.root();
+                let old_bounds = db.bounds();
+                let tip = if (round / 4) % 2 == 1 {
+                    let (staged, _) = trial.stage(&keys, &db).await.unwrap();
+                    let slots = (0..keys.len())
+                        .map(|i| {
+                            if i % 7 == 0 {
+                                Slot::Delete
+                            } else {
+                                Slot::Put(fill(i as u32))
+                            }
+                        })
+                        .collect();
+                    staged
+                        .merkleize_prepared(slots, Vec::new(), &db)
+                        .await
+                        .unwrap()
+                } else {
+                    trial.merkleize_prepared(&db).await.unwrap()
+                };
+                assert_eq!(db.root(), old_root);
+                assert_eq!(db.bounds(), old_bounds);
+                assert_eq!(tip.root(), expected.root());
+
+                // The encoded entries are appended only when no ancestor is still pending.
+                let before = counter(&ctx, "append_prepared_calls_total");
+                db = db.apply_batch(tip.clone()).await.unwrap();
+                assert_eq!(
+                    counter(&ctx, "append_prepared_calls_total") - before,
+                    u64::from(parent.is_none())
+                );
+                drop((p, q, parent));
+                assert_eq!(tip.root(), expected.root());
+                assert_eq!(tip.ops_root(), expected.ops_root());
+                assert_eq!(tip.ops_root_witness(), expected.ops_root_witness());
+                assert_eq!(db.root(), expected.root());
+                assert_eq!(db.ops_root(), expected.ops_root());
+                assert_eq!(db.ops_root_witness(), expected.ops_root_witness());
+                assert_eq!(db.get_many(&all).await.unwrap(), values);
+                assert_eq!(tip.get_many(&all, &db).await.unwrap(), values);
+                let from_db = db
+                    .new_batch()
+                    .write(key(8), Some(fill(5)))
+                    .merkleize(&db)
+                    .await
+                    .unwrap();
+                let child = tip
+                    .new_batch()
+                    .write(key(8), Some(fill(5)))
+                    .merkleize(&db)
+                    .await
+                    .unwrap();
+                assert_eq!(child.root(), from_db.root());
+                if round % 6 == 5 {
+                    db = db.sync().await.unwrap();
+                    let prune = db.sync_boundary();
+                    db = db.prune(prune).await.unwrap();
+                    db = db.sync().await.unwrap();
+                    drop((tip, expected, db));
+                    db = open_db::<mmb::Family>(ctx.child("reopened"), "combined".into()).await;
+                    assert_eq!(db.get_many(&all).await.unwrap(), values);
+                    assert_eq!(
+                        db.new_batch()
+                            .write(key(8), Some(fill(5)))
+                            .merkleize(&db)
+                            .await
+                            .unwrap()
+                            .root(),
+                        child.root()
+                    );
+                }
+            }
+
+            // On this revision, a lost pending grandparent invalidates both paths.
+            let p = db
+                .new_batch()
+                .write(key(500), Some(key(1)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let q = p
+                .new_batch()
+                .write(key(501), Some(key(2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let regular = q.new_batch().write(key(502), Some(key(3)));
+            let prepared = q.new_batch().write(key(502), Some(key(3)));
+            drop(p);
+            assert!(matches!(
+                regular.merkleize(&db).await,
+                Err(crate::qmdb::Error::StaleBatch)
+            ));
+            assert!(matches!(
+                prepared.merkleize_prepared(&db).await,
+                Err(crate::qmdb::Error::StaleBatch)
+            ));
+            drop(q);
+            let old = db.root();
+            let rejected = db
+                .new_batch()
+                .write(key(3), None)
+                .merkleize_prepared(&db)
+                .await
+                .unwrap();
+            drop(rejected);
+            assert_eq!(db.root(), old);
+            let parent = db
+                .new_batch()
+                .write(key(111), Some(key(440)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let child = parent
+                .new_batch()
+                .write(key(112), Some(key(441)))
+                .merkleize_prepared(&db)
+                .await
+                .unwrap();
+            let expected = child.root();
+            db = db.apply_batch(parent).await.unwrap();
+
+            // The parent is no longer pending, so the encoded entries are appended.
+            let before = counter(&ctx, "append_prepared_calls_total");
+            db = db.apply_batch(child).await.unwrap();
+            assert_eq!(counter(&ctx, "append_prepared_calls_total") - before, 1);
+            assert_eq!(db.root(), expected);
+            db = db.sync().await.unwrap();
+            drop(db);
+            let db = open_db::<mmb::Family>(ctx.child("after_parent"), "combined".into()).await;
+            assert_eq!(db.root(), expected);
+            assert_eq!(db.get(&key(111)).await.unwrap(), Some(key(440)));
+            assert_eq!(db.get(&key(112)).await.unwrap(), Some(key(441)));
+            let stale = db
+                .new_batch()
+                .write(key(1), None)
+                .merkleize_prepared(&db)
+                .await
+                .unwrap();
+            let sibling = db
+                .new_batch()
+                .write(key(2), None)
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(sibling).await.unwrap();
+            assert!(matches!(
+                db.apply_batch(stale).await,
+                Err(crate::qmdb::Error::StaleBatch)
+            ));
+        });
+    }
+
     #[test_traced("DEBUG")]
     pub fn test_current_db_verify_proof_over_bits_in_uncommitted_chunk() {
         shared::test_verify_proof_over_bits_in_uncommitted_chunk(open_db::<mmr::Family>);
