@@ -1847,7 +1847,8 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
 }
 
 /// What a dealer holds for a player. Both variants have a word of contents, so neither has space that
-/// nobody writes.
+/// nobody writes. The tag has the size of a word, so no padding follows it.
+#[repr(usize)]
 enum Answer {
     /// The share of a player that has not answered.
     Missing(DealerPrivMsg),
@@ -2316,8 +2317,9 @@ impl<V: Variant, S: Signer> Player<V, S> {
             || Private::sum(dealings.values()),
             |weights| {
                 Private::copy(
-                    &weights
+                    weights
                         .interpolate(&dealings, strategy)
+                        .as_ref()
                         .expect("Logs::select ensures that we can recover"),
                 )
             },

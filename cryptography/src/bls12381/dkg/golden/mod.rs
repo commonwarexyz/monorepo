@@ -675,8 +675,9 @@ fn recover(
         return Private::sum(dealings.values());
     };
     Private::copy(
-        &weights
+        weights
             .interpolate(dealings, strategy)
+            .as_ref()
             .expect("select ensures that we can recover"),
     )
 }
@@ -1667,7 +1668,7 @@ mod tests {
         use commonware_utils::TestRng;
 
         let mut keys: Vec<_> = (0..n)
-            .map(|seed| PrivateKey::random(&mut TestRng::new(seed)))
+            .map(|seed| PrivateKey::random(TestRng::new(seed)))
             .collect();
         keys.sort_by_key(PrivateKey::public);
         let players: Set<_> = keys.iter().map(PrivateKey::public).try_collect().unwrap();
@@ -1718,7 +1719,7 @@ mod tests {
 
         // Neither accepts a dealer from outside of the round.
         let info = Info::new::<N3f1>(TEST_NAMESPACE, 0, None, players.clone(), players).unwrap();
-        let stranger = PrivateKey::random(&mut TestRng::new(99));
+        let stranger = PrivateKey::random(TestRng::new(99));
         let rng = &mut TestRng::new(0);
         let dealt = deal(rng, &TEST_SETUP, &info, &stranger, None, &Sequential);
         assert!(matches!(dealt, Err(Error::UnknownDealer(_))));

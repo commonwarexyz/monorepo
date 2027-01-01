@@ -469,34 +469,34 @@ fn unavailable_logs() {
     assert_eq!(found, CLEAN);
 }
 
-/// A log that ends after its players reserves no space for their acknowledgements.
+/// A log that ends before the results of its players reserves no space for them.
 #[test]
 fn truncated_log() {
     let round = &FRESH[0];
-    let cfg = NZU32!(N);
-    let acks = N as usize * <Pk as Verifier>::Signature::SIZE;
-    let reserved = |log: &[u8], valid: bool| {
+    let sizes = |log: &[u8], valid: bool| -> Vec<usize> {
         let blocks = freed(|| {
-            let decoded = SignedDealerLog::<MinPk, Pk>::decode_cfg(Copying(log), &cfg);
+            let decoded = SignedDealerLog::<MinPk, Pk>::decode_cfg(Copying(log), &NZU32!(N));
             assert_eq!(decoded.is_ok(), valid);
         });
-        blocks.iter().filter(|block| block.len() == acks).count()
+        blocks.iter().map(Vec::len).collect()
     };
 
-    // A complete log does, also if two players have no acknowledgement in it.
-    let log = round.dealings[DEALER].log.encode();
-    assert_eq!(reserved(&log, true), 1);
-
-    // The results follow the dealer, its commitment, a tag, the players and their number.
+    // The number of results follows the dealer, its commitment, a tag and the players.
     let dealing = &round.dealings[DEALER];
     let players = participants(&round.keys);
     let head = (
         (round.dealer(DEALER), dealing.public.clone()),
-        (0u8, players, N as usize),
+        (0u8, players),
     )
         .encode();
-    assert!(log.starts_with(&head));
-    assert_eq!(reserved(&head, false), 0);
+    let counted = [&head[..], &(N as usize).encode()].concat();
+    let log = dealing.log.encode();
+    assert!(log.starts_with(&counted));
+
+    // The number alone changes nothing. A complete log has the block of the acknowledgements.
+    assert_eq!(sizes(&counted, false), sizes(&head, false));
+    let acks = N as usize * <Pk as Verifier>::Signature::SIZE;
+    assert!(sizes(&log, true).contains(&acks));
 }
 
 /// Gives the player the message of every dealer twice, and one that does not match.
