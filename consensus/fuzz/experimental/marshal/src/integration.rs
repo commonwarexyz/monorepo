@@ -6,4 +6,5 @@
 mod deferred_poison_tape_acceptance;
 mod knobs_validation;
 mod poison_tape_acceptance;
+mod restarting_release;
 mod workloads_acceptance;

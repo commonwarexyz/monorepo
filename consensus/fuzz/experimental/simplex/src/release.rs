@@ -56,9 +56,8 @@
 //! no log of a restart, and every other history check judges all of it.
 
 use crate::{check_honest_blocks, check_managed_engines, check_state_bounds, invariants};
-use arbitrary::{Arbitrary, Unstructured};
 use commonware_actor::Feedback;
-use commonware_codec::{DecodeExt as _, Encode as _};
+use commonware_codec::Encode as _;
 use commonware_consensus::{
     Handoff, Reporter,
     simplex::{
@@ -69,32 +68,31 @@ use commonware_consensus::{
     },
     types::{Epoch, TermLength, View, ViewDelta},
 };
+pub use commonware_consensus_fuzz_core::release::{FuzzInput, NetworkFaults, record_modes};
 use commonware_consensus_fuzz_core::{
     CertifyChoice, DEFAULT_MAILBOX_SIZE, EPOCH, EngineSettings, HarnessReporter, JournaledVotes,
-    MAX_RAW_BYTES, ManagedValidator, N4F0C4, NAMESPACE, PublicKeyOf, ReporterWiring,
-    build_validator_with_settings, default_link,
+    ManagedValidator, N4F0C4, PublicKeyOf, ReporterWiring, build_validator_with_settings,
+    default_link,
     durability::ReportedArtifacts,
     journal_content::{CHECK_JOURNAL_CONTENT, JournalContent, try_journaled_artifacts},
     knobs::reject_override,
     progress::{self, DEADLINE_MARGIN, HealMode, Phase, TargetPolicy},
     reach, read_journaled_votes,
+    release::{Committee, MAX_GST_MS, key_fact},
     run_digest::RecordedRunner as _,
     simplex::{Simplex, SimplexEd25519},
     simplex_audit::{ActivityRecorder, RecordingReporter, summaries},
     start_network, state_bounds,
-    storage_fixture::{self, Fixture, StoredBlob, from_hex, hex},
-    utils::{Action, Partition, SetPartition, apply_partition, link_peers, register_plain},
+    storage_fixture::{self, Fixture, StoredBlob, hex},
+    utils::{Action, Partition, apply_partition, link_peers, register_plain},
 };
 use commonware_cryptography::{Signer as _, ed25519::PrivateKey, sha256::Digest as Sha256Digest};
-use commonware_p2p::simulated::{Link, Oracle};
+use commonware_p2p::simulated::Oracle;
 use commonware_runtime::{
     Clock as _, Supervisor as _,
     deterministic::{self, FaultConfig},
 };
-use commonware_utils::{
-    FuzzRng, Probability,
-    ordered::{BiMap, Set},
-};
+use commonware_utils::FuzzRng;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, OnceLock},
@@ -171,24 +169,6 @@ const RESTART_TIMEOUT: Duration = Duration::from_millis(MAX_GST_MS)
 
 /// The release whose fixture [`fuzz`] restarts.
 pub const EMBEDDED_RELEASE: &str = "v2026.12.0";
-
-/// One in this many inputs is the baseline: no network fault.
-const BASELINE_ONE_IN: u8 = 4;
-
-/// The bounds of a faulted link's latency, in milliseconds.
-const MIN_LATENCY_MS: u64 = 1;
-const MAX_LATENCY_MS: u64 = 500;
-
-/// The bound of a faulted link's jitter, in milliseconds.
-const MAX_JITTER_MS: u64 = 100;
-
-/// The lowest delivery rate of a faulted link, in percent.
-const MIN_SUCCESS_PERCENT: u8 = 50;
-
-/// The bounds of how long the network faults last before GST, in
-/// milliseconds.
-const MIN_GST_MS: u64 = 100;
-const MAX_GST_MS: u64 = 10_000;
 
 /// The path of a file of the embedded fixture, from the parts of its name.
 macro_rules! embedded_path {
@@ -281,77 +261,26 @@ pub struct Restarted {
     pub auditor: String,
 }
 
-/// The validators of a run: their keys, in participant order, and their
-/// schemes.
-struct Committee {
-    keys: Vec<PrivateKey>,
-    participants: Vec<PublicKey>,
-    schemes: Vec<Scheme>,
+/// The committee whose keys `fixture` recorded ([`Committee::of`]), whose
+/// voter-journal partitions are exactly the partitions `fixture` holds.
+fn committee_of(fixture: &Fixture) -> Result<Committee, String> {
+    let committee = Committee::of(fixture, VALIDATORS)?;
+    let expected: BTreeSet<String> = partitions(&committee).into_iter().collect();
+    let held: BTreeSet<String> = fixture.partitions().into_iter().map(String::from).collect();
+    if expected != held {
+        return Err(format!("partitions {held:?}, the keys name {expected:?}"));
+    }
+    Ok(committee)
 }
 
-impl Committee {
-    /// The committee of `keys`, ordered by public key.
-    fn new(mut keys: Vec<PrivateKey>) -> Self {
-        keys.sort_by_key(|key| key.public_key());
-        let participants: Vec<PublicKey> = keys.iter().map(|key| key.public_key()).collect();
-        let set = Set::try_from(participants.clone()).expect("the keys are distinct");
-        let roster = BiMap::from(set);
-        let schemes = keys
-            .iter()
-            .map(|key| {
-                Scheme::signer(NAMESPACE, roster.clone(), key.clone())
-                    .expect("every key is a participant")
-            })
-            .collect();
-        Self {
-            keys,
-            participants,
-            schemes,
-        }
-    }
-
-    /// The committee whose keys `fixture` recorded, which must be in strictly
-    /// ascending public-key order, as [`Self::new`] orders them: the journal
-    /// facts of a validator are keyed by its index in that order.
-    fn of(fixture: &Fixture) -> Result<Self, String> {
-        let mut keys = Vec::with_capacity(VALIDATORS);
-        for index in 0..VALIDATORS {
-            let text = fixture
-                .fact(&key_fact(index))
-                .map_err(|error| error.to_string())?;
-            let bytes = from_hex(text).ok_or_else(|| format!("key of validator {index}"))?;
-            keys.push(
-                PrivateKey::decode(bytes)
-                    .map_err(|error| format!("key of validator {index}: {error}"))?,
-            );
-        }
-        for (index, pair) in keys.windows(2).enumerate() {
-            if pair[0].public_key() >= pair[1].public_key() {
-                return Err(format!(
-                    "the keys of validators {index} and {} are not in strictly ascending \
-                     public-key order",
-                    index + 1
-                ));
-            }
-        }
-        let committee = Self::new(keys);
-        let expected: BTreeSet<String> = committee.partitions().into_iter().collect();
-        let held: BTreeSet<String> = fixture.partitions().into_iter().map(String::from).collect();
-        if expected != held {
-            return Err(format!("partitions {held:?}, the keys name {expected:?}"));
-        }
-        Ok(committee)
-    }
-
-    /// The voter-journal partition of each validator, in participant order.
-    fn partitions(&self) -> Vec<String> {
-        self.participants.iter().map(ToString::to_string).collect()
-    }
-}
-
-/// The fact key of the signing key of the validator at `index`.
-fn key_fact(index: usize) -> String {
-    format!("validator.{index}.key")
+/// The voter-journal partition of each validator of `committee`, in
+/// participant order.
+fn partitions(committee: &Committee) -> Vec<String> {
+    committee
+        .participants
+        .iter()
+        .map(ToString::to_string)
+        .collect()
 }
 
 /// The fact key of the frontier.
@@ -741,7 +670,7 @@ pub fn capture(release: &str) -> Fixture {
         .await;
         cluster.abort().await;
 
-        let partitions = committee.partitions();
+        let partitions = partitions(&committee);
         let blobs = storage_fixture::snapshot(&context, &partitions)
             .await
             .expect("the journals are readable");
@@ -786,87 +715,6 @@ pub fn capture(release: &str) -> Fixture {
 pub fn restart(fixture: &Fixture) -> Restarted {
     reject_override("release::restart");
     restart_under(fixture, None, None)
-}
-
-/// The network faults of a fuzzed restart, which last until GST.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NetworkFaults {
-    /// The index in [`SetPartition::N4`] of the partition the validators
-    /// take; index zero keeps them connected.
-    pub partition: usize,
-    /// The latency of every link that stays up, in milliseconds.
-    pub latency_ms: u64,
-    /// The jitter of every link that stays up, in milliseconds.
-    pub jitter_ms: u64,
-    /// The delivery rate of every link that stays up, in percent.
-    pub success_percent: u8,
-    /// How long the faults last, in milliseconds.
-    pub gst_ms: u64,
-}
-
-impl NetworkFaults {
-    /// The link of every pair the partition keeps connected.
-    fn link(&self) -> Link {
-        Link {
-            latency: Duration::from_millis(self.latency_ms),
-            jitter: Duration::from_millis(self.jitter_ms),
-            success_rate: Probability::new(u64::from(self.success_percent), 100)
-                .expect("a percentage is a probability"),
-        }
-    }
-
-    /// The partition the validators take until GST.
-    fn partition(&self) -> Partition {
-        match self.partition {
-            0 => Partition::Connected,
-            index => Partition::Static(SetPartition::N4[index]),
-        }
-    }
-}
-
-/// The input of a fuzzed restart ([`fuzz`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FuzzInput {
-    /// The runtime's tape: a copy of the input's first bytes, so short
-    /// inputs that read the same fields still differ in their runs.
-    pub raw_bytes: Vec<u8>,
-    /// The network faults until GST, or none for the baseline.
-    pub network: Option<NetworkFaults>,
-}
-
-impl Arbitrary<'_> for FuzzInput {
-    fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
-        let raw_bytes = u
-            .peek_bytes(u.len().min(MAX_RAW_BYTES))
-            .map(<[u8]>::to_vec)
-            .unwrap_or_default();
-        // The empty input reads zero: the baseline.
-        let network = if u.int_in_range(0..=BASELINE_ONE_IN - 1)? == 0 {
-            None
-        } else {
-            Some(NetworkFaults {
-                partition: u.int_in_range(0..=SetPartition::N4.len() - 1)?,
-                latency_ms: u.int_in_range(MIN_LATENCY_MS..=MAX_LATENCY_MS)?,
-                jitter_ms: u.int_in_range(0..=MAX_JITTER_MS)?,
-                success_percent: u.int_in_range(MIN_SUCCESS_PERCENT..=100)?,
-                gst_ms: u.int_in_range(MIN_GST_MS..=MAX_GST_MS)?,
-            })
-        };
-        Ok(Self { raw_bytes, network })
-    }
-}
-
-/// The partition a fuzzed restart takes until GST.
-fn partition_of(input: &FuzzInput) -> Partition {
-    input
-        .network
-        .as_ref()
-        .map_or(Partition::Connected, NetworkFaults::partition)
-}
-
-/// Records the modes of `input` that [`fuzz`] records before its run.
-pub fn record_modes(input: &FuzzInput) {
-    reach::record_partition(&partition_of(input));
 }
 
 /// The fixture [`EMBEDDED_RELEASE`] wrote, as compiled into this crate.
@@ -914,7 +762,7 @@ fn restart_under(
         );
     }
     let committee =
-        Committee::of(fixture).unwrap_or_else(|error| panic!("{INVALID_FIXTURE}: {error}"));
+        committee_of(fixture).unwrap_or_else(|error| panic!("{INVALID_FIXTURE}: {error}"));
     let named_frontier: Option<u64> = fixture
         .fact(FRONTIER)
         .ok()
@@ -928,7 +776,7 @@ fn restart_under(
         storage_fixture::restore(&context, &fixture.blobs)
             .await
             .unwrap_or_else(|error| panic!("{INVALID_FIXTURE}: {error}"));
-        let partitions = committee.partitions();
+        let partitions = partitions(&committee);
         let mut journals = Vec::with_capacity(VALIDATORS);
         for (index, (partition, scheme)) in partitions.iter().zip(&committee.schemes).enumerate() {
             let (votes, content) = read_copy(&context, &fixture.blobs, partition, scheme, index)
@@ -1202,14 +1050,13 @@ mod tests {
     }
 
     #[test]
-    fn a_committee_round_trips_through_its_fixture_facts() {
+    fn a_committee_names_the_partitions_of_its_fixture() {
         let committee = Committee::new((0..VALIDATORS as u64).map(PrivateKey::from_seed).collect());
         let mut facts = BTreeMap::new();
         for (index, key) in committee.keys.iter().enumerate() {
             facts.insert(key_fact(index), hex(&key.encode()));
         }
-        let blobs = committee
-            .partitions()
+        let mut blobs = partitions(&committee)
             .into_iter()
             .map(|partition| storage_fixture::StoredBlob {
                 partition,
@@ -1218,27 +1065,17 @@ mod tests {
                 bytes: vec![1],
             })
             .collect::<Vec<_>>();
-        let mut sorted = blobs.clone();
-        sorted.sort_by(|a, b| a.partition.cmp(&b.partition));
-        let fixture = Fixture::new("v1", SCENARIO, 0, facts.clone(), sorted).unwrap();
-        let restored = Committee::of(&fixture).unwrap();
+        blobs.sort_by(|a, b| a.partition.cmp(&b.partition));
+        let fixture = Fixture::new("v1", SCENARIO, 0, facts, blobs).unwrap();
+        let restored = committee_of(&fixture).unwrap();
         assert_eq!(restored.participants, committee.participants);
 
         let mut other = fixture.clone();
         other.blobs.pop();
-        assert!(Committee::of(&other).is_err());
-        let mut keyless = fixture.clone();
+        assert!(committee_of(&other).is_err());
+        let mut keyless = fixture;
         keyless.facts.remove(&key_fact(1));
-        assert!(Committee::of(&keyless).is_err());
-
-        let mut swapped = fixture.clone();
-        let (first, second) = (facts[&key_fact(0)].clone(), facts[&key_fact(1)].clone());
-        swapped.facts.insert(key_fact(0), second.clone());
-        swapped.facts.insert(key_fact(1), first);
-        assert!(Committee::of(&swapped).is_err());
-        let mut repeated = fixture;
-        repeated.facts.insert(key_fact(0), second);
-        assert!(Committee::of(&repeated).is_err());
+        assert!(committee_of(&keyless).is_err());
     }
 
     /// The fixture compiled into the target is the committed one.
@@ -1249,19 +1086,6 @@ mod tests {
             .join(EMBEDDED_RELEASE)
             .join(SCENARIO);
         assert!(embedded() == Fixture::read(&dir).expect("the committed fixture reads"));
-    }
-
-    /// The empty input is the baseline, and a faulted input names a
-    /// partition of four validators and links within their bounds.
-    #[test]
-    fn the_empty_input_is_the_baseline() {
-        let decode =
-            |data: &[u8]| reach::decode_input::<FuzzInput>(data).expect("every input decodes");
-        assert_eq!(decode(&[]).network, None);
-        let faulted = decode(&[1; 64]).network.expect("a faulted input");
-        assert!(faulted.partition < SetPartition::N4.len());
-        assert!((MIN_SUCCESS_PERCENT..=100).contains(&faulted.success_percent));
-        assert!((MIN_GST_MS..=MAX_GST_MS).contains(&faulted.gst_ms));
     }
 
     /// The empty input and a few small inputs run without a panic.

@@ -386,3 +386,10 @@ path = "fuzz_targets/exp_marshal_e2e_standard_deferred_cert_mock_poison_tape.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "exp_marshal_e2e_standard_deferred_ed25519_release_restart"
+path = "fuzz_targets/exp_marshal_e2e_standard_deferred_ed25519_release_restart.rs"
+test = false
+doc = false
+bench = false

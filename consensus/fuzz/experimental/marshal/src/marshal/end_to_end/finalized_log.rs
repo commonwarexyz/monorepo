@@ -123,6 +123,19 @@ impl FinalizedLog {
     pub(crate) fn certified(&self) -> BTreeSet<(Round, Sha256Digest)> {
         self.0.lock().certified.clone()
     }
+
+    /// Whether every stored block is at most `height` high and every stored
+    /// finalization finalizes a stored block at most `height` high.
+    pub(crate) fn holds_nothing_above(&self, height: Height) -> bool {
+        let written = self.0.lock();
+        written.links.values().all(|(at, _)| *at <= height)
+            && written.certified.iter().all(|(_, digest)| {
+                written
+                    .links
+                    .get(digest)
+                    .is_some_and(|(at, _)| *at <= height)
+            })
+    }
 }
 
 /// A stored finalized block whose digest the harness recomputes from its
@@ -356,6 +369,45 @@ mod tests {
             assert!(log.certified().is_empty());
             log.certify(&provider, &finalization);
             assert_eq!(log.certified(), BTreeSet::from([(proposal.round, block)]));
+        });
+    }
+
+    /// Nothing is above a height while every stored block is at most that high
+    /// and every stored finalization finalizes a stored block at most that
+    /// high; a finalization of a block no store holds is above every height.
+    #[test]
+    fn nothing_is_above_the_highest_stored_block() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let (_, schemes) = SimplexCertificateMock::setup(&mut context, b"finalized_log", 4);
+            let provider = ConstantProvider::<_, Epoch>::new(schemes[0].clone());
+            let log = FinalizedLog::default();
+            assert!(log.holds_nothing_above(Height::zero()));
+            let block = Arc::new(MockBlock::<Sha256Digest, u64>::new::<Sha256>(
+                7,
+                Sha256::hash(&[b"parent"]),
+                Height::new(2),
+                9,
+            ));
+            log.link(&block);
+            assert!(log.holds_nothing_above(Height::new(2)));
+            assert!(!log.holds_nothing_above(Height::new(1)));
+            let finalize = |payload| {
+                let proposal = Proposal::new(
+                    Round::new(Epoch::zero(), View::new(3)),
+                    View::new(2),
+                    payload,
+                );
+                let finalizes: Vec<_> = schemes[..3]
+                    .iter()
+                    .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+                    .collect();
+                Finalization::from_finalizes(&schemes[0], non_empty![@&finalizes], &Sequential)
+                    .unwrap()
+            };
+            log.certify(&provider, &finalize(block.digest()));
+            assert!(log.holds_nothing_above(Height::new(2)));
+            log.certify(&provider, &finalize(Sha256::hash(&[b"unstored"])));
+            assert!(!log.holds_nothing_above(Height::new(u64::MAX)));
         });
     }
 

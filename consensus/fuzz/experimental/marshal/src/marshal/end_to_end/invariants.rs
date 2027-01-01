@@ -785,6 +785,28 @@ impl RecoveryBracket {
         }
     }
 
+    /// The bracket of an incarnation whose durable processed height is at
+    /// least `min_durable` and whose application acknowledged up to
+    /// `max_acked`, as [`Self::min_durable`] and [`Self::max_acked`] give them.
+    pub(crate) const fn between(min_durable: Option<Height>, max_acked: Option<Height>) -> Self {
+        Self {
+            min_durable,
+            max_acked,
+            first: Height::zero(),
+            anchor: None,
+        }
+    }
+
+    /// The highest processed height known durable.
+    pub(crate) const fn min_durable(&self) -> Option<Height> {
+        self.min_durable
+    }
+
+    /// The highest height the application acknowledged.
+    pub(crate) const fn max_acked(&self) -> Option<Height> {
+        self.max_acked
+    }
+
     /// This bracket for a marshal whose start's first height is `first`
     /// ([`StartAt::first`]).
     pub(crate) const fn starting_at(self, first: Height) -> Self {
@@ -1246,7 +1268,7 @@ pub(super) fn check_pending_acks<B: Block>(
 /// last delivery before it plus one (a restart may replay, never skip). A height
 /// delivered again after a restart must carry the digest delivered first. Inside
 /// an incarnation the rules above hold.
-fn check_in_order<D: Debug + PartialEq>(
+pub(crate) fn check_in_order<D: Debug + PartialEq>(
     idx: usize,
     delivered: &[(Height, D)],
     floor: Height,

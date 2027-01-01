@@ -53,6 +53,7 @@ use commonware_consensus_fuzz_core::{
         self, AxisValue, decode_input,
         labels::{fault, mode},
     },
+    release::{SEED_AXES as RELEASE_AXES, seed_summary as release_summary},
     rollback::RollbackInput,
     seed_gen::{
         CONSTRUCTED_MAX_BYTES, MAX_SEED_BYTES, MIN_SEED_BYTES, SeedRng, SeedSummary, SeedTarget,
@@ -948,32 +949,6 @@ fn evidence_summary(data: &[u8]) -> Option<SeedSummary> {
     )
 }
 
-fn release_summary(data: &[u8]) -> Option<SeedSummary> {
-    let input: release::FuzzInput = decoded(data).ok()?;
-    let mut axes = Vec::new();
-    match &input.network {
-        None => axes.push("release_baseline"),
-        Some(faults) => {
-            axes.push("release_faulted");
-            axes.push(if faults.partition == 0 {
-                "release_partition_connected"
-            } else {
-                "release_partition_split"
-            });
-            axes.push(if faults.success_percent == 100 {
-                "release_links_lossless"
-            } else {
-                "release_links_lossy"
-            });
-        }
-    }
-    Some(SeedSummary::new(
-        format!("{:?}", input.network),
-        input.raw_bytes.clone(),
-        axes,
-    ))
-}
-
 /// The extra steps of a proposal-switch seed.
 const PROPOSAL_SWITCH_EXTRA: RangeInclusive<usize> = 5..=20;
 
@@ -1487,15 +1462,6 @@ const EVIDENCE_AXES: &[&str] = &[
     "evidence_term_3",
     "evidence_term_4",
     "evidence_term_5",
-];
-
-const RELEASE_AXES: &[&str] = &[
-    "release_baseline",
-    "release_faulted",
-    "release_partition_connected",
-    "release_partition_split",
-    "release_links_lossless",
-    "release_links_lossy",
 ];
 
 const PROPOSAL_SWITCH_AXES: &[&str] = &[
