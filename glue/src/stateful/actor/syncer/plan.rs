@@ -1,4 +1,5 @@
 use super::SyncState;
+use crate::stateful::db::Closed;
 use commonware_codec::Read;
 use commonware_consensus::{
     simplex::{
@@ -9,7 +10,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::certificate::{ScopeCfg, Verifier};
 use commonware_storage::{
-    Context,
+    Context, Error as _,
     metadata::{self, Metadata},
 };
 use commonware_utils::{fixed_bytes, sequence::FixedBytes};
@@ -136,11 +137,12 @@ where
     /// Later startups recover from the later of the block at this height and the block backing
     /// marshal's processed position.
     ///
+    /// An interrupted write leaves the startup decision to the next open.
+    ///
     /// # Panics
     ///
-    /// Panics if `height` is below the recorded completion height or completion cannot be
-    /// persisted.
-    pub(crate) async fn set_completed(mut self, height: Height) -> Self {
+    /// Panics if the height regresses or storage fails.
+    pub(crate) async fn set_completed(mut self, height: Height) -> Result<Self, Closed> {
         if let Some(existing) = self.completed() {
             assert!(
                 height >= existing,
@@ -148,12 +150,17 @@ where
             );
         }
 
-        self.metadata = self
+        // Only a confirmed write lets the actor enter processing.
+        self.metadata = match self
             .metadata
             .put_sync(SYNC_STATE_KEY, SyncState::Complete(height))
             .await
-            .expect("failed to set state sync state to complete");
-        self
+        {
+            Ok(metadata) => metadata,
+            Err(err) if err.is_closed_or_aborted() => return Err(Closed),
+            Err(err) => panic!("failed to record state sync completion: {err}"),
+        };
+        Ok(self)
     }
 
     /// Returns marshal's startup anchor for this plan.
@@ -271,7 +278,7 @@ mod tests {
             assert!(plan.should_sync(true));
             assert!(!plan.should_sync(false));
             assert_eq!(plan.completed(), None);
-            plan.set_completed(Height::new(7)).await;
+            plan.set_completed(Height::new(7)).await.unwrap();
 
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
@@ -302,8 +309,8 @@ mod tests {
                 (),
             )
             .await;
-            let plan = plan.set_completed(Height::new(7)).await;
-            plan.set_completed(Height::new(6)).await;
+            let plan = plan.set_completed(Height::new(7)).await.unwrap();
+            plan.set_completed(Height::new(6)).await.unwrap();
         });
     }
 
