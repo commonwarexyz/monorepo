@@ -1031,6 +1031,7 @@ mod tests {
         Blob as _, BlobVersion, Storage as _,
         storage::{
             Layout,
+            direct::Access,
             tokio::{Config, Storage},
         },
     };
@@ -1137,14 +1138,20 @@ mod tests {
     async fn test_open_uses_requested_mode() {
         let (storage, directory) = storage_for_reopen_test("open_mode", Layout::ALL);
         let v0 = Storage::new(Config::new(directory.join("v0"), Layout::V0..=Layout::V0));
-        for (storage, mode, direct) in [
-            (&storage, BlobMode::Buffered, false),
-            (&storage, BlobMode::Direct, cfg!(target_os = "linux")),
-            (&v0, BlobMode::Buffered, false),
-            (&v0, BlobMode::Direct, false),
+        for (storage, mode, own, direct) in [
+            (&storage, BlobMode::Buffered, "buffered", false),
+            (
+                &storage,
+                BlobMode::Direct,
+                "direct",
+                cfg!(target_os = "linux"),
+            ),
+            (&v0, BlobMode::Buffered, "buffered", false),
+            (&v0, BlobMode::Direct, "direct", false),
         ] {
-            for _ in 0..2 {
-                let blob = open_with_mode(storage, b"blob", mode).await;
+            // Both modes open the shared blob, and each also creates and reopens one of its own.
+            for name in ["shared", "shared", own, own] {
+                let blob = open_with_mode(storage, name.as_bytes(), mode).await;
                 let check = || {
                     assert_eq!(
                         blob.shared.direct, direct,
@@ -1817,7 +1824,8 @@ mod tests {
         let (storage, directory) =
             storage_for_reopen_test("header_shrink", Layout::V0..=Layout::V0);
         let (blob, _) = storage.open("partition", b"blob").await.unwrap();
-        let mut file = File::open(directory.join("partition").join(hex(b"blob"))).unwrap();
+        let file = File::open(directory.join("partition").join(hex(b"blob"))).unwrap();
+        let mut access = Access::request(&file).unwrap();
 
         // Capture the raw length before shrinking, then resolve the header with that stale
         // length. The original sizes put the stale length below and above the header read
@@ -1828,7 +1836,8 @@ mod tests {
                 let raw_len = file.metadata().unwrap().len();
                 blob.resize(retained).await.unwrap();
                 let (size, _, offset) = crate::storage::resolve_header(
-                    &mut file,
+                    &file,
+                    &mut access,
                     raw_len,
                     &Layout::ALL,
                     &(BlobVersion::new(0)..=BlobVersion::new(0)),

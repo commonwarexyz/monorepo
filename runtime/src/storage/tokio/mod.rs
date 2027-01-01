@@ -1,5 +1,5 @@
 use super::{
-    Layout, PartitionDirs, Pending, Unlinked, create_header, direct, hold::Hold,
+    Layout, PartitionDirs, Pending, Unlinked, create_header, direct::Access, hold::Hold,
     open_partition_dir, resolve_header, sync_dir, sync_open_dir,
 };
 use crate::{BlobMode, BlobVersion, Error, Removal};
@@ -50,11 +50,11 @@ impl Config {
 ///
 /// # Direct I/O
 ///
-/// On Linux, a blob opened with [crate::BlobMode::Direct] uses `O_DIRECT` for its data, which
-/// moves whole [crate::BLOB_PAGE_SIZE] pages without the OS page cache. It does so for every
-/// operation until the blob is reopened. A read may cover any range, and [crate::Blob::read_at]
-/// returns it as a view of the pages that hold it, so a caller that retains the bytes retains the
-/// whole allocation.
+/// On Linux, a blob opened with [crate::BlobMode::Direct] uses `O_DIRECT` for its header and its
+/// data, which moves whole [crate::BLOB_PAGE_SIZE] pages without the OS page cache. It does so
+/// for every operation until the blob is reopened. A read may cover any range, and
+/// [crate::Blob::read_at] returns it as a view of the pages that hold it, so a caller that retains
+/// the bytes retains the whole allocation.
 ///
 /// Such a blob is buffered instead if its header leaves the data unaligned to pages
 /// ([Layout::V0]) or its filesystem or device rejects direct I/O. Its reads and writes then pass
@@ -478,20 +478,31 @@ impl crate::Storage for Storage {
                 fs::create_dir_all(parent)
                     .map_err(|_| Error::PartitionCreationFailed(partition.clone()))?;
 
+                let open_failed = |e: std::io::Error| {
+                    Error::BlobOpenFailed(partition.clone(), hex(&name), e.into())
+                };
+
                 // Open the file, creating it if it doesn't exist
-                let mut file = fs::OpenOptions::new()
+                let file = fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(true)
                     .truncate(false)
                     .open(&path)
-                    .map_err(|e| Error::BlobOpenFailed(partition.clone(), hex(&name), e.into()))?;
+                    .map_err(open_failed)?;
                 let raw_len = file.metadata()?.len();
+
+                // Request direct I/O before the header, so the header bypasses the page cache too.
+                let mut access = match mode {
+                    BlobMode::Buffered => Access::buffered(),
+                    BlobMode::Direct => Access::request(&file).map_err(open_failed)?,
+                };
 
                 // Handle the header. Existing blobs have their header read. New blobs and blobs
                 // left torn by an interrupted creation get a fresh header written.
                 let existing = resolve_header(
-                    &mut file,
+                    &file,
+                    &mut access,
                     raw_len,
                     &blob_layouts,
                     &versions,
@@ -517,7 +528,7 @@ impl crate::Storage for Storage {
                         partitions.sync(parent, Some(&storage_directory))?;
 
                         // Retain a creation failure until the blob is removed or recreated.
-                        create_header(&mut file, &blob_layouts, &versions, &generation)
+                        create_header(&file, &mut access, &blob_layouts, &versions, &generation)
                             .inspect_err(|error| pending.fail(&generation, error.clone()))?
                     }
                 };
@@ -528,13 +539,8 @@ impl crate::Storage for Storage {
                     logical_size = file.metadata()?.len() - data_offset;
                 }
 
-                // The header needs no alignment, so only the blob's data uses direct I/O. Data
-                // that does not start on a block boundary cannot.
-                let direct = mode == BlobMode::Direct
-                    && data_offset.is_multiple_of(direct::BLOCK as u64)
-                    && direct::enable(&file).map_err(|e| {
-                        Error::BlobOpenFailed(partition.clone(), hex(&name), e.into())
-                    })?;
+                // Data that does not start on a block boundary cannot use direct I/O.
+                let direct = access.for_data(&file, data_offset).map_err(open_failed)?;
 
                 // Construct the blob while still holding the partition's turn.
                 let blob = Self::Blob::new(file, mode, direct, data_offset, hold, generation);
@@ -2014,22 +2020,27 @@ mod tests {
         let mut torn_content = vec![0u8; region.len()];
         torn_content[..10].copy_from_slice(&region[..10]);
         let states = [region[..10].to_vec(), torn_content];
-        for state in states {
-            std::fs::write(&path, &state).unwrap();
-            let (blob, size) = storage.open("partition", b"torn").await.unwrap();
-            assert_eq!(size, 0);
-            blob.write_at(0, b"data".to_vec(), WriteOptions::default())
-                .await
-                .unwrap();
-            blob.sync().await.unwrap();
-            drop(blob);
+        let versions = crate::DEFAULT_BLOB_VERSION..=crate::DEFAULT_BLOB_VERSION;
+        let data = vec![7; Widen::widen(BLOB_PAGE_SIZE)];
+        for mode in [BlobMode::Buffered, BlobMode::Direct] {
+            for state in &states {
+                std::fs::write(&path, state).unwrap();
+                let open = || storage.open_with_mode("partition", b"torn", versions.clone(), mode);
+                let (blob, size, _) = open().await.unwrap();
+                assert_eq!(size, 0);
+                blob.write_at(0, data.clone(), WriteOptions::default())
+                    .await
+                    .unwrap();
+                blob.sync().await.unwrap();
+                drop(blob);
 
-            // The healed blob round-trips through a reopen with its data intact.
-            let (blob, size) = storage.open("partition", b"torn").await.unwrap();
-            assert_eq!(size, 4);
-            let read = blob.read_at(0, 4, ReadOptions::default()).await.unwrap();
-            assert_eq!(read.coalesce(), b"data");
-            drop(blob);
+                // The healed blob round-trips through a reopen with its data intact.
+                let (blob, size, _) = open().await.unwrap();
+                assert_eq!(size, data.len() as u64);
+                let read = blob.read_at(0, data.len(), ReadOptions::default()).await;
+                assert_eq!(read.unwrap().coalesce(), data.as_slice());
+                drop(blob);
+            }
         }
 
         // Foreign bytes are corruption, not a torn creation: nonzero padding behind a
