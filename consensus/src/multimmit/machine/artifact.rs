@@ -32,6 +32,21 @@ pub(crate) enum Dependency<D: Digest> {
     },
 }
 
+impl<D: Digest> Dependency<D> {
+    /// Returns whether this is a leader block.
+    pub(crate) const fn is_leader(&self) -> bool {
+        matches!(self, Self::Leader { .. })
+    }
+}
+
+/// Returns the leader digest `provisions` carry, which every proposal, V-QC and L-QC provides.
+pub(crate) fn leader_digest<D: Digest>(provisions: &[Dependency<D>]) -> Option<D> {
+    provisions.iter().find_map(|provision| match provision {
+        Dependency::Leader { digest, .. } => Some(*digest),
+        Dependency::Vqc(_) => None,
+    })
+}
+
 /// An untrusted artifact with its id and dependency keys, computed once by ingress.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IdentifiedArtifact<S: Scheme, D: Digest> {

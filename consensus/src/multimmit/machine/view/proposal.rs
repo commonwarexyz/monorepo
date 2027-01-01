@@ -544,11 +544,12 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         self.first_missing_nullification(parent, child).is_none()
     }
 
-    fn has_nullification(&self, view: View) -> bool {
+    /// Returns whether `view` is known to be nullified.
+    pub(crate) fn has_nullification(&self, view: View) -> bool {
         view > self.proposal_anchor_view && view <= self.proposal_nullified_through
             || self
                 .entry(view)
-                .is_some_and(|entry| !entry.nullification.records.is_empty())
+                .is_some_and(|entry| entry.nullification.records.is_some())
             || self.forwarded_nullifications.contains(&view)
     }
 
@@ -562,18 +563,38 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         child: View,
         include_local_anchor: bool,
     ) -> Option<View> {
-        let proposal = self
-            .entry(child)
+        self.candidate_parents(child, include_local_anchor)
+            .filter_map(|parent| self.first_missing_nullification(parent, child))
+            .min()
+    }
+
+    /// Returns whether a candidate parent for `child` skips `view`, whose nullification is missing.
+    ///
+    /// `include_local_anchor` means what it does in [`Self::missing_nullification`].
+    pub(crate) fn skips(&self, view: View, child: View, include_local_anchor: bool) -> bool {
+        view < child
+            && !self.has_nullification(view)
+            && self
+                .candidate_parents(child, include_local_anchor)
+                .any(|parent| parent < view)
+    }
+
+    /// Returns the views of the parents a proposal in `child` may build on: those its verified
+    /// proposals name, and the selected local anchor when asked for.
+    fn candidate_parents(
+        &self,
+        child: View,
+        include_local_anchor: bool,
+    ) -> impl Iterator<Item = View> + '_ {
+        let local = include_local_anchor
+            .then(|| self.select_anchor(child))
+            .flatten();
+        self.entry(child)
             .into_iter()
             .flat_map(|entry| entry.proposals.iter())
             .filter_map(|(_, record)| self.parents.get(&record.value.get().block().parent()))
-            .filter_map(|parent| self.first_missing_nullification(parent.view, child))
-            .min();
-        let local = include_local_anchor
-            .then(|| self.select_anchor(child))
-            .flatten()
-            .and_then(|parent| self.first_missing_nullification(parent.view, child));
-        proposal.into_iter().chain(local).min()
+            .chain(local)
+            .map(|parent| parent.view)
     }
 
     fn first_missing_nullification(&self, parent: View, child: View) -> Option<View> {

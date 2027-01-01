@@ -92,7 +92,7 @@ fn lane_budgets(resources: &ResourceLimits, chains: usize) -> Option<[LaneBudget
     let peer_artifacts = peer.checked_mul(batch)?;
 
     // View-proof waiters plus one certificate request per chain.
-    let resolver = resources.max_dependency_waiters().checked_add(chains)?;
+    let resolver = resources.max_proof_requests().checked_add(chains)?;
     Some(Lane::ALL.map(|lane| {
         let (items, artifacts) = match lane {
             Lane::PersistenceCompletion => (PERSISTENCE_LANE_ITEMS, 1),
@@ -728,9 +728,9 @@ mod tests {
         }
         assert!(maximum.checked_mul(ceiling + 1).is_none());
 
-        // The resolver lane grows with the chain count, so the multiple overflows exactly when
-        // dependency waiters plus chains does.
-        let last = usize::MAX - resources.max_dependency_waiters();
+        // The resolver lane holds one artifact per view-proof request and chain, so the multiple
+        // overflows exactly when their sum does.
+        let last = usize::MAX - resources.max_proof_requests();
         assert_eq!(max_lane_artifacts(&resources, last), Some(usize::MAX));
         assert_eq!(max_lane_artifacts(&resources, last + 1), None);
     }

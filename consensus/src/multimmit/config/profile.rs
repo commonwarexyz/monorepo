@@ -27,20 +27,21 @@ const LIVE_VIEW_SLOTS: usize = 3;
 /// Exit-certificate classes forwarded per view: one V-QC and one nullification.
 const EXIT_CERTIFICATE_CLASSES: usize = 2;
 
-/// Cache slots budgeted per participant in each retained view: a producer block, its DA
-/// certificate, and up to two view messages (a vote or no-vote, and a nullify).
+/// Cache slots one participant can fill in each retained view: two conflicting view messages, a
+/// nullify share, and the V-QC it forwards.
 const VIEW_SLOTS_PER_PARTICIPANT: u64 = 4;
 
-/// Cache slots budgeted per retained view regardless of committee size: the leader block and the
-/// V-QC, nullification, and L-QC that may close the view.
-const VIEW_SLOTS_PER_VIEW: u64 = 4;
+/// Cache slots a retained view can fill regardless of committee size: two conflicting leader
+/// blocks, a nullification, an L-QC, and this node's own V-QC as it grows past its quorum.
+const VIEW_SLOTS_PER_VIEW: u64 = 6;
 
 /// Live cache slots per participant for uncertified future traffic, in-flight verification, and
 /// publications ordering has not yet retired.
 const LIVE_SLOTS_PER_PARTICIPANT: u64 = 48;
 
-/// Retained future-view artifacts per participant.
-const FUTURE_ARTIFACTS_PER_PARTICIPANT: u64 = 8;
+/// Verified messages of one signer the machine holds before they can act, because they wait on a
+/// dependency or belong to a future view. A signer beyond its share loses its own messages only.
+pub(crate) const EARLY_ARTIFACTS_PER_SIGNER: usize = 8;
 
 /// Artifacts per participant in one verification request.
 const VERIFICATION_BATCH_PER_PARTICIPANT: u64 = 8;
@@ -48,8 +49,8 @@ const VERIFICATION_BATCH_PER_PARTICIPANT: u64 = 8;
 /// Outstanding verification jobs per participant.
 const INFLIGHT_VERIFICATIONS_PER_PARTICIPANT: u64 = 8;
 
-/// Untrusted dependency waiters per participant.
-const DEPENDENCY_WAITERS_PER_PARTICIPANT: u64 = 4;
+/// Outstanding view-proof requests per participant.
+const PROOF_REQUESTS_PER_PARTICIPANT: u64 = 4;
 
 /// Retained views per view of future-traffic horizon. Uncertified traffic is admitted up to an
 /// eighth of the retention window ahead of the durable view.
@@ -74,10 +75,8 @@ pub(crate) const HEIGHT_WINDOW_PIPELINES: u64 = 2;
 /// Verified producer blocks retained at one chain position: a producer's block and one conflicting
 /// block that proves the producer equivocated.
 ///
-/// Every chain's full window of them, `chains * 2 * 2d` slots for pipeline window `d`, fits the
-/// derived remote cache partition. Its base budget covers them while `d` is at most the view
-/// retention plus 13, and [`uncovered_block_slots`] adds the slots past that bound, so one chain's
-/// window never takes another's slots.
+/// [`chain_slots`] gives every chain's full window of them its own cache slots, so one chain's
+/// window never takes another's or a view's.
 pub(crate) const VERIFIED_BLOCKS_PER_HEIGHT: usize = 2;
 
 /// View timeouts in the default recent-activity window for early leader timeouts.
@@ -113,32 +112,28 @@ fn chain_height_window<D: Digest>(protocol: &Protocol<D>, chain: ChainId) -> u64
     u64::from(limits.pipeline_window()).saturating_mul(HEIGHT_WINDOW_PIPELINES)
 }
 
-/// Returns the verified-block slots the remote cache partition needs for pipeline windows beyond
-/// what its per-participant budget covers.
+/// Returns the cache slots chain artifacts can fill: [`VERIFIED_BLOCKS_PER_HEIGHT`] blocks at every
+/// height each chain's window admits, and one data-availability vote per participant at every
+/// height of the widest window, for the chain this node may produce.
 ///
-/// The partition holds [`LIVE_SLOTS_PER_PARTICIPANT`] slots per participant and
-/// [`VIEW_SLOTS_PER_PARTICIPANT`] per participant in each retained view. That share holds
-/// [`VERIFIED_BLOCKS_PER_HEIGHT`] blocks at every height of a [`HEIGHT_WINDOW_PIPELINES`]-pipeline
-/// window up to a covered width of the view retention plus 13. There are no more chains than
-/// participants, so every chain has a participant's share.
-///
-/// A chain whose pipeline window is past that width needs the slots of the heights beyond it,
-/// whether the window is its default, `max(d, 1)`, or widened. A producer that never certifies
-/// holds its whole window, and those blocks retire only with its own chain.
-fn uncovered_block_slots<D: Digest>(protocol: &Protocol<D>, retained: u64) -> u64 {
-    let per_height = VERIFIED_BLOCKS_PER_HEIGHT as u64 * HEIGHT_WINDOW_PIPELINES;
-    let covered = LIVE_SLOTS_PER_PARTICIPANT
-        .saturating_add(VIEW_SLOTS_PER_PARTICIPANT.saturating_mul(retained))
-        / per_height;
-    protocol
-        .chain_limits()
-        .iter()
-        .map(|limits| {
-            u64::from(limits.pipeline_window())
-                .saturating_sub(covered)
-                .saturating_mul(per_height)
-        })
+/// A producer that never certifies holds its whole window, and those blocks retire only with its
+/// own chain. View artifacts retire on their own schedule, so neither budget covers the other.
+fn chain_slots<D: Digest>(protocol: &Protocol<D>) -> u64 {
+    let heights = |window: u32| u64::from(window).saturating_mul(HEIGHT_WINDOW_PIPELINES);
+    let windows = || {
+        protocol
+            .chain_limits()
+            .iter()
+            .map(|limits| heights(limits.pipeline_window()))
+    };
+    let blocks = windows()
         .fold(0, u64::saturating_add)
+        .saturating_mul(VERIFIED_BLOCKS_PER_HEIGHT as u64);
+    let votes = windows()
+        .max()
+        .unwrap_or(0)
+        .saturating_mul(protocol.codec_config().participants() as u64);
+    blocks.saturating_add(votes)
 }
 
 /// Bounds the committee's uncertified future traffic, in-flight verification,
@@ -348,7 +343,7 @@ pub struct ResourceLimits {
     max_inflight_verifications: NonZeroUsize,
     max_future_view_distance: u64,
     max_future_artifacts: NonZeroUsize,
-    max_dependency_waiters: NonZeroUsize,
+    max_proof_requests: NonZeroUsize,
     max_outbox_effects: NonZeroUsize,
     max_forwarded_certificates: NonZeroUsize,
 }
@@ -363,7 +358,7 @@ impl ResourceLimits {
         max_inflight_verifications: NonZeroUsize,
         max_future_view_distance: u64,
         max_future_artifacts: NonZeroUsize,
-        max_dependency_waiters: NonZeroUsize,
+        max_proof_requests: NonZeroUsize,
         max_outbox_effects: NonZeroUsize,
         max_forwarded_certificates: NonZeroUsize,
     ) -> Self {
@@ -375,7 +370,7 @@ impl ResourceLimits {
             max_inflight_verifications,
             max_future_view_distance,
             max_future_artifacts,
-            max_dependency_waiters,
+            max_proof_requests,
             max_outbox_effects,
             max_forwarded_certificates,
         }
@@ -491,19 +486,9 @@ impl ResourceLimits {
         self
     }
 
-    /// Returns the ceiling for untrusted waiters and remembered dependency failures.
-    pub const fn max_dependency_waiters(self) -> usize {
-        self.max_dependency_waiters.get()
-    }
-
-    /// Sets the ceiling for untrusted waiters and remembered dependency failures.
-    #[cfg(test)]
-    pub(crate) const fn with_max_dependency_waiters(
-        mut self,
-        max_dependency_waiters: NonZeroUsize,
-    ) -> Self {
-        self.max_dependency_waiters = max_dependency_waiters;
-        self
+    /// Returns the ceiling for outstanding view-proof requests.
+    pub const fn max_proof_requests(self) -> usize {
+        self.max_proof_requests.get()
     }
 
     /// Returns the maximum number of durable external actions awaiting acknowledgement.
@@ -714,7 +699,7 @@ impl<D: Digest> Profile<D> {
             .saturating_mul(VIEW_SLOTS_PER_PARTICIPANT)
             .saturating_add(VIEW_SLOTS_PER_VIEW);
         let live = live_work(codec);
-        let future = committee.saturating_mul(FUTURE_ARTIFACTS_PER_PARTICIPANT);
+        let future = committee.saturating_mul(EARLY_ARTIFACTS_PER_SIGNER as u64);
 
         // How far above the durable view uncertified traffic is admitted. A node that retains
         // `retained` views behind itself serves peers that far back, so a proportionate horizon
@@ -727,13 +712,13 @@ impl<D: Digest> Profile<D> {
             tuning.max_artifact_bytes,
             nonzero_usize(
                 live.saturating_add(per_view.saturating_mul(retained))
-                    .saturating_add(uncovered_block_slots(protocol, retained)),
+                    .saturating_add(chain_slots(protocol)),
             ),
             nonzero_usize(committee.saturating_mul(VERIFICATION_BATCH_PER_PARTICIPANT)),
             nonzero_usize(committee.saturating_mul(INFLIGHT_VERIFICATIONS_PER_PARTICIPANT)),
             future_distance,
             nonzero_usize(future),
-            nonzero_usize(committee.saturating_mul(DEPENDENCY_WAITERS_PER_PARTICIPANT)),
+            nonzero_usize(committee.saturating_mul(PROOF_REQUESTS_PER_PARTICIPANT)),
             nonzero_usize(live),
             // A certificate for a view above the current one is forwarded before that view is
             // reached, so the bounded future-view index needs its own room here.
@@ -813,6 +798,13 @@ impl<D: Digest> Profile<D> {
     /// outside the epoch takes the largest window of any chain.
     pub(crate) fn height_window(&self, chain: ChainId) -> u64 {
         chain_height_window(&self.protocol, chain)
+    }
+
+    /// Returns the most verified peer messages that wait on a dependency at once.
+    pub(crate) const fn max_waiting_artifacts(&self) -> usize {
+        self.codec()
+            .participants()
+            .saturating_mul(EARLY_ARTIFACTS_PER_SIGNER)
     }
 
     /// Returns the hard local resource ceilings.
@@ -984,9 +976,7 @@ mod tests {
     fn derived_caches_hold_every_chain_window() {
         for participants in [1u32, 6, 16, 50, 64] {
             for view_retention in [1u64, 64, 1_000] {
-                // The per-participant budget covers a window of the view retention plus 13.
-                let covered = view_retention + 13;
-                for pipeline_depth in [1, 2, 32, 48, covered, covered + 1, 2048] {
+                for pipeline_depth in [1, 2, 48, view_retention, 2048] {
                     let limits = PathLimits::new(u32::try_from(pipeline_depth).unwrap(), 0);
 
                     // Deep pipelines carry large leader blocks.
@@ -1019,7 +1009,6 @@ mod tests {
                 for (limits, payments) in [
                     (PathLimits::new(1, 0), false),
                     (PathLimits::new(4, 2), false),
-                    // Deeper than the window the derived partition covers at short retention.
                     (PathLimits::new(32, 0), false),
                     (PathLimits::new(0, 0), true),
                     (PathLimits::new(0, 0).with_pipeline_window(8).unwrap(), true),
@@ -1046,18 +1035,14 @@ mod tests {
                             .all(|chain| profile.height_window(chain) == window)
                     );
 
-                    // The cache is the live and retained-view budget, plus the block slots of
-                    // every chain's window past the width that budget covers, payment chains or
-                    // not.
+                    // The cache is the live budget, everything the retained views can hold, and
+                    // the blocks and votes of every chain's window, payment chains or not.
                     let committee = u64::from(participants);
-                    let uncovered = (codec.pipeline_window() as u64)
-                        .saturating_sub(view_retention + 13)
-                        * HEIGHT_WINDOW_PIPELINES
-                        * VERIFIED_BLOCKS_PER_HEIGHT as u64;
                     let cached = live_work(codec)
                         + (committee * VIEW_SLOTS_PER_PARTICIPANT + VIEW_SLOTS_PER_VIEW)
                             * (view_retention + 1)
-                        + codec.chains() as u64 * uncovered;
+                        + codec.chains() as u64 * window * VERIFIED_BLOCKS_PER_HEIGHT as u64
+                        + committee * window;
                     assert_eq!(
                         profile.resources().max_cached_artifacts() as u64,
                         cached,
@@ -1345,11 +1330,11 @@ mod tests {
             .unwrap()
             .resources();
 
-        // The resolver lane holds one artifact per dependency waiter, so this many waiters make
-        // it the largest lane and overflow its byte bound while the local lane still fits.
+        // The resolver lane holds one artifact per view-proof request this limit allows, so here it
+        // is the largest lane and overflows its byte bound while the local lane still fits.
         let waiters = usize::MAX / derived.max_artifact_bytes() + 1;
         let resources = ResourceLimits {
-            max_dependency_waiters: NonZeroUsize::new(waiters).unwrap(),
+            max_proof_requests: NonZeroUsize::new(waiters).unwrap(),
             ..derived
         };
         assert!(matches!(

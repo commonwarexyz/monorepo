@@ -63,11 +63,12 @@ impl<S: Scheme, D: Digest> Entry<S, D> {
     }
 }
 
-/// An indivisible parent-and-proposal pair, or one artifact.
+/// An indivisible proposal with its parent certificate, or one artifact.
 pub(super) struct Group<S: Scheme, D: Digest> {
-    /// The only artifact, or the parent certificate of a pair.
+    /// The only artifact, or the proposal of a pair.
     first: Entry<S, D>,
-    /// The proposal that follows the parent in a pair.
+    /// The parent certificate of a pair. It follows the proposal, because the machine verifies a
+    /// certificate of a retired view only once a retained proposal names it.
     second: Option<Box<Entry<S, D>>>,
     /// When the network message carrying the group arrived at the ingress actor.
     received_at: SystemTime,
@@ -139,7 +140,7 @@ impl<S: Scheme, D: Digest> Group<S, D> {
         }
     }
 
-    /// Pairs each entry with `peer` in observation order, parent first.
+    /// Pairs each entry with `peer` in observation order, proposal first.
     ///
     /// Only a pair clones `peer`. A single artifact takes it by value.
     fn into_selected<P: Array>(self, peer: P) -> impl Iterator<Item = Selected<P, S, D>> {

@@ -10,7 +10,7 @@ use super::{
     proposal::{PassRestarts, RegularSignPass, TimeoutCutoff, ViewMetrics},
     slot::{SlotError, ViewSlotSnapshot},
     store::{
-        LeaderRecord, MessageRecords, NullificationRecords, NullifyRecord, ParentProof,
+        LeaderRecord, MessageRecords, NullificationRecord, NullifyRecord, ParentProof,
         ParentRecord, ProposalRecords, StickyMessage, ViewMessageKind, VqcRecords,
     },
 };
@@ -26,21 +26,21 @@ use crate::{
             capability::{Capabilities, Capability, CryptoJob},
             durability::SignRequest,
             job::{Generation, IdSequence, JobTable},
-            util::{ObservedList, drain_prefix},
+            util::{Observed, ObservedList, drain_prefix, same_encoding},
             verification::Observation,
             vote_body::VoteBuilds,
         },
         scheme::Scheme,
         types::{Artifact, ArtifactId, CertificateId, CodecConfig, TipRecord, genesis_history},
     },
-    types::{Epoch, Participant, Round, View},
+    types::{Attributable as _, Epoch, Participant, Round, View},
 };
 use bytes::Bytes;
 use commonware_cryptography::{Digest, Hasher};
 use core::time::Duration;
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Bound::Excluded,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    ops::RangeBounds,
     sync::Arc,
 };
 
@@ -79,15 +79,13 @@ impl ViewTimer {
 }
 
 /// The floors at which [`ViewState::retire`] drops view state.
-pub(crate) struct RetireFloors<D: Digest> {
+pub(crate) struct RetireFloors {
     /// The durably retired view. Slots, records and claims at or below it are dropped.
     pub(crate) transitions: View,
-    /// Proposal parents strictly below this view are dropped unless still referenced.
+    /// Proposal parents strictly below this view are dropped unless something still reads them.
     pub(crate) parents: View,
-    /// The proposal anchor. It stays retained as a parent below the parent floor.
-    pub(crate) anchor: Option<CertificateId<D>>,
-    /// The history report floor. Leaders at or below it stop waiting for their parent, and their
-    /// report markers move onto their retained parent.
+    /// The history report floor. Leaders at or below it stop waiting for their parent and lose
+    /// their report markers.
     pub(crate) reports: View,
 }
 
@@ -111,13 +109,19 @@ pub(crate) struct ViewState<S: Scheme, D: Digest> {
     pub(super) parents: BTreeMap<CertificateId<D>, ParentRecord<S, D>>,
     /// Proposal parent identifiers by the view their V-QC certified.
     pub(super) parents_by_view: BTreeMap<View, Vec<CertificateId<D>>>,
+    /// How many leader blocks name each V-QC as their parent: every retained proposal, verified or
+    /// not, and every recorded leader. A V-QC can verify before the proposal that names it.
+    pub(super) named: BTreeMap<CertificateId<D>, usize>,
+    /// Views where a V-QC joined or lost its last name since they were last bounded.
+    pub(super) changed_parents: BTreeSet<View>,
     /// Everything retained for each view.
     pub(super) views: BTreeMap<View, ViewEntry<S, D>>,
     /// Slots claimed by artifacts awaiting verification.
     pub(super) claims: ClaimIndex<D>,
     /// Certificate jobs in flight.
     pub(super) certificate_jobs: JobTable<ViewCertificateId, ViewCertificateJob<S, D>>,
-    /// Views whose nullification was forwarded.
+    /// Views whose nullification needs no record, because it was forwarded or its view was already
+    /// retired when it arrived.
     pub(super) forwarded_nullifications: BTreeSet<View>,
     /// The V-QC forwarded for each view.
     pub(super) forwarded_vqcs: BTreeMap<View, CertificateId<D>>,
@@ -198,12 +202,92 @@ impl<S: Scheme, D: Digest> Default for ViewEntry<S, D> {
     }
 }
 
+impl<S: Scheme, D: Digest> ViewEntry<S, D> {
+    /// Drops the records `artifact` alone supports. A leader block another record also designates
+    /// moves to that record. Returns the parent of a leader block that is no longer recorded.
+    fn discard(
+        &mut self,
+        id: ArtifactId<D>,
+        artifact: &Arc<Artifact<S, D>>,
+    ) -> Option<CertificateId<D>> {
+        match artifact.as_ref() {
+            Artifact::LeaderBlock(_) => {
+                self.proposals.remove(id);
+            }
+            Artifact::Nullify(share) => {
+                if self
+                    .nullifies
+                    .get(&share.signer())
+                    .is_some_and(|held| Arc::ptr_eq(held.value.arc(), artifact))
+                {
+                    self.nullifies.remove(&share.signer());
+                }
+                return None;
+            }
+            Artifact::Nullification(_) => {
+                self.nullification.records.take_if(|(held, _)| *held == id);
+                return None;
+            }
+            Artifact::Vqc(_) => {
+                self.vqc.records.remove((id.certificate(), id));
+            }
+            _ => return None,
+        }
+        let digest = self
+            .leaders
+            .iter()
+            .find(|(_, held)| Arc::ptr_eq(held.value.arc(), artifact))
+            .map(|(digest, _)| *digest)?;
+        let removed = self
+            .leaders
+            .remove(&digest)
+            .expect("the selected leader must be recorded");
+        let proposals = self
+            .proposals
+            .iter()
+            .map(|(_, record)| (record.observation, record.value.widen()));
+        let certificates = self
+            .vqc
+            .records
+            .iter()
+            .map(|(_, record)| (record.observation, record.value.widen()));
+        let source = proposals
+            .chain(certificates)
+            .filter(|(_, source)| same_encoding(source.get(), removed.value.get()))
+            .min_by_key(|(observation, _)| *observation);
+        let Some((observation, value)) = source else {
+            return Some(removed.value.get().parent());
+        };
+        self.leaders.insert(digest, Observed { observation, value });
+        None
+    }
+
+    /// Returns whether nothing is recorded, so the entry equals an absent one.
+    fn is_empty(&self) -> bool {
+        self.slot == ViewSlotSnapshot::default()
+            && self.leaders.is_empty()
+            && self.proposals.is_empty()
+            && self.messages.is_empty()
+            && self.sticky.is_empty()
+            && self.nullifies.is_empty()
+            && self.post_vote_evidence.is_empty()
+            && self.timeout.is_none()
+            && self.vqc.records.is_empty()
+            && self.vqc.pending.is_none()
+            && self.vqc.assembled.is_empty()
+            && self.nullification.records.is_none()
+            && self.nullification.pending.is_none()
+            && !self.nullification.assembled
+    }
+}
+
 /// V-QCs for a view, with the latest strictly extending transcript assembled for each target.
 pub(super) type VqcTrack<S, D> =
     CertificateTrack<VqcRecords<S, D>, BTreeMap<D, Vec<ArtifactId<D>>>>;
 
-/// Nullifications for a view, and whether this node assembled one.
-pub(super) type NullificationTrack<S, D> = CertificateTrack<NullificationRecords<S, D>, bool>;
+/// The nullification of a view, and whether this node assembled one.
+pub(super) type NullificationTrack<S, D> =
+    CertificateTrack<Option<NullificationRecord<S, D>>, bool>;
 
 /// One exit kind's certificates for a view.
 #[derive(Default)]
@@ -281,6 +365,8 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             proposal_anchor_view: View::zero(),
             proposal_nullified_through: View::zero(),
             parents,
+            named: BTreeMap::new(),
+            changed_parents: BTreeSet::new(),
             parents_by_view: BTreeMap::from([(View::zero(), ids)]),
             views: BTreeMap::new(),
             claims: ClaimIndex::default(),
@@ -356,16 +442,22 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         self.history.discard_pending();
     }
 
-    /// Applies every retirement floor in dependency order and returns the retired proposal
-    /// parents.
-    pub(crate) fn retire(&mut self, floors: RetireFloors<D>) -> Vec<CertificateId<D>> {
+    /// Applies every retirement floor in dependency order and returns the proposal parents it
+    /// dropped. `read` says whether state outside the view records still reads a parent.
+    pub(crate) fn retire(
+        &mut self,
+        floors: RetireFloors,
+        read: impl Fn(&CertificateId<D>) -> bool,
+    ) -> Vec<CertificateId<D>> {
         self.retire_transitions_through(floors.transitions);
-        let retired = self.retire_parents_through(floors.parents, floors.anchor);
+        let through = floors.parents.previous().unwrap_or_else(View::zero);
+        let retired = self.drop_unread_parents(
+            ..=through.max(floors.transitions),
+            |views, view| views.collects_parents(view, floors.parents),
+            read,
+        );
         self.retire_forwarded_through(floors.transitions);
-        self.history.retire_parents(&retired);
-        let parents = &self.parents;
-        self.history
-            .retire_through(floors.reports, |parent| parents.contains_key(parent));
+        self.history.retire_through(floors.reports);
         retired
     }
 
@@ -401,7 +493,13 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         self.retired_transitions = floor;
         let retained = |view: &View| *view > floor;
 
-        drain_prefix(&mut self.views, |view| !retained(view)).for_each(drop);
+        let unnamed = drain_prefix(&mut self.views, |view| !retained(view))
+            .flat_map(|(_, entry)| entry.leaders.into_values())
+            .map(|leader| leader.value.get().parent())
+            .collect::<Vec<_>>();
+        for parent in unnamed {
+            self.unname(parent);
+        }
         self.claims.retire_through(floor);
         self.certificate_jobs.retain(|job| retained(&job.view()));
         for views in [
@@ -442,38 +540,124 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             .for_each(drop);
     }
 
-    /// Drops proposal parents strictly below `floor`, except `anchor` and parents a retained
-    /// leader block names, and returns the dropped identifiers in ascending order.
-    pub(crate) fn retire_parents_through(
+    /// Counts one more leader block that names the V-QC `parent`.
+    pub(crate) fn name(&mut self, parent: CertificateId<D>) {
+        *self.named.entry(parent).or_default() += 1;
+    }
+
+    /// Counts one leader block less that names the V-QC `parent`.
+    pub(crate) fn unname(&mut self, parent: CertificateId<D>) {
+        let Entry::Occupied(mut named) = self.named.entry(parent) else {
+            debug_assert!(false, "a dropped leader block must have been counted");
+            return;
+        };
+        *named.get_mut() -= 1;
+        if *named.get() == 0 {
+            named.remove();
+            if let Some(record) = self.parents.get(&parent) {
+                self.changed_parents.insert(record.view);
+            }
+        }
+    }
+
+    /// Returns whether a leader block names the V-QC `id` as its parent, or a reported leader waits
+    /// for it to open its history.
+    pub(crate) fn named(&self, id: &CertificateId<D>) -> bool {
+        self.named.contains_key(id) || self.history.awaits(id)
+    }
+
+    /// Takes a view whose V-QCs changed since [`Self::bound_parents`] last saw it.
+    pub(crate) fn take_changed_parents(&mut self) -> Option<View> {
+        self.changed_parents.pop_first()
+    }
+
+    /// Bounds the V-QCs of `view` after one joined it or lost its last reader.
+    ///
+    /// A live view keeps what fits until the next retirement, so a proposal that arrives just after
+    /// its parent still finds it. The common case, a view within its bound, costs two lookups.
+    pub(crate) fn bound_parents(
         &mut self,
+        view: View,
         floor: View,
-        anchor: Option<CertificateId<D>>,
+        read: impl Fn(&CertificateId<D>) -> bool,
     ) -> Vec<CertificateId<D>> {
-        if floor.is_zero() {
+        let held = self.parents_by_view.get(&view).map_or(0, Vec::len);
+        let collects = view == floor || view > self.retired_transitions;
+        if collects && held <= self.config.participants() {
             return Vec::new();
         }
-        let live_leader_parents = self
-            .views
-            .values()
-            .flat_map(|entry| entry.leaders.values())
-            .map(|leader| leader.value.get().parent())
-            .collect::<BTreeSet<_>>();
-        let mut removed = Vec::new();
-        self.parents_by_view
-            .extract_if((Excluded(View::zero()), Excluded(floor)), |_, ids| {
-                ids.retain(|id| {
-                    if Some(*id) == anchor || live_leader_parents.contains(id) {
-                        return true;
-                    }
-                    self.parents.remove(id);
-                    removed.push(*id);
-                    false
-                });
-                ids.is_empty()
-            })
-            .for_each(drop);
-        removed.sort_unstable();
-        removed
+        self.drop_unread_parents(view..=view, |_, _| collects, read)
+    }
+
+    /// Returns whether `view` still collects V-QCs that nothing names yet.
+    ///
+    /// The next proposals build on the parent `floor`, whether or not its view is retired, or on a
+    /// later live view. A live view below it still has its first V-QC to forward.
+    fn collects_parents(&self, view: View, floor: View) -> bool {
+        let live = view > self.retired_transitions;
+        let forwards = !self.vqc_forwarded(view)
+            && self
+                .entry(view)
+                .is_some_and(|entry| !entry.vqc.records.is_empty());
+        view == floor || live && (view > floor || forwards)
+    }
+
+    /// Drops the V-QCs in `range` that nothing reads, with their records, and returns their
+    /// identifiers in ascending order.
+    ///
+    /// `read` and the leader blocks that name them keep V-QCs. A view that still
+    /// `collects` V-QCs also keeps up to one per validator, since each forwards at most one. Beyond
+    /// that the oldest goes, but never the one this node forwards next.
+    fn drop_unread_parents(
+        &mut self,
+        range: impl RangeBounds<View>,
+        collects: impl Fn(&Self, View) -> bool,
+        read: impl Fn(&CertificateId<D>) -> bool,
+    ) -> Vec<CertificateId<D>> {
+        let mut dropped = Vec::new();
+        for (view, ids) in self.parents_by_view.range(range) {
+            if view.is_zero() {
+                continue;
+            }
+            let unread = |id: &CertificateId<D>| !self.named(id) && !read(id);
+            if !collects(self, *view) {
+                dropped.extend(ids.iter().filter(|id| unread(id)).map(|id| (*view, *id)));
+                continue;
+            }
+            let held = ids.iter().filter(|id| unread(id)).count();
+            let surplus = held.saturating_sub(self.config.participants());
+            let Some(entry) = self.entry(*view) else {
+                // A retired view has no records to order its V-QCs by.
+                dropped.extend(
+                    ids.iter()
+                        .filter(|id| unread(id))
+                        .take(surplus)
+                        .map(|id| (*view, *id)),
+                );
+                continue;
+            };
+            dropped.extend(
+                entry
+                    .vqc
+                    .records
+                    .iter()
+                    .skip(usize::from(!self.vqc_forwarded(*view)))
+                    .map(|((id, _), _)| (*view, id))
+                    .filter(|(_, id)| unread(id))
+                    .take(surplus),
+            );
+        }
+        for (view, id) in &dropped {
+            self.drop_parent(*view, *id);
+        }
+        let mut dropped = dropped.into_iter().map(|(_, id)| id).collect::<Vec<_>>();
+        dropped.sort_unstable();
+        dropped
+    }
+
+    /// Returns whether the V-QC `id` is retained as a proposal parent.
+    pub(crate) fn holds_parent(&self, id: &CertificateId<D>) -> bool {
+        self.parents.contains_key(id)
     }
 
     /// Sets the proposal anchor's view and the view through which the views above it are
@@ -512,25 +696,6 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         self.forwarded_nullifications.contains(&view)
     }
 
-    /// Returns whether `artifact` is too old to change view state.
-    ///
-    /// Certificates at or below the retired transition floor can still feed exits and forwarding.
-    /// A V-QC always does, and a nullification does until its view has been forwarded. Any other
-    /// view-scoped artifact is ignored strictly below the floor.
-    fn ignores_retired(&self, artifact: &Artifact<S, D>) -> bool {
-        let Some(view) = artifact.view() else {
-            return false;
-        };
-        if view > self.retired_transitions {
-            return false;
-        }
-        match artifact {
-            Artifact::Vqc(_) => false,
-            Artifact::Nullification(_) => self.nullification_forwarded(view),
-            _ => view < self.retired_transitions,
-        }
-    }
-
     /// Records the view slot an unverified `artifact` claims, so records from later cohorts wait
     /// for its verdict.
     pub(crate) fn claim(
@@ -564,9 +729,31 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         self.refresh_view(claim.view);
     }
 
+    /// Drops every record of the verified `artifact`, whose cache entry is gone.
+    pub(crate) fn discard(&mut self, id: ArtifactId<D>, artifact: &Arc<Artifact<S, D>>) {
+        let Some(view) = artifact.view() else {
+            return;
+        };
+        if matches!(artifact.as_ref(), Artifact::Vqc(_)) {
+            self.drop_parent(view, id.certificate());
+        }
+        let Some(entry) = self.views.get_mut(&view) else {
+            return;
+        };
+        let parent = entry.discard(id, artifact);
+        if entry.is_empty() {
+            self.views.remove(&view);
+        }
+        self.refresh_view(view);
+        if let Some(parent) = parent {
+            self.unname(parent);
+        }
+    }
+
     /// Records a verified artifact and releases its claim.
     ///
-    /// Artifacts too old to change view state are dropped after their claim is released.
+    /// A retired view keeps no records. Its V-QC can still be a proposal's parent, and its
+    /// nullification can still let a proposal skip it.
     pub(crate) fn observe<H: Hasher<Digest = D>>(
         &mut self,
         id: ArtifactId<D>,
@@ -578,7 +765,19 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         if let Some(claim) = claim {
             self.claims.remove(claim, id);
         }
-        if self.ignores_retired(artifact) {
+        if artifact
+            .view()
+            .is_some_and(|view| view <= self.retired_transitions)
+        {
+            match artifact.as_ref() {
+                Artifact::Vqc(_) => {
+                    self.retain_vqc::<H>(artifact, validated_vqc)?;
+                }
+                Artifact::Nullification(certificate) => {
+                    self.forwarded_nullifications.insert(certificate.view());
+                }
+                _ => {}
+            }
             return Ok(());
         }
         if let Some(block) = Held::<LeaderBlockKind, S, D>::try_new(artifact) {
@@ -659,34 +858,38 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         }
     }
 
-    /// Records that a V-QC or nullification was forwarded, dropping the records of a retired view
-    /// that only forwarding still needed.
+    /// Records that a V-QC or nullification was forwarded.
     pub(crate) fn observe_forwarded<H: Hasher<Digest = D>>(&mut self, artifact: &Artifact<S, D>) {
         let view = match artifact {
             Artifact::Vqc(certificate) => {
                 self.forwarded_vqcs
                     .insert(certificate.view(), certificate.id::<H>());
-                if certificate.view() <= self.retired_transitions {
-                    if let Some(entry) = self.views.get_mut(&certificate.view()) {
-                        entry.vqc.records = ObservedList::default();
-                    }
-                    self.forwardable_vqcs.remove(&certificate.view());
-                }
                 certificate.view()
             }
             Artifact::Nullification(certificate) => {
                 self.forwarded_nullifications.insert(certificate.view());
-                if certificate.view() <= self.retired_transitions {
-                    if let Some(entry) = self.views.get_mut(&certificate.view()) {
-                        entry.nullification.records = ObservedList::default();
-                    }
-                    self.forwardable_nullifications.remove(&certificate.view());
-                }
                 certificate.view()
             }
             _ => return,
         };
         self.refresh_view(view);
+    }
+
+    /// Returns how many verified certificates and signed messages the view records and the parent
+    /// map hold.
+    pub(crate) fn retained_records(&self) -> usize {
+        let records = self.views.values().map(|entry| {
+            entry.proposals.len()
+                + entry
+                    .messages
+                    .values()
+                    .map(ObservedList::len)
+                    .sum::<usize>()
+                + entry.nullifies.len()
+                + entry.vqc.records.len()
+                + usize::from(entry.nullification.records.is_some())
+        });
+        records.sum::<usize>() + self.parents.len()
     }
 }
 
@@ -714,6 +917,11 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
     /// Returns the number of views with a forwarded V-QC.
     pub(crate) fn retained_forwarded_vqcs(&self) -> usize {
         self.forwarded_vqcs.len()
+    }
+
+    /// Returns the views that hold records.
+    pub(crate) fn recorded_views(&self) -> Vec<View> {
+        self.views.keys().copied().collect()
     }
 
     /// Returns the number of retained proposal parents.

@@ -6,11 +6,15 @@ use crate::{
         scheme::Scheme,
         types::Artifact,
     },
-    types::{Round, View},
+    types::{Attributable as _, Round, View},
 };
 use commonware_cryptography::Digest;
 use commonware_runtime::telemetry::metrics::Histogram;
 use std::{collections::BTreeMap, sync::Arc};
+
+/// One view's verified vote and novote of each participant: slot `2 * participant` holds the vote
+/// and the next one the novote.
+type ViewMessages<S, D> = Vec<Option<Arc<Artifact<S, D>>>>;
 
 /// Votes and novotes this verifier verified, by view, for certificate transcript discharge.
 ///
@@ -18,24 +22,22 @@ use std::{collections::BTreeMap, sync::Arc};
 /// committees, most of the view's votes are still queued for verification at that moment. Jobs
 /// consult this cache as they start, by which time this verifier has usually verified those votes.
 pub(super) struct VerifiedVotes<S: Scheme, D: Digest> {
-    views: BTreeMap<View, Vec<Arc<Artifact<S, D>>>>,
+    views: BTreeMap<View, ViewMessages<S, D>>,
     local_view: View,
-    per_view: usize,
+    participants: usize,
 }
 
 impl<S: Scheme, D: Digest> VerifiedVotes<S, D> {
     /// Views kept behind the latest local verification round.
     ///
-    /// A certificate job for a view usually starts within a few views of that view's votes, and
-    /// each retained view holds at most two messages per participant.
+    /// A certificate job for a view usually starts within a few views of that view's votes.
     const RETAINED_VIEWS: u64 = 16;
 
     pub(super) const fn new(participants: usize) -> Self {
         Self {
             views: BTreeMap::new(),
             local_view: View::zero(),
-            // One vote and one novote per participant bound a view's distinct messages.
-            per_view: participants.saturating_mul(2),
+            participants,
         }
     }
 
@@ -57,18 +59,27 @@ impl<S: Scheme, D: Digest> VerifiedVotes<S, D> {
         }
     }
 
-    /// Cache a verified vote or novote within the local retention window.
-    pub(super) fn record(&mut self, view: View, artifact: &Arc<Artifact<S, D>>) {
-        if view > self.local_view || self.local_view.get() - view.get() > Self::RETAINED_VIEWS {
+    /// Cache the first verified vote and novote of each signer within the local retention window.
+    ///
+    /// A signer can encode one message in many ways, so later copies must not take another
+    /// signer's place.
+    pub(super) fn record(&mut self, artifact: &Arc<Artifact<S, D>>) {
+        let (signer, novote) = match artifact.as_ref() {
+            Artifact::Vote(vote) => (vote.signer(), 0),
+            Artifact::NoVote(vote) => (vote.signer(), 1),
+            _ => return,
+        };
+        let Some(view) = artifact.view().filter(|view| {
+            *view <= self.local_view && self.local_view.get() - view.get() <= Self::RETAINED_VIEWS
+        }) else {
             return;
-        }
-        let messages = self.views.entry(view).or_default();
-        if messages.len() < self.per_view
-            && !messages
-                .iter()
-                .any(|existing| Arc::ptr_eq(existing, artifact))
-        {
-            messages.push(Arc::clone(artifact));
+        };
+        let messages = self
+            .views
+            .entry(view)
+            .or_insert_with(|| vec![None; self.participants.saturating_mul(2)]);
+        if let Some(slot) = messages.get_mut(2 * usize::from(signer) + novote) {
+            slot.get_or_insert_with(|| Arc::clone(artifact));
         }
     }
 
@@ -90,13 +101,19 @@ impl<S: Scheme, D: Digest> VerifiedVotes<S, D> {
             let Some(view) = artifact.view() else {
                 continue;
             };
-            self.record(view, item.shared_artifact());
+            self.record(item.shared_artifact());
             lag.observe(round.view().get().saturating_sub(view.get()) as f64);
         }
     }
 
     /// Returns the cached messages of `view`.
     pub(super) fn known(&self, view: View) -> Vec<Arc<Artifact<S, D>>> {
-        self.views.get(&view).cloned().unwrap_or_default()
+        self.views
+            .get(&view)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .cloned()
+            .collect()
     }
 }

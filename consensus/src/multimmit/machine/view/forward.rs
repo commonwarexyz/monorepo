@@ -147,14 +147,8 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             .flatten();
         let mut nullification = (!self.nullification_forwarded(view))
             .then(|| {
-                let records = &self.entry(view)?.nullification.records;
-                let (_, earliest) = records.first()?;
-                let earliest = earliest.observation.cohort();
-                records
-                    .iter()
-                    .filter(|(_, record)| record.observation.cohort() == earliest)
-                    .min_by_key(|(id, _)| *id)
-                    .map(|(_, record)| (record.observation, Arc::clone(record.value.arc())))
+                let (_, record) = self.entry(view)?.nullification.records.as_ref()?;
+                Some((record.observation, Arc::clone(record.value.arc())))
             })
             .flatten();
 
@@ -252,7 +246,7 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         let nullification = (!nullification_forwarded)
             .then(|| {
                 self.entry(view)
-                    .and_then(|entry| entry.nullification.records.first())
+                    .and_then(|entry| entry.nullification.records.as_ref())
                     .map(|(_, record)| ExitKey::nullification(record.observation.cohort()))
             })
             .flatten();

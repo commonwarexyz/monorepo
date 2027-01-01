@@ -772,7 +772,7 @@ impl Invariants {
         assert!(inspection.retained_artifact_references() <= resources.max_cached_artifacts());
         assert!(inspection.verification_jobs_len() <= resources.max_inflight_verifications());
         assert!(inspection.future_artifacts() <= resources.max_future_artifacts());
-        assert!(inspection.resolution_jobs() <= resources.max_dependency_waiters());
+        assert!(inspection.resolution_jobs() <= resources.max_proof_requests());
         assert!(inspection.outbox_len() <= resources.max_outbox_effects());
         assert_eq!(
             inspection.pending_artifacts()

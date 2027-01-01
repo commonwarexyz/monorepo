@@ -182,7 +182,7 @@ impl<D: Digest> Telemetry<D> {
         );
         metrics.dependency_waiters.observe(
             progress.dependency_waiters,
-            resources.max_dependency_waiters(),
+            machine.machine().profile().max_waiting_artifacts(),
         );
         metrics
             .outbox_effects
