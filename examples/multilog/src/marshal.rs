@@ -10,7 +10,9 @@ use commonware_broadcast::buffered;
 use commonware_consensus::{
     Reporter,
     multimmit::{
-        marshal::{Config, Limits, SchemeVerifier, ServiceHandle, Update, open as open_marshal},
+        marshal::{
+            Config, Limits, OpenError, SchemeVerifier, ServiceHandle, Update, open as open_marshal,
+        },
         types::CodecConfig,
     },
     types::Participant,
@@ -137,6 +139,10 @@ pub struct Transport<S, R> {
 /// `reporter` receives the total order. Inbound bodies are decoded on `strategy` because body
 /// decode checks the full-body digest. The returned relay can broadcast every recent block this
 /// node staged that the engine may still ask it to publish.
+///
+/// # Errors
+///
+/// Returns [`OpenError`] before starting either transport service if marshal cannot open.
 pub async fn start<S, R>(
     context: &tokio::Context,
     committee: &Committee,
@@ -145,7 +151,7 @@ pub async fn start<S, R>(
     tuning: &NodeTuning,
     transport: Transport<S, R>,
     reporter: impl Reporter<Activity = Update<Block>>,
-) -> (Marshal, Relay, Services)
+) -> Result<(Marshal, Relay, Services), OpenError>
 where
     S: Sender<Name = ed25519::PublicKey>,
     R: Receiver<Name = ed25519::PublicKey>,
@@ -164,14 +170,13 @@ where
             strategy: strategy.clone(),
         },
     );
-    let broadcast = broadcast_engine.start(transport.broadcast);
     let (mut service, resolver_bridge) = open_marshal(
         context.child("marshal"),
         config(committee, tuning),
         buffer.clone(),
     )
-    .await
-    .expect("marshal storage must open");
+    .await?;
+    let broadcast = broadcast_engine.start(transport.broadcast);
 
     // Body backfill fetches and serves exact blocks through marshal's resolver bridge.
     let (resolver_engine, resolver_mailbox) = resolver::Engine::new(
@@ -209,7 +214,7 @@ where
         strategy.clone(),
     );
     let (mailbox, marshal) = service.start(resolver_mailbox, verifier, reporter);
-    (
+    Ok((
         mailbox,
         relay,
         Services {
@@ -217,7 +222,7 @@ where
             resolver,
             broadcast,
         },
-    )
+    ))
 }
 
 #[cfg(test)]

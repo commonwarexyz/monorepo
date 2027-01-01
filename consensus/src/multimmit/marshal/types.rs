@@ -1,6 +1,6 @@
 //! Marshal's public value types.
 
-use super::store::Error as StorageError;
+use super::store::Error as StoreError;
 use crate::{
     Block, Epochable, Viewable,
     multimmit::{
@@ -17,6 +17,7 @@ use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt as _, Write,
 };
 use commonware_cryptography::{Digest, Hasher};
+use commonware_storage::Error as StorageError;
 use commonware_utils::acknowledgement::Exact;
 use std::{error::Error as StdError, fmt, future::Future, sync::Arc};
 
@@ -160,6 +161,12 @@ pub enum Error {
 #[error(transparent)]
 pub struct Failure(Arc<Cause>);
 
+impl StorageError for Failure {
+    fn is_closed_or_aborted(&self) -> bool {
+        matches!(self.0.as_ref(), Cause::Storage(error) if error.is_closed_or_aborted())
+    }
+}
+
 impl From<Cause> for Failure {
     fn from(cause: Cause) -> Self {
         Self(Arc::new(cause))
@@ -171,7 +178,7 @@ impl From<Cause> for Failure {
 pub(crate) enum Cause {
     /// A storage operation failed, and the store is not used again.
     #[error("storage failed: {0}")]
-    Storage(#[from] StorageError),
+    Storage(#[from] StoreError),
     /// The application dropped an acknowledgement without acknowledging it.
     #[error("the application dropped an acknowledgement")]
     Acknowledgement,

@@ -34,9 +34,12 @@ use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write};
 use commonware_cryptography::Digest;
 use commonware_runtime::{Handle, Metrics, ReadOptions, Storage, buffer::paged::CacheRef};
-use commonware_storage::journal::{
+use commonware_storage::{
     Error as StorageError,
-    segmented::variable::{Config as StorageConfig, Journal, Recovery},
+    journal::{
+        self,
+        segmented::variable::{Config as StorageConfig, Journal, Recovery},
+    },
 };
 use commonware_utils::NZUsize;
 use core::num::NonZeroUsize;
@@ -238,7 +241,7 @@ pub(crate) struct SafetyJournal<E: Storage + Metrics, S: Scheme, D: Digest> {
 pub enum JournalError {
     /// The underlying segmented journal failed.
     #[error("segmented journal failed: {0}")]
-    Storage(#[from] StorageError),
+    Storage(#[from] journal::Error),
     /// A barrier does not extend the journal's cursor.
     #[error("safety journal cursor is not contiguous")]
     Cursor,
@@ -258,6 +261,12 @@ pub enum JournalError {
     /// or a stale crash generation overlaps the tail.
     #[error("safety journal is corrupt")]
     Corrupt,
+}
+
+impl StorageError for JournalError {
+    fn is_closed_or_aborted(&self) -> bool {
+        matches!(self, Self::Storage(error) if error.is_closed_or_aborted())
+    }
 }
 
 impl<E, S, D> SafetyJournal<E, S, D>

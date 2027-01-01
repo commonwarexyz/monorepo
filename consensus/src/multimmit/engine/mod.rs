@@ -457,6 +457,7 @@ where
     ///
     /// Returns [`OpenError::Config`] before touching storage when the configuration is invalid,
     /// and another [`OpenError`] when durable state cannot be opened or recovered.
+    /// Use [`commonware_storage::Error::is_closed_or_aborted`] to detect an interrupted open.
     pub async fn open(
         context: E,
         config: Config<H, S, A, R, F, T, C, B>,
