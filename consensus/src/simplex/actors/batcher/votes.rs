@@ -381,6 +381,11 @@ impl<S: Attester, D: Digest> VoteTracker<S, D> {
         self.finalizes.get(signer)
     }
 
+    /// Iterates over notarize votes in signer order.
+    pub(super) fn iter_notarizes(&self) -> impl Iterator<Item = &Notarize<S, D>> {
+        self.notarizes.iter()
+    }
+
     /// Iterates over finalize votes in signer order.
     pub(super) fn iter_finalizes(&self) -> impl Iterator<Item = &Finalize<S, D>> {
         self.finalizes.iter()

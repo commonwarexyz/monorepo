@@ -23,7 +23,10 @@ use crate::{
 };
 use commonware_consensus::{
     Epochable as _,
-    simplex::{marshal::core::Processed, types::Finalization},
+    simplex::{
+        marshal::core::Processed, scheme::wots_c::fallback::Certificate as FallbackCertificate,
+        types::Finalization,
+    },
     types::{Epoch, Epocher as _, Height},
 };
 use commonware_cryptography::{
@@ -647,17 +650,16 @@ fn wots_c_stream_and_votes_survive_restart() {
                 world.check_certificate(&provider, OBSERVER, &finalization),
                 Committee::WotsC
             );
-            let Certificate::WotsC(proof) = &finalization.certificate else {
-                panic!("expected a WOTS+C certificate");
+            let Certificate::WotsC(FallbackCertificate::Wots(wots)) = &finalization.certificate
+            else {
+                panic!("certificate must be pure WOTS+C");
             };
-            assert!(proof.fallback.is_none());
-            let wots = proof.wots.as_ref().unwrap();
             let scheme = provider.verifier(finalization.epoch()).unwrap();
             let restarted = scheme
                 .participants()
                 .position(&world.name(RESTARTED))
                 .unwrap();
-            assert!(wots.signers.iter().any(|i| usize::from(i) == restarted));
+            assert!(wots.signers().iter().any(|i| usize::from(i) == restarted));
 
             // The same names and keys with a different boundary must fail.
             let wrong = other.verifier(finalization.epoch()).unwrap();

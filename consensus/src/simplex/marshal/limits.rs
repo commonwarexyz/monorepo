@@ -19,8 +19,10 @@ fn max_backfill_size<V: Variant, S: Verifier>(participants: u32, application: us
     // finalization with the application block. `max_message_size` covers the widest of these and
     // a request for a key, each with its resolver framing.
     let block = V::max_backfill_block_size(application);
-    let notarized = Notarization::<S, V::Commitment>::max_encode_size(participants) + block;
-    let finalized = Finalization::<S, V::Commitment>::max_encode_size(participants) + application;
+    let notarized =
+        Notarization::<S, V::Commitment>::max_encode_size(participants).saturating_add(block);
+    let finalized =
+        Finalization::<S, V::Commitment>::max_encode_size(participants).saturating_add(application);
     max_message_size::<Key<V::Commitment>>(block.max(notarized).max(finalized))
 }
 
