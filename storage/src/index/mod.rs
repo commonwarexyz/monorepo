@@ -14,6 +14,7 @@
 //! degrade substantially (each conflicting key may contain the desired value).
 
 use crate::translator::Translator;
+use commonware_parallel::Strategy;
 use commonware_runtime::Metrics;
 
 mod storage;
@@ -22,6 +23,12 @@ pub mod immutable;
 pub mod ordered;
 pub mod partitioned;
 pub mod unordered;
+
+/// How many updates an apply loop looks up together before applying any of them.
+///
+/// A chunk is long enough for the lookups to keep several cache misses in flight and short enough
+/// that the lines they pulled in are still cached when the updates are applied.
+pub(crate) const PROBE_CHUNK: usize = 64;
 
 /// A mutable iterator over the values associated with a translated key, allowing in-place
 /// modifications.
@@ -187,6 +194,28 @@ pub trait Unordered: Send + Sync {
     /// Remove all values associated with a translated key.
     fn remove(&mut self, key: &[u8]);
 
+    /// Whether [Self::apply_sorted] can spread a batch across its strategy. When it cannot,
+    /// callers may apply updates one at a time instead.
+    const APPLIES_SORTED_IN_PARALLEL: bool = false;
+
+    /// Apply `updates`, which are sorted by key and name each key at most once, as if each in turn
+    /// replaced its old value with its new one, added its new value, or removed its old value.
+    /// Implementations may apply updates to different keys concurrently on `strategy`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an update's old value is not among its key's values.
+    fn apply_sorted<S: Strategy>(&mut self, updates: &[SortedUpdate<'_, Self::Value>], strategy: &S)
+    where
+        Self: Sized,
+        Self::Value: Copy + PartialEq,
+    {
+        let _ = strategy;
+        for update in updates {
+            apply_update(self, update);
+        }
+    }
+
     /// Returns the number of translated keys in the index.
     #[cfg(test)]
     fn keys(&self) -> usize;
@@ -199,6 +228,49 @@ pub trait Unordered: Send + Sync {
     /// Returns the total number of items pruned from the index, for use in testing.
     #[cfg(test)]
     fn pruned(&self) -> usize;
+}
+
+/// One key's change in a batch passed to [Unordered::apply_sorted].
+#[derive(Clone, Copy, Debug)]
+pub struct SortedUpdate<'a, V> {
+    /// The key whose values change.
+    pub key: &'a [u8],
+
+    /// The value to replace or remove, which must be among the key's values, or `None` to add
+    /// `new` as another value.
+    pub old: Option<V>,
+
+    /// The value that replaces `old` or is added, or `None` to remove `old`.
+    pub new: Option<V>,
+}
+
+/// Apply one `update` to `index`: replace its old value with its new one, add its new value, or
+/// remove its old value.
+///
+/// # Panics
+///
+/// Panics if the update's old value is not among its key's values.
+pub(crate) fn apply_update<I: Unordered>(index: &mut I, update: &SortedUpdate<'_, I::Value>)
+where
+    I::Value: Copy + PartialEq,
+{
+    match (update.old, update.new) {
+        (Some(old), new) => {
+            let mut cursor = index
+                .get_mut(update.key)
+                .expect("key should be known to exist");
+            assert!(
+                cursor.find(|value| *value == old),
+                "known key with given old value should have been found"
+            );
+            match new {
+                Some(new) => cursor.update(new),
+                None => cursor.delete(),
+            }
+        }
+        (None, Some(new)) => index.insert(update.key, new),
+        (None, None) => {}
+    }
 }
 
 /// A trait for index types that can be constructed from a metrics context and translator.

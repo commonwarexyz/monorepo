@@ -1627,10 +1627,15 @@ pub(crate) mod test {
     /// Siblings seeded by each chained-rebuild shape.
     const SIBLINGS: u64 = 48;
 
-    /// Colliding sibling `i`. Every key the chained-rebuild shapes write shares one translated
-    /// bucket.
-    fn sibling(i: u64) -> Digest {
+    /// Colliding sibling `i`. Every key it makes shares one translated bucket.
+    fn colliding_sibling(i: u64) -> Digest {
         colliding_digest(0xA0, i)
+    }
+
+    /// Sibling `i` with one of four first bytes, so a partitioned index spreads the siblings over
+    /// several partitions. The siblings in each partition share one translated bucket.
+    fn spread_sibling(i: u64) -> Digest {
+        colliding_digest(0x10 + 0x40 * (i % 4) as u8, i)
     }
 
     /// Expected value of every key written by applied batches.
@@ -1691,6 +1696,7 @@ pub(crate) mod test {
     async fn seed_siblings<F: Family, D>(
         db: D,
         model: &mut Model,
+        sibling: fn(u64) -> Digest,
         make_value: &impl Fn(u64) -> Digest,
     ) -> D
     where
@@ -1708,6 +1714,7 @@ pub(crate) mod test {
     async fn apply_dropped_chain<F: Family, U, S, D>(
         db: D,
         model: &mut Model,
+        sibling: fn(u64) -> Digest,
         make_value: &impl Fn(u64) -> Digest,
     ) -> D
     where
@@ -1761,6 +1768,7 @@ pub(crate) mod test {
     async fn apply_mixed_chain<F: Family, U, S, D>(
         db: D,
         model: &mut Model,
+        sibling: fn(u64) -> Digest,
         make_value: &impl Fn(u64) -> Digest,
     ) -> D
     where
@@ -1811,6 +1819,7 @@ pub(crate) mod test {
     async fn apply_crossed_chain<F: Family, U, S, D>(
         db: D,
         model: &mut Model,
+        sibling: fn(u64) -> Digest,
         make_value: &impl Fn(u64) -> Digest,
     ) -> D
     where
@@ -1932,10 +1941,18 @@ pub(crate) mod test {
             >,
         Fut: Future<Output = Db<F, Context, C, I, Sha256, U, S, N>>,
     {
+        // A partitioned index applies a sorted batch partition by partition, so its siblings span
+        // several partitions.
+        let sibling: fn(u64) -> Digest = if I::APPLIES_SORTED_IN_PARALLEL {
+            spread_sibling
+        } else {
+            colliding_sibling
+        };
+
         // Shape 1: A is applied and dropped before C is merkleized on B.
         let mut model = Model::default();
-        let db = seed_siblings(db, &mut model, &make_value).await;
-        let db = apply_dropped_chain(db, &mut model, &make_value).await;
+        let db = seed_siblings(db, &mut model, sibling, &make_value).await;
+        let db = apply_dropped_chain(db, &mut model, sibling, &make_value).await;
         let db = assert_model_rebuild(
             db,
             &model,
@@ -1948,10 +1965,10 @@ pub(crate) mod test {
         // the chain starts without active keys.
         let db = reopen(context.child("shape").with_attribute("index", 2)).await;
         let mut model = Model::default();
-        let db = seed_siblings(db, &mut model, &make_value).await;
+        let db = seed_siblings(db, &mut model, sibling, &make_value).await;
         let clear: Vec<_> = (0..SIBLINGS).map(|i| (sibling(i), None)).collect();
         let db = write_all(db, &mut model, &clear).await;
-        let db = apply_mixed_chain(db, &mut model, &make_value).await;
+        let db = apply_mixed_chain(db, &mut model, sibling, &make_value).await;
         let db = assert_model_rebuild(
             db,
             &model,
@@ -1963,8 +1980,8 @@ pub(crate) mod test {
         // Shape 3: the applied ancestor and the dropped prefix both resolve keys in one apply.
         let db = reopen(context.child("shape").with_attribute("index", 3)).await;
         let mut model = Model::default();
-        let db = seed_siblings(db, &mut model, &make_value).await;
-        let db = apply_crossed_chain(db, &mut model, &make_value).await;
+        let db = seed_siblings(db, &mut model, sibling, &make_value).await;
+        let db = apply_crossed_chain(db, &mut model, sibling, &make_value).await;
         let db = assert_model_rebuild(
             db,
             &model,
@@ -1978,7 +1995,7 @@ pub(crate) mod test {
         // bitmap.
         let db = reopen(context.child("shape").with_attribute("index", 4)).await;
         let mut model = Model::default();
-        let mut db = seed_siblings(db, &mut model, &make_value).await;
+        let mut db = seed_siblings(db, &mut model, sibling, &make_value).await;
         for round in 1..=8 {
             let writes: Vec<_> = (0..SIBLINGS)
                 .map(|i| (sibling(i), Some(make_value(round * 1000 + i))))
@@ -1993,7 +2010,7 @@ pub(crate) mod test {
             db.bitmap.pruned_bits() > 0,
             "setup must prune a bitmap chunk",
         );
-        let db = apply_crossed_chain(db, &mut model, &make_value).await;
+        let db = apply_crossed_chain(db, &mut model, sibling, &make_value).await;
         let db = assert_model_rebuild(
             db,
             &model,
@@ -2016,9 +2033,10 @@ pub(crate) mod test {
         utils::task_metrics::{RUNNING, SPAWNED, tasks},
     };
     use commonware_macros::{test_group, test_traced};
-    use commonware_parallel::Sequential;
+    use commonware_parallel::{Sequential, mocks::Explorer};
     use commonware_runtime::{
-        Clock as _, Metrics as _, Runner as _, deterministic, telemetry::metrics::metric_samples,
+        Clock as _, Metrics as _, Runner as _, Strategizer as _, deterministic,
+        telemetry::metrics::metric_samples,
     };
     use core::time::Duration;
     use futures::{pin_mut, poll};
@@ -2033,7 +2051,7 @@ pub(crate) mod test {
         OrderedFixedDb<mmr::Family, Context, Digest, Digest, Sha256, OneCap, Sequential>;
     type OrderedVariable =
         OrderedVariableDb<mmr::Family, Context, Digest, Digest, Sha256, OneCap, Sequential>;
-    type UnorderedFixedP1 = unordered::fixed::partitioned::Db<
+    type UnorderedFixedP1<S = Sequential> = unordered::fixed::partitioned::Db<
         mmr::Family,
         Context,
         Digest,
@@ -2041,7 +2059,7 @@ pub(crate) mod test {
         Sha256,
         OneCap,
         1,
-        Sequential,
+        S,
     >;
     type UnorderedVariableP1 = unordered::variable::partitioned::Db<
         mmr::Family,
@@ -2053,16 +2071,8 @@ pub(crate) mod test {
         1,
         Sequential,
     >;
-    type OrderedFixedP1 = ordered::fixed::partitioned::Db<
-        mmr::Family,
-        Context,
-        Digest,
-        Digest,
-        Sha256,
-        OneCap,
-        1,
-        Sequential,
-    >;
+    type OrderedFixedP1<S = Sequential> =
+        ordered::fixed::partitioned::Db<mmr::Family, Context, Digest, Digest, Sha256, OneCap, 1, S>;
     type OrderedVariableP1 = ordered::variable::partitioned::Db<
         mmr::Family,
         Context,
@@ -2380,6 +2390,57 @@ pub(crate) mod test {
     test_for_all_variants!(with_reopen: test_any_db_start_sync_recovery, "WARN");
     test_for_all_variants!(with_reopen: test_any_db_prune_after_unsynced_floor_recovery, "WARN");
     test_for_all_variants!(with_reopen: test_any_db_chained_rebuild, "WARN");
+
+    /// Runs [test_any_db_chained_rebuild] on partitioned indexes, which apply sorted batches in
+    /// parallel, with a strategy that splits every batch.
+    #[test_group("slow")]
+    #[test_traced("WARN")]
+    fn test_any_db_chained_rebuild_split_batches() {
+        type OrderedSplit = OrderedFixedP1<Explorer>;
+        type UnorderedSplit = UnorderedFixedP1<Explorer>;
+        deterministic::Runner::default().start(|context| async move {
+            let strategy = Explorer::parallel(&context.strategy(NZUsize!(4)));
+            let config = |strategy| fixed_db_config_full::<OneCap, _>("db", strategy, NZUsize!(1));
+
+            let ctx = context.child("ordered");
+            let db = OrderedSplit::init(ctx.child("storage"), config(strategy.clone()), None)
+                .await
+                .unwrap();
+            test_any_db_chained_rebuild(
+                ctx,
+                db,
+                |ctx| {
+                    let strategy = strategy.clone();
+                    async move {
+                        OrderedSplit::init(ctx.child("storage"), config(strategy), None)
+                            .await
+                            .unwrap()
+                    }
+                },
+                to_digest,
+            )
+            .await;
+
+            let ctx = context.child("unordered");
+            let db = UnorderedSplit::init(ctx.child("storage"), config(strategy.clone()), None)
+                .await
+                .unwrap();
+            test_any_db_chained_rebuild(
+                ctx,
+                db,
+                |ctx| {
+                    let strategy = strategy.clone();
+                    async move {
+                        UnorderedSplit::init(ctx.child("storage"), config(strategy), None)
+                            .await
+                            .unwrap()
+                    }
+                },
+                to_digest,
+            )
+            .await;
+        });
+    }
     test_for_all_variants!(with_make_value: test_any_policy_hold, "WARN");
     test_for_all_variants!(with_reopen: test_any_policy_keep_evict_and_recover, "WARN");
     test_for_all_variants!(with_make_value: test_any_policy_limits_after_colliding_writes, "WARN");

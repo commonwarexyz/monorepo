@@ -2,14 +2,16 @@
 
 use crate::{
     index::{
-        Unordered as UnorderedTrait,
+        PROBE_CHUNK, SortedUpdate, Unordered as UnorderedTrait, apply_update,
         partitioned::{
-            PartitionRange, Partitioned, partition_index_and_sub_key, sub_keys_of_partition,
+            PartitionRange, Partitioned, apply_sorted_by_partition, partition_index_and_sub_key,
+            sub_keys_of_partition,
         },
         unordered::Index as UnorderedIndex,
     },
     translator::Translator,
 };
+use commonware_parallel::Strategy;
 use commonware_runtime::Metrics;
 
 /// A partitioned index that maps translated keys to values. The first `P` bytes of the
@@ -118,6 +120,8 @@ impl<T: Translator, V: Send + Sync, const P: usize> UnorderedTrait for Index<T, 
     where
         Self: 'a;
 
+    const APPLIES_SORTED_IN_PARALLEL: bool = true;
+
     fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a Self::Value> + 'a {
         let (partition, sub_key) = self.get_partition(key);
 
@@ -163,6 +167,34 @@ impl<T: Translator, V: Send + Sync, const P: usize> UnorderedTrait for Index<T, 
         partition.remove(sub_key);
     }
 
+    /// Applies the strategy's batches to disjoint runs of whole partitions.
+    fn apply_sorted<S: Strategy>(&mut self, updates: &[SortedUpdate<'_, V>], strategy: &S)
+    where
+        V: Copy + PartialEq,
+    {
+        apply_sorted_by_partition::<P, _, _, _, _>(
+            &mut self.partitions,
+            updates,
+            strategy,
+            |partitions, offset, updates| {
+                for chunk in updates.chunks(PROBE_CHUNK) {
+                    // Look the chunk's keys up before changing any, so their cache misses overlap.
+                    for update in chunk {
+                        let (i, sub) = partition_index_and_sub_key::<P>(update.key);
+                        std::hint::black_box(partitions[i - offset].get(sub).next().copied());
+                    }
+                    for update in chunk {
+                        let (i, key) = partition_index_and_sub_key::<P>(update.key);
+                        apply_update(
+                            &mut partitions[i - offset],
+                            &SortedUpdate { key, ..*update },
+                        );
+                    }
+                }
+            },
+        );
+    }
+
     #[cfg(test)]
     fn keys(&self) -> usize {
         // Note: this is really inefficient, but it's only used for testing.
@@ -200,8 +232,11 @@ impl<T: Translator, V: Send + Sync, const P: usize> UnorderedTrait for Index<T, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::translator::OneCap;
+    use crate::{
+        index::partitioned::tests::assert_apply_sorted_matches_one_at_a_time, translator::OneCap,
+    };
     use commonware_macros::test_traced;
+    use commonware_parallel::mocks;
     use commonware_runtime::{
         Runner as _, Supervisor as _, deterministic, telemetry::metrics::metric_samples,
     };
@@ -210,6 +245,17 @@ mod tests {
     /// partition and translated sub-key collide into an overflow chain.
     fn new_index(ctx: impl Metrics) -> Index<OneCap, u64, 1> {
         Index::new(ctx, OneCap)
+    }
+
+    #[test]
+    fn test_apply_sorted_matches_one_at_a_time() {
+        mocks::explore(|strategy| {
+            deterministic::Runner::default().start(|context| async move {
+                let mut parallel = new_index(context.child("parallel"));
+                let mut serial = new_index(context.child("serial"));
+                assert_apply_sorted_matches_one_at_a_time(&mut parallel, &mut serial, strategy);
+            })
+        });
     }
 
     /// Loading a range one partition at a time must leave the index as inserting the same entries
