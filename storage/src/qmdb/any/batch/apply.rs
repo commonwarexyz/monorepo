@@ -242,11 +242,12 @@ where
             index_batch.apply_to_index(&mut index, &mut bitmap, db_size, pending);
             (index, bitmap)
         });
-        let log = self.log;
 
-        // Apply journal (handles its own partial ancestor skipping) while the index job runs.
-        let (log, (index, bitmap)) =
-            futures::join!(log.apply_batch(&batch.journal_batch), index_job);
+        // Apply the journal (it handles its own partial ancestor skipping) while the index job
+        // runs. The job needs no polling to run, so awaiting it after the append keeps the overlap
+        // and lets the strategy count the append as overlap rather than as waiting.
+        let log = self.log.apply_batch(&batch.journal_batch).await;
+        let (index, bitmap) = index_job.await;
         self.log = log?;
         self.index = index;
         self.bitmap = bitmap;
