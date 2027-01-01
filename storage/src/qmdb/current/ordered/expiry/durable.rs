@@ -480,6 +480,7 @@ impl<E: Context, const N: usize> Store<E, N> {
 mod tests {
     use super::*;
     use crate::qmdb::current::ordered::expiry::{Action, Archive, Policy, Transaction, Witness};
+    use commonware_macros::boxed;
     use commonware_runtime::{
         Runner as _, Supervisor as _,
         deterministic::{self, FaultConfig, PartialWriteMode, ResizeConfig, WriteConfig},
@@ -536,6 +537,7 @@ mod tests {
 
     /// Poll an operation at most `polls` times. `None` means it failed or was cut off, and the
     /// store must be reopened.
+    #[boxed]
     async fn attempt<T>(
         operation: impl Future<Output = Result<T, Error>>,
         polls: u32,
@@ -592,6 +594,7 @@ mod tests {
 
         /// Open the store, sometimes at an earlier block and sometimes under faults, and compare
         /// it with a replay of the blocks it should hold.
+        #[boxed]
         async fn open<const N: usize>(
             &mut self,
             context: &deterministic::Context,
@@ -650,6 +653,7 @@ mod tests {
         }
 
         /// Open the store and use it under faults until an operation fails or is cut off.
+        #[boxed]
         async fn run<const N: usize>(&mut self, context: &deterministic::Context) -> Option<()> {
             let (mut store, mut archive) = self.open::<N>(context).await?;
             context.storage().set_config(random_faults(&mut self.rng));
