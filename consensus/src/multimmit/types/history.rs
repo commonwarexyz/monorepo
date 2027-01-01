@@ -145,9 +145,10 @@ pub(crate) fn genesis_tip_commitment<H: Hasher>(genesis: &EpochGenesis<H::Digest
 mod tests {
     use super::*;
     use crate::{
-        multimmit::types::{CertificateId, ChainId},
+        multimmit::types::{CertificateId, ChainId, PathLimits},
         types::Epoch,
     };
+    use commonware_codec::Decode as _;
     use commonware_cryptography::Sha256;
 
     #[test]
@@ -174,7 +175,15 @@ mod tests {
             encoded_tips.as_ref(),
             encoded_proposed.as_ref(),
         ]);
-        let record = TipRecord::new(parent, tips.clone(), proposed).unwrap();
+        let record = TipRecord::new(parent, tips.clone(), proposed.clone()).unwrap();
+
+        // A record lists every chain once and in order, whatever a peer sends.
+        let config = CodecConfig::new(2, 2, PathLimits::new(2, 1)).unwrap();
+        let decode =
+            |tips| TipRecord::decode_cfg((parent, tips, proposed.clone()).encode(), &config);
+        assert_eq!(decode(tips.clone()).unwrap(), record);
+        assert!(decode(vec![tips[1], tips[0]]).is_err());
+        assert!(decode(vec![tips[0], tips[0]]).is_err());
 
         // The commitment binds the proposed heights as well as the tips.
         assert_ne!(

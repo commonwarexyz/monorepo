@@ -273,7 +273,7 @@ fn decoding_rejects_noncanonical_extension_deviations() {
     let body = VoteBody::for_leader(
         DigestedLeader::new::<Sha256>(&leader),
         vec![Position::new(1); config.chains()],
-        vec![extension; config.chains()],
+        vec![extension.clone(); config.chains()],
         config,
     )
     .unwrap();
@@ -305,6 +305,16 @@ fn decoding_rejects_noncanonical_extension_deviations() {
         assert_eq!(malformed.validate(&leader, config), Err(Error::Transcript));
         assert!(Tally::decode_for_leader(&mut malformed.encode(), &leader, config).is_err());
     }
+
+    // A replacement must differ from the reference it replaces.
+    let mut unchanged = tally.clone();
+    unchanged.extension_paths = vec![extension];
+    unchanged.deviations.push(Deviation::new(
+        Participant::new(0),
+        vec![],
+        vec![path(0, 1)],
+    ));
+    assert!(Tally::decode_for_leader(&mut unchanged.encode(), &leader, config).is_err());
 
     // Clearing one chain is a valid deviation that expands to an empty extension.
     let mut valid = tally;

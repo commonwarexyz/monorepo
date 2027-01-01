@@ -5,6 +5,7 @@ mod boundary;
 pub(crate) mod delivery;
 #[cfg(test)]
 mod engine;
+pub(crate) mod faulty;
 mod harness;
 #[cfg(test)]
 mod jump;

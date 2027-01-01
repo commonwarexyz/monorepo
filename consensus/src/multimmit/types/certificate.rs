@@ -596,6 +596,7 @@ mod tests {
         mocks::{FnDsa, keys},
         types::{Anchor, ChainId, ChainProposal, Extension, PathLimits, Position},
     };
+    use commonware_codec::Decode as _;
     use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
     use commonware_cryptography_fn_dsa::FnDsa1024;
 
@@ -723,5 +724,72 @@ mod tests {
                 .unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn decoding_rejects_certificates_with_the_wrong_participants() {
+        let config = config();
+        let designated = leader(201);
+        let ballot = body(&designated, 0).ballot().clone();
+        let tally = |voters: u32| {
+            Tally::from_votes(
+                DigestedLeader::new::<Sha256>(&designated),
+                (0..voters).map(|signer| (Participant::new(signer), body(&designated, 1))),
+                config,
+            )
+            .unwrap()
+        };
+        let vqc = |voters: u32, novoters: &[u32], conflicting: &[u32]| {
+            let conflicting = conflicting.iter().map(|&signer| {
+                ConflictingVote::new(Participant::new(signer), ballot.clone(), config).unwrap()
+            });
+            let conflicting = conflicting.collect::<Vec<_>>();
+            Vqc {
+                leader: designated.clone(),
+                tally: tally(voters),
+                novoters: Signers::new(6, novoters.iter().copied().map(Participant::new)).unwrap(),
+                bundle: keys::bundle(0, voters as usize + novoters.len() + conflicting.len()),
+                conflicting,
+            }
+            .encode()
+        };
+        let source = |error| match error {
+            CodecError::Wrapped(_, source) => *source.downcast::<Error>().unwrap(),
+            error => panic!("a decode error must wrap a protocol error, got {error:?}"),
+        };
+
+        // Three votes designate the leader and five participants close the view.
+        for (voters, novoters, conflicting, expected) in [
+            (3, &[3, 4][..], &[][..], None),
+            (3, &[3], &[4, 5], None),
+            (2, &[2, 3, 4], &[], Some(Error::Quorum)),
+            (3, &[3], &[], Some(Error::Quorum)),
+            (3, &[2, 3, 4], &[], Some(Error::Participants)),
+            (3, &[3, 4], &[0], Some(Error::Participants)),
+            (3, &[3, 4], &[4], Some(Error::Participants)),
+            (3, &[3], &[5, 4], Some(Error::Quorum)),
+            (3, &[3], &[4, 4], Some(Error::Quorum)),
+        ] {
+            let decoded = Vqc::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(
+                vqc(voters, novoters, conflicting),
+                &config,
+            );
+            assert_eq!(decoded.map_err(source).err(), expected);
+        }
+
+        // An L-QC names exactly five voters.
+        for (voters, expected) in [
+            (4, Some(Error::Quorum)),
+            (5, None),
+            (6, Some(Error::Quorum)),
+        ] {
+            let lqc = Lqc {
+                leader: designated.clone(),
+                tally: tally(voters),
+                bundle: keys::bundle(0, voters as usize),
+            };
+            let decoded = Lqc::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(lqc.encode(), &config);
+            assert_eq!(decoded.map_err(source).err(), expected);
+        }
     }
 }

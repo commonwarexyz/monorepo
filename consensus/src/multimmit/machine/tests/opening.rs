@@ -12,21 +12,21 @@ use crate::{
             tests::{close, configure, empty_report, payment_committee},
         },
         machine::{
-            capability::{Capability, TimerCommand},
+            capability::{Capability, ResolverCommand, TimerCommand},
             durability::{
                 Change, ChangeKind, DomainEvent, DurableJob, SignRequest, SigningCompletion,
                 Snapshot,
             },
-            input::{Input, Step, StepError},
+            input::{Input, ObservationStatus, Rejection, Step, StepError, StepStatus},
             reducer::machine::Machine,
-            resolution::ViewRequirement,
-            testing::{EffectExt as _, VerifyJobExt as _},
+            resolution::{Refusal, ResolutionCompletion, ViewRequirement},
+            testing::{CapabilitiesExt as _, EffectExt as _, VerifyJobExt as _, cohort},
             view::ViewTimer,
         },
         mocks::{Committee, FnDsa, keys},
         types::{
             Anchor, Artifact, ChainId, ChainProposal, Context, DigestedLeader, LeaderBlock,
-            TipRecord, ViewMessage, Vqc, genesis_history,
+            TipRecord, ViewMessage, ViewProof, Vqc, genesis_history,
         },
     },
     types::{Height, Participant, Round, View, ViewDelta},
@@ -84,6 +84,21 @@ impl Rivals {
     fn follow(&mut self, long: bool) {
         let protocol = self.open(long);
         configure(&mut self.committee, protocol);
+    }
+
+    /// Returns the protocol after the committee selects the candidate it follows.
+    fn adopt(&self) -> Protocol<Digest> {
+        let c = &self.committee;
+        let witness = quorum(c, leader(c, 7), &vec![empty_report(c); 5]);
+        let selected = Selected::verify::<Sha256, _>(
+            &c.config,
+            &c.verifier,
+            &witness,
+            &mut test_rng(),
+            &Sequential,
+        )
+        .unwrap();
+        c.config.clone().adopt(&selected).unwrap()
     }
 }
 
@@ -370,20 +385,7 @@ fn an_adopted_engine_makes_no_new_choice_on_the_losing_predecessor(
     let checkpoint = machine.checkpoint_cut().unwrap();
     let mut winners = Rivals::new();
     winners.follow(false);
-    let witness = quorum(
-        &winners.committee,
-        leader(&winners.committee, 7),
-        &vec![empty_report(&winners.committee); 5],
-    );
-    let selected = Selected::verify::<Sha256, _>(
-        &winners.committee.config,
-        &winners.committee.verifier,
-        &witness,
-        &mut test_rng(),
-        &Sequential,
-    )
-    .unwrap();
-    let adopted = winners.committee.config.clone().adopt(&selected).unwrap();
+    let adopted = winners.adopt();
     assert_eq!(adopted.predecessor(), Some(rivals.short.id()));
     let (mut machine, jobs) = recover(checkpoint, profile(adopted.clone(), me, tuning())).unwrap();
     assert_eq!(votes(&jobs), reserved_votes);
@@ -423,6 +425,56 @@ fn an_adopted_engine_makes_no_new_choice_on_the_losing_predecessor(
         restarted.durable.state.proposal_anchor.as_deref(),
         Some(&Artifact::Vqc(winner_vqc))
     );
+}
+
+/// A peer that is still opening may hold a certificate on the losing candidate. It is no use to an
+/// engine that adopted the winner, and no proof that the peer is faulty.
+#[test]
+fn an_adopted_engine_drops_the_losing_predecessor_without_blame() {
+    let view = View::new(1);
+    let [loser, winner] = [true, false].map(|long| {
+        let mut rivals = Rivals::new();
+        rivals.follow(long);
+        split_vqc(&rivals.committee, view)
+    });
+    let mut winners = Rivals::new();
+    winners.follow(false);
+    let profile = profile(winners.adopt(), Participant::new(0), Tuning::default());
+    let snapshot = TestMachine::new(profile.clone()).live_snapshot_for_test();
+    let mut machine: TestMachine = Machine::restore(profile, snapshot).unwrap();
+    let recovery = machine.step(Input::RecoveryComplete).unwrap();
+    let request = recovery
+        .find(|effect| match effect {
+            Capability::Resolver(ResolverCommand::Resolve(job)) if job.view() == view => Some(*job),
+            _ => None,
+        })
+        .expect("recovery must request an exit proof");
+
+    let pushed = Artifact::Vqc(loser.clone());
+    let step = machine.step(cohort::<Sha256, _>(vec![pushed])).unwrap();
+    assert!(matches!(
+        step.status(),
+        StepStatus::Observed(results)
+            if results[0].status() == ObservationStatus::Rejected(Rejection::Unsolicited)
+    ));
+    assert!(step.capabilities().is_empty());
+
+    // As an answer it leaves the request open for one on the winner.
+    let mut answer = |proof| {
+        let proof = ViewProof::Vqc(Box::new(proof));
+        let completion = ResolutionCompletion::new(request, proof);
+        machine
+            .step(Input::ResolutionCompleted(completion))
+            .unwrap()
+    };
+    assert!(matches!(
+        answer(loser).capabilities(),
+        [Capability::Resolver(ResolverCommand::Reject(job, Refusal::Unusable))] if *job == request
+    ));
+    assert!(matches!(
+        answer(winner).capabilities(),
+        [Capability::Verify(_)]
+    ));
 }
 
 /// Opening-era ViewAdvanced and RunExtended events referencing a candidate that later lost must
@@ -515,21 +567,7 @@ fn opening_journal_with_losing_run_extended_replays_under_adopted_profile() {
     // with NO intermediate checkpoint.
     let mut winners = Rivals::new();
     winners.follow(false);
-    let witness = quorum(
-        &winners.committee,
-        leader(&winners.committee, 7),
-        &vec![empty_report(&winners.committee); 5],
-    );
-    let selected = Selected::verify::<Sha256, _>(
-        &winners.committee.config,
-        &winners.committee.verifier,
-        &witness,
-        &mut test_rng(),
-        &Sequential,
-    )
-    .unwrap();
-    let adopted = winners.committee.config.clone().adopt(&selected).unwrap();
-    let adopted_profile = profile(adopted, me, tuning);
+    let adopted_profile = profile(winners.adopt(), me, tuning);
     let rebased = genesis.rebase_opening::<Sha256>(&adopted_profile).unwrap();
     let mut replayed = TestMachine::restore(adopted_profile, rebased).unwrap();
     for event in journal {
@@ -727,24 +765,7 @@ fn a_journal_that_spans_adoption_replays_to_the_live_state() {
     let mut winners = Rivals::new();
     winners.follow(false);
     let w = &winners.committee;
-    let witness = quorum(
-        &winners.committee,
-        leader(&winners.committee, 7),
-        &vec![empty_report(&winners.committee); 5],
-    );
-    let selected = Selected::verify::<Sha256, _>(
-        &winners.committee.config,
-        &winners.committee.verifier,
-        &witness,
-        &mut test_rng(),
-        &Sequential,
-    )
-    .unwrap();
-    let adopted = profile(
-        winners.committee.config.clone().adopt(&selected).unwrap(),
-        me,
-        tuning,
-    );
+    let adopted = profile(winners.adopt(), me, tuning);
 
     let mut tape = Tape::start(profile(c.config.clone(), me, tuning));
     tape.admit(Artifact::Nullification(c.nullification(View::new(4))));
@@ -806,24 +827,7 @@ fn a_late_lqc_below_a_losing_anchor_waits_for_room_for_its_anchor() {
     let mut winners = Rivals::new();
     winners.follow(false);
     let w = &winners.committee;
-    let witness = quorum(
-        &winners.committee,
-        leader(&winners.committee, 7),
-        &vec![empty_report(&winners.committee); 5],
-    );
-    let selected = Selected::verify::<Sha256, _>(
-        &winners.committee.config,
-        &winners.committee.verifier,
-        &witness,
-        &mut test_rng(),
-        &Sequential,
-    )
-    .unwrap();
-    let adopted = profile(
-        winners.committee.config.clone().adopt(&selected).unwrap(),
-        me,
-        tuning,
-    );
+    let adopted = profile(winners.adopt(), me, tuning);
 
     // While opening, the node leaves every view through a nullification and then forwards the
     // view's losing V-QC, so it holds two certificates for each retained view. Then it adopts
