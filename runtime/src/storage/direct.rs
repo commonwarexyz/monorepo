@@ -191,10 +191,16 @@ mod tests {
             let file = File::open(&path).unwrap();
             for direct in [false, true] {
                 for len in [0, 8, BLOCK - 1, BLOCK] {
-                    let mut access = Access { direct };
+                    // Miri cannot switch a descriptor to direct I/O.
+                    let mut access = if direct && !cfg!(miri) {
+                        Access::request(&file).unwrap()
+                    } else {
+                        Access { direct }
+                    };
+                    let before = access.direct;
                     let start = access.read_start(&file, len).unwrap();
                     assert_eq!(start.as_ref(), &data[..len.min(file_len)]);
-                    assert_eq!(access.direct, direct);
+                    assert_eq!(access.direct, before);
                 }
             }
         }
@@ -216,7 +222,11 @@ mod tests {
                 .unwrap();
             let mut access = Access::request(&file).unwrap();
             let direct = access.direct;
-            assert_eq!(direct, cfg!(target_os = "linux"));
+            assert_eq!(
+                direct,
+                cfg!(target_os = "linux"),
+                "temporary directory must support O_DIRECT"
+            );
 
             let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
             access.write_start(&file, &data).unwrap();
