@@ -55,10 +55,10 @@
 //! ```
 
 use super::{
-    EpochConfig, EpochRoots, FlatSubtree, VoteSignature, map_vote_batches, slots_per_root,
+    EpochConfig, EpochRoots, KeyEngine, VoteSignature, map_vote_batches, slots_per_root,
     verify_votes_chunk, vote_message_digest,
 };
-use crate::{Label, PreparedKey, SEED_LEN, Variant};
+use crate::{Label, PreparedKey, SEED_LEN, Variant, merkle::FlatSubtree};
 use commonware_cryptography::{Hasher as _, PublicKey, Secret};
 use commonware_parallel::Strategy;
 use core::marker::PhantomData;
@@ -132,7 +132,7 @@ pub struct Forest<V: Variant, E: EpochConfig> {
     seed: Arc<Secret<[u8; SEED_LEN]>>,
     roots: Arc<EpochRoots<V, E>>,
     pages: Vec<Vec<u8>>,
-    current: Option<FlatSubtree<V, E>>,
+    current: Option<FlatSubtree<KeyEngine<V>, E>>,
     next: usize,
 }
 
@@ -145,13 +145,13 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
     pub fn build(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
         let indices: Vec<_> = (0..E::NUM_ROOTS).collect();
         let subtrees = strategy.map_collect_vec(&indices, |&index| {
-            let tree = FlatSubtree::<V, E>::build(&seed, label, index);
+            let tree = FlatSubtree::<KeyEngine<V>, E>::build(&seed, label, index);
             let root = tree.root();
             let leaves = tree.nodes[..slots_per_root::<E>() * V::N].to_vec();
             (root, leaves)
         });
         let (roots, pages) = subtrees.into_iter().unzip();
-        let roots = EpochRoots::new(label, roots).expect("one root per subtree");
+        let roots = EpochRoots::new(label, roots);
         Self {
             seed: Arc::new(Secret::new(seed)),
             roots: Arc::new(roots),
@@ -217,7 +217,8 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
         Some(move || {
             let indices: Vec<_> = (start..end).collect();
             let leaves = strategy.map_collect_vec(&indices, |&index| {
-                let tree = seed.expose(|seed| FlatSubtree::<V, E>::build(seed, roots.label, index));
+                let tree = seed
+                    .expose(|seed| FlatSubtree::<KeyEngine<V>, E>::build(seed, roots.label, index));
                 tree.nodes[..slots_per_root::<E>() * V::N].to_vec()
             });
             Pages {
@@ -287,7 +288,7 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
             seed: Arc::clone(&self.seed),
             label: self.roots.label,
             slot: slot as u32,
-            path: self.current.as_ref()?.merkle_path(slot % size),
+            path: self.current.as_ref()?.path(slot % size),
         })
     }
 }

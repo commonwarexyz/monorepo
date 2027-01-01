@@ -585,7 +585,7 @@ fn derive_chain_starts<V: Variant>(
 
 /// Encodes `(chain_idx, pos)` into a unique 32-bit step tweak (`chain_idx < 32`, `pos < W <= 2048`).
 #[inline(always)]
-const fn chain_tweak(chain: usize, pos: u32) -> u32 {
+pub const fn chain_tweak(chain: usize, pos: u32) -> u32 {
     ((chain as u32) << 16) | pos
 }
 
@@ -685,13 +685,6 @@ pub struct PublicKey<V: Variant> {
 }
 
 impl<V: Variant> PublicKey<V> {
-    /// Returns an all-zero placeholder key used internally when initializing fixed-size buffers.
-    #[inline]
-    pub(crate) fn zero() -> Self {
-        Self::decode(Copying(&[0u8; MAX_N][..V::N]))
-            .expect("zero bytes must match variant public key size")
-    }
-
     /// Verifies a one-time WOTS+C signature for `(label, counter, namespace, msg)`.
     pub fn verify(
         &self,

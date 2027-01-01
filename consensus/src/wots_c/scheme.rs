@@ -481,6 +481,32 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Attester for Scheme<P, E
     fn requires_external_evidence() -> bool {
         true
     }
+
+    fn is_shrinkable<D: Digest>(
+        &self,
+        _subject: Self::Subject<'_, D>,
+        _certificate: &Self::Certificate,
+    ) -> bool {
+        false
+    }
+
+    fn shrink<'a, G, D, I, J>(
+        &self,
+        _rng: &mut G,
+        _subject: Self::Subject<'_, D>,
+        certificate: Self::Certificate,
+        _pending: I,
+        _verified: J,
+        _strategy: &impl Strategy,
+    ) -> (Self::Certificate, Vec<Participant>)
+    where
+        G: CryptoRng,
+        D: Digest,
+        I: IntoIterator<Item = Attestation<Self>>,
+        J: IntoIterator<Item = &'a Attestation<Self>>,
+    {
+        (certificate, Vec::new())
+    }
 }
 
 impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Bundler for Scheme<P, E, R, V> {

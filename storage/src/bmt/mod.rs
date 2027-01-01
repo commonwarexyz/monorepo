@@ -121,6 +121,91 @@ impl<H: Hasher> Builder<H> {
     }
 }
 
+/// Computes the same count-bound root as [Builder::build] from unpositioned leaf
+/// digests. Reuses the input allocation and discards each level after hashing it.
+///
+/// # Panics
+///
+/// Panics if there are more than `u32::MAX` digests.
+#[commonware_macros::stability(ALPHA)]
+pub fn root_from_digests<H: Hasher>(mut leaves: Vec<H::Digest>) -> H::Digest {
+    // Check the whole batch before narrowing any position.
+    let count = u32::try_from(leaves.len()).expect("too many leaves");
+
+    // Read both inputs before replacing either one.
+    let (pairs, last) = leaves.as_chunks_mut::<2>();
+    for (i, [a, b]) in pairs.iter_mut().enumerate() {
+        let pos = (2 * i) as u32;
+        (*a, *b) = H::hash_pair(
+            &[&pos.to_be_bytes(), a.as_ref()],
+            &[&(pos + 1).to_be_bytes(), b.as_ref()],
+            &Sequential,
+        );
+    }
+    if let [leaf] = last {
+        *leaf = H::hash(&[&(count - 1).to_be_bytes(), leaf.as_ref()]);
+    }
+
+    // Each level fits in the space left by its grandchildren.
+    //
+    //   current         next
+    //   A B C D E   ->  F G H
+    //   I J         <-  F G H
+    let mut current = leaves;
+    let mut next = Vec::new();
+    while current.len() > 2 {
+        next.clear();
+        next.reserve_exact(current.len().div_ceil(2));
+        parents::<H>(&current, &mut next);
+        core::mem::swap(&mut current, &mut next);
+    }
+
+    // Bind the original leaf count even for the empty tree.
+    let top = match current.as_slice() {
+        [] => H::hash(&[]),
+        [one] => *one,
+        [a, b] => H::hash(&[a.as_ref(), b.as_ref()]),
+        _ => unreachable!(),
+    };
+    H::hash(&[&count.to_be_bytes(), top.as_ref()])
+}
+
+/// Appends the next level, duplicating an unpaired final child.
+#[inline(always)]
+fn parents<H: Hasher>(children: &[H::Digest], out: &mut Vec<H::Digest>) {
+    // Hash two parents together so the hasher can interleave independent messages.
+    //
+    //   A B C D   ->   H(A, B) H(C, D)
+    //   A B C     ->   H(A, B) H(C, C)
+    //   A B       ->   H(A, B)
+    //   A         ->   H(A, A)
+    for group in children.chunks(4) {
+        match group {
+            [a, b, c, d] => {
+                let (left, right) = H::hash_pair(
+                    &[a.as_ref(), b.as_ref()],
+                    &[c.as_ref(), d.as_ref()],
+                    &Sequential,
+                );
+                out.push(left);
+                out.push(right);
+            }
+            [a, b, c] => {
+                let (left, right) = H::hash_pair(
+                    &[a.as_ref(), b.as_ref()],
+                    &[c.as_ref(), c.as_ref()],
+                    &Sequential,
+                );
+                out.push(left);
+                out.push(right);
+            }
+            [a, b] => out.push(H::hash(&[a.as_ref(), b.as_ref()])),
+            [a] => out.push(H::hash(&[a.as_ref(), a.as_ref()])),
+            _ => unreachable!("chunks(4) yields at most 4 elements"),
+        }
+    }
+}
+
 /// Constructed Binary Merkle Tree (BMT).
 #[derive(Clone, Debug)]
 pub struct Tree<D: Digest> {
@@ -160,35 +245,7 @@ impl<D: Digest> Tree<D> {
         while !current_level.is_singleton() {
             let mut next_level = Vec::with_capacity(current_level.len().get().div_ceil(2));
 
-            // Process four nodes (two sibling pairs) at a time, duplicating an unpaired
-            // trailing node. Hashing both pairs together lets the underlying hasher
-            // interleave independent messages (see `Hasher::hash_pair`). A trailing
-            // group with a single pair falls back to a single hash.
-            for group in current_level.chunks(4) {
-                match group {
-                    [a, b, c, d] => {
-                        let (left, right) = H::hash_pair(
-                            &[a.as_ref(), b.as_ref()],
-                            &[c.as_ref(), d.as_ref()],
-                            &Sequential,
-                        );
-                        next_level.push(left);
-                        next_level.push(right);
-                    }
-                    [a, b, c] => {
-                        let (left, right) = H::hash_pair(
-                            &[a.as_ref(), b.as_ref()],
-                            &[c.as_ref(), c.as_ref()],
-                            &Sequential,
-                        );
-                        next_level.push(left);
-                        next_level.push(right);
-                    }
-                    [a, b] => next_level.push(H::hash(&[a.as_ref(), b.as_ref()])),
-                    [a] => next_level.push(H::hash(&[a.as_ref(), a.as_ref()])),
-                    _ => unreachable!("chunks(4) yields at most 4 elements"),
-                }
-            }
+            parents::<H>(current_level, &mut next_level);
 
             // Add the computed level to the tree
             levels.push(non_empty_vec![@next_level]);
@@ -842,6 +899,31 @@ mod tests {
     use commonware_codec::{Decode, Encode};
     use commonware_cryptography::sha256::{Digest, Sha256};
     use rstest::rstest;
+
+    #[test]
+    fn root_from_digests_matches_tree() {
+        for count in 0..=33u32 {
+            // Build the same tree incrementally, including odd levels and the empty tree.
+            let leaves: Vec<_> = (0..count)
+                .map(|i| Sha256::hash(&[&i.to_be_bytes()]))
+                .collect();
+            let mut builder = Builder::<Sha256>::new(leaves.len());
+            for leaf in &leaves {
+                builder.add(leaf);
+            }
+            let tree = builder.build();
+
+            // Every retained proof must verify against the independently computed root.
+            let root = root_from_digests::<Sha256>(leaves.clone());
+            assert_eq!(root, tree.root());
+            for (i, leaf) in leaves.iter().enumerate() {
+                let proof = tree.proof(i as u32).unwrap();
+                proof
+                    .verify_element_inclusion::<Sha256>(i as u32, leaf, &root)
+                    .unwrap();
+            }
+        }
+    }
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/2837
     ///
