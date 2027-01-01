@@ -18,6 +18,11 @@
 //! `record_marshal_twins_modes`, `record_marshal_scenario_modes`,
 //! `record_armed_faults`) in place of the run.
 //!
+//! The gray-failure and rollback targets decode their unframed input
+//! ([`GrayFailureInput`], [`RollbackInput`]) as their entries do
+//! ([`gray::decode`], [`rollback::decode`]), so their profiles have no
+//! prefix, and record its modes under the plan their entries arm.
+//!
 //! The disrupter targets carry a joint profile ([`JOINTS`]): a run of one
 //! witnesses the cells of the Marshal mode space ([`MARSHAL_MODES`]) it took,
 //! with its oracles. The BLS12-381 VRF disrupter target, whose engines elect
@@ -34,6 +39,7 @@ use super::{
         MarshalCompoundExt, MarshalConfigExt, MarshalCrashExt, MarshalFramed, MarshalSlottedFramed,
         MarshalSlowExt,
     },
+    gray,
     input::{
         MarshalDisrupterInput, MarshalTwinsInput, NotarizationBlockSplitScenarioInput,
         NotarizationSplitExt,
@@ -53,7 +59,9 @@ use super::{
     twins::{fuzz_marshal_coding_twins, fuzz_marshal_standard_twins},
 };
 use commonware_consensus_fuzz_core::{
-    SimplexBls12381ThresholdVrf, SimplexCertificateMock, ingress,
+    SimplexBls12381ThresholdVrf, SimplexCertificateMock,
+    gray_failure::{self, GrayFailureInput},
+    ingress,
     reach::{
         AxisValue, Exclusion, JointAxis, JointProfile, RequiredProfile,
         audit::{Joint, Target},
@@ -239,11 +247,55 @@ const VRF_DECODE: &[&str] = &[
 /// [`VRF_DECODE`] and the knob labels of the standard stack.
 const VRF_DISRUPTER_DECODE: [&str; 9] = with_knobs(VRF_DECODE, &STANDARD_KNOBS);
 
-/// The decode-time labels of the inline rollback target: its stack, its armed
-/// plan and the three forwarding policies its base stream draws.
-const ROLLBACK_DECODE: &[&str] = &[
+/// The decode-time labels of the inline, deferred and coding rollback
+/// targets: their stack, their armed plan and the three forwarding policies
+/// their base stream draws.
+const INLINE_ROLLBACK_DECODE: &[&str] = &[
     modes::VARIANT_INLINE,
     fault::ROLLBACK_ACTIVE,
+    mode::FORWARDING_DISABLED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+];
+const DEFERRED_ROLLBACK_DECODE: &[&str] = &[
+    modes::VARIANT_DEFERRED,
+    fault::ROLLBACK_ACTIVE,
+    mode::FORWARDING_DISABLED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+];
+const CODING_ROLLBACK_DECODE: &[&str] = &[
+    modes::VARIANT_CODING,
+    fault::ROLLBACK_ACTIVE,
+    mode::FORWARDING_DISABLED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+];
+
+/// The decode-time labels of the deferred and coding gray-failure targets:
+/// their stack, their armed plan, and the three handoff decisions, the terms
+/// of more than one view, a lookahead inside the term and the three
+/// forwarding policies their base stream draws.
+const DEFERRED_GRAY_DECODE: &[&str] = &[
+    modes::VARIANT_DEFERRED,
+    fault::GRAY_FAILURE_ACTIVE,
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_INSIDE,
+    mode::FORWARDING_DISABLED,
+    mode::FORWARDING_SILENT_VOTERS,
+    mode::FORWARDING_SILENT_LEADER,
+];
+const CODING_GRAY_DECODE: &[&str] = &[
+    modes::VARIANT_CODING,
+    fault::GRAY_FAILURE_ACTIVE,
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_INSIDE,
     mode::FORWARDING_DISABLED,
     mode::FORWARDING_SILENT_VOTERS,
     mode::FORWARDING_SILENT_LEADER,
@@ -311,13 +363,35 @@ const INLINE_COMPOUND_EXECUTE: &[&str] = &[
     modes::INLINE_COMPOUND,
 ];
 
-/// The runtime labels of the inline rollback target: its safety checks, its
-/// two liveness phases with the check that no validator blocked another, and
-/// the label its entry records once its runner returned.
+/// The runtime labels of the deferred and coding rollback targets: their
+/// safety checks, their two liveness phases with the check that no validator
+/// blocked another, and the answer of the honest applications to the handoff
+/// requests of their `Wait` handoff.
+const ROLLBACK_EXECUTE: &[&str] = &[
+    oracle::SAFETY_MEASURED,
+    oracle::LIVENESS_CHECKED,
+    PREPARE_WAIT,
+];
+
+/// [`ROLLBACK_EXECUTE`] and the label the inline rollback entry records once
+/// its runner returned.
 const INLINE_ROLLBACK_EXECUTE: &[&str] = &[
     oracle::SAFETY_MEASURED,
     oracle::LIVENESS_CHECKED,
+    PREPARE_WAIT,
     modes::INLINE_ROLLBACK,
+];
+
+/// The runtime labels of the gray-failure targets: their safety checks, their
+/// two liveness phases with the check that no validator blocked another, and
+/// the three answers of the honest applications to the handoff requests of
+/// the terms, lookaheads and handoffs their inputs draw.
+const GRAY_EXECUTE: &[&str] = &[
+    oracle::SAFETY_MEASURED,
+    oracle::LIVENESS_CHECKED,
+    PREPARE_WAIT,
+    PREPARE_STAGE,
+    PREPARE_VOTE,
 ];
 
 /// [`EXECUTE`] and the epoch events of the multi-epoch targets.
@@ -380,6 +454,23 @@ const fn profile(
     RequiredProfile {
         target,
         prefix_len: Some(prefix_len),
+        decode_required,
+        execute_required,
+        min_liveness_checked_pct: Some(min_liveness_checked_pct),
+    }
+}
+
+/// The profile of a target whose input is unframed: its plan and its base run
+/// share its bytes, so it has no prefix.
+const fn unframed(
+    target: &'static str,
+    decode_required: &'static [&'static str],
+    execute_required: &'static [&'static str],
+    min_liveness_checked_pct: u8,
+) -> RequiredProfile {
+    RequiredProfile {
+        target,
+        prefix_len: None,
         decode_required,
         execute_required,
         min_liveness_checked_pct: Some(min_liveness_checked_pct),
@@ -529,6 +620,16 @@ fn decode_rollback(data: &[u8], variant: Variant) {
     }
 }
 
+/// Records the decode-time labels of a gray-failure input, decoded as its
+/// target decodes it ([`GrayFailureInput`]), on the runner of `variant`, with
+/// its plan armed as the run arms it. Its knobs record no label.
+fn decode_gray(data: &[u8], variant: Variant) {
+    if let Some(input) = decode_input::<GrayFailureInput>(data) {
+        let (input, plan, _knobs) = gray::decode(&input);
+        gray_failure::run(plan, || record_run(input, variant));
+    }
+}
+
 /// Records the decode-time labels of a multi-epoch input, decoded as its
 /// target decodes it ([`FramedMultiEpoch`]), on the runner of `variant`; the
 /// coding entry forges the disrupter input first ([`multi_epoch::forged`]).
@@ -571,7 +672,7 @@ fn decode_twins(data: &[u8]) {
 }
 
 /// Every target the marshal `reach_audit` tool knows.
-pub const TARGETS: [Target; 22] = [
+pub const TARGETS: [Target; 26] = [
     Target {
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
@@ -887,18 +988,72 @@ pub const TARGETS: [Target; 22] = [
         },
     },
     Target {
-        // The input is unframed: its plan and its base run share its bytes.
-        profile: RequiredProfile {
-            target: "exp_marshal_e2e_standard_inline_cert_mock_rollback",
-            prefix_len: None,
-            decode_required: ROLLBACK_DECODE,
-            execute_required: INLINE_ROLLBACK_EXECUTE,
-            min_liveness_checked_pct: Some(90),
-        },
+        profile: unframed(
+            "exp_marshal_e2e_standard_inline_cert_mock_rollback",
+            INLINE_ROLLBACK_DECODE,
+            INLINE_ROLLBACK_EXECUTE,
+            90,
+        ),
         decode: |data| decode_rollback(data, Variant::Inline),
         execute: |data| {
             if let Some(input) = decode_input::<RollbackInput>(data) {
                 rollback::fuzz_marshal_standard_inline_rollback::<SimplexCertificateMock>(input);
+            }
+        },
+    },
+    Target {
+        profile: unframed(
+            "exp_marshal_e2e_standard_deferred_cert_mock_rollback",
+            DEFERRED_ROLLBACK_DECODE,
+            ROLLBACK_EXECUTE,
+            90,
+        ),
+        decode: |data| decode_rollback(data, Variant::Deferred),
+        execute: |data| {
+            if let Some(input) = decode_input::<RollbackInput>(data) {
+                rollback::fuzz_marshal_standard_rollback::<SimplexCertificateMock>(input);
+            }
+        },
+    },
+    Target {
+        profile: unframed(
+            "exp_marshal_e2e_coding_cert_mock_rollback",
+            CODING_ROLLBACK_DECODE,
+            ROLLBACK_EXECUTE,
+            90,
+        ),
+        decode: |data| decode_rollback(data, Variant::Coding),
+        execute: |data| {
+            if let Some(input) = decode_input::<RollbackInput>(data) {
+                rollback::fuzz_marshal_coding_rollback::<SimplexCertificateMock>(input);
+            }
+        },
+    },
+    Target {
+        profile: unframed(
+            "exp_marshal_e2e_standard_deferred_cert_mock_gray_failure",
+            DEFERRED_GRAY_DECODE,
+            GRAY_EXECUTE,
+            90,
+        ),
+        decode: |data| decode_gray(data, Variant::Deferred),
+        execute: |data| {
+            if let Some(input) = decode_input::<GrayFailureInput>(data) {
+                gray::fuzz_marshal_standard_gray_failure::<SimplexCertificateMock>(input);
+            }
+        },
+    },
+    Target {
+        profile: unframed(
+            "exp_marshal_e2e_coding_cert_mock_gray_failure",
+            CODING_GRAY_DECODE,
+            GRAY_EXECUTE,
+            90,
+        ),
+        decode: |data| decode_gray(data, Variant::Coding),
+        execute: |data| {
+            if let Some(input) = decode_input::<GrayFailureInput>(data) {
+                gray::fuzz_marshal_coding_gray_failure::<SimplexCertificateMock>(input);
             }
         },
     },
@@ -1578,7 +1733,6 @@ pub const JOINTS: [Joint; 18] = [
 mod tests {
     use super::*;
     use crate::marshal::end_to_end::hetero;
-    use commonware_consensus::simplex::ForwardPolicy;
     use commonware_consensus_fuzz_core::{
         fault_envelope::FaultEnvelope,
         reach::{self, CampaignReport, audit, labels::input},
@@ -1613,6 +1767,48 @@ mod tests {
         let joints: Vec<&str> = JOINTS.iter().map(|joint| joint.target).collect();
         let problems = manifest.suite_problems("marshal", &fuzz_targets, &targets, &joints);
         assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// Every gray-failure and rollback fuzz target of the package is
+    /// profiled: unframed, with its stack and its plan as its first
+    /// decode-time labels, and with its liveness phases required.
+    #[test]
+    fn every_gray_failure_and_rollback_target_is_profiled() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz_targets");
+        let mut profiled = 0;
+        for file in fs::read_dir(dir).unwrap() {
+            let path = file.unwrap().path();
+            if !path.extension().is_some_and(|extension| extension == "rs") {
+                continue;
+            }
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let plan = if name.ends_with("_gray_failure") {
+                fault::GRAY_FAILURE_ACTIVE
+            } else if name.ends_with("_rollback") {
+                fault::ROLLBACK_ACTIVE
+            } else {
+                continue;
+            };
+            let profile = &TARGETS
+                .iter()
+                .find(|target| target.profile.target == name)
+                .unwrap_or_else(|| panic!("{name} is not profiled"))
+                .profile;
+            assert_eq!(profile.prefix_len, None, "{name}");
+            assert!(
+                profile
+                    .decode_required
+                    .starts_with(&[variant(&name).label(), plan]),
+                "{name}: {:?}",
+                profile.decode_required
+            );
+            assert!(
+                profile.execute_required.contains(&oracle::LIVENESS_CHECKED),
+                "{name}"
+            );
+            profiled += 1;
+        }
+        assert!(profiled > 0);
     }
 
     fn target(name: &str) -> &'static Target {
@@ -1698,13 +1894,13 @@ mod tests {
     /// 8 on the multi-epoch one, 3 on the scenario one) and the 16-byte
     /// fault-plan slot of a compound, crash, clog, slow-link or multi-epoch
     /// target. A 1-byte input is short on every framed target, and the short
-    /// share counts it. The rollback target's input is unframed: it has no
-    /// prefix, and no input is short.
+    /// share counts it. The input of a gray-failure or rollback target is
+    /// unframed: it has no prefix, and no input is short.
     #[test]
     fn a_one_byte_input_is_short_on_every_target() {
         for target in &TARGETS {
             let name = target.profile.target;
-            if name.ends_with("_rollback") {
+            if name.ends_with("_rollback") || name.ends_with("_gray_failure") {
                 assert_eq!(target.profile.prefix_len, None, "{name}");
                 let report = decode_report(target, &[vec![0u8]]);
                 assert_eq!(
@@ -1748,9 +1944,12 @@ mod tests {
     /// input arms the fault plans its preparation draws from that byte, and
     /// misses the others; a crash, clog or slow-link input arms the plan its
     /// slot draws. On the scenario extension the byte draws the
-    /// split-notarization template and silent voters. A rollback input arms
-    /// its plan and runs the inline stack on every input, and its byte draws
-    /// one forwarding policy, which [`rollback::decode`] reads. The engines of
+    /// split-notarization template and silent voters. A rollback or
+    /// gray-failure input arms its plan and runs its target's stack on every
+    /// input. The byte of a rollback input draws one forwarding policy, which
+    /// [`rollback::decode`] reads; that of a gray-failure input draws one
+    /// forwarding policy, a term, a lookahead and one handoff, which
+    /// [`gray::decode`] reads. The engines of
     /// the BLS12-381 VRF target run the disrupter byte at single-view terms,
     /// no lookahead and `Wait`, so it misses the small scope and the knob
     /// labels its plan does not reach.
@@ -1759,21 +1958,31 @@ mod tests {
         let data = [0u8];
         for target in &TARGETS {
             let name = target.profile.target;
-            if name.ends_with("_rollback") {
-                let (input, _) = rollback::decode(&RollbackInput::new(data.to_vec()));
-                let drawn = match input.forwarding {
-                    ForwardPolicy::Disabled => mode::FORWARDING_DISABLED,
-                    ForwardPolicy::SilentVoters => mode::FORWARDING_SILENT_VOTERS,
-                    ForwardPolicy::SilentLeader => mode::FORWARDING_SILENT_LEADER,
+            if name.ends_with("_rollback") || name.ends_with("_gray_failure") {
+                let rollback = name.ends_with("_rollback");
+                let (input, plan) = if rollback {
+                    let (input, _) = rollback::decode(&RollbackInput::new(data.to_vec()));
+                    (input, fault::ROLLBACK_ACTIVE)
+                } else {
+                    let (input, _, _) = gray::decode(&GrayFailureInput::new(data.to_vec()));
+                    (input, fault::GRAY_FAILURE_ACTIVE)
                 };
-                let missing: Vec<&str> = ROLLBACK_DECODE
+                let mut reached = drawn_modes(&input);
+                reached.extend([variant(name).label(), plan]);
+                let missing: Vec<&str> = target
+                    .profile
+                    .decode_required
                     .iter()
                     .copied()
-                    .filter(|label| {
-                        ![modes::VARIANT_INLINE, fault::ROLLBACK_ACTIVE, drawn].contains(label)
-                    })
+                    .filter(|label| !reached.contains(label))
                     .collect();
-                assert_eq!(missing.len(), 2, "{name}");
+                // The other two forwarding policies, and on a gray-failure
+                // input the other two handoffs.
+                if rollback {
+                    assert_eq!(missing.len(), 2, "{name}: {missing:?}");
+                } else {
+                    assert!(missing.len() >= 4, "{name}: {missing:?}");
+                }
                 let report = decode_report(target, &[data.to_vec()]);
                 assert_eq!(
                     report.check_gate(target.profile.decode_required),
@@ -1960,6 +2169,29 @@ mod tests {
         let armed = reach::snapshot().into_keys().collect();
         reach::reset();
         armed
+    }
+
+    /// The marshal the target `name` runs.
+    fn variant(name: &str) -> Variant {
+        if name.contains("_coding_") {
+            Variant::Coding
+        } else if name.contains("_inline_") {
+            Variant::Inline
+        } else {
+            Variant::Deferred
+        }
+    }
+
+    /// The mode labels of the handoff, the term and lookahead and the
+    /// forwarding policy of `input`, as the shared recorders class them.
+    fn drawn_modes(input: &MarshalDisrupterInput) -> BTreeSet<&'static str> {
+        reach::reset();
+        reach::record_handoff(input.handoff);
+        reach::record_term_and_lookahead(input.term_length, input.optimistic_views);
+        reach::record_forwarding(input.forwarding);
+        let drawn = reach::snapshot().into_keys().collect();
+        reach::reset();
+        drawn
     }
 
     /// The fault labels the multi-epoch preparation of `envelope` arms.
