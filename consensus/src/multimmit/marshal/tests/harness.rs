@@ -215,11 +215,18 @@ pub(super) struct Closed {
     pub(super) after: usize,
 }
 
+/// Pre-floor deliveries retired when an installed floor supersedes them.
+pub(super) struct Retired {
+    pub(super) delivered: Vec<Delivered>,
+    pub(super) pending: Vec<OutputIndex>,
+    pub(super) boundaries: Vec<Closed>,
+}
+
 struct ApplicationState {
     delivered: Vec<Delivered>,
     pending: VecDeque<(OutputIndex, Exact)>,
     boundaries: Vec<Closed>,
-    held: VecDeque<Exact>,
+    held: VecDeque<(usize, Exact)>,
 }
 
 /// Records every update and acknowledges it at once or when the test says so. Boundaries are
@@ -259,7 +266,7 @@ impl Application {
     /// Acknowledges the oldest held boundary, returning whether one was held.
     #[cfg(test)]
     pub(super) fn release_boundary(&self) -> bool {
-        let Some(acknowledgement) = self.state.lock().held.pop_front() else {
+        let Some((_, acknowledgement)) = self.state.lock().held.pop_front() else {
             return false;
         };
         acknowledgement.acknowledge();
@@ -297,6 +304,80 @@ impl Application {
         state.held.clear();
     }
 
+    /// Retires the leading prefix of deliveries and boundaries covered by a floor through
+    /// `through` at `record`, dropping their pending acknowledgements without acknowledging them.
+    ///
+    /// Retirement stops at the first block above `through` and at the floor's own `record`, so
+    /// above-floor deliveries, duplicates, and rewinds remain recorded.
+    pub(super) fn retire_floor(&self, through: OutputIndex, record: D) -> Retired {
+        let mut state = self.state.lock();
+        let retired_blocks = state
+            .delivered
+            .iter()
+            .take_while(|update| update.index <= through)
+            .count();
+        let acked_prefix = state.delivered.len().saturating_sub(state.pending.len());
+        let retire_pending = retired_blocks.saturating_sub(acked_prefix);
+        let delivered = state.delivered.drain(..retired_blocks).collect();
+        let mut pending = Vec::with_capacity(retire_pending);
+        for _ in 0..retire_pending {
+            let (index, acknowledgement) = state
+                .pending
+                .pop_front()
+                .expect("retired pending count must not exceed pending queue");
+            assert!(
+                index <= through,
+                "retired pending index {index:?} must not exceed floor {through:?}"
+            );
+            drop(acknowledgement);
+            pending.push(index);
+        }
+
+        let mut seen_record = false;
+        let retired_boundaries = state
+            .boundaries
+            .iter()
+            .take_while(|closed| {
+                if seen_record {
+                    return false;
+                }
+                if closed.record == record && closed.through <= through {
+                    seen_record = true;
+                    return true;
+                }
+                closed.through < through
+            })
+            .count();
+        let boundaries = state.boundaries.drain(..retired_boundaries).collect();
+        for closed in &mut state.boundaries {
+            closed.after = closed
+                .after
+                .checked_sub(retired_blocks)
+                .expect("post-floor boundary must follow retired blocks");
+        }
+
+        while state
+            .held
+            .front()
+            .is_some_and(|(position, _)| *position < retired_boundaries)
+        {
+            let (_, acknowledgement) = state
+                .held
+                .pop_front()
+                .expect("held queue must contain the inspected boundary");
+            drop(acknowledgement);
+        }
+        for (position, _) in &mut state.held {
+            *position -= retired_boundaries;
+        }
+
+        Retired {
+            delivered,
+            pending,
+            boundaries,
+        }
+    }
+
     /// Forgets the delivered updates and boundaries recorded so far.
     pub(super) fn clear(&self) {
         let mut state = self.state.lock();
@@ -323,13 +404,14 @@ impl Reporter for Application {
                 let hold = *self.hold.lock();
                 let mut state = self.state.lock();
                 let after = state.delivered.len();
+                let position = state.boundaries.len();
                 state.boundaries.push(Closed {
                     through,
                     record,
                     after,
                 });
                 if hold {
-                    state.held.push_back(acknowledgement);
+                    state.held.push_back((position, acknowledgement));
                 } else {
                     drop(state);
                     acknowledgement.acknowledge();
@@ -1135,5 +1217,342 @@ mod tests {
         refusal.set(None);
         assert!(!refusal.refuses(id));
         assert_eq!(refusal.refused(), 1);
+    }
+
+    fn dummy_block(height: u64) -> Arc<TestBlock> {
+        let body = TestBody(height);
+        let parent = Sha256::hash(&[&height.to_le_bytes()]);
+        let header = TransactionBlockHeader::new(
+            crate::types::Epoch::zero(),
+            ChainId::new(0),
+            Height::new(height),
+            parent,
+            body.digest(),
+        )
+        .unwrap();
+        Arc::new(TransactionBlock::new(header, body).unwrap())
+    }
+
+    #[test]
+    fn retire_floor_drops_pre_floor_prefix_without_acknowledging() {
+        let poll_once = |waiter: &mut commonware_utils::acknowledgement::ExactWaiter| {
+            futures::executor::block_on(async { futures::poll!(waiter) })
+        };
+        let mut app = Application::new(false);
+        app.hold_boundaries(true);
+        let r0 = Sha256::hash(&[b"record-0".as_slice()]);
+        let r1 = Sha256::hash(&[b"record-1".as_slice()]);
+
+        let (ack_r0, mut wait_r0) = Exact::handle();
+        let (ack_1, mut wait_1) = Exact::handle();
+        let (ack_2, mut wait_2) = Exact::handle();
+        let (ack_r1, mut wait_r1) = Exact::handle();
+        let (ack_4, mut wait_4) = Exact::handle();
+        let (ack_5, mut wait_5) = Exact::handle();
+
+        app.report(Update::Boundary {
+            through: OutputIndex::new(0),
+            record: r0,
+            acknowledgement: ack_r0,
+        });
+        app.report(Update::Block {
+            index: OutputIndex::new(1),
+            block: dummy_block(1),
+            acknowledgement: ack_1,
+        });
+        assert_eq!(app.acknowledge_next(), Some(OutputIndex::new(1)));
+        assert!(matches!(
+            poll_once(&mut wait_1),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        app.report(Update::Block {
+            index: OutputIndex::new(2),
+            block: dummy_block(2),
+            acknowledgement: ack_2,
+        });
+        app.report(Update::Boundary {
+            through: OutputIndex::new(3),
+            record: r1,
+            acknowledgement: ack_r1,
+        });
+        app.report(Update::Block {
+            index: OutputIndex::new(4),
+            block: dummy_block(4),
+            acknowledgement: ack_4,
+        });
+        app.report(Update::Block {
+            index: OutputIndex::new(5),
+            block: dummy_block(5),
+            acknowledgement: ack_5,
+        });
+
+        let retired = app.retire_floor(OutputIndex::new(3), r0);
+        assert_eq!(
+            retired
+                .delivered
+                .iter()
+                .map(|u| u.index.get())
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(retired.pending, vec![OutputIndex::new(2)]);
+        assert_eq!(
+            retired.boundaries,
+            vec![Closed {
+                through: OutputIndex::new(0),
+                record: r0,
+                after: 0,
+            }]
+        );
+        assert!(matches!(
+            poll_once(&mut wait_r0),
+            std::task::Poll::Ready(Err(_))
+        ));
+        assert!(matches!(
+            poll_once(&mut wait_2),
+            std::task::Poll::Ready(Err(_))
+        ));
+        assert!(poll_once(&mut wait_r1).is_pending());
+        assert!(poll_once(&mut wait_4).is_pending());
+        assert!(poll_once(&mut wait_5).is_pending());
+
+        assert_eq!(
+            app.delivered()
+                .iter()
+                .map(|u| u.index.get())
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert_eq!(
+            app.boundaries(),
+            vec![Closed {
+                through: OutputIndex::new(3),
+                record: r1,
+                after: 0,
+            }]
+        );
+        assert!(app.release_boundary());
+        assert!(matches!(
+            poll_once(&mut wait_r1),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(!app.release_boundary());
+        assert_eq!(app.acknowledge_next(), Some(OutputIndex::new(4)));
+        assert_eq!(app.acknowledge_next(), Some(OutputIndex::new(5)));
+        assert_eq!(app.acknowledge_next(), None);
+        assert!(matches!(
+            poll_once(&mut wait_4),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            poll_once(&mut wait_5),
+            std::task::Poll::Ready(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn retire_floor_keeps_above_floor_duplicates_rewinds_and_repeated_boundaries() {
+        let mut app = Application::new(false);
+        let r0 = Sha256::hash(&[b"record-0".as_slice()]);
+        let r1 = Sha256::hash(&[b"record-1".as_slice()]);
+
+        let report_block = |app: &mut Application, index: u64| {
+            let (acknowledgement, _waiter) = Exact::handle();
+            app.report(Update::Block {
+                index: OutputIndex::new(index),
+                block: dummy_block(index),
+                acknowledgement,
+            });
+        };
+        let report_boundary = |app: &mut Application, through: u64, record: D| {
+            let (acknowledgement, _waiter) = Exact::handle();
+            app.report(Update::Boundary {
+                through: OutputIndex::new(through),
+                record,
+                acknowledgement,
+            });
+        };
+
+        report_boundary(&mut app, 0, r0);
+        for index in [1, 2, 3] {
+            report_block(&mut app, index);
+        }
+        report_boundary(&mut app, 3, r1);
+        for index in [4, 5] {
+            report_block(&mut app, index);
+        }
+        report_boundary(&mut app, 3, r1);
+        for index in [4, 2] {
+            report_block(&mut app, index);
+        }
+
+        let retired = app.retire_floor(OutputIndex::new(3), r0);
+        assert_eq!(
+            retired
+                .delivered
+                .iter()
+                .map(|u| u.index.get())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            retired.pending,
+            vec![
+                OutputIndex::new(1),
+                OutputIndex::new(2),
+                OutputIndex::new(3),
+            ]
+        );
+        assert_eq!(retired.boundaries.len(), 1);
+        assert_eq!(
+            app.delivered()
+                .iter()
+                .map(|u| u.index.get())
+                .collect::<Vec<_>>(),
+            vec![4, 5, 4, 2]
+        );
+        assert_eq!(
+            app.boundaries(),
+            vec![
+                Closed {
+                    through: OutputIndex::new(3),
+                    record: r1,
+                    after: 0,
+                },
+                Closed {
+                    through: OutputIndex::new(3),
+                    record: r1,
+                    after: 2,
+                },
+            ]
+        );
+        let remaining_pending: Vec<u64> = std::iter::from_fn(|| app.acknowledge_next())
+            .map(|i| i.get())
+            .collect();
+        assert_eq!(remaining_pending, vec![4, 5, 4, 2]);
+
+        // Duplicate pre-floor boundary and empty-view floor stop after the floor's own record.
+        app.clear();
+        report_boundary(&mut app, 0, r0);
+        report_boundary(&mut app, 0, r0);
+        report_boundary(&mut app, 0, r1);
+        let retired = app.retire_floor(OutputIndex::new(0), r0);
+        assert_eq!(retired.boundaries.len(), 1);
+        assert_eq!(
+            app.boundaries(),
+            vec![
+                Closed {
+                    through: OutputIndex::new(0),
+                    record: r0,
+                    after: 0,
+                },
+                Closed {
+                    through: OutputIndex::new(0),
+                    record: r1,
+                    after: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "post-floor boundary must follow retired blocks")]
+    fn retire_floor_rejects_post_floor_boundary_before_retired_block() {
+        let mut app = Application::new(false);
+        let r0 = Sha256::hash(&[b"record-0".as_slice()]);
+        let r1 = Sha256::hash(&[b"record-1".as_slice()]);
+        let (ack_b, _wait_b) = Exact::handle();
+        let (ack_1, _wait_1) = Exact::handle();
+        app.report(Update::Boundary {
+            through: OutputIndex::new(3),
+            record: r1,
+            acknowledgement: ack_b,
+        });
+        app.report(Update::Block {
+            index: OutputIndex::new(1),
+            block: dummy_block(1),
+            acknowledgement: ack_1,
+        });
+        let _ = app.retire_floor(OutputIndex::new(3), r0);
+    }
+
+    #[test]
+    fn retire_floor_retains_held_duplicate_after_unheld_floor_record() {
+        let poll_once = |waiter: &mut commonware_utils::acknowledgement::ExactWaiter| {
+            futures::executor::block_on(async { futures::poll!(waiter) })
+        };
+        let mut app = Application::new(false);
+        let r0 = Sha256::hash(&[b"record-0".as_slice()]);
+        let r1 = Sha256::hash(&[b"record-1".as_slice()]);
+
+        // First r0 is unheld and auto-acknowledged; second r0 and r1 are held.
+        let (ack_first, mut wait_first) = Exact::handle();
+        app.report(Update::Boundary {
+            through: OutputIndex::new(0),
+            record: r0,
+            acknowledgement: ack_first,
+        });
+        assert!(matches!(
+            poll_once(&mut wait_first),
+            std::task::Poll::Ready(Ok(()))
+        ));
+
+        app.hold_boundaries(true);
+        let (ack_second, mut wait_second) = Exact::handle();
+        let (ack_r1, mut wait_r1) = Exact::handle();
+        app.report(Update::Boundary {
+            through: OutputIndex::new(0),
+            record: r0,
+            acknowledgement: ack_second,
+        });
+        app.report(Update::Boundary {
+            through: OutputIndex::new(0),
+            record: r1,
+            acknowledgement: ack_r1,
+        });
+
+        // Only the first (unheld) r0 is retired; the retained second r0 stays pending in held.
+        let retired = app.retire_floor(OutputIndex::new(0), r0);
+        assert_eq!(
+            retired.boundaries,
+            vec![Closed {
+                through: OutputIndex::new(0),
+                record: r0,
+                after: 0,
+            }]
+        );
+        assert_eq!(
+            app.boundaries(),
+            vec![
+                Closed {
+                    through: OutputIndex::new(0),
+                    record: r0,
+                    after: 0,
+                },
+                Closed {
+                    through: OutputIndex::new(0),
+                    record: r1,
+                    after: 0,
+                },
+            ]
+        );
+        assert!(poll_once(&mut wait_second).is_pending());
+        assert!(poll_once(&mut wait_r1).is_pending());
+
+        // A second retirement uses the re-indexed held positions, dropping the retained r0 while
+        // leaving r1 pending and releasable.
+        let retired_again = app.retire_floor(OutputIndex::new(0), r0);
+        assert_eq!(retired_again.boundaries.len(), 1);
+        assert!(matches!(
+            poll_once(&mut wait_second),
+            std::task::Poll::Ready(Err(_))
+        ));
+        assert!(poll_once(&mut wait_r1).is_pending());
+        assert!(app.release_boundary());
+        assert!(matches!(
+            poll_once(&mut wait_r1),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(!app.release_boundary());
     }
 }

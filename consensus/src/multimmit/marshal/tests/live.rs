@@ -243,11 +243,48 @@ pub(crate) fn exercise(input: &[u8]) {
         let client = harness.mailbox(1);
         let app = harness.applications[1].clone();
         app.set_auto(false);
+        let expected_boundaries: Vec<Closed> = (0..views)
+            .map(|view| {
+                let through = harness.script.tips[view]
+                    .iter()
+                    .map(|tip| tip.height().get())
+                    .sum::<u64>();
+                Closed {
+                    through: OutputIndex::new(through),
+                    record: harness.script.views[view].history.commitment::<Sha256>(),
+                    after: through as usize,
+                }
+            })
+            .collect();
         let base = match resolved {
             None => {
                 let floor = harness.script.views[0].floor(harness.script.tips[1].clone());
+                let floor_record = floor.history().commitment::<Sha256>();
+                let base = harness.script.views[0].ordered().len();
                 client.install_floor(floor).await.unwrap();
-                harness.script.views[0].ordered().len()
+
+                // Marshal stops awaiting acknowledgements of outputs delivered before the
+                // installed floor (ledger/floor.rs, Ledger::on_meta_durable). Retire only the
+                // covered prefix so above-floor outputs, duplicates, rewinds, and repeated
+                // boundaries remain checked.
+                let retired = app.retire_floor(OutputIndex::new(base as u64), floor_record);
+                assert!(retired.delivered.len() <= base);
+                assert_eq!(
+                    stream(&retired.delivered),
+                    expected[..retired.delivered.len()]
+                );
+                let retired_indices: Vec<_> = retired
+                    .delivered
+                    .iter()
+                    .map(|update| update.index)
+                    .collect();
+                assert!(retired_indices.ends_with(&retired.pending));
+                assert!(retired.boundaries.len() <= 1);
+                assert_eq!(
+                    retired.boundaries,
+                    expected_boundaries[..retired.boundaries.len()]
+                );
+                base
             }
             Some(view) => {
                 resolve(&mut harness, view, flags & 8 != 0, schedule.byte()).await;
@@ -289,6 +326,23 @@ pub(crate) fn exercise(input: &[u8]) {
         harness.crash(1).await;
         let before = stream(&app.delivered());
         assert_eq!(before, expected[base..base + before.len()]);
+        let first_view = usize::from(resolved.is_none());
+        let boundaries = app.boundaries();
+        let expected_before_boundaries: Vec<Closed> = expected_boundaries[first_view..]
+            .iter()
+            .take(boundaries.len())
+            .cloned()
+            .map(|mut closed| {
+                closed.after -= base;
+                closed
+            })
+            .collect();
+        assert_eq!(boundaries, expected_before_boundaries);
+        let required_boundaries = expected_boundaries[first_view..]
+            .iter()
+            .filter(|closed| closed.through.get() < (base + before.len()) as u64)
+            .count();
+        assert!(boundaries.len() >= required_boundaries);
 
         // After a restart, the newest bare proof completes delivery, and a prune leaves the
         // delivered stream unchanged.
