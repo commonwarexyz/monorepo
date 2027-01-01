@@ -229,6 +229,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, F: PublicKey> Verifier
             }
         }
 
+        // Verify all queued WOTS+C light proofs in one batch.
         if !batch.is_empty() {
             let results = self
                 .wots

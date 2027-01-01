@@ -3266,6 +3266,7 @@ mod tests {
     use core::slice;
     use rand_core::Rng as _;
     use rstest::rstest;
+    use std::panic::catch_unwind;
 
     fn zero_pk<V: Variant>() -> PublicKey<V> {
         PublicKey::decode(Copying(&[0u8; MAX_N][..V::N]))
@@ -3995,12 +3996,7 @@ mod tests {
         let identity = ed25519::PrivateKey::random(TestRng::new(9)).public_key();
         let label = [7; LABEL_LEN];
         assert!(
-            std::panic::catch_unwind(|| Opening::<V>::new(
-                identity.clone(),
-                label,
-                vec![zero_pk()]
-            ))
-            .is_err()
+            catch_unwind(|| Opening::<V>::new(identity.clone(), label, vec![zero_pk()])).is_err()
         );
         let opening = Opening::<V>::new(identity, label, vec![zero_pk(), zero_pk()]);
         assert_eq!(
@@ -5232,9 +5228,9 @@ mod tests {
 
         // A certificate must have signers and one signature for each.
         let empty_signers = Signers::new(4, []).unwrap();
-        assert!(std::panic::catch_unwind(|| Cert::new(empty_signers.clone(), Vec::new())).is_err());
+        assert!(catch_unwind(|| Cert::new(empty_signers.clone(), Vec::new())).is_err());
         let one_signer = Signers::new(4, [Participant::new(0)]).unwrap();
-        assert!(std::panic::catch_unwind(|| Cert::new(one_signer, Vec::new())).is_err());
+        assert!(catch_unwind(|| Cert::new(one_signer, Vec::new())).is_err());
         assert!(Cert::decode_cfg(empty_signers.encode(), &4).is_err());
 
         // The chunk-major tree must reject root counts that are not a power of two and roots of the
