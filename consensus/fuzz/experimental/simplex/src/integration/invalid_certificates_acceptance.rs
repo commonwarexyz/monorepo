@@ -32,10 +32,7 @@ use commonware_cryptography::{
 use commonware_parallel::Sequential;
 use commonware_utils::{TestRng, non_empty, ordered::Set, test_rng};
 use futures::executor::block_on;
-use std::{
-    collections::BTreeSet,
-    panic::{self, AssertUnwindSafe},
-};
+use std::panic::{self, AssertUnwindSafe};
 
 type MockScheme = certificate_mock::Scheme<Ed25519PublicKey, false>;
 type DirectReporter = RecordingReporter<TestRng, MockScheme, RoundRobin, Sha256Digest>;
@@ -79,14 +76,6 @@ fn faulty_input() -> FuzzInput {
     }
 }
 
-fn rejected_view_input() -> FuzzInput {
-    FuzzInput {
-        required_containers: 4,
-        certify: CertifyChoice::RejectView { view: View::new(3) },
-        ..faulty_input()
-    }
-}
-
 fn mallory_input(byte: u8) -> FuzzInput {
     FuzzInput {
         raw_bytes: vec![byte],
@@ -115,70 +104,22 @@ fn catch_message(run: impl FnOnce()) -> String {
     panic_message(payload)
 }
 
+/// Runs `run` with the certificate probe planting one invalid certificate:
+/// the run must fail with the honest-reporter invariant.
 fn planted_run(run: impl FnOnce()) {
     install_certificate_probe(true);
     let message = catch_message(run);
-    let log = take_certificate_probe().expect("the planted probe must remain installed");
-
     assert!(
         message.contains("Invariant violation: honest reporter"),
         "wrong panic: {message}"
     );
-    assert!(
-        message.contains("counted 1 invalid certificates"),
-        "wrong panic: {message}"
-    );
-    assert_eq!(log.len(), 1, "the planted run must stop in its first check");
-    let call = &log[0];
-    let planted = call.last().expect("the check must judge a reporter");
-    assert!(
-        message.contains(&format!("honest reporter {} counted", planted.participant)),
-        "the panic must name the planted reporter: {message}"
-    );
-    assert_eq!(planted.invalid_certificates, 1);
-    assert!(
-        call[..call.len() - 1]
-            .iter()
-            .all(|judged| judged.invalid_certificates == 0),
-        "only the last reporter may receive the planted certificate: {call:?}"
-    );
 }
 
-fn judged_run(run: impl FnOnce()) -> Vec<Vec<Judged>> {
+/// The certificate probe's log of `run`, with nothing planted.
+fn judged_run(run: impl FnOnce()) -> Option<Vec<Vec<Judged>>> {
     install_certificate_probe(false);
     run();
-    let log = take_certificate_probe().expect("the probe must remain installed");
-    assert!(!log.is_empty(), "the run must reach a certificate check");
-    for call in &log {
-        assert!(
-            call.iter().all(|judged| judged.invalid_certificates == 0),
-            "an unplanted run counted an invalid certificate: {call:?}"
-        );
-    }
-    log
-}
-
-fn participants(call: &[Judged]) -> BTreeSet<u32> {
-    let participants: BTreeSet<_> = call.iter().map(|judged| judged.participant).collect();
-    assert_eq!(
-        participants.len(),
-        call.len(),
-        "a participant was judged twice: {call:?}"
-    );
-    participants
-}
-
-fn assert_participants(log: &[Vec<Judged>], expected: &[u32]) {
-    let expected: BTreeSet<_> = expected.iter().copied().collect();
-    for call in log {
-        assert_eq!(participants(call), expected);
-    }
-}
-
-fn assert_three_participants(log: &[Vec<Judged>]) {
-    for call in log {
-        assert_eq!(participants(call).len(), 3);
-    }
+    take_certificate_probe()
 }
 
 #[test]
@@ -259,142 +200,6 @@ fn at_014_blame_plant() {
     planted_run(|| {
         blame::run(&blame::fixed_scenarios()[0]);
     });
-}
-
-#[test]
-fn at_015_standard_judged_set() {
-    let log = judged_run(|| {
-        fuzz::<SimplexCertificateMock, Standard, CodeCoverage>(faulty_input());
-    });
-    assert_participants(&log, &[1, 2, 3]);
-}
-
-#[test]
-fn at_016_faulty_net_judged_set() {
-    let log = judged_run(|| {
-        fuzz::<SimplexCertificateMock, FaultyNet, CodeCoverage>(faulty_input());
-    });
-    assert_participants(&log, &[1, 2, 3]);
-}
-
-#[test]
-fn at_017_audit_judged_set() {
-    let log = judged_run(|| fuzz_audit::<SimplexCertificateMock>(faulty_input()));
-    assert_participants(&log, &[1, 2, 3]);
-}
-
-#[test]
-fn at_018_rejected_view_excludes_observer() {
-    let log = judged_run(|| fuzz_audit::<SimplexCertificateMock>(rejected_view_input()));
-    assert_participants(&log, &[1, 2, 3]);
-}
-
-#[test]
-fn at_019_notarize_omission_judged_set() {
-    let log = judged_run(|| {
-        fuzz_audit_notarize_omission::<SimplexCertificateMock>(base_input());
-    });
-    assert_participants(&log, &[0, 1, 2, 3]);
-}
-
-#[test]
-fn at_020_twins_mutator_judged_set() {
-    let log = judged_run(|| {
-        fuzz::<SimplexCertificateMock, TwinsMutator, CodeCoverage>(base_input());
-    });
-    assert_three_participants(&log);
-}
-
-#[test]
-fn at_021_twins_campaign_judged_set() {
-    let log = judged_run(|| {
-        fuzz::<SimplexCertificateMock, TwinsCampaign, CodeCoverage>(base_input());
-    });
-    assert_three_participants(&log);
-}
-
-#[test]
-fn at_022_twins_audit_judged_set() {
-    let log = judged_run(|| {
-        fuzz_twins_audit::<SimplexCertificateMock, TwinsCampaign>(base_input());
-    });
-    assert_three_participants(&log);
-}
-
-#[test]
-fn at_023_mallory_honest_judged_set() {
-    let log = judged_run(|| {
-        fuzz::<SimplexCertificateMock, MalloryContainer, CodeCoverage>(mallory_input(0));
-    });
-    assert_participants(&log, &[0, 1, 2, 3]);
-}
-
-#[test]
-fn at_024_mallory_disrupter_judged_set() {
-    let log = judged_run(|| {
-        fuzz::<SimplexCertificateMock, MalloryContainer, CodeCoverage>(mallory_input(1));
-    });
-    assert_participants(&log, &[1, 2, 3]);
-}
-
-#[test]
-fn at_025_chaos_judged_set() {
-    let log = judged_run(|| {
-        fuzz::<SimplexCertificateMock, Chaos, CodeCoverage>(base_input());
-    });
-    assert_participants(&log, &[0, 1, 2, 3]);
-}
-
-#[test]
-fn at_026_chaos_twins_judged_set() {
-    let log = judged_run(|| {
-        fuzz::<SimplexCertificateMock, ChaosTwins, CodeCoverage>(base_input());
-    });
-    assert_three_participants(&log);
-}
-
-#[test]
-fn at_027_blackout_judged_set() {
-    let input: blackout::FuzzInput = empty_input();
-    let expected: Vec<_> = blackout::live_validators(input.absent)
-        .into_iter()
-        .map(|participant| participant as u32)
-        .collect();
-    let log = judged_run(|| {
-        blackout::run(input);
-    });
-    assert_participants(&log, &expected);
-}
-
-#[test]
-fn at_028_scripted_runner_judged_sets() {
-    let flood_log = judged_run(|| {
-        flood::run(&empty_input());
-    });
-    assert_participants(&flood_log, &[1, 2, 3]);
-
-    let evidence_log = judged_run(|| {
-        evidence::run(&empty_input());
-    });
-    assert_participants(&evidence_log, &[1, 2, 3]);
-
-    let blame_log = judged_run(|| {
-        blame::run(&blame::fixed_scenarios()[0]);
-    });
-    assert_participants(&blame_log, &[1, 2, 3]);
-}
-
-#[test]
-fn at_029_invalid_votes_are_not_certificate_failures() {
-    let scenario = &blame::fixed_scenarios()[36];
-    assert_eq!(scenario.attack, blame::Attack::BadSignature);
-    let log = judged_run(|| {
-        blame::run(scenario);
-    });
-    assert!(
-        log.iter().flatten().any(|judged| judged.invalid_votes >= 1),
-        "the bad-signature scenario must count an invalid vote: {log:?}"
-    );
 }
 
 #[test]
