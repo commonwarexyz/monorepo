@@ -832,13 +832,16 @@ impl TryCryptoRng for Context {}
 impl crate::Storage for Context {
     type Blob = <Storage as crate::Storage>::Blob;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        self.storage.open_versioned(partition, name, versions).await
+        self.storage
+            .open_with_mode(partition, name, versions, mode)
+            .await
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {

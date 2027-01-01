@@ -29,7 +29,6 @@ use crate::{
     storage::{
         Generation, Pending, Sender, Tracker,
         hold::{Held, Hold},
-        open_direct,
     },
 };
 use commonware_formatting::hex;
@@ -41,7 +40,9 @@ use commonware_utils::{
 use once_cell::sync::OnceCell;
 use std::{
     fs::File,
+    io,
     ops::Deref,
+    os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _},
     sync::{
         Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
@@ -86,6 +87,8 @@ pub(crate) struct Shared {
     /// The current attempt to open the direct descriptor. Readers share its
     /// result, but a later read can retry a transient failure.
     opening: Mutex<Option<SharedFuture<oneshot::Receiver<bool>>>>,
+    /// Whether the open has served an uncached read of a single range.
+    read_one: AtomicBool,
     /// Accepts the final close even if the blob outlives the runner.
     pool: Arc<Pool>,
     /// Mutations and retained durability errors on this open.
@@ -150,6 +153,7 @@ impl Shared {
         let shared = Arc::new(Self {
             files: Some(Files::new(file, hold)),
             opening: Mutex::default(),
+            read_one: AtomicBool::new(false),
             pool,
             tracker: Tracker::default(),
             durability: Arc::new(AsyncMutex::new(())),
@@ -387,6 +391,17 @@ impl Shared {
         wait.await.unwrap_or(false)
     }
 
+    /// Return whether a read of a single range can use the direct descriptor.
+    ///
+    /// The open's first such read uses the descriptor only if it is already open. Opening a paged
+    /// blob reads its last page, so a blob that serves nothing else keeps one descriptor.
+    pub(super) async fn prepare_direct_for_one(self: &Arc<Self>) -> bool {
+        if !self.read_one.swap(true, Ordering::Relaxed) && self.files().direct.get().is_none() {
+            return false;
+        }
+        self.prepare_direct().await
+    }
+
     /// Storage jobs always belong to the pool that opened the file.
     pub(super) fn pool(&self) -> &Pool {
         &self.pool
@@ -396,6 +411,32 @@ impl Shared {
     pub(crate) fn direct_file(&self) -> Option<&File> {
         self.files().direct.get().and_then(Option::as_ref)
     }
+}
+
+/// Return the `O_DIRECT` descriptor memoized in `direct` for `file`, opening it on
+/// first use.
+///
+/// The descriptor reopens `file` through `/proc/self/fd` read only with `O_DIRECT`, so
+/// it reaches the same inode after the name is removed or reused. The open blocks the
+/// caller. When the filesystem rejects direct I/O for this file, `direct` remembers the
+/// rejection and every call returns `Ok(None)`. Other failures return the error
+/// and leave `direct` empty so the next call can try again.
+fn open_direct<'a>(
+    direct: &'a OnceCell<Option<File>>,
+    file: &File,
+) -> io::Result<Option<&'a File>> {
+    direct
+        .get_or_try_init(|| {
+            match File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            {
+                Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(None),
+                result => result.map(Some),
+            }
+        })
+        .map(Option::as_ref)
 }
 
 impl Deref for Shared {
@@ -439,6 +480,7 @@ impl Shared {
         Arc::new(Self {
             files: Some(Files::new(file, hold)),
             opening: Mutex::default(),
+            read_one: AtomicBool::new(false),
             pool,
             tracker: Tracker::default(),
             durability: Arc::new(AsyncMutex::new(())),

@@ -3,10 +3,10 @@
 //! This module provides `Manager`, a reusable component that handles
 //! section-based blob storage, pruning, syncing, and metrics.
 
-use crate::journal::{Error, durability::join_syncs};
+use crate::journal::{Error, durability::join_syncs, open_blob};
 use commonware_formatting::hex;
 use commonware_runtime::{
-    Blob, Error as RError, Handle, Metrics, Storage,
+    Blob, BlobMode, Error as RError, Handle, Metrics, Storage,
     buffer::{
         Write,
         paged::{CacheRef, Recovery as PagedRecovery, Writer},
@@ -171,6 +171,11 @@ pub trait BufferFactory<B: Blob>: Clone + Send + Sync {
     /// The buffer type produced by this factory.
     type Buffer: SectionBuffer;
 
+    /// Return the mode to open blobs in before passing them to [Self::create].
+    fn mode(&self) -> BlobMode {
+        BlobMode::Buffered
+    }
+
     /// Create a new buffer wrapping the given blob with the specified size.
     fn create(
         &self,
@@ -191,6 +196,10 @@ pub struct RecoveryFactory {
 impl<B: Blob> BufferFactory<B> for RecoveryFactory {
     type Buffer = PagedRecovery<B>;
 
+    fn mode(&self) -> BlobMode {
+        self.page_cache_ref.blob_mode()
+    }
+
     async fn create(&self, blob: B, size: u64) -> Result<Self::Buffer, RError> {
         PagedRecovery::open(
             blob,
@@ -208,6 +217,10 @@ pub struct LiveFactory(pub RecoveryFactory);
 
 impl<B: Blob> BufferFactory<B> for LiveFactory {
     type Buffer = Writer<B>;
+
+    fn mode(&self) -> BlobMode {
+        BufferFactory::<B>::mode(&self.0)
+    }
 
     async fn create(&self, blob: B, size: u64) -> Result<Self::Buffer, RError> {
         Ok(self.0.create(blob, size).await?.into())
@@ -329,7 +342,8 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
                 discarded.push(section);
                 continue;
             }
-            let (blob, size) = context.open(&cfg.partition, &name).await?;
+            let (blob, size) =
+                open_blob(&context, &cfg.partition, &name, cfg.factory.mode()).await?;
             debug!(section, blob = hex(&name), size, "loaded section");
             let buffer = cfg.factory.create(blob, size).await?;
             blobs.insert(section, buffer);
@@ -384,7 +398,8 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
                 let name = section.to_be_bytes();
-                let (blob, size) = self.context.open(&self.partition, &name).await?;
+                let (blob, size) =
+                    open_blob(&self.context, &self.partition, &name, self.factory.mode()).await?;
                 let buffer = self.factory.create(blob, size).await?;
                 self.tracked.inc();
                 Ok(entry.insert(buffer))
@@ -406,7 +421,8 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
             return Ok(buffer);
         }
         let name = section.to_be_bytes();
-        let (blob, size) = self.context.open(&self.partition, &name).await?;
+        let (blob, size) =
+            open_blob(&self.context, &self.partition, &name, self.factory.mode()).await?;
         let buffer = self.factory.create(blob, size).await?;
         self.tracked.inc();
         Ok(buffer)
@@ -1197,13 +1213,16 @@ pub(super) mod tests {
     impl Storage for Reversed {
         type Blob = <deterministic::Context as Storage>::Blob;
 
-        async fn open_versioned(
+        async fn open_with_mode(
             &self,
             partition: &str,
             name: &[u8],
             versions: RangeInclusive<BlobVersion>,
+            mode: commonware_runtime::BlobMode,
         ) -> Result<(Self::Blob, u64, BlobVersion), RError> {
-            self.inner.open_versioned(partition, name, versions).await
+            self.inner
+                .open_with_mode(partition, name, versions, mode)
+                .await
         }
 
         async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), RError> {

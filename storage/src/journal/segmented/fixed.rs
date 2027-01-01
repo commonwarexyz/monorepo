@@ -24,7 +24,7 @@ use super::manager::{
     Config as ManagerConfig, LiveFactory, Manager, RecoveryFactory, SectionSyncs,
     section_from_name, stored_names,
 };
-use crate::journal::{Error, decode_sync};
+use crate::journal::{Error, decode_sync, open_paged};
 use commonware_codec::{CodecFixed, CodecFixedShared, Copying, DecodeExt as _, ReadExt as _};
 use commonware_runtime::{
     Blob, Error as RError, Handle, IoBufs, Metrics, ReadOptions, Storage,
@@ -157,7 +157,7 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
             // A published marker covers only pages that a completed index/value sync or the
             // runtime's startup durability guarantee made durable. Validate the terminal index
             // page that binds the two journals.
-            let (blob, _) = context.open(&cfg.partition, name).await?;
+            let (blob, _) = open_paged(&context, &cfg.partition, name, &cfg.page_cache).await?;
             let entry = Self::boundary(&blob, page_size, section, required).await?;
             floors.insert(section, required);
             boundaries.insert(section, Some(entry));
@@ -201,7 +201,8 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
         for (&candidate, name) in stored.range(..=section) {
             // Earlier sections end at their retained terminal page. The checkpoint supplies the
             // current section's exact logical boundary, which may precede an uncommitted suffix.
-            let (blob, physical_size) = context.open(&cfg.partition, name).await?;
+            let (blob, physical_size) =
+                open_paged(&context, &cfg.partition, name, &cfg.page_cache).await?;
             let entry = if candidate == section {
                 if size == 0 {
                     None
@@ -580,8 +581,8 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
     /// section is replayed from position zero with a buffer of [Config::replay_buffer] bytes,
     /// allocated lazily as the recovery advances. Every backing blob read performed by the replay
     /// uses `read_options`, including reads after advancing to another section. Opening the
-    /// writers on the first [Recovery::next] reads each section's last page with the default
-    /// options.
+    /// writers on the first [Recovery::next] reads each section's last page with
+    /// [ReadOptions::DONT_CACHE] regardless of `read_options`.
     pub async fn preflight_floors(
         context: E,
         cfg: Config,
@@ -1777,7 +1778,7 @@ mod tests {
             assert_eq!((section, position, item), (1, 0, test_digest(1)));
             let reads = recordings.snapshot().reads;
             let (opened, replayed) = reads.split_at(2);
-            assert_eq!(opened, [ReadOptions::default(); 2]);
+            assert_eq!(opened, [ReadOptions::DONT_CACHE; 2]);
             assert!(!replayed.is_empty());
             assert!(
                 replayed

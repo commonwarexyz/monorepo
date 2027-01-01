@@ -7,6 +7,7 @@
 
 use crate::Error as StorageError;
 use commonware_codec::{CodecFixedShared, Copying, DecodeExt as _};
+use commonware_runtime::{BlobMode, DEFAULT_BLOB_VERSION, Storage, buffer::paged::CacheRef};
 use commonware_utils::Cached;
 use thiserror::Error;
 
@@ -18,6 +19,30 @@ pub mod segmented;
 
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance;
+
+/// Open a blob in the given mode, creating it if it does not exist, and return it with its length.
+async fn open_blob<E: Storage>(
+    context: &E,
+    partition: &str,
+    name: &[u8],
+    mode: BlobMode,
+) -> Result<(E::Blob, u64), commonware_runtime::Error> {
+    let versions = DEFAULT_BLOB_VERSION..=DEFAULT_BLOB_VERSION;
+    let (blob, size, _) = context
+        .open_with_mode(partition, name, versions, mode)
+        .await?;
+    Ok((blob, size))
+}
+
+/// [open_blob] in the mode that suits a blob read and written through `page_cache`.
+async fn open_paged<E: Storage>(
+    context: &E,
+    partition: &str,
+    name: &[u8],
+    page_cache: &CacheRef,
+) -> Result<(E::Blob, u64), commonware_runtime::Error> {
+    open_blob(context, partition, name, page_cache.blob_mode()).await
+}
 
 /// Errors that can occur when interacting with `Journal`.
 #[derive(Debug, Error)]

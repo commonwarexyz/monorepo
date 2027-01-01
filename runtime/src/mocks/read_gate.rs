@@ -126,13 +126,17 @@ impl<E: Spawner> Spawner for ReadGateContext<E> {
 impl<E: crate::Storage> crate::Storage for ReadGateContext<E> {
     type Blob = ReadGateBlob<E::Blob>;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        let (inner, len, version) = self.inner.open_versioned(partition, name, versions).await?;
+        let (inner, len, version) = self
+            .inner
+            .open_with_mode(partition, name, versions, mode)
+            .await?;
         let selected = partition == self.gate.state.lock().partition;
         Ok((
             ReadGateBlob {

@@ -410,13 +410,17 @@ impl Storage {
 impl crate::Storage for Storage {
     type Blob = Blob;
 
-    async fn open_versioned(
+    async fn open_with_mode(
         &self,
         partition: &str,
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
+        mode: crate::BlobMode,
     ) -> Result<(Self::Blob, u64, BlobVersion), crate::Error> {
-        self.open_inner(partition, name, DEFAULT_BLOB_LAYOUT, versions)
+        let (mut blob, len, version) =
+            self.open_inner(partition, name, DEFAULT_BLOB_LAYOUT, versions)?;
+        blob.mode = mode;
+        Ok((blob, len, version))
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), crate::Error> {
@@ -475,6 +479,8 @@ pub struct Blob {
     generation: u64,
     /// Whether unsynced mutations may have diverged live contents from durable storage.
     dirty: AtomicBool,
+    /// Which writes this open accepts.
+    mode: crate::BlobMode,
 }
 
 impl Drop for Blob {
@@ -534,6 +540,7 @@ impl Blob {
             data_offset,
             generation,
             dirty: AtomicBool::new(false),
+            mode: crate::BlobMode::Buffered,
         }
     }
 
@@ -621,6 +628,7 @@ impl Blob {
         let Some(range) = self.write_range(offset, Widen::widen(bufs.len()))? else {
             return Ok(());
         };
+        let options = self.mode.write(offset, bufs.len(), options)?;
         let buf = bufs.coalesce();
 
         // Hold the live contents through publication so overlapping durable writes publish in

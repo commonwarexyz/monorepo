@@ -244,6 +244,8 @@ stability_scope!(BETA {
         InvalidChecksum,
         #[error("offset overflow")]
         OffsetOverflow,
+        #[error("write to a direct blob does not cover whole pages")]
+        BlobWriteUnaligned,
         #[error("io error: {0}")]
         Io(Arc<IoError>),
     }
@@ -692,6 +694,57 @@ stability_scope!(BETA {
         fn peek(&self, max_len: usize) -> &[u8];
     }
 
+    /// How an open blob uses the OS page cache. It is chosen when the blob is opened and holds for
+    /// every operation until the blob is reopened.
+    ///
+    /// The mode is not stored with the blob, so each open may choose a different one.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub enum BlobMode {
+        /// Reads and writes may cover any range, and go through the OS page cache unless their
+        /// options advise otherwise.
+        #[default]
+        Buffered,
+        /// Reads and writes bypass the OS page cache where the platform, filesystem, and blob
+        /// layout allow it, whatever their options.
+        ///
+        /// Reads and resizes may cover any range. Each write must cover whole pages of
+        /// [`BLOB_PAGE_SIZE`] bytes, and any other write fails with
+        /// [`Error::BlobWriteUnaligned`]. That holds even where the runtime cannot bypass the OS
+        /// page cache, so a caller that works on one runtime works on all of them.
+        Direct,
+    }
+
+    impl BlobMode {
+        /// Return the options for a read of a blob opened in this mode.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(crate) fn read(self, options: ReadOptions) -> ReadOptions {
+            match self {
+                Self::Buffered => options,
+                Self::Direct => options | ReadOptions::DONT_CACHE,
+            }
+        }
+
+        /// Return the options for a write of `len` bytes at logical `offset` to a blob opened in
+        /// this mode, or fail if the mode does not allow the write.
+        pub(crate) fn write(
+            self,
+            offset: u64,
+            len: usize,
+            options: WriteOptions,
+        ) -> Result<WriteOptions, Error> {
+            match self {
+                Self::Buffered => Ok(options),
+                Self::Direct
+                    if offset.is_multiple_of(BLOB_PAGE_SIZE as u64)
+                        && len.is_multiple_of(BLOB_PAGE_SIZE as usize) =>
+                {
+                    Ok(options | WriteOptions::DONT_CACHE)
+                }
+                Self::Direct => Err(Error::BlobWriteUnaligned),
+            }
+        }
+    }
+
     /// Interface to interact with storage.
     ///
     /// Blobs can be read and written concurrently. The Concurrency section of [Blob] describes
@@ -757,8 +810,20 @@ stability_scope!(BETA {
             }
         }
 
+        /// [`Storage::open_with_mode`] with [`BlobMode::Buffered`].
+        fn open_versioned(
+            &self,
+            partition: &str,
+            name: &[u8],
+            versions: std::ops::RangeInclusive<BlobVersion>,
+        ) -> impl Future<Output = Result<(Self::Blob, u64, BlobVersion), Error>> + Send {
+            self.open_with_mode(partition, name, versions, BlobMode::Buffered)
+        }
+
         /// Open an existing blob in a given partition or create a new one, returning
         /// the blob and its length.
+        ///
+        /// `mode` decides how the blob uses the OS page cache for as long as it is open.
         ///
         /// # Uniqueness
         ///
@@ -804,11 +869,12 @@ stability_scope!(BETA {
         /// # Returns
         ///
         /// A tuple of (blob, logical_size, blob_version).
-        fn open_versioned(
+        fn open_with_mode(
             &self,
             partition: &str,
             name: &[u8],
             versions: std::ops::RangeInclusive<BlobVersion>,
+            mode: BlobMode,
         ) -> impl Future<Output = Result<(Self::Blob, u64, BlobVersion), Error>> + Send;
 
         /// Remove a blob from a given partition.
@@ -1203,7 +1269,9 @@ stability_scope!(BETA {
         /// # Errors
         ///
         /// Returns [`Error::OffsetOverflow`] if `offset` is not an offset a blob can have, or if
-        /// the write is not empty and its end is not one.
+        /// the write is not empty and its end is not one. Otherwise returns
+        /// [`Error::BlobWriteUnaligned`] before changing the blob if it was opened with
+        /// [`BlobMode::Direct`] and the write is not empty and does not cover whole pages.
         fn write_at(
             &self,
             offset: u64,
