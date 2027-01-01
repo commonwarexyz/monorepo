@@ -16,17 +16,7 @@
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
     all(target_arch = "aarch64", target_feature = "neon"),
-    all(
-        target_arch = "wasm32",
-        target_feature = "simd128",
-        not(any(
-            commonware_stability_BETA,
-            commonware_stability_GAMMA,
-            commonware_stability_DELTA,
-            commonware_stability_EPSILON,
-            commonware_stability_RESERVED,
-        ))
-    )
+    all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 mod partial;
 
@@ -94,10 +84,10 @@ mod arm_v9;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub use arm_v9::NativeArmV9;
 
-commonware_macros::stability_scope!(ALPHA, cfg(all(target_arch = "wasm32", target_feature = "simd128")) {
-    mod wasm_simd128;
-    pub use wasm_simd128::NativeWasmSimd128;
-});
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_simd128;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub use wasm_simd128::NativeWasmSimd128;
 
 #[cfg(any(test, feature = "fuzz"))]
 commonware_macros::stability_mod!(ALPHA, pub(crate) mod fuzz);

@@ -1,8 +1,7 @@
 //! Backend selection at the outer operation boundary.
 
-commonware_macros::stability_scope!(ALPHA, cfg(all(target_arch = "wasm32", target_feature = "simd128")) {
-    use crate::native::NativeWasmSimd128;
-});
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use crate::native::NativeWasmSimd128;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use crate::native::{NativeArmV9, NativeNeon};
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -62,8 +61,8 @@ macro_rules! dispatch {
         /// The x86-64-v3 backend runs [`Operation::portable`] with 256-bit vectors.
         /// It requires AVX2, SSE4.2, and PCLMULQDQ.
         ///
-        /// On `wasm32`, ALPHA builds with `simd128` run [`Operation::portable`] with
-        /// 128-bit vectors. BETA builds use the scalar backend.
+        /// On `wasm32`, enabling `simd128` at compile time selects the SIMD128 backend,
+        /// which runs [`Operation::portable`] with 128-bit vectors.
         ///
         /// With `std`, x86-64 and AArch64 check CPU features at runtime. Otherwise they
         /// use the features enabled at compile time. Child operations that use the same
@@ -131,22 +130,11 @@ macro_rules! dispatch {
 dispatch!(NativeX86V4C, NativeX86V3);
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 dispatch!(NativeArmV9, NativeNeon);
-commonware_macros::stability_scope!(ALPHA, cfg(all(target_arch = "wasm32", target_feature = "simd128")) {
-    dispatch!(compile_time NativeWasmSimd128);
-});
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+dispatch!(compile_time NativeWasmSimd128);
 #[cfg(not(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
     all(target_arch = "aarch64", target_feature = "neon"),
-    all(
-        target_arch = "wasm32",
-        target_feature = "simd128",
-        not(any(
-            commonware_stability_BETA,
-            commonware_stability_GAMMA,
-            commonware_stability_DELTA,
-            commonware_stability_EPSILON,
-            commonware_stability_RESERVED,
-        ))
-    )
+    all(target_arch = "wasm32", target_feature = "simd128")
 )))]
 dispatch!();

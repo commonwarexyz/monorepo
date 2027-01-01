@@ -65,12 +65,10 @@ alone selects the scalar backend. If the CPU also supports PCLMULQDQ, pass
 `-C target-feature=+avx2,+pclmulqdq` to select the 256-bit backend.
 Rust enables SSE4.2 with AVX2.
 
-At ALPHA on `wasm32`, building with `-C target-feature=+simd128` selects the
-**WebAssembly SIMD128** backend at compile time for both `std` and `no_std`.
-Like x86-64-v3, it runs `Operation::portable`, using 128-bit `v128` vectors.
-Builds without `simd128` select scalar emulation and emit no SIMD instructions,
-so engines without SIMD can load them. BETA builds use scalar dispatch on
-WebAssembly even when the compiler can emit SIMD instructions.
+On `wasm32`, `-C target-feature=+simd128` selects **WebAssembly SIMD128**.
+This backend runs `Operation::portable` with 128-bit `v128` vectors.
+For engines without SIMD support, use `-C target-feature=-simd128` to select
+scalar emulation and prevent the compiler from emitting SIMD instructions.
 
 ## Usage
 
@@ -265,16 +263,16 @@ fn kernel<S: Simd>(simd: S, a: S::U64, b: S::U64) -> S::U64 {
 The operation returned by `add::<S>` above remains tied to `S`, even when
 different backends share a register representation.
 
-At the outer boundary, `dispatch` selects a native backend supported by the
-host, falling back to scalar emulation. On x86-64 it tries x86v4c and then
-x86-64-v3. On AArch64 it tries Armv9 and then NEON. On `wasm32`, ALPHA builds with
-`simd128` select WebAssembly SIMD128.
-The default `std` feature enables runtime CPU feature detection on x86-64 and
-AArch64. Without `std`, native backends require their features to be enabled at
-compile time.
-Targets whose architecture is supported but which lack a required baseline
-feature, such as AArch64 without NEON, build without the native backends and
-always dispatch to scalar emulation.
+`dispatch` selects a backend for the outermost operation. On x86-64 it tries
+x86v4c, then x86-64-v3. On AArch64 it tries Armv9, then NEON. If no native
+backend is available, it falls back to scalar emulation.
+
+To build these backends, the target must enable SSE2 on x86-64 or NEON on
+AArch64. With `std` (the default), `dispatch` checks CPU features at runtime.
+Without `std`, it uses only features enabled at compile time.
+
+On `wasm32`, `dispatch` chooses between SIMD128 and scalar emulation at
+compile time, with or without `std`.
 
 Dispatch requires one operation that implements every candidate backend with a
 common output type. Use a struct for this adapter, and return ordinary Rust
