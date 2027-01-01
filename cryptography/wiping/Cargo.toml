@@ -11,6 +11,7 @@ description = "Checks that freed memory holds no secret."
 workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 commonware-codec.workspace = true
 commonware-cryptography = { workspace = true, features = ["fuzz", "std"] }
 commonware-cryptography-aes.workspace = true
@@ -26,6 +27,7 @@ commonware-math.workspace = true
 commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-runtime.workspace = true
 commonware-stream.workspace = true
+commonware-stream-wots-c.workspace = true
 commonware-utils = { workspace = true, features = ["std"] }
 rand_core.workspace = true
 zeroize.workspace = true

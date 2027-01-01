@@ -132,8 +132,9 @@ impl Hasher {
         self.finalize_in(&mut state, &mut [[0; 64]; 2])
     }
 
-    /// Returns the digest like [Self::finalize] and clears the buffers that it was computed in.
-    pub(crate) fn snapshot(&self) -> [u8; 32] {
+    /// Returns the digest like [Self::finalize] and clears the buffers that it was computed in. The
+    /// caller wipes the hasher itself.
+    pub fn snapshot(&self) -> [u8; 32] {
         self.snapshot_in(&mut Scratch::new())
     }
 

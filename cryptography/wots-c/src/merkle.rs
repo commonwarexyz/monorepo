@@ -5,7 +5,7 @@
 use crate::{
     LABEL_LEN,
     consensus::EpochConfig,
-    scheme::{Label, SEED_LEN},
+    scheme::{Label, SEED_LEN, keep_seed},
 };
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
@@ -363,6 +363,9 @@ fn compute_subtree_root<K: EpochKeyEngine, E: EpochConfig>(
 }
 
 /// One validator's secret seed and registered roots for an epoch.
+///
+/// The constructors borrow the seed, and the caller wipes its own copy. Everything else is public, as
+/// each leaf is a one-time public key.
 pub struct EpochTreeCore<K: EpochKeyEngine, E: EpochConfig> {
     /// Secret seed deriving every one-time key in the epoch.
     seed: Secret<[u8; SEED_LEN]>,
@@ -385,7 +388,7 @@ pub struct EpochTreeCore<K: EpochKeyEngine, E: EpochConfig> {
 
 impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
     /// Builds all subtrees, scheduling independent root computations through `strategy`.
-    pub fn build_parallel(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
+    pub fn build_parallel(seed: &[u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
         Self::build_roots(seed, label, E::NUM_ROOTS, strategy)
     }
 
@@ -395,7 +398,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
     ///
     /// Panics if `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn build_prefix(
-        seed: [u8; SEED_LEN],
+        seed: &[u8; SEED_LEN],
         label: Label,
         active_roots: NonZeroUsize,
         strategy: &impl Strategy,
@@ -405,7 +408,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
 
     /// Builds the first `active_roots` subtrees and pads the rest with empty commitments.
     fn build_roots(
-        seed: [u8; SEED_LEN],
+        seed: &[u8; SEED_LEN],
         label: Label,
         active_roots: usize,
         strategy: &impl Strategy,
@@ -430,7 +433,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             let chunks =
                 strategy.map_collect_vec((0..active_roots).step_by(KEYGEN_LEAF_CHUNK), |start| {
                     let len = (active_roots - start).min(KEYGEN_LEAF_CHUNK);
-                    K::public_keys_batch(&seed, label, Widen::widen(start), len)
+                    K::public_keys_batch(seed, label, Widen::widen(start), len)
                 });
             for chunk in chunks {
                 roots.extend(chunk);
@@ -445,11 +448,11 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             // survive construction.
             #[cfg(feature = "std")]
             {
-                initial_subtree = FlatSubtree::<K, E>::build(&seed, label, 0);
+                initial_subtree = FlatSubtree::<K, E>::build(seed, label, 0);
                 roots.push(initial_subtree.root());
                 if active_roots > 1 {
                     let tail_roots = strategy.map_collect_vec(1..active_roots, |r| {
-                        compute_subtree_root::<K, E>(&seed, label, r)
+                        compute_subtree_root::<K, E>(seed, label, r)
                     });
                     roots.extend(tail_roots);
                 }
@@ -457,7 +460,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             #[cfg(not(feature = "std"))]
             {
                 roots.extend(strategy.map_collect_vec(0..active_roots, |r| {
-                    compute_subtree_root::<K, E>(&seed, label, r)
+                    compute_subtree_root::<K, E>(seed, label, r)
                 }));
             }
         }
@@ -468,7 +471,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
         }
 
         Self {
-            seed: Secret::new(seed),
+            seed: keep_seed(seed),
             label,
             roots,
             active_roots,
@@ -489,7 +492,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
     ///
     /// Panics if `roots.len() != E::NUM_ROOTS`.
     pub fn from_roots(
-        seed: [u8; SEED_LEN],
+        seed: &[u8; SEED_LEN],
         label: Label,
         roots: Vec<K::PublicKey>,
     ) -> Option<Self> {
@@ -505,7 +508,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
     ///
     /// Panics if `roots.len() != E::NUM_ROOTS` or `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn from_roots_prefix(
-        seed: [u8; SEED_LEN],
+        seed: &[u8; SEED_LEN],
         label: Label,
         roots: Vec<K::PublicKey>,
         active_roots: NonZeroUsize,
@@ -515,7 +518,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
 
     /// Restores a tree for the first `active_roots` subtrees after validating the root list.
     fn from_roots_count(
-        seed: [u8; SEED_LEN],
+        seed: &[u8; SEED_LEN],
         label: Label,
         roots: Vec<K::PublicKey>,
         active_roots: usize,
@@ -540,12 +543,12 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             return None;
         }
 
-        let initial_subtree = FlatSubtree::<K, E>::build(&seed, label, 0);
+        let initial_subtree = FlatSubtree::<K, E>::build(seed, label, 0);
         if initial_subtree.root() != roots[0] {
             return None;
         }
         Some(Self {
-            seed: Secret::new(seed),
+            seed: keep_seed(seed),
             label,
             roots,
             active_roots,

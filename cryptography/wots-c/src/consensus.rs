@@ -121,6 +121,7 @@ use commonware_cryptography::{
         AssemblyError, Attestation, Attester, Namespace, Signers, StatefulSigner, Subject,
         Verification,
     },
+    secret::WipeOnDrop,
 };
 use commonware_parallel::{Sequential, Strategy};
 #[cfg(all(test, feature = "std"))]
@@ -560,14 +561,22 @@ pub struct EpochTree<V: Variant, E: EpochConfig> {
 
 impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     /// Builds all subtrees sequentially.
-    pub fn build(seed: [u8; SEED_LEN], label: Label) -> Self {
-        Self::build_parallel(seed, label, &Sequential)
+    pub fn build(mut seed: [u8; SEED_LEN], label: Label) -> Self {
+        let seed = WipeOnDrop::new(&mut seed);
+        Self {
+            core: EpochTreeCore::build_parallel(&seed, label, &Sequential),
+        }
     }
 
     /// Builds all subtrees, scheduling independent root computations through `strategy`.
-    pub fn build_parallel(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
+    pub fn build_parallel(
+        mut seed: [u8; SEED_LEN],
+        label: Label,
+        strategy: &impl Strategy,
+    ) -> Self {
+        let seed = WipeOnDrop::new(&mut seed);
         Self {
-            core: EpochTreeCore::build_parallel(seed, label, strategy),
+            core: EpochTreeCore::build_parallel(&seed, label, strategy),
         }
     }
 
@@ -578,13 +587,14 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     ///
     /// Panics if `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn build_prefix(
-        seed: [u8; SEED_LEN],
+        mut seed: [u8; SEED_LEN],
         label: Label,
         active_roots: NonZeroUsize,
         strategy: &impl Strategy,
     ) -> Self {
+        let seed = WipeOnDrop::new(&mut seed);
         Self {
-            core: EpochTreeCore::build_prefix(seed, label, active_roots, strategy),
+            core: EpochTreeCore::build_prefix(&seed, label, active_roots, strategy),
         }
     }
 
@@ -593,9 +603,10 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     /// Returns `None` if any root is an empty commitment or the first subtree does not match its
     /// registered root. Signers check each later subtree when they use it, and a mismatch disables
     /// the signer.
-    pub fn from_roots(seed: [u8; SEED_LEN], roots: EpochRoots<V, E>) -> Option<Self> {
+    pub fn from_roots(mut seed: [u8; SEED_LEN], roots: EpochRoots<V, E>) -> Option<Self> {
+        let seed = WipeOnDrop::new(&mut seed);
         Some(Self {
-            core: EpochTreeCore::from_roots(seed, roots.label, roots.roots)?,
+            core: EpochTreeCore::from_roots(&seed, roots.label, roots.roots)?,
         })
     }
 
@@ -608,12 +619,13 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     ///
     /// Panics if `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn from_roots_prefix(
-        seed: [u8; SEED_LEN],
+        mut seed: [u8; SEED_LEN],
         roots: EpochRoots<V, E>,
         active_roots: NonZeroUsize,
     ) -> Option<Self> {
+        let seed = WipeOnDrop::new(&mut seed);
         Some(Self {
-            core: EpochTreeCore::from_roots_prefix(seed, roots.label, roots.roots, active_roots)?,
+            core: EpochTreeCore::from_roots_prefix(&seed, roots.label, roots.roots, active_roots)?,
         })
     }
 

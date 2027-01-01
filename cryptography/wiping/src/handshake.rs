@@ -51,6 +51,7 @@ use commonware_cryptography::{
     transcript::{Hasher, Transcript, Version},
 };
 use commonware_cryptography_ml_kem::MlKem768;
+use commonware_cryptography_wots_c::{Variant, WotsCBlake3W16};
 use commonware_math::algebra::Random as _;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock, Error as RuntimeError, IoBufs, Sink, Stream};
@@ -58,6 +59,7 @@ use commonware_stream::{
     Entry as _, SakeCups, SakeSips, Upgrader, cups,
     sake::{Identity, KeyedVersion, Sake},
 };
+use commonware_stream_wots_c::Chains;
 use commonware_utils::{TestRng, sync::Mutex};
 use rand_core::{CryptoRng, Rng as _, TryCryptoRng, TryRng};
 use std::{
@@ -79,7 +81,7 @@ use zeroize::optimization_barrier;
 const NAMESPACE: &[u8] = b"wiping";
 
 /// Moves a value to another heap block and returns it.
-fn relocate<T>(value: T) -> T {
+pub fn relocate<T>(value: T) -> T {
     let mut values = Vec::with_capacity(1);
     values.push(value);
     values.reserve_exact(1);
@@ -405,6 +407,11 @@ trait Setup: 'static {
         }
     }
 
+    /// Returns public values that the two sides hold before they send them.
+    fn prepared(_contexts: [Local; 2]) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
     /// Returns two nodes with these identities.
     fn nodes(dialer: ed25519::PrivateKey, listener: ed25519::PrivateKey) -> Nodes<Self::Upgrader>;
 }
@@ -534,27 +541,99 @@ impl<const LEAK: bool> Keys for Numbered<LEAK> {
     }
 }
 
-/// Peers that exchange signing keys and no shared secret.
-struct Signed<const LEAK: bool>;
+/// Record keys with public values that a signer holds before it sends them.
+trait Prepared: Keys {
+    /// Returns these values for the signer that [Keys::generate] makes of `rng`.
+    fn prepared(_rng: impl CryptoRng) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+}
 
-impl<const LEAK: bool> Setup for Signed<LEAK> {
+impl<const LEAK: bool> Prepared for Numbered<LEAK> {}
+
+/// [Chains] with a verifier that clears the stack.
+///
+/// A verifier computes the nodes at the end of each chain. Anyone can do that with a signature, so
+/// they are public, but no function returns them for a list.
+struct Chained<V>(PhantomData<V>);
+
+impl<V: Variant> Keys for Chained<V> {
+    const DOMAIN: &'static [u8] = Chains::<V>::DOMAIN;
+    const PARAMETERS: &'static [u8] = Chains::<V>::PARAMETERS;
+    type Signer = <Chains<V> as Keys>::Signer;
+    type Verifier = <Chains<V> as Keys>::Verifier;
+    type Key = <Chains<V> as Keys>::Key;
+    type Signature = <Chains<V> as Keys>::Signature;
+
+    fn generate(rng: impl CryptoRng) -> (Self::Signer, Self::Key) {
+        Chains::<V>::generate(rng)
+    }
+
+    fn verifier(key: Self::Key) -> Self::Verifier {
+        Chains::<V>::verifier(key)
+    }
+
+    fn sign(
+        signer: Self::Signer,
+        namespace: &[u8],
+        parts: &[&[u8]],
+    ) -> Option<(Self::Signer, Self::Signature)> {
+        Chains::<V>::sign(signer, namespace, parts)
+    }
+
+    fn prepare(signer: &mut Self::Signer) {
+        Chains::<V>::prepare(signer);
+    }
+
+    fn verify(
+        verifier: Self::Verifier,
+        namespace: &[u8],
+        message: &[u8],
+        signature: &Self::Signature,
+    ) -> Option<Self::Verifier> {
+        let verifier = Chains::<V>::verify(verifier, namespace, message, signature);
+        clear_stack();
+        verifier
+    }
+}
+
+/// A chain signer holds the public keys of its next positions.
+impl<V: Variant> Prepared for Chained<V> {
+    fn prepared(rng: impl CryptoRng) -> Vec<Vec<u8>> {
+        let (mut signer, key) = Self::generate(rng);
+        let mut keys = vec![key.encode().to_vec()];
+        for _ in 0..4 {
+            let (next, signature) = Self::sign(signer, NAMESPACE, &[]).unwrap();
+            keys.push(signature.next_public_key().encode().to_vec());
+            signer = next;
+        }
+        keys
+    }
+}
+
+/// Peers that exchange signing keys and no shared secret.
+struct Signed<K>(PhantomData<K>);
+
+impl<K: Prepared> Setup for Signed<K> {
     type Hasher = Blake3;
-    type Upgrader = SakeSips<ed25519::PublicKey, ChaCha20Poly1305, Numbered<LEAK>>;
+    type Upgrader = SakeSips<ed25519::PublicKey, ChaCha20Poly1305, K>;
     const VERSION: handshake::Version = handshake::Version::V2(1);
     const TAG: usize = 0;
 
     fn bind(transcript: Transcript<Blake3>) -> Transcript<Blake3> {
         let mut transcript = transcript.fork(b"_COMMONWARE_CRYPTOGRAPHY_SAKE_AUTHENTICATION");
+        transcript.commit(K::DOMAIN).commit(K::PARAMETERS);
         transcript
-            .commit(Numbered::<LEAK>::DOMAIN)
-            .commit(Numbered::<LEAK>::PARAMETERS);
-        transcript
+    }
+
+    fn prepared(contexts: [Local; 2]) -> Vec<Vec<u8>> {
+        contexts.map(K::prepared).concat()
     }
 
     fn nodes(dialer: ed25519::PrivateKey, listener: ed25519::PrivateKey) -> Nodes<Self::Upgrader> {
         let [caller, name] = [&dialer, &listener].map(Signer::public_key);
         let [dialer, listener] = [dialer, listener].map(|key| {
-            let exchange = Authentication::<Numbered<LEAK>>::default();
+            let exchange = Authentication::<K>::default();
             let identity = Identity::new(key.public_key()).with::<Blake3>(key, exchange);
             Self::Upgrader::new(sake(identity))
         });
@@ -591,7 +670,7 @@ async fn exchange(
 
 /// Overwrites the stack below the caller.
 #[inline(never)]
-fn clear_stack() {
+pub fn clear_stack() {
     let below = black_box([0u8; 1 << 20]);
     optimization_barrier(&below);
 }
@@ -606,7 +685,7 @@ fn clear_stack() {
 ///     call           | padding of 1 KiB |
 ///     enter                             | frames of `run` ...
 /// ```
-fn on_clear_stack<T>(run: impl FnOnce() -> T) -> T {
+pub fn on_clear_stack<T>(run: impl FnOnce() -> T) -> T {
     #[inline(never)]
     fn call<T>(run: impl FnOnce() -> T) -> T {
         let padding = black_box([0u8; 1 << 10]);
@@ -833,6 +912,7 @@ fn public<S: Setup>(seed: Seed, fault: Fault, limit: usize) -> Vec<Vec<u8>> {
         }
     }
     public.extend([dialed, listened].concat().concat());
+    public.extend(S::prepared(draw(seed).1));
     for key in keys {
         let mut hash = Transcript::<S::Hasher>::new(b"_COMMONWARE_STREAM_SAKE_KEY", Version::V1);
         public.push(hash.commit(key.as_ref()).summarize().to_vec());
@@ -854,7 +934,7 @@ const HALVES: usize = 4;
 
 /// Returns the blocks that hold part of the secret of a case. A failure prints the `case` and the words
 /// that were skipped.
-fn dependent(
+pub fn dependent(
     case: impl Debug,
     public: impl Fn(Seed) -> Vec<Vec<u8>>,
     run: impl Fn(Seed) + Sync,
@@ -955,7 +1035,8 @@ fn ml_kem_connections() {
 /// says nothing about a signer that keeps its secret inline.
 #[test]
 fn signed_connections() {
-    connections::<Signed<false>>();
+    connections::<Signed<Numbered<false>>>();
+    connections::<Signed<Chained<WotsCBlake3W16>>>();
 }
 
 /// A copy of the signer's secret in each signature. The dialer signs its proof and a record, and
@@ -964,9 +1045,9 @@ fn signed_connections() {
 fn check_finds_a_leaking_signer() {
     let found = dependent(
         "leaking signer",
-        |seed| public::<Signed<true>>(seed, HONEST, ALL),
+        |seed| public::<Signed<Numbered<true>>>(seed, HONEST, ALL),
         |seed| {
-            connect::<Signed<true>>(number(seed), HONEST, ALL);
+            connect::<Signed<Numbered<true>>>(number(seed), HONEST, ALL);
         },
     );
     let copies = [(); 3].map(|()| Residue {

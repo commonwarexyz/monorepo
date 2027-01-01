@@ -724,6 +724,28 @@ commonware_macros::stability_scope!(ALPHA {
             Hash(*block.first_chunk().unwrap())
         }
 
+        /// Writes the first bytes of the extendable output to `output`, and clears every buffer
+        /// that they were computed in. The caller wipes the hasher itself.
+        ///
+        /// # Panics
+        ///
+        /// Panics if [hazmat::HasherExt::set_input_offset] set a nonzero offset.
+        pub fn snapshot_xof(&self, output: &mut [u8]) {
+            let mut reader = OutputReader::empty();
+            let mut reader = WipeOnDrop::new(&mut reader);
+            self.finalize_xof_in(&mut reader);
+
+            // The reader writes whole blocks to their destination. The rest goes through one more.
+            let (blocks, rest) = output.split_at_mut(output.len() / BLOCK_LEN * BLOCK_LEN);
+            reader.fill(blocks);
+            if !rest.is_empty() {
+                let mut block = [0; BLOCK_LEN];
+                let mut block = WipeOnDrop::new(&mut block);
+                reader.fill(&mut block[..]);
+                rest.copy_from_slice(&block[..rest.len()]);
+            }
+        }
+
         /// Works like [Self::finalize_xof] and writes the reader to the place where its owner keeps
         /// it.
         ///
@@ -1653,6 +1675,22 @@ commonware_macros::stability_scope!(ALPHA {
         #[should_panic(expected = "hash_chains step counter must not overflow")]
         fn hash_chains_empty_overflow_panics() {
             hash_chains(&[0u8; 16], &mut [], &mut [], u32::MAX, 2);
+        }
+
+        #[test]
+        fn snapshot_xof_matches_reader() {
+            let input = [7; 3000];
+            for len in [0, 64, 1000, 1024, 3000] {
+                let mut hasher = Hasher::new();
+                hasher.update(&input[..len]);
+                for size in [0, 1, 63, 64, 65, 128, 512, 1100] {
+                    let mut expected = vec![0; size];
+                    hasher.finalize_xof().fill(&mut expected);
+                    let mut output = vec![0xaa; size];
+                    hasher.snapshot_xof(&mut output);
+                    assert_eq!(output, expected);
+                }
+            }
         }
 
         #[test]

@@ -74,6 +74,17 @@
 //! SIMD lanes test consecutive blocks together. If counter 6 is the first match, the signer appends
 //! 6 to the prefix as a little-endian 32-bit integer. The verifier goes directly to bytes 32
 //! through 47 of block 1.
+//!
+//! # Zeroization
+//!
+//! A signer keeps its seed and salt keys in [commonware_cryptography::Secret] blocks and its chain
+//! tables in vectors. All of them are wiped on drop, and moving a signer copies pointers. A chained
+//! signer reuses the tables of its last keys and wipes them when it drops. Key generation and
+//! signing wipe the buffers that hold the seed, chain nodes or salt keys before they return.
+//! Verification handles only public nodes and wipes nothing.
+//!
+//! Not wiped are registers, copies that the compiler makes on the stack and vectors that live only
+//! inside a compression step.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
@@ -105,7 +116,7 @@ commonware_macros::stability_scope!(ALPHA {
         use crate::scheme::{HashFamily, private::HashSuite as _};
         pub use crate::{
             scheme::chain_tweak as tweak,
-            simd::{ChainJob as Job, MAX_N},
+            simd::{ChainJob as Job, MAX_N, Visibility},
         };
 
         /// Expands framed key material into concatenated starting chain nodes.
@@ -117,18 +128,26 @@ commonware_macros::stability_scope!(ALPHA {
         /// Advances independent chains in place with the hash family `H`.
         ///
         /// Returns immediately when `jobs` is empty. For nonempty jobs, pass a node width `n` of
-        /// `16`, `24`, or `32` bytes. When `table` is `Some((buf, stride))`, `stride` must be at
-        /// least `jobs.len()` and `buf` must hold at
-        /// least `(max_steps + 1) * (n / 4) * stride` words. Each step `completed_steps` (starting
-        /// at `0` for the initial node) writes word `w` (`0..n / 4`, little-endian `u32`) of job
-        /// `j` at index `(completed_steps * (n / 4) + w) * stride + j`.
+        /// `16`, `24`, or `32` bytes. The buffers of secret nodes are wiped. The caller owns `jobs`.
         #[inline]
-        pub fn run<H: HashFamily>(
+        pub fn run<H: HashFamily>(jobs: &mut [Job], n: usize, visibility: Visibility) {
+            H::Suite::run_chains(jobs, n, visibility);
+        }
+
+        /// Works like [run] for secret nodes and writes each of them to `table`.
+        ///
+        /// `stride` must be at least `jobs.len()` and `table` must hold at least
+        /// `(max_steps + 1) * (n / 4) * stride` words. Each step `completed_steps` (starting at `0` for
+        /// the initial node) writes word `w` (`0..n / 4`, little-endian `u32`) of job `j` at index
+        /// `(completed_steps * (n / 4) + w) * stride + j`.
+        #[inline]
+        pub fn fill_table<H: HashFamily>(
             jobs: &mut [Job],
             n: usize,
-            table: Option<(&mut [u32], usize)>,
+            table: &mut [u32],
+            stride: usize,
         ) {
-            H::Suite::run_chains(jobs, n, table);
+            H::Suite::fill_table(jobs, n, table, stride);
         }
     }
 

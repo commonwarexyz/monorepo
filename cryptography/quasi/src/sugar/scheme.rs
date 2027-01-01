@@ -38,7 +38,7 @@ use commonware_codec::{
 };
 use commonware_cryptography::{Hasher, SecretHasher};
 use commonware_cryptography_wots_c::{
-    chains::{self, Job, MAX_N, tweak},
+    chains::{self, Job, MAX_N, Visibility, tweak},
     merkle::SuperTreeDomains,
 };
 use commonware_formatting::Hex;
@@ -770,7 +770,10 @@ impl<V: Variant> PreparedKey<V> {
             };
         }
         starts.zeroize();
-        chains::run::<V::Hash>(&mut jobs[..l], n, table.map(|t| (t, l)));
+        match table {
+            Some(table) => chains::fill_table::<V::Hash>(&mut jobs[..l], n, table, l),
+            None => chains::run::<V::Hash>(&mut jobs[..l], n, Visibility::Secret),
+        }
 
         // Commit the salt and finished chain tips to the one-time public key.
         let mut tips = [[0u8; MAX_N]; MAX_L];
@@ -845,7 +848,7 @@ impl<V: Variant> PreparedKey<V> {
             }
         }
         starts.zeroize();
-        chains::run::<V::Hash>(&mut jobs, n, None);
+        chains::run::<V::Hash>(&mut jobs, n, Visibility::Secret);
 
         // Commit each key to its salt and its own run of chain tips.
         let mut out = Vec::with_capacity(count);
@@ -904,7 +907,7 @@ impl<V: Variant> PreparedKey<V> {
             };
         }
         starts.zeroize();
-        chains::run::<V::Hash>(&mut jobs[..l], n, None);
+        chains::run::<V::Hash>(&mut jobs[..l], n, Visibility::Secret);
 
         // Encode the salt and revealed nodes, then erase the working copies.
         let mut raw = [0u8; (MAX_L + 1) * MAX_N];
@@ -1014,7 +1017,7 @@ pub fn recover_public_key<V: Variant>(
             steps: max_pos - pos,
         };
     }
-    chains::run::<V::Hash>(&mut jobs[..l], n, None);
+    chains::run::<V::Hash>(&mut jobs[..l], n, Visibility::Public);
 
     // Commit the salt and recovered chain tips to a candidate public key.
     let mut tips = [[0u8; MAX_N]; MAX_L];
@@ -1052,7 +1055,7 @@ fn recover_keys_impl<V: Variant, D: Borrow<[u8; DIGEST_LEN]>>(
         }
     }
 
-    chains::run::<V::Hash>(&mut jobs, n, None);
+    chains::run::<V::Hash>(&mut jobs, n, Visibility::Public);
 
     // Commit each signature's salt and run of recovered tips to a candidate key.
     let mut out = Vec::with_capacity(items.len());

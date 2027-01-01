@@ -436,7 +436,7 @@ impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
     /// Builds all subtrees in parallel with `strategy`.
     pub fn build_parallel(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
         Self {
-            core: EpochTreeCore::build_parallel(seed, label, strategy),
+            core: EpochTreeCore::build_parallel(&seed, label, strategy),
         }
     }
 
@@ -452,7 +452,7 @@ impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
         strategy: &impl Strategy,
     ) -> Self {
         Self {
-            core: EpochTreeCore::build_prefix(seed, label, active_roots, strategy),
+            core: EpochTreeCore::build_prefix(&seed, label, active_roots, strategy),
         }
     }
 
@@ -461,7 +461,7 @@ impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
     /// Returns `None` under the same conditions as [EpochTree::from_roots_prefix].
     pub fn from_roots(seed: [u8; SEED_LEN], roots: EpochRoots<V, E>) -> Option<Self> {
         Some(Self {
-            core: EpochTreeCore::from_roots(seed, roots.label, roots.roots)?,
+            core: EpochTreeCore::from_roots(&seed, roots.label, roots.roots)?,
         })
     }
 
@@ -479,7 +479,7 @@ impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
         active_roots: NonZeroUsize,
     ) -> Option<Self> {
         Some(Self {
-            core: EpochTreeCore::from_roots_prefix(seed, roots.label, roots.roots, active_roots)?,
+            core: EpochTreeCore::from_roots_prefix(&seed, roots.label, roots.roots, active_roots)?,
         })
     }
 
