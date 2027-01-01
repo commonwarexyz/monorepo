@@ -307,8 +307,9 @@ impl<S: Fixture> Committee<S> {
         self.empty_leader_block(view, genesis.vqc(), history)
     }
 
-    /// Returns the scheduled leader's signed empty proposal for `view` above `parent`.
-    fn empty_leader_block(
+    /// Returns the scheduled leader's signed empty proposal for `view` above `parent`, committing
+    /// to `history`.
+    pub(crate) fn empty_leader_block(
         &self,
         view: View,
         parent: CertificateId<Sha256Digest>,

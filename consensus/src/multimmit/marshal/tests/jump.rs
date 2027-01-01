@@ -287,7 +287,9 @@ fn certified_jump_preserves_inherited_positions_across_replicas_and_restart() {
             harness.start(node).await;
             let mut mailbox = harness.mailbox(node);
             mailbox.put_block(a1.clone()).await.unwrap();
-            let proof = first.proven(codec, vec![initial.clone(), first.history.clone()]);
+            let _ = mailbox.report(accepted(View::zero(), &initial));
+            let _ = mailbox.report(first.accepted());
+            let proof = first.proven(codec);
             let Activity::Proven { fact, .. } = &proof else {
                 unreachable!()
             };
@@ -308,7 +310,8 @@ fn certified_jump_preserves_inherited_positions_across_replicas_and_restart() {
         for node in 0..2 {
             let mut mailbox = harness.mailbox(node);
             mailbox.put_block(b2.clone()).await.unwrap();
-            let proof = next.proven(codec, vec![next.history.clone()]);
+            let _ = mailbox.report(next.accepted());
+            let proof = next.proven(codec);
             let Activity::Proven { fact, .. } = &proof else {
                 unreachable!()
             };
@@ -337,7 +340,7 @@ fn a_certified_jump_cannot_replace_an_endorsed_position() {
         ..
     } = signed_jump(&script.committee);
     let codec = script.codec();
-    let Activity::Proven { fact, .. } = first.proven(codec, vec![]) else {
+    let Activity::Proven { fact, .. } = first.proven(codec) else {
         unreachable!()
     };
 
@@ -358,7 +361,7 @@ fn a_certified_jump_cannot_replace_an_endorsed_position() {
             fact.settled().to_vec(),
         ),
     );
-    let Activity::Proven { fact, .. } = next.proven(codec, vec![]) else {
+    let Activity::Proven { fact, .. } = next.proven(codec) else {
         unreachable!()
     };
     agreement.record_fact(1, &fact);

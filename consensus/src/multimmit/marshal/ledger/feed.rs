@@ -1,7 +1,7 @@
 //! Proofs: what consensus and peers report, the order's target, and record walks.
 //!
-//! Every L-QC consensus verifies arrives with the finality it proves and the history records
-//! placed since the last one. Records are stored at once, connected or not. The order is fed up
+//! Every L-QC consensus verifies arrives with the finality it proves, after the history records
+//! consensus reports. Records are stored at once, proven or not. The order is fed up
 //! to its target, the strongest durable L-QC whose leader history is durable and connected. An
 //! L-QC whose history does not connect starts a walk. Records are fetched backward from its
 //! history, each authenticated by the one after it, until they meet the stored chain.
@@ -21,7 +21,7 @@ use crate::{
         scheme::Scheme,
         types::{Artifact, Body, CertificateId, Lqc, LqcProof, TransactionBlock},
     },
-    types::Height,
+    types::{Height, View},
 };
 use commonware_cryptography::Hasher;
 use commonware_resolver::{Outcome, Resolution, Resolver};
@@ -63,9 +63,11 @@ where
             .lane
             .take()
             .ok_or_else(|| failed(Cause::Backlog))?;
-        for record in fed.records {
-            let commitment = record.commitment::<H>();
-            if self.proofs.insert_record(commitment, Arc::clone(&record)) {
+        for (view, commitment, record) in fed.records {
+            if self
+                .proofs
+                .insert_record(commitment, view, Arc::clone(&record))
+            {
                 self.metrics.records.inc();
             }
             self.records.insert(commitment, record);
@@ -163,7 +165,10 @@ where
         }
         if let Some(record) = proof.lqc().leader().frozen() {
             let history = proof.lqc().leader().history();
-            if self.proofs.insert_record(history, Arc::clone(record)) {
+            if self
+                .proofs
+                .insert_record(history, proof.lqc().view(), Arc::clone(record))
+            {
                 self.metrics.records.inc();
             }
             self.records.insert(history, Arc::clone(record));
@@ -471,7 +476,10 @@ where
                 self.asked.settle(&key);
                 let commitment = proof.lqc().leader().history();
                 let _ = verdict.send(Outcome::Resolved(Resolution::Complete));
-                if self.proofs.insert_record(commitment, Arc::clone(&record)) {
+                if self
+                    .proofs
+                    .insert_record(commitment, proof.lqc().view(), Arc::clone(&record))
+                {
                     self.metrics.records.inc();
                 }
                 self.records.insert(commitment, record);
@@ -659,7 +667,7 @@ where
     ) -> bool {
         let mut stored = false;
         for (commitment, record) in records {
-            if self.proofs.insert_record(commitment, record) {
+            if self.proofs.insert_record(commitment, View::zero(), record) {
                 self.metrics.records.inc();
                 stored = true;
             }

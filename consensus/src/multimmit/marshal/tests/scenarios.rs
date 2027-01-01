@@ -7,11 +7,11 @@ use crate::{
         marshal::{Error, OutputIndex, epochs::Epochs},
         testing::metric_total,
         types::{
-            Activity, BlockRef, ChainId, DigestedLeader, Extension, Position, TransactionBlock,
-            TransactionBlockHeader, VoteBody,
+            Activity, BlockRef, ChainId, DigestedLeader, Extension, Position, TipRecord,
+            TransactionBlock, TransactionBlockHeader, VoteBody,
         },
     },
-    types::Height,
+    types::{Height, View},
 };
 use commonware_codec::Encode;
 use commonware_cryptography::{Digestible as _, Sha256};
@@ -269,6 +269,46 @@ fn a_proof_without_records_walks_the_history_from_peers() {
         harness.script.prove_bare(&follower, 3);
         let delivered = harness.wait_delivered(1, expected.len()).await;
         assert_eq!(stream(&delivered), numbered(1, &expected));
+    });
+}
+
+/// Consensus reports records before any proof of them, including one that never becomes final.
+/// The holder serves them, and both nodes deliver the proven history past the fork.
+#[test]
+fn an_unproven_record_fills_a_peers_gap() {
+    runner(5).start(|context| async move {
+        let mut harness = Harness::new(context, 5, 2).await;
+        harness.start(0).await;
+        harness.start(1).await;
+        for counts in [[1, 1], [2, 0], [0, 2]] {
+            harness.script.certify(counts);
+        }
+        let genesis = &harness.script.views[0].history;
+        let tips = harness.script.tips[1].clone();
+        let fork = Arc::new(TipRecord::at_tips(genesis.parent(), tips).unwrap());
+        let mut holder = harness.mailbox(0);
+        for activity in [
+            accepted(View::new(2), &fork),
+            harness.script.views[0].accepted(),
+            harness.script.views[1].accepted(),
+        ] {
+            assert_eq!(
+                crate::Reporter::report(&mut holder, activity),
+                commonware_actor::Feedback::Ok
+            );
+        }
+
+        // Only the follower hears the proof, without the records below it.
+        let follower = harness.mailbox(1);
+        for view in 0..3 {
+            harness.script.stage(&follower, view).await;
+        }
+        let expected = harness.script.ordered();
+        for (node, mailbox) in [(1, follower), (0, holder)] {
+            harness.script.prove(&mailbox, 2);
+            let delivered = harness.wait_delivered(node, expected.len()).await;
+            assert_eq!(stream(&delivered), numbered(1, &expected));
+        }
     });
 }
 
@@ -1703,18 +1743,12 @@ fn a_boundary_owed_at_a_crash_is_delivered_again() {
 
         // Only the second view is proven, so its record's opening places the first view's
         // block before the record closes.
-        let histories = harness
-            .script
-            .views
-            .iter()
-            .map(|view| Arc::clone(&view.history))
-            .collect();
         let mut reporter = mailbox.clone();
-        let proven = harness.script.views[1].proven(harness.script.codec(), histories);
         assert_eq!(
-            crate::Reporter::report(&mut reporter, proven),
+            crate::Reporter::report(&mut reporter, harness.script.views[0].accepted()),
             commonware_actor::Feedback::Ok
         );
+        harness.script.prove(&mailbox, 1);
         harness.wait_delivered(0, 2).await;
         for _ in 0..400 {
             if harness.applications[0].boundaries().len() == 2 {

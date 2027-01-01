@@ -59,10 +59,8 @@ impl Reporter for ObserveOpening {
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         if self.opening.get().is_none()
-            && let Activity::Proven { records, .. } = &activity
-            && let Some(record) = records
-                .iter()
-                .find(|record| record.tips().iter().any(|tip| tip.height().get() != 0))
+            && let Activity::HistoryAccepted { record, .. } = &activity
+            && record.tips().iter().any(|tip| tip.height().get() != 0)
         {
             self.opening
                 .get_or_init(|| std::array::from_fn(|i| record.tips()[i].height().get()));

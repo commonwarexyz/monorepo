@@ -1,7 +1,7 @@
 //! Deterministic harness: marshals over a simulated network, fed by a scripted consensus.
 
 use crate::{
-    Epochable as _, Reporter,
+    Epochable as _, Reporter, Viewable as _,
     multimmit::{
         algebra::FinalTips,
         config::Protocol,
@@ -472,12 +472,13 @@ impl Certified {
             .collect()
     }
 
-    /// Returns the activity consensus reports when it verifies this L-QC, with `records`.
-    pub(super) fn proven(
-        &self,
-        codec: crate::multimmit::types::CodecConfig,
-        records: Vec<Arc<TipRecord<D>>>,
-    ) -> Activity<S, D> {
+    /// Returns the activity consensus reports for this view's history record.
+    pub(super) fn accepted(&self) -> Activity<S, D> {
+        accepted(self.lqc.view(), &self.history)
+    }
+
+    /// Returns the activity consensus reports when it verifies this L-QC.
+    pub(super) fn proven(&self, codec: crate::multimmit::types::CodecConfig) -> Activity<S, D> {
         let lqc = self.lqc.as_ref().clone();
         let id = lqc.id::<Sha256>();
         let tips = FinalTips::from_lqc::<Sha256, S>(&lqc, codec).unwrap();
@@ -492,13 +493,22 @@ impl Certified {
         Activity::Proven {
             proof: LqcProof::new(id, Arc::new(Artifact::Lqc(lqc))).unwrap(),
             fact,
-            records: records.into(),
         }
     }
 
     /// Returns the floor this view's L-QC anchors once its blocks are emitted.
     pub(super) fn floor(&self, boundary: Vec<BlockRef<D>>) -> Floor<S, D> {
         Floor::new(Arc::clone(&self.lqc), Arc::clone(&self.history), boundary)
+    }
+}
+
+/// Returns the activity consensus reports for `record`, which a leader of `view` commits to.
+pub(super) fn accepted(view: View, record: &Arc<TipRecord<D>>) -> Activity<S, D> {
+    Activity::HistoryAccepted {
+        view,
+        leader: record.commitment::<Sha256>(),
+        commitment: record.commitment::<Sha256>(),
+        record: Arc::clone(record),
     }
 }
 
@@ -646,14 +656,12 @@ impl Script {
         );
     }
 
-    /// Reports `certified`'s proof to `mailbox` with its own history record.
-    #[cfg(test)]
+    /// Reports `certified`'s history record and then its proof to `mailbox`.
     pub(super) fn prove_certified(&self, mailbox: &TestMailbox, certified: &Certified) {
         let mut reporter = mailbox.clone();
-        assert_eq!(
-            reporter.report(certified.proven(self.codec(), vec![Arc::clone(&certified.history)])),
-            Feedback::Ok
-        );
+        for activity in [certified.accepted(), certified.proven(self.codec())] {
+            assert_eq!(reporter.report(activity), Feedback::Ok);
+        }
     }
 
     /// Returns every block certified so far, in delivery order.
@@ -661,14 +669,9 @@ impl Script {
         self.views.iter().flat_map(Certified::ordered).collect()
     }
 
-    /// Reports view `view`'s proof (zero-based) to `mailbox` with its own history record.
+    /// Reports view `view`'s history record (zero-based) and then its proof to `mailbox`.
     pub(super) fn prove(&self, mailbox: &TestMailbox, view: usize) {
-        let certified = &self.views[view];
-        let mut reporter = mailbox.clone();
-        assert_eq!(
-            reporter.report(certified.proven(self.codec(), vec![Arc::clone(&certified.history)])),
-            Feedback::Ok
-        );
+        self.prove_certified(mailbox, &self.views[view]);
     }
 
     /// Reports view `view`'s proof without any record.
@@ -676,7 +679,7 @@ impl Script {
         let certified = &self.views[view];
         let mut reporter = mailbox.clone();
         assert_eq!(
-            reporter.report(certified.proven(self.codec(), Vec::new())),
+            reporter.report(certified.proven(self.codec())),
             Feedback::Ok
         );
     }
