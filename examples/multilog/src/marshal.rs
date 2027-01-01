@@ -10,7 +10,7 @@ use commonware_broadcast::buffered;
 use commonware_consensus::{
     Reporter,
     multimmit::{
-        marshal::{Config, Limits, SchemeVerifier, ServiceHandle, Update, open as open_marshal},
+        marshal::{Config, Limits, SchemeVerifier, Update, open as open_marshal},
         types::CodecConfig,
     },
     types::Participant,
@@ -97,28 +97,22 @@ fn config(
 
 /// Handles of marshal and the transport services it runs on.
 pub struct Services {
-    pub(crate) marshal: ServiceHandle,
+    pub(crate) marshal: Handle<()>,
     resolver: Handle<()>,
     broadcast: Handle<()>,
 }
 
 impl Services {
-    /// Stops marshal, then its transport services.
-    pub async fn stop(
-        mut self,
-        stopped: Option<Result<(), commonware_consensus::multimmit::marshal::Error>>,
-    ) -> Result<(), commonware_consensus::multimmit::marshal::Error> {
-        let result = if let Some(result) = stopped {
-            result
-        } else {
+    /// Stops marshal unless it already `stopped`, then its transport services.
+    pub async fn stop(self, stopped: bool) {
+        if !stopped {
             self.marshal.abort();
-            self.marshal.join().await
-        };
+            let _ = self.marshal.await;
+        }
         for handle in [self.resolver, self.broadcast] {
             handle.abort();
             let _ = handle.await;
         }
-        result
     }
 }
 

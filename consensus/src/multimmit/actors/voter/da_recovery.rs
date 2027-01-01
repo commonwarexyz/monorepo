@@ -36,7 +36,7 @@
 use super::actor::ChainUpdate;
 use crate::{
     multimmit::{
-        actors::util::{WorkerPanicked, offload},
+        actors::util::{Tether, offload},
         machine::{ChainCommand, Generation},
         scheme::{DaRecoveryError, Generic, Scheme},
         types::{BlockRef, ChainId, DaCertificate, DaVote, TransactionBlockHeader},
@@ -263,6 +263,8 @@ pub(crate) struct Config<S: Scheme, D: Digest, T: Strategy> {
     pub(crate) fallbacks: Counter,
     /// Commands the queue holds before the rest wait in its [`DaOverflow`].
     pub(crate) mailbox_size: NonZeroUsize,
+    /// Held by the task and every recovery it offloads.
+    pub(crate) tether: Tether,
 }
 
 /// Commands to the DA recovery task.
@@ -744,7 +746,8 @@ where
             commands,
             state,
         };
-        spawn_cell!(running.context, running.run())
+        let tether = running.config.tether.clone();
+        spawn_cell!(running.context, tether.hold(running.run()))
     }
 }
 
@@ -880,15 +883,15 @@ where
         votes: Vec<DaVote<S, H::Digest>>,
         kind: RecoveryKind,
     ) {
+        let tether = self.config.tether.clone();
         let scheme = Arc::clone(&self.config.scheme);
         let strategy = self.config.strategy.clone();
         let mut rng = StdRng::from_rng(self.context.as_mut());
         let started_at = self.context.current();
         recoveries.push(async move {
-            // The group check runs on the shared pool, and a worker panic becomes an unattributed
-            // failure inside the task.
+            // The group check runs on the shared pool.
             let weight = votes.len();
-            let (_, outcome) = offload(strategy, weight, Span::none(), move |strategy| {
+            let (_, outcome) = offload(tether, strategy, weight, Span::none(), move |strategy| {
                 if kind == RecoveryKind::Receipt {
                     scheme.assemble_receipt_optimistic(&mut rng, &votes, &strategy)
                 } else {
@@ -897,13 +900,11 @@ where
             })
             .await;
             let outcome = match outcome {
-                Ok(Ok(certificate)) => Ok(certificate),
-                Ok(Err(DaRecoveryError::InvalidShares(invalid))) => {
+                Ok(certificate) => Ok(certificate),
+                Err(DaRecoveryError::InvalidShares(invalid)) => {
                     Err(RecoveryFailure::Invalid(invalid))
                 }
-                Ok(Err(DaRecoveryError::Scheme(_))) | Err(WorkerPanicked) => {
-                    Err(RecoveryFailure::Unattributed)
-                }
+                Err(DaRecoveryError::Scheme(_)) => Err(RecoveryFailure::Unattributed),
             };
             Recovery {
                 header: digest,
@@ -1085,6 +1086,7 @@ mod tests {
                     latency: latency(&context),
                     fallbacks: context.counter("fallbacks", ""),
                     mailbox_size: NonZeroUsize::new(64).unwrap(),
+                    tether: Tether::default(),
                 },
             );
             let _task = actor.start(Generation::new(1), Height::zero());
@@ -1166,6 +1168,7 @@ mod tests {
                     latency: latency(&context),
                     fallbacks: context.counter("fallbacks", ""),
                     mailbox_size: NonZeroUsize::new(64).unwrap(),
+                    tether: Tether::default(),
                 },
             );
             let _task = actor.start(Generation::new(1), Height::zero());
@@ -1331,6 +1334,7 @@ mod tests {
                     latency: latency(&context),
                     fallbacks: context.counter("fallbacks", ""),
                     mailbox_size: NonZeroUsize::new(64).unwrap(),
+                    tether: Tether::default(),
                 },
             );
             let _task = actor.start(Generation::new(1), Height::zero());

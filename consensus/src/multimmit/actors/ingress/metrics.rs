@@ -21,8 +21,8 @@ pub(super) struct Metrics {
     pub(super) buffered_items: Depth,
     /// Encoded bytes buffered across all lanes.
     pub(super) buffered_bytes: Depth,
-    /// Observation cohorts forwarded to the voter and not yet consumed.
-    pub(super) inflight_cohorts: BudgetMetrics,
+    /// Artifacts forwarded to the voter and not yet consumed.
+    pub(super) inflight_items: BudgetMetrics,
     /// Item bound of one lane.
     lane_items: Gauge,
     /// Byte bound of one lane.
@@ -45,8 +45,6 @@ pub(super) struct Metrics {
     pub(crate) dropped_peer: Counter,
     /// Data-availability votes dropped because the sending peer is not the claimed signer.
     pub(crate) dropped_misattributed: Counter,
-    /// Observation cohorts the voter's queue rejected.
-    pub(crate) dropped_voter_cohorts: Counter,
     /// Time from network receipt to voter hand-off of one artifact.
     ///
     /// This is the ingress share of a round's critical path.
@@ -84,10 +82,10 @@ impl Metrics {
                 "buffered_bytes",
                 "encoded bytes across all ingress lanes",
             ),
-            inflight_cohorts: BudgetMetrics::new(
+            inflight_items: BudgetMetrics::new(
                 context,
-                "inflight_cohorts",
-                "observation cohorts awaiting credit",
+                "inflight_items",
+                "artifacts forwarded to the voter and not yet consumed",
             ),
             lane_items: context.gauge("lane_item_capacity", "artifacts per lane"),
             lane_bytes: context.gauge("lane_byte_capacity", "encoded bytes per lane"),
@@ -118,10 +116,6 @@ impl Metrics {
             dropped_misattributed: context.counter(
                 "dropped_misattributed",
                 "data-availability votes dropped because the sender is not the signer",
-            ),
-            dropped_voter_cohorts: context.counter(
-                "dropped_voter_cohorts",
-                "observation cohorts rejected by the voter mailbox",
             ),
             ingress_dwell: context.histogram(
                 "ingress_dwell",

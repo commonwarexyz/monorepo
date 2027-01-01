@@ -7,7 +7,7 @@ use crate::{
         config::Protocol,
         marshal::{
             Bridge, Config, Floor, Key, Limits, LqcVerifier, Mailbox, MarshalProgress, OutputIndex,
-            ServiceHandle, Update, open, wire,
+            Update, open, wire,
         },
         mocks::{
             Committee, Fixture, FnDsa,
@@ -84,6 +84,16 @@ pub(super) fn runner(seed: u64) -> deterministic::Runner {
             .with_seed(seed)
             .with_timeout(Some(Duration::from_secs(120))),
     )
+}
+
+/// Returns the cause marshal panics with during `run`.
+#[cfg(test)]
+pub(super) fn panic_cause(run: impl FnOnce()) -> String {
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .expect_err("marshal must panic");
+    *panic
+        .downcast::<String>()
+        .expect("the panic must name its cause")
 }
 
 /// Verifies L-QCs against the test committee, pausing where its [`VerificationGate`] says.
@@ -414,11 +424,11 @@ pub(super) struct Node<C: Fixture> {
     pub(super) bridge: Bridge<Sha256, C, TestBody>,
     #[cfg(test)]
     pub(super) buffer: buffered::Mailbox<ed25519::PublicKey, TestBlock>,
-    pub(super) marshal: ServiceHandle,
+    pub(super) marshal: Handle<()>,
     pub(super) opens: Gates,
     #[cfg(test)]
     pub(super) reads: Gates,
-    resolver: Handle<()>,
+    pub(super) resolver: Handle<()>,
     pub(super) broadcast: Handle<()>,
     pub(super) verifier: VerificationGate,
 }
@@ -1009,9 +1019,9 @@ impl<C: Fixture> Harness<C> {
 
     /// Stops node `index` abruptly, as a crash would.
     pub(super) async fn crash(&mut self, index: usize) {
-        let mut node = self.nodes[index].take().expect("node must be running");
+        let node = self.nodes[index].take().expect("node must be running");
         node.marshal.abort();
-        let _ = node.marshal.join().await;
+        let _ = node.marshal.await;
         node.resolver.abort();
         node.broadcast.abort();
         let _ = node.resolver.await;

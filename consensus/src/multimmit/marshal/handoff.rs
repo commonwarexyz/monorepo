@@ -87,9 +87,7 @@ pub enum HandoffError {
 
 impl From<store::Error> for HandoffError {
     fn from(error: store::Error) -> Self {
-        Self::Storage(super::types::Failure::from(super::types::Cause::Storage(
-            error,
-        )))
+        Self::Storage(error.into())
     }
 }
 

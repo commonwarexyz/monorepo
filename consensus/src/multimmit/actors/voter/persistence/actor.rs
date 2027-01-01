@@ -7,7 +7,7 @@ use super::{
     metrics::Metrics,
 };
 use crate::multimmit::{
-    actors::util::{gated, some_or_pending},
+    actors::util::{Tether, gated, some_or_pending},
     machine::{BarrierAck, MAX_INFLIGHT_BARRIERS, Snapshot},
     scheme::Scheme,
     storage::{SafetyJournal, SnapshotError, SnapshotStore},
@@ -22,13 +22,13 @@ use commonware_runtime::{
 use commonware_storage::Context as StorageContext;
 use commonware_utils::channel::mpsc;
 use std::{collections::VecDeque, future::pending, num::NonZeroUsize, time::SystemTime};
-use tracing::{Instrument as _, Span};
+use tracing::{Instrument as _, Span, debug, error};
 
 /// The journal is taken only for the duration of one storage operation, and a failed operation
 /// stops the actor.
 const JOURNAL_PRESENT: &str = "the journal must be present between storage operations";
 
-/// A storage failure and the root span that owns it.
+/// Why the actor stopped and the root span that owns it.
 struct Fault {
     root: Span,
     error: Error,
@@ -36,6 +36,9 @@ struct Fault {
 
 /// A finished snapshot write: the returned store, or why the write failed.
 type StoreResult<E, S, D> = Result<SnapshotStore<E, S, D>, SnapshotError>;
+
+/// A running snapshot write. Its result carries the store, so it also carries the tether.
+type StoreTask<E, S, D> = Handle<(StoreResult<E, S, D>, Tether)>;
 
 /// Configuration for the persistence actor.
 pub(crate) struct Config<E: StorageContext, H: Hasher, S: Scheme, K: Hooks = NoHooks> {
@@ -53,6 +56,8 @@ pub(crate) struct Config<E: StorageContext, H: Hasher, S: Scheme, K: Hooks = NoH
     pub(crate) flushes: Flushes,
     /// Observes and may pause storage operations.
     pub(crate) hooks: K,
+    /// Held by the actor's task and each snapshot write.
+    pub(crate) tether: Tether,
 }
 
 /// One appended barrier awaiting a covering sync.
@@ -81,7 +86,7 @@ enum Checkpoint<E: StorageContext, S: Scheme, D: Digest> {
     Idle(SnapshotStore<E, S, D>),
     /// A task is writing the snapshot.
     Storing {
-        task: Handle<StoreResult<E, S, D>>,
+        task: StoreTask<E, S, D>,
         origin: CheckpointOrigin,
         /// The write's span. It owns a failure of the write.
         span: Span,
@@ -116,6 +121,7 @@ where
     sync: Option<PrefixSync<K::Point>>,
     metrics: Metrics,
     hooks: K,
+    tether: Tether,
 }
 
 impl<E, H, S, K> Actor<E, H, S, K>
@@ -140,6 +146,7 @@ where
             snapshot_tasks,
             flushes,
             hooks,
+            tether,
         } = config;
         let (commands, command_receiver) = mpsc::channel(capacity.get());
         let (flusher, flush_receiver) = flushes.split();
@@ -160,6 +167,7 @@ where
                 pending_limit: capacity.get(),
                 sync: None,
                 hooks,
+                tether,
             },
             Mailbox::new(commands, flusher),
         )
@@ -173,16 +181,24 @@ where
 
     /// Starts the actor.
     ///
-    /// It stops once every mailbox is dropped and its pending appends are durable, when the
-    /// runtime stops, or after reporting a failure.
+    /// It stops once every mailbox is dropped and its pending appends are durable, or when the
+    /// runtime stops. It panics when a store fails.
     pub(crate) fn start(mut self) -> Handle<()> {
-        spawn_cell!(self.context, self.run())
+        let tether = self.tether.clone();
+        spawn_cell!(self.context, tether.hold(self.run()))
     }
 
     async fn run(mut self) {
-        if let Err(fault) = self.serve().await {
-            self.fail(fault);
+        let Err(Fault { root, error }) = self.serve().await else {
+            return;
+        };
+        let _root = root.enter();
+        if error.interrupted() {
+            debug!(%error, "storage interrupted, stopping persistence");
+            return;
         }
+        error!(%error, "persistence failed");
+        panic!("persistence failed: {error}");
     }
 
     async fn serve(&mut self) -> Result<(), Fault> {
@@ -461,11 +477,16 @@ where
         self.journal = Some(journal.roll());
         let span = checkpoint_span!(None, "multimmit.voter.checkpoint.store", origin);
         let write = span.clone();
+        let tether = self.tether.clone();
         let task = self
             .snapshot_tasks
             .child("checkpoint")
             .shared(true)
-            .spawn(move |_| async move { store.store(*cut).await }.instrument(write));
+            .spawn(move |_| {
+                tether
+                    .clone()
+                    .hold(async move { (store.store(*cut).await, tether) }.instrument(write))
+            });
         self.checkpoint = Some(Checkpoint::Storing { task, origin, span });
         Ok(())
     }
@@ -527,19 +548,6 @@ where
             covered_bytes,
         );
     }
-
-    /// Discards all retained work and reports the failure.
-    fn fail(&mut self, fault: Fault) {
-        self.commands.close();
-        self.sync = None;
-        self.metrics.sync_in_flight.set(0);
-        self.pending.clear();
-        self.pending_bytes = 0;
-        self.update_depth_metrics();
-        self.journal = None;
-        let Fault { root, error } = fault;
-        self.emit(Output::Failed { root, error });
-    }
 }
 
 async fn wait_for_sync<P>(sync: Option<&mut PrefixSync<P>>) -> Result<(), RuntimeError> {
@@ -558,7 +566,7 @@ where
     D: Digest,
 {
     match checkpoint {
-        Some(Checkpoint::Storing { task, .. }) => task.await,
+        Some(Checkpoint::Storing { task, .. }) => task.await.map(|(result, _tether)| result),
         _ => pending().await,
     }
 }

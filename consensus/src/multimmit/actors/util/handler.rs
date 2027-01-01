@@ -1,5 +1,6 @@
 //! A mailbox-backed `commonware-resolver` consumer and producer.
 
+use super::Tether;
 use bytes::Bytes;
 use commonware_actor::mailbox::{self, Overflow, Policy};
 use commonware_resolver::{Consumer, Delivery, Outcome, p2p};
@@ -75,12 +76,17 @@ impl<K, S, O> Policy for HandlerMessage<K, S, O> {
 /// Forwards `commonware-resolver` deliveries and serve requests to an actor mailbox.
 pub(crate) struct Handler<K, S, O> {
     sender: mailbox::Sender<HandlerMessage<K, S, O>>,
+    /// Held through each clone by the tasks the p2p engine spawns itself.
+    tether: Tether,
 }
 
 impl<K, S, O> Handler<K, S, O> {
-    /// Returns a handler that forwards to `sender`.
-    pub(crate) const fn new(sender: mailbox::Sender<HandlerMessage<K, S, O>>) -> Self {
-        Self { sender }
+    /// Returns a handler that forwards to `sender` and holds `tether`.
+    pub(crate) const fn new(
+        sender: mailbox::Sender<HandlerMessage<K, S, O>>,
+        tether: Tether,
+    ) -> Self {
+        Self { sender, tether }
     }
 }
 
@@ -88,6 +94,7 @@ impl<K, S, O> Clone for Handler<K, S, O> {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
+            tether: self.tether.clone(),
         }
     }
 }

@@ -4,15 +4,12 @@ use crate::{
     Epochable as _,
     multimmit::{
         actors::{
-            util::WorkerPanicked,
+            util::Tether,
             verifier::{
-                Config, Fatal, Mailbox, Message, Verifier,
-                actor::{Event, deliver},
-                scheduler::Lane,
-                verify,
+                Config, Mailbox, Message, Verifier, actor::Event, scheduler::Lane, verify,
                 votes::VerifiedVotes,
             },
-            voter::{self, Endpoints},
+            voter,
         },
         machine::{
             Generation, Issued, JobId, Observation, VerificationItem, VerificationTicket, VerifyJob,
@@ -45,6 +42,7 @@ fn verifier(
             strategy: Sequential,
             critical_strategy: Sequential,
             mailbox_size: NonZeroUsize::new(4).unwrap(),
+            tether: Tether::default(),
         },
     )
 }
@@ -86,6 +84,7 @@ async fn assert_coalesced(
     let (voter, mut inbox) = voter::Mailbox::<ed25519::PublicKey, FnDsa, Digest>::new(
         &voter_context,
         &context,
+        NonZeroUsize::new(cases.len()).unwrap(),
         NonZeroUsize::new(cases.len()).unwrap(),
     );
     let completions = voter.into_endpoints().completions;
@@ -219,13 +218,7 @@ fn verification_dispatch_wait_is_observed_when_first_polled() {
 
         // Polling submits the job, so dispatch covers the whole wait.
         let (_, result) = verification.await;
-        assert!(
-            result
-                .unwrap()
-                .verdicts()
-                .iter()
-                .all(|verdict| verdict.valid())
-        );
+        assert!(result.verdicts().iter().all(|verdict| verdict.valid()));
         let encoded = context.encode();
         assert!(
             encoded.contains("verification_dispatch_wait_count 1\n"),
@@ -284,13 +277,7 @@ fn verification_trace_levels_preserve_round_prerequisites() {
                             },
                         )
                         .await;
-                    assert!(
-                        result
-                            .unwrap()
-                            .verdicts()
-                            .iter()
-                            .all(|verdict| verdict.valid())
-                    );
+                    assert!(result.verdicts().iter().all(|verdict| verdict.valid()));
                     assert_eq!(completion_parent.id(), root.id());
                     let recorded = spans.0.lock();
                     let visible = index != 0 || level == tracing::Level::DEBUG;
@@ -358,21 +345,4 @@ fn verified_votes_keep_one_vote_and_novote_per_signer_in_a_window() {
     cache.record(&vote(5, 0));
     assert!(cache.known(View::new(5)).is_empty());
     assert_eq!(cache.known(View::new(21)).len(), 1);
-}
-
-#[test]
-fn a_panicked_worker_is_fatal() {
-    deterministic::Runner::default().start(|context| async move {
-        let voter_context = context.child("voter");
-        let (voter, _inbox) = voter::Mailbox::<ed25519::PublicKey, FnDsa, Digest>::new(
-            &voter_context,
-            &context,
-            NonZeroUsize::MIN,
-        );
-        let Endpoints { completions, .. } = voter.into_endpoints();
-        assert!(matches!(
-            deliver(&completions, (Span::none(), Err(WorkerPanicked))),
-            Err(Fatal::WorkerPanicked(_))
-        ));
-    });
 }

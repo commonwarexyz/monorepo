@@ -1,49 +1,44 @@
-//! Offloads CPU-bound work to a strategy's worker pool and catches worker panics.
+//! Offloads CPU-bound work to a strategy's worker pool.
 
+use super::Tether;
 use commonware_parallel::Strategy;
-use futures::FutureExt as _;
-use std::{
-    future::Future,
-    panic::{AssertUnwindSafe, catch_unwind},
-};
+use std::future::Future;
 use tracing::{Instrument as _, Span};
-
-/// Offloaded work panicked while it was submitted or while it ran.
-#[derive(Debug)]
-pub(crate) struct WorkerPanicked;
 
 /// Submits `op` to `strategy` with `weight` and returns a future that resolves to its result.
 ///
+/// The job keeps `tether` until `op` and its result are dropped, even when nobody waits for it.
+///
 /// Submission happens before this returns, so an inline strategy runs `op` immediately. Call it
 /// from an `async` block to defer submission until the future is first polled. `op` runs inside
-/// `span`, and the returned future is instrumented with `span` and hands it back. A panic during
-/// submission or inside `op` resolves to [`WorkerPanicked`].
+/// `span`, and the returned future is instrumented with `span` and hands it back.
+///
+/// A panic inside `op` is a defect of this node and reaches the caller with its cause.
 #[track_caller]
 pub(crate) fn offload<S, T, O>(
+    tether: Tether,
     strategy: S,
     weight: usize,
     span: Span,
     op: O,
-) -> impl Future<Output = (Span, Result<T, WorkerPanicked>)> + Send
+) -> impl Future<Output = (Span, T)> + Send
 where
     S: Strategy,
     O: FnOnce(S) -> T + Send + 'static,
     T: Send + 'static,
 {
     let worker = span.clone();
-    let submitted = catch_unwind(AssertUnwindSafe(|| {
-        strategy.spawn(weight, move |strategy| worker.in_scope(|| op(strategy)))
-    }));
+
+    // Tuple fields drop in order, so the tether goes last wherever the job or its result is
+    // dropped.
+    let held = (op, tether);
+    let running = strategy.spawn(weight, move |strategy| {
+        let (op, tether) = held;
+        (worker.in_scope(|| op(strategy)), tether)
+    });
     async move {
-        let outcome = match submitted {
-            Ok(running) => AssertUnwindSafe(running)
-                .catch_unwind()
-                .instrument(span.clone())
-                .await
-                .map_err(|_| WorkerPanicked),
-            Err(_) => Err(WorkerPanicked),
-        };
-        (span, outcome)
+        let (output, _tether) = running.instrument(span.clone()).await;
+        (span, output)
     }
 }
 
@@ -111,11 +106,12 @@ mod tests {
                     .expect("compute pool must start"),
             );
             let strategy = Rayon::with_pool(pool.clone());
-            let (_, on_strategy) = offload(strategy, 1, Span::none(), move |_| {
-                pool.current_thread_index().is_some()
-            })
-            .await;
-            assert!(on_strategy.expect("worker must complete"));
+            let (_, on_strategy) =
+                offload(Tether::default(), strategy, 1, Span::none(), move |_| {
+                    pool.current_thread_index().is_some()
+                })
+                .await;
+            assert!(on_strategy);
         });
     }
 
@@ -133,18 +129,17 @@ mod tests {
             };
             let work = {
                 let probe = Arc::clone(&probe);
-                context
-                    .child("work")
-                    .spawn(move |_| offload(rayon(), 1, Span::none(), move |_| probe.block_cpu()))
+                context.child("work").spawn(move |_| {
+                    offload(Tether::default(), rayon(), 1, Span::none(), move |_| {
+                        probe.block_cpu()
+                    })
+                })
             };
             let service = context.child("service").spawn(move |_| async move {
                 probe.service_async();
             });
 
-            work.await
-                .expect("work task must complete")
-                .1
-                .expect("worker must complete");
+            work.await.expect("work task must complete");
             service.await.expect("async service must complete");
             observer.join().expect("observer must complete");
         });
@@ -156,13 +151,13 @@ mod tests {
     #[case(Sequential)]
     #[case(Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::MIN)).unwrap())]
     #[case(Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap())).unwrap())]
-    fn worker_panic_is_reconciled(#[case] strategy: impl Strategy) {
+    #[should_panic(expected = "worker panic")]
+    fn a_worker_panic_reaches_the_caller_with_its_cause(#[case] strategy: impl Strategy) {
         tokio::Runner::default().start(|_| async move {
-            let (_, outcome) = offload(strategy, 1, Span::none(), |_| -> () {
+            offload(Tether::default(), strategy, 1, Span::none(), |_| -> () {
                 panic!("worker panic")
             })
             .await;
-            assert!(matches!(outcome, Err(WorkerPanicked)));
         });
     }
 }

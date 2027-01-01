@@ -4,7 +4,7 @@
 //! If a segment needs to open or a write is still pending, the owner parks the request and
 //! retries as storage makes progress. It drops requests for missing data without starting a fetch.
 
-use super::{Event, Ledger, failed, storage};
+use super::{Event, Fatal, Ledger};
 use crate::{
     Reporter,
     multimmit::{
@@ -15,7 +15,7 @@ use crate::{
                 log::{Access, Reader},
                 proofs::{Part, Stored},
             },
-            types::{Cause, Error, LqcVerifier, Update},
+            types::{LqcVerifier, Update},
             wire::{self, Key, MAX_RECORDS, Records},
         },
         scheme::Scheme,
@@ -42,7 +42,7 @@ enum Plan {
     /// Reply at once with these bytes.
     Reply(Bytes),
     /// Read and encode the response on another task.
-    Read(BoxFuture<'static, Result<Bytes, Error>>),
+    Read(BoxFuture<'static, Result<Bytes, Fatal>>),
 }
 
 /// Where one served value comes from.
@@ -52,27 +52,29 @@ enum Source<E: Context, V: commonware_codec::CodecShared> {
 }
 
 impl<E: Context, V: commonware_codec::CodecShared> Source<E, V> {
-    async fn get(self) -> Result<V, Error> {
+    async fn get(self) -> Result<V, Fatal> {
         match self {
             Self::Held(value) => Ok(value),
-            Self::Read(reader, (offset, size)) => reader.get(offset, size).await.map_err(storage),
+            Self::Read(reader, (offset, size)) => {
+                reader.get(offset, size).await.map_err(Fatal::from)
+            }
         }
     }
 }
 
 impl<E: Context, S: Scheme, D: Digest> Source<E, Part<S, D>> {
-    async fn read_record(self) -> Result<Arc<TipRecord<D>>, Error> {
+    async fn read_record(self) -> Result<Arc<TipRecord<D>>, Fatal> {
         let Part::Record(record) = self.get().await? else {
-            return Err(failed(Cause::Safety("a stored part has the wrong kind")));
+            return Err(Fatal::Safety("a stored part has the wrong kind"));
         };
         Ok(record)
     }
 
-    async fn read_proof(self, id: CertificateId<D>) -> Result<LqcProof<S, D>, Error> {
+    async fn read_proof(self, id: CertificateId<D>) -> Result<LqcProof<S, D>, Fatal> {
         self.get()
             .await?
             .into_proof(id)
-            .ok_or_else(|| failed(Cause::Safety("a stored L-QC part is not an L-QC")))
+            .ok_or_else(|| Fatal::Safety("a stored L-QC part is not an L-QC"))
     }
 }
 

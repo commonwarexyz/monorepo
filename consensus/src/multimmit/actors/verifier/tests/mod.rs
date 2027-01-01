@@ -7,6 +7,7 @@ use crate::{
         actors::{
             ingress::{self, IngressLimits},
             testing::CoreDriver,
+            util::Tether,
             voter::{self, Completed, Endpoints, Inbox},
         },
         config::{Profile, Role, Tuning},
@@ -80,6 +81,7 @@ impl Harness {
                 strategy: strategy.clone(),
                 critical_strategy: critical_strategy.clone(),
                 mailbox_size: NonZeroUsize::new(16).unwrap(),
+                tether: Tether::default(),
             },
         );
         let (ingress, credits) = ingress::Actor::new(
@@ -96,13 +98,14 @@ impl Harness {
                     .unwrap(),
                 limits: IngressLimits::from_profile::<FnDsa, _>(&observer_profile(&committee)),
                 mailbox_size: NonZeroUsize::new(16).unwrap(),
-                observation_capacity: NonZeroUsize::new(8).unwrap(),
+                tether: Tether::default(),
             },
         );
         let voter_context = context.child("voter");
         let (voter, Inbox { completions, .. }) = voter::Mailbox::<Ed25519PublicKey, _, _>::new(
             &voter_context,
             context,
+            NonZeroUsize::new(8).unwrap(),
             NonZeroUsize::new(8).unwrap(),
         );
         let Endpoints {

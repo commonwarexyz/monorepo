@@ -106,6 +106,7 @@ uses the same identifiers.
 | [P-PUB-1] | A durable publication keeps its effect ID across attempts and restarts. |
 | [P-REP-1] | Restoring a durable prefix reproduces the protocol state at that prefix. |
 | [P-SNAP-1] | A checkpoint replaces only acknowledged events. |
+| [P-STOP-1] | A failure panics with its cause, and a joined engine holds no key material or storage. |
 | [P-BND-1] | Validated limits bound queues, retained objects, jobs, publications per turn, and the journal suffix. |
 | [P-RET-1] | Retiring a view preserves all live dependencies. |
 | [P-RES-1] | A covering L-QC can restore agreement without fetching the entire producer history. |
@@ -470,6 +471,26 @@ Pruning waits until the replacement checkpoint is durable.
 - `multimmit::actors::voter::tests::production::checkpoint_roll_and_prune_keep_control_live`
 - `multimmit::tests::checkpoint_compaction_soak_survives_a_bounded_restart`
 
+### Failure and shutdown
+
+The task that finds a failure panics with its cause. A task that finds a dependency gone stops
+quietly. Every task and every job on a compute pool keeps a tether until its state is dropped, and
+`Running::join` waits for the last one.
+
+**Focused tests**
+
+- `multimmit::actors::util::offload::tests::a_worker_panic_reaches_the_caller_with_its_cause`
+- `multimmit::actors::util::tether::tests::release_follows_the_state_of_every_task`
+- `multimmit::actors::util::tether::tests::release_waits_for_a_running_poll_and_an_abandoned_job`
+- `multimmit::actors::voter::persistence::tests::a_failed_sync_panics_on_the_root_it_covers`
+
+**Integration tests**
+
+- `multimmit::engine::tests::every_storage_fault_panics_with_its_cause`
+- `multimmit::engine::tests::an_engine_stops_quietly_without_a_failure`
+- `multimmit::marshal::tests::owner::a_failed_peer_read_panics_and_an_interrupted_one_stops_quietly`
+- `multimmit::engine::tests::a_joined_engine_reopens_at_once`
+
 ### Resource limits
 
 The profile reserves completion capacity for admitted work. An index derived from a bounded
@@ -498,6 +519,7 @@ replay before beginning a new generation. See [Resource bounds].
 **Integration tests**
 
 - `multimmit::actors::ingress::tests::stalled_ingress_worker_does_not_block_control`
+- `multimmit::tests::a_small_mailbox_keeps_a_large_committee_live`
 - `multimmit::tests::authenticated_flood_services_engine_control_and_every_da_chain`
 - `multimmit::tests::retained_artifacts_plateau_across_retention_windows`
 - `multimmit::tests::checkpoint_compaction_soak_survives_a_bounded_restart`
@@ -700,9 +722,9 @@ the correct nodes' Marshals hold the finalized history between them. `Placed` su
 hints. `CertificateRecorded` reports durable DA advances and seeds the latest ones at startup. A
 lost certificate report can delay reclamation.
 
-The feed can discard hints and older proofs under pressure. Exceeding its record budget stops
-Marshal. The proofs store connects records by commitment and fetches missing links from peers.
-Consensus does not wait for the feed.
+The feed can discard hints and older proofs under pressure. Marshal panics when the records exceed
+their budget. The proofs store connects records by commitment and fetches missing links from
+peers. Consensus does not wait for the feed.
 
 **Focused tests**
 
@@ -1116,6 +1138,7 @@ code and checks the stated result.
 [P-PUB-1]: #publication-and-retry
 [P-REP-1]: #journal-replay
 [P-SNAP-1]: #checkpoint-cuts
+[P-STOP-1]: #failure-and-shutdown
 [P-BND-1]: #resource-limits
 [P-RET-1]: #retirement
 [P-RES-1]: #proof-recovery

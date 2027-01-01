@@ -43,7 +43,7 @@ use super::{
         meta::{self, Meta},
         proofs::{self, CutEntry, Part, Proofs, Stored},
     },
-    types::{Cause, Error, Failure, LqcVerifier, Update},
+    types::{Error, LqcVerifier, Update},
     wire::Key,
 };
 use crate::{
@@ -61,7 +61,7 @@ use commonware_broadcast::buffered;
 use commonware_cryptography::Hasher;
 use commonware_macros::select;
 use commonware_resolver::{Outcome, Resolver};
-use commonware_runtime::Spawner;
+use commonware_runtime::{Error as RuntimeError, Spawner};
 use commonware_storage::{Context, Error as _};
 use commonware_utils::{
     Array,
@@ -96,6 +96,48 @@ const APPEND_BYTES: u64 = 32 * 1024 * 1024;
 /// Appends to one log after which a cut starts even while more appends are queued, so a steady
 /// stream of appends cannot postpone durability indefinitely.
 const MAX_UNCUT_APPENDS: u32 = 4;
+
+/// Why the ledger stops while its mailbox is open.
+///
+/// The ledger owns its stores, so its task panics with every reason but [`Self::Closed`].
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Fatal {
+    /// The application is gone, or the runtime interrupted a storage operation or a task.
+    #[error("a dependency stopped")]
+    Closed,
+    /// A storage operation failed, and the store is not used again.
+    #[error("storage failed: {0}")]
+    Storage(#[source] StoreError),
+    /// Authenticated proofs or stored state contradict each other.
+    #[error("marshal's state is contradictory: {0}")]
+    Safety(&'static str),
+    /// The history records waiting for durability exceeded their byte bound.
+    #[error("the backlog of history records exceeded its bound")]
+    Backlog,
+    /// A task marshal spawned crashed.
+    #[error("a marshal task failed: {0}")]
+    Task(#[source] RuntimeError),
+}
+
+impl From<StoreError> for Fatal {
+    fn from(error: StoreError) -> Self {
+        if error.is_closed_or_aborted() {
+            Self::Closed
+        } else {
+            Self::Storage(error)
+        }
+    }
+}
+
+impl From<RuntimeError> for Fatal {
+    fn from(error: RuntimeError) -> Self {
+        if error.is_closed_or_aborted() {
+            Self::Closed
+        } else {
+            Self::Task(error)
+        }
+    }
+}
 
 /// A stored part to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -165,14 +207,14 @@ pub(super) enum Event<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     OpenedProofs(Result<Opened<E, Part<S, H::Digest>>, StoreError>),
     Canceled,
     BufferClosed,
-    Served(Result<(), Error>),
-    Task(commonware_runtime::Error),
+    Served(Result<(), Fatal>),
+    Task(RuntimeError),
 }
 
 /// One input the owner handles.
 enum Input<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     Event(Event<E, H, S, B>),
-    Ack(Result<(), Error>),
+    Ack(Result<(), Fatal>),
     Message(Option<Message<H, S, B>>),
     Feed,
     Delivered(Option<Delivered<H, S, B>>),
@@ -345,7 +387,7 @@ where
         stores: Stores<E, H, S, B>,
         inputs: Inputs<H, S, B>,
         services: Services<P, H, B, R, V, A>,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, Fatal> {
         let Stores {
             blocks,
             proofs,
@@ -355,11 +397,11 @@ where
         let cut = state
             .ack
             .cut()
-            .ok_or_else(|| failed(Cause::Safety("the acknowledged cut is malformed")))?;
+            .ok_or_else(|| Fatal::Safety("the acknowledged cut is malformed"))?;
         let ordinal = proofs
             .index()
             .ordinal(&state.ack.history)
-            .ok_or_else(|| failed(Cause::Safety("the acknowledged history is not stored")))?;
+            .ok_or_else(|| Fatal::Safety("the acknowledged history is not stored"))?;
         let capacity = 4 * codec.chains() * codec.pipeline_depth().max(1);
         let mut order = Order::new(cut, ordinal, capacity, lanes);
         if !state.ack.closed {
@@ -372,9 +414,9 @@ where
                 .map(|tip| tip.height().get())
                 .sum::<u64>();
             if through != state.ack.index() {
-                return Err(failed(Cause::Safety(
+                return Err(Fatal::Safety(
                     "an open boundary does not close at the acknowledged position",
-                )));
+                ));
             }
             order.push_start_boundary(Boundary {
                 record: state.ack.history,
@@ -447,15 +489,15 @@ where
         })
     }
 
-    fn global_index(&self, local: u64) -> Result<super::OutputIndex, Error> {
+    fn global_index(&self, local: u64) -> Result<super::OutputIndex, Fatal> {
         local
             .checked_add(self.base.offset)
             .map(super::OutputIndex::new)
-            .ok_or_else(|| failed(Cause::Safety("cumulative output index overflow")))
+            .ok_or_else(|| Fatal::Safety("cumulative output index overflow"))
     }
 
-    /// Runs until the public mailbox closes or a failure stops marshal.
-    pub(crate) async fn run(mut self) -> Result<(), Error> {
+    /// Runs until the public mailbox or the resolver closes, or marshal cannot continue.
+    pub(crate) async fn run(mut self) -> Result<(), Fatal> {
         loop {
             let peers = self.take_peers(PEER_TURN)?;
             self.drive()?;
@@ -477,7 +519,10 @@ where
                 Input::Feed => self.on_feed()?,
                 Input::Delivered(Some(delivered)) => self.on_delivered(delivered)?,
                 Input::Request(Some(request)) => self.on_request(request),
-                Input::Delivered(None) | Input::Request(None) | Input::Tick => taken = 0,
+
+                // The resolver is gone, so nothing can bring what is missing.
+                Input::Delivered(None) | Input::Request(None) => return Ok(()),
+                Input::Tick => taken = 0,
             }
             let Some(ready) = self.take_ready()? else {
                 return Ok(());
@@ -489,7 +534,7 @@ where
 
     /// Takes the inputs that are ready without waiting, kind by kind and at most [`TURN`] of
     /// each, and returns how many it took, or `None` once the public mailbox has closed.
-    fn take_ready(&mut self) -> Result<Option<usize>, Error> {
+    fn take_ready(&mut self) -> Result<Option<usize>, Fatal> {
         let mut taken = 0;
         for _ in 0..TURN {
             let Some(event) = self.jobs.next_completed().now_or_never() else {
@@ -525,7 +570,7 @@ where
 
     /// Takes the ready peer responses, then the ready peer requests, at most `limit` of each,
     /// and returns how many it took.
-    fn take_peers(&mut self, limit: usize) -> Result<usize, Error> {
+    fn take_peers(&mut self, limit: usize) -> Result<usize, Fatal> {
         let mut taken = 0;
         for _ in 0..limit {
             let Ok(delivered) = self.deliveries.try_recv() else {
@@ -545,7 +590,7 @@ where
     }
 
     /// Advances every machine as far as its inputs allow.
-    fn drive(&mut self) -> Result<(), Error> {
+    fn drive(&mut self) -> Result<(), Fatal> {
         self.drive_feed()?;
         self.drive_order()?;
         self.drive_dispatch()?;
@@ -639,7 +684,7 @@ where
     /// Appends batch while more are queued. A log cuts once its queue drains, after
     /// [`MAX_UNCUT_APPENDS`] appends, or, for a block stream, when the next output waits only for
     /// durability. Cuts return before their sync completes, so appends continue meanwhile.
-    fn drive_storage(&mut self) -> Result<(), Error> {
+    fn drive_storage(&mut self) -> Result<(), Fatal> {
         for stream in Stream::ALL {
             if !self.blocks.idle(stream) {
                 continue;
@@ -649,11 +694,11 @@ where
                 && (self.uncut[stream.index()] >= MAX_UNCUT_APPENDS || self.durability_wanted);
             let max_bytes = (self.limits.max_fetch_bytes.get() as u64).max(APPEND_BYTES);
             let job = if cut_first {
-                self.blocks.start_cut(stream).map_err(storage)?
+                self.blocks.start_cut(stream).map_err(Fatal::from)?
             } else {
                 match self.blocks.start_append(stream, max_bytes) {
                     Some(job) => Some(job),
-                    None if dirty => self.blocks.start_cut(stream).map_err(storage)?,
+                    None if dirty => self.blocks.start_cut(stream).map_err(Fatal::from)?,
                     None => self.blocks.start_reclaim(stream),
                 }
             };
@@ -674,11 +719,11 @@ where
         if self.proofs.idle() {
             let dirty = self.proofs.dirty();
             let job = if dirty && self.proofs_uncut >= MAX_UNCUT_APPENDS {
-                self.proofs.start_cut().map_err(storage)?
+                self.proofs.start_cut().map_err(Fatal::from)?
             } else {
                 match self.proofs.start_append() {
                     Some(job) => Some(job),
-                    None if dirty => self.proofs.start_cut().map_err(storage)?,
+                    None if dirty => self.proofs.start_cut().map_err(Fatal::from)?,
                     None => self.proofs.start_reclaim(),
                 }
             };
@@ -694,10 +739,10 @@ where
         Ok(())
     }
 
-    fn on_event(&mut self, event: Event<E, H, S, B>) -> Result<(), Error> {
+    fn on_event(&mut self, event: Event<E, H, S, B>) -> Result<(), Fatal> {
         match event {
             Event::Blocks(stream, done) => {
-                let done = done.map_err(storage)?;
+                let done = done.map_err(Fatal::from)?;
                 match self.blocks.finish(stream, done) {
                     // Appended fetched blocks free fetch budget.
                     blocks::Finished::Appended => {}
@@ -709,12 +754,12 @@ where
                 }
             }
             Event::BlocksDurable(stream, end) => {
-                let end = end.map_err(storage)?;
+                let end = end.map_err(Fatal::from)?;
                 self.blocks.mark_durable(stream, end);
                 self.retry_parked();
             }
             Event::Proofs(done) => {
-                let done = done.map_err(storage)?;
+                let done = done.map_err(Fatal::from)?;
                 match self.proofs.finish(done) {
                     proofs::Finished::Appended => {}
                     proofs::Finished::Cut(durability) => {
@@ -725,31 +770,29 @@ where
                 }
             }
             Event::ProofsDurable(end) => {
-                let end = end.map_err(storage)?;
-                let indexed = self.proofs.mark_durable(end).map_err(storage)?;
+                let end = end.map_err(Fatal::from)?;
+                let indexed = self.proofs.mark_durable(end).map_err(Fatal::from)?;
                 self.on_connected(&indexed.connected);
                 self.on_indexed(&indexed.lqcs);
                 self.retry_parked();
             }
             Event::Meta(written) => {
-                let written = written.map_err(storage)?;
+                let written = written.map_err(Fatal::from)?;
                 self.meta.finish(written);
                 let writer = self
                     .writing
                     .take()
-                    .ok_or_else(|| failed(Cause::Safety("a progress record no write owns")))?;
+                    .ok_or_else(|| Fatal::Safety("a progress record no write owns"))?;
                 self.on_meta_durable(writer)?;
             }
             Event::Body(reference, stream, read) => {
                 self.reading_bodies.remove(&reference);
-                let Read { value, opened } = read.map_err(storage)?;
+                let Read { value, opened } = read.map_err(Fatal::from)?;
                 if let Some(opened) = opened {
                     self.blocks.finish_open(stream, opened);
                 }
                 if value.reference() != reference {
-                    return Err(failed(Cause::Safety(
-                        "a stored block does not match its index",
-                    )));
+                    return Err(Fatal::Safety("a stored block does not match its index"));
                 }
                 if self.blocks.index().admits(reference) {
                     self.on_block(value);
@@ -757,7 +800,7 @@ where
             }
             Event::Part(key, read) => {
                 self.reading.remove(&key);
-                let Read { value, opened } = read.map_err(storage)?;
+                let Read { value, opened } = read.map_err(Fatal::from)?;
                 if let Some(opened) = opened {
                     self.proofs.finish_open(opened);
                 }
@@ -773,20 +816,19 @@ where
                         }
                     }
                     None => {
-                        return Err(failed(Cause::Safety(
-                            "a stored L-QC does not prove a sweep",
-                        )));
+                        return Err(Fatal::Safety("a stored L-QC does not prove a sweep"));
                     }
                 }
             }
             Event::Verified(verify, verified) => self.on_verified(verify, verified),
             Event::Buffered(reference, low, block) => self.on_buffered(reference, low, block),
             Event::OpenedBlocks(stream, opened) => {
-                self.blocks.finish_open(stream, opened.map_err(storage)?);
+                self.blocks
+                    .finish_open(stream, opened.map_err(Fatal::from)?);
                 self.retry_parked();
             }
             Event::OpenedProofs(opened) => {
-                self.proofs.finish_open(opened.map_err(storage)?);
+                self.proofs.finish_open(opened.map_err(Fatal::from)?);
                 self.retry_parked();
             }
             Event::BufferClosed => {
@@ -800,7 +842,7 @@ where
                 self.serving -= 1;
                 self.metrics.served.inc();
             }
-            Event::Task(error) => return Err(failed(Cause::Task(error))),
+            Event::Task(error) => return Err(error.into()),
         }
         Ok(())
     }
@@ -872,7 +914,7 @@ where
     }
 
     /// Takes a read part into memory.
-    fn on_part(&mut self, key: PartKey<H::Digest>, part: Part<S, H::Digest>) -> Result<(), Error> {
+    fn on_part(&mut self, key: PartKey<H::Digest>, part: Part<S, H::Digest>) -> Result<(), Fatal> {
         match (key, part) {
             // A part dropped while it was read is not cached again.
             (PartKey::Record(commitment), Part::Record(record)) => {
@@ -883,7 +925,7 @@ where
             (PartKey::Lqc(id), part @ Part::Lqc(_)) => {
                 let proof = part
                     .into_proof(id)
-                    .ok_or_else(|| failed(Cause::Safety("a stored L-QC part is not an L-QC")))?;
+                    .ok_or_else(|| Fatal::Safety("a stored L-QC part is not an L-QC"))?;
                 if self.proofs.known(&id.get()) {
                     self.lqcs.insert(id, proof);
                     if !self.facts.contains_key(&id) {
@@ -896,7 +938,7 @@ where
                     self.cuts.insert(id, cut);
                 }
             }
-            _ => return Err(failed(Cause::Safety("a stored part has the wrong kind"))),
+            _ => return Err(Fatal::Safety("a stored part has the wrong kind")),
         }
         Ok(())
     }
@@ -934,19 +976,5 @@ where
     fn drop(&mut self) {
         // This owner is the only consumer of the resolver, so cancel every request it holds.
         let _ = self.resolver.retain(|_, _| false);
-    }
-}
-
-/// Wraps a cause as a marshal failure.
-fn failed(cause: Cause) -> Error {
-    Error::Failed(Failure::from(cause))
-}
-
-/// An interrupted operation stops the ledger without reporting a failure.
-fn storage(error: StoreError) -> Error {
-    if error.is_closed_or_aborted() {
-        Error::Closed
-    } else {
-        failed(Cause::Storage(error))
     }
 }

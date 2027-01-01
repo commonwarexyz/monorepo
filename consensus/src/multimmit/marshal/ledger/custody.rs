@@ -4,7 +4,7 @@
 //! cut covers it. A subscription resolves when the exact block is held durably. The broadcast
 //! buffer can supply it, but a subscription never starts a peer fetch.
 
-use super::{Error, Event, Ledger, PartKey, Probe};
+use super::{Error, Event, Fatal, Ledger, PartKey, Probe};
 use crate::{
     Reporter,
     multimmit::{
@@ -66,7 +66,7 @@ where
     A: Reporter<Activity = Update<TransactionBlock<H, B>>>,
 {
     /// Takes a public request.
-    pub(super) fn on_message(&mut self, message: Message<H, S, B>) -> Result<(), Error> {
+    pub(super) fn on_message(&mut self, message: Message<H, S, B>) -> Result<(), Fatal> {
         match message {
             Message::Stage { block, reply } => {
                 let reference = block.reference();

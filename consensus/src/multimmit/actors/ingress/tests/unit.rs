@@ -10,6 +10,7 @@ use crate::{
                 lanes::{Group, LaneId},
                 receiver::{IngressOutcome, InvalidIngress},
             },
+            util::Tether,
             voter::{self, Inbox},
         },
         mocks::{Committee, FnDsa},
@@ -74,7 +75,7 @@ fn ingress_actor<H: Hasher<Digest = <Sha256 as Hasher>::Digest>, T: Strategy>(
                 ..IngressLimits::TEST
             },
             mailbox_size: NonZeroUsize::new(4).unwrap(),
-            observation_capacity: NonZeroUsize::MIN,
+            tether: Tether::default(),
         },
     )
     .0
@@ -86,6 +87,7 @@ fn idle_ingress(actor: &IngressActor) -> TestIngress {
         RawReceiver::default(),
         RawReceiver::default(),
         RawReceiver::default(),
+        NonZeroUsize::new(2).unwrap(),
     )
 }
 
@@ -141,16 +143,14 @@ fn ready_ingress_batches_before_flush_without_waiting() {
                 .next_completed()
                 .now_or_never()
                 .expect("the first completion must be ready");
-            ingress
-                .drain_ready(
-                    Arrival {
-                        plane: Plane::Consensus,
-                        outcome: first,
-                    },
-                    capacity,
-                    &actor.metrics,
-                )
-                .unwrap();
+            ingress.drain_ready(
+                Arrival {
+                    plane: Plane::Consensus,
+                    outcome: first,
+                },
+                capacity,
+                &actor.metrics,
+            );
             assert_eq!(ingress.lanes.items(), admitted);
             assert_eq!(
                 ingress.consensus.jobs.len(),
@@ -158,23 +158,28 @@ fn ready_ingress_batches_before_flush_without_waiting() {
             );
             assert_eq!(context.current(), now);
 
-            // Each flush forwards at most two artifacts and then waits for its credit.
+            // Each flush forwards at most two artifacts and then waits for their credit.
             let voter_context = context.child("voter");
             let (
                 voter,
                 Inbox {
                     mut observations, ..
                 },
-            ) = voter::Mailbox::new(&voter_context, &context, NonZeroUsize::MIN);
+            ) = voter::Mailbox::new(
+                &voter_context,
+                &context,
+                NonZeroUsize::MIN,
+                NonZeroUsize::new(2).unwrap(),
+            );
             let voter = voter.into_endpoints().observations;
             let mut forwarded = 0;
             let mut bytes = 0;
             while ingress.lanes.items() > 0 {
                 ingress.flush(&context, &voter, &actor.metrics).unwrap();
-                assert_eq!(ingress.inflight, 1);
                 let cohort = observations
                     .try_recv()
                     .expect("ready ingress must flush while credit remains");
+                assert_eq!(ingress.inflight, cohort.artifacts.len());
                 assert_eq!(cohort.artifacts.len(), (admitted - forwarded).min(2));
                 assert_eq!(cohort.plane, Plane::Consensus);
                 forwarded += cohort.artifacts.len();
@@ -185,14 +190,14 @@ fn ready_ingress_batches_before_flush_without_waiting() {
                     "no further cohort must be forwarded while the credit is held"
                 );
                 assert_eq!(ingress.lanes.items(), admitted - forwarded);
-                ingress.consume(1).unwrap();
+                ingress.consume(cohort.artifacts.len()).unwrap();
             }
             assert_eq!(forwarded, admitted);
             assert_eq!(bytes, expected_bytes);
             assert_eq!(context.current(), now);
             assert!(
                 ingress.consume(1).is_err(),
-                "a credit beyond the cohorts in flight must be fatal"
+                "a credit beyond the artifacts in flight must be fatal"
             );
         });
     }
@@ -247,16 +252,14 @@ fn ready_ingress_rotates_after_invalid_results_and_stops_at_budget() {
             Artifact::NoVote(committee.novote(Participant::new(1), View::new(1))),
             now,
         );
-        ingress
-            .drain_ready(
-                Arrival {
-                    plane: Plane::Consensus,
-                    outcome: first,
-                },
-                3,
-                &actor.metrics,
-            )
-            .unwrap();
+        ingress.drain_ready(
+            Arrival {
+                plane: Plane::Consensus,
+                outcome: first,
+            },
+            3,
+            &actor.metrics,
+        );
         assert_eq!(ingress.next, Plane::Consensus);
         assert_eq!(ingress.lanes.items(), 2);
         assert_eq!(
@@ -275,16 +278,14 @@ fn ready_ingress_rotates_after_invalid_results_and_stops_at_budget() {
             .next_completed()
             .now_or_never()
             .unwrap();
-        ingress
-            .drain_ready(
-                Arrival {
-                    plane: Plane::Consensus,
-                    outcome: first,
-                },
-                4,
-                &actor.metrics,
-            )
-            .unwrap();
+        ingress.drain_ready(
+            Arrival {
+                plane: Plane::Consensus,
+                outcome: first,
+            },
+            4,
+            &actor.metrics,
+        );
         assert_eq!(ingress.next, Plane::Certificate);
         assert_eq!(ingress.lanes.items(), 5);
         assert_eq!(
@@ -296,56 +297,6 @@ fn ready_ingress_rotates_after_invalid_results_and_stops_at_budget() {
             (0, 0, 1)
         );
         assert_eq!(context.current(), now);
-    });
-}
-
-#[test]
-fn ready_ingress_propagates_worker_panics() {
-    deterministic::Runner::default().start(|context| async move {
-        let committee = Committee::<FnDsa>::builder(40, 6).build();
-        let actor = ingress_actor::<Sha256, _>(context.child("batcher"), &committee, Sequential);
-        let mut ingress = idle_ingress(&actor);
-
-        // A panicked first arrival is fatal.
-        assert!(
-            ingress
-                .drain_ready(
-                    Arrival {
-                        plane: Plane::Consensus,
-                        outcome: IngressOutcome::Panicked,
-                    },
-                    4,
-                    &actor.metrics,
-                )
-                .is_err()
-        );
-        assert_eq!(ingress.lanes.items(), 0);
-
-        // A panic behind a ready arrival is fatal once the arrival is buffered.
-        ingress
-            .consensus
-            .jobs
-            .push(std::future::ready(IngressOutcome::Panicked));
-        let first = ready(
-            &committee.identities[1],
-            LaneId::Consensus,
-            Artifact::NoVote(committee.novote(Participant::new(1), View::new(1))),
-            context.current(),
-        );
-        assert!(
-            ingress
-                .drain_ready(
-                    Arrival {
-                        plane: Plane::Consensus,
-                        outcome: first,
-                    },
-                    4,
-                    &actor.metrics,
-                )
-                .is_err()
-        );
-        assert_eq!(ingress.lanes.items(), 1);
-        assert!(ingress.consensus.jobs.is_empty());
     });
 }
 
@@ -508,12 +459,10 @@ fn cold_groups_wait_outside_the_decode_slots() {
             };
             Some(async move { supplied.await.unwrap() }.boxed())
         }));
-        let mut ingress = actor.ingress(data, consensus, open(Vec::new()));
+        let mut ingress = actor.ingress(data, consensus, open(Vec::new()), NonZeroUsize::MIN);
         let settle = |ingress: &mut Ingress<_, _, _, _, _, _, _, _, _>| {
             while let Some(arrival) = ingress.recv().now_or_never() {
-                ingress
-                    .drain_ready(arrival.unwrap(), 1, &actor.metrics)
-                    .unwrap();
+                ingress.drain_ready(arrival.unwrap(), 1, &actor.metrics);
             }
             assert!(ingress.data.jobs.is_empty() && ingress.consensus.jobs.is_empty());
             ingress.lanes.items()
@@ -597,7 +546,6 @@ fn frame_credit_limits_data_and_reserves_a_critical_worker() {
             pool.clone(),
             pool,
             NonZeroUsize::MIN,
-            NonZeroUsize::MIN,
         );
         config.limits.cohort_items = NonZeroUsize::new(8).unwrap();
         config.limits.lane_bytes =
@@ -615,7 +563,7 @@ fn frame_credit_limits_data_and_reserves_a_critical_worker() {
                     .collect(),
             )
         };
-        let mut ingress = actor.ingress(raw(), raw(), raw());
+        let mut ingress = actor.ingress(raw(), raw(), raw(), NonZeroUsize::MIN);
 
         // Whichever plane is scanned first, the data plane holds two frames and the critical
         // planes share one job, leaving a critical worker free.
@@ -755,41 +703,42 @@ impl Hasher for PanickingHasher {
     }
 }
 
-#[test]
-fn ingress_catches_inline_and_offloaded_identification_panics() {
-    for (strategy, pooled) in [(mocks::inline(NonZeroUsize::MIN), false), (rayon(), true)] {
-        deterministic::Runner::default().start(move |context| async move {
-            let committee = Committee::<FnDsa>::builder(40, 6).build();
-            let actor = ingress_actor::<PanickingHasher, _>(
-                context.child("batcher"),
-                &committee,
-                strategy.clone(),
+/// A worker panic is a defect of this node, so ingress does not report it as a peer's fault.
+#[rstest::rstest]
+#[case::inline(mocks::inline(NonZeroUsize::MIN), false)]
+#[case::pooled(rayon(), true)]
+#[should_panic(expected = "identification panic")]
+fn an_identification_panic_reaches_ingress(#[case] strategy: Rayon, #[case] pooled: bool) {
+    deterministic::Runner::default().start(move |context| async move {
+        let committee = Committee::<FnDsa>::builder(40, 6).build();
+        let actor = ingress_actor::<PanickingHasher, _>(
+            context.child("batcher"),
+            &committee,
+            strategy.clone(),
+        );
+        let frame = Envelope::new(
+            committee.config.epoch(),
+            ConsensusMessage::<FnDsa, <Sha256 as Hasher>::Digest>::NoVote(
+                committee.novote(Participant::new(1), View::new(1)),
+            ),
+        )
+        .encode();
+        let raw = RawReceiver(VecDeque::from([(
+            committee.identities[1].clone(),
+            IoBuf::from(frame),
+        )]));
+        let mut receiver = actor.receiver(raw, Plane::Consensus, actor.strategy.clone());
+        if pooled {
+            // Driving from a pool member lets Rayon execute the job without an external wake.
+            // Only a multi-worker pool can hand off, so the inline strategy is driven directly.
+            futures::executor::block_on(
+                mocks::Explorer::parallel(&strategy)
+                    .spawn(1, move |_| futures::executor::block_on(receiver.recv())),
             );
-            let frame = Envelope::new(
-                committee.config.epoch(),
-                ConsensusMessage::<FnDsa, <Sha256 as Hasher>::Digest>::NoVote(
-                    committee.novote(Participant::new(1), View::new(1)),
-                ),
-            )
-            .encode();
-            let raw = RawReceiver(VecDeque::from([(
-                committee.identities[1].clone(),
-                IoBuf::from(frame),
-            )]));
-            let mut receiver = actor.receiver(raw, Plane::Consensus, actor.strategy.clone());
-            let result = if pooled {
-                // Driving from a pool member lets Rayon execute the job without an external wake.
-                // Only a multi-worker pool can hand off, so the inline strategy is driven directly.
-                futures::executor::block_on(
-                    mocks::Explorer::parallel(&strategy)
-                        .spawn(1, move |_| futures::executor::block_on(receiver.recv())),
-                )
-            } else {
-                futures::executor::block_on(receiver.recv())
-            };
-            assert!(matches!(result, Some(IngressOutcome::Panicked)));
-        });
-    }
+        } else {
+            futures::executor::block_on(receiver.recv());
+        }
+    });
 }
 
 fn rayon() -> Rayon {
