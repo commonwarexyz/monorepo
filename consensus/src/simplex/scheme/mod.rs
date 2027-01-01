@@ -10,12 +10,13 @@
 //!   verify it as evidence of participation or a fault. Certificates identify the signers. BLS
 //!   multisignatures aggregate their signatures. The other schemes retain each signature.
 //!
-//! - **Non-Attributable schemes** ([`bls12381_threshold`]): Individual signatures cannot be presented
-//!   to some third party as evidence of either liveness or of committing a fault because they can be forged
-//!   by other players (often after some quorum of partial signatures are collected). With [`bls12381_threshold`],
-//!   possession of any `t` valid partial signatures can be used to forge a partial signature for any other player.
-//!   Because peer connections are authenticated, evidence can be used locally (as it must be sent by said participant)
-//!   but can't be used by an external observer.
+//! - **Non-Attributable schemes** ([`bls12381_threshold`], [`quasi`]): Individual signatures cannot
+//!   be presented to a third party as evidence of liveness or a fault. With [`bls12381_threshold`],
+//!   any `t` valid partial signatures can forge a partial signature for any other player. With
+//!   [`quasi`], a Deterministic QUASI share opens too few codeword coordinates to bind a unique
+//!   statement outside a quorum, so the scheme reports every vote as non-attributable. Peer
+//!   connections are authenticated, so evidence received from a participant can still be used
+//!   locally.
 //!
 //! [`Attester::is_attributable`](commonware_cryptography::certificate::Attester::is_attributable)
 //! indicates whether a third party can verify evidence against a signer.
@@ -80,6 +81,7 @@ pub mod bls12381_threshold;
 pub mod ed25519;
 pub mod ml_dsa;
 commonware_macros::stability_mod!(ALPHA, pub mod fallback);
+commonware_macros::stability_mod!(ALPHA, pub mod quasi);
 commonware_macros::stability_mod!(ALPHA, pub mod secp256r1);
 commonware_macros::stability_mod!(ALPHA, pub mod faest);
 commonware_macros::stability_mod!(ALPHA, pub mod fn_dsa);

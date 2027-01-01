@@ -406,6 +406,34 @@ hash = "16b2dec188a1bd12146d62909bffdbb560f5a54e81de57aec8ec4aef2e8a5e88"
 n_cases = 64
 hash = "3a79b6aa5a606be6fd0573370c627c8519b716543ce3a4b1c91ec6ad8cf690a9"
 
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<Checkpoint<Hash>>"]
+n_cases = 65536
+hash = "bd987398cf1a6b1adcb1082e1eadd4a47f143535874098fc112aa2f3634a703a"
+
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<Proof<SugarVote,DecisionVote,ed25519::Signature>>"]
+n_cases = 65536
+hash = "9977e15b1e8def99f35fbe09fa0512cae836c08be334d9932773934bff1aadcd"
+
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<Proof<WotsVote,DecisionVote,ed25519::Signature>>"]
+n_cases = 65536
+hash = "3d6a43d838b7b4be6fc9ebda0364651b577c5fad30aed6aec5d558819093ee68"
+
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<SugarCertificate>"]
+n_cases = 65536
+hash = "ab0a2b4da301f303b81e25c2c6bf3acfe3560106230c6e1ba591fe64971dce5b"
+
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<SugarLightCertificate>"]
+n_cases = 65536
+hash = "5b2371f4615cdb0169399b4327478c3f1fa133b51d216bbf165f6e466aebd16a"
+
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<WotsCertificate>"]
+n_cases = 65536
+hash = "788553e49d1b43ef5c15d16804b8cdb5132f22c79e4242182684064a52eee2cc"
+
+["commonware_consensus::simplex::scheme::quasi::tests::conformance::CodecConformance<WotsLightCertificate>"]
+n_cases = 65536
+hash = "e7cbce31bc774664b9d7347b13b33c4a70b5b8eda7e7bc984c1ed2de574ede45"
+
 ["commonware_consensus::simplex::scheme::wots_c::fallback::tests::conformance::CodecConformance<Artifact<TestScheme,Hash>>"]
 n_cases = 64
 hash = "43abf1378691d214795b9b5f3f236c3729d49244f6d7ca96ed2e4e83ed29d294"
