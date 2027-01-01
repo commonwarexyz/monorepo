@@ -896,6 +896,16 @@ fn forwarding_axes(forwarding: ForwardPolicy) -> BTreeSet<String> {
     reach_axes(|| reach::record_forwarding(forwarding))
 }
 
+/// The mode axes of a gray-failure run of `run`: its forwarding policy, its
+/// handoff and the classes of its term and lookahead.
+fn gray_mode_axes(run: &MarshalDisrupterInput) -> BTreeSet<String> {
+    reach_axes(|| {
+        reach::record_forwarding(run.forwarding);
+        reach::record_handoff(run.handoff);
+        reach::record_term_and_lookahead(run.term_length, run.optimistic_views);
+    })
+}
+
 fn gray_summary(data: &[u8]) -> Option<SeedSummary> {
     let (run, plan, knobs) = gray::decode(&GrayFailureInput::new(data.to_vec()));
     let kind = match plan.kind {
@@ -919,7 +929,7 @@ fn gray_summary(data: &[u8]) -> Option<SeedSummary> {
         SeedSummary {
             params: format!("{plan:?} {knobs:?} {}", params_of(&run)),
             raw_bytes: data.to_vec(),
-            axes: forwarding_axes(run.forwarding),
+            axes: gray_mode_axes(&run),
         }
         .with([
             kind,
@@ -1227,6 +1237,11 @@ const GRAY_AXES: &[&str] = &[
     mode::FORWARDING_DISABLED,
     mode::FORWARDING_SILENT_VOTERS,
     mode::FORWARDING_SILENT_LEADER,
+    mode::HANDOFF_WAIT,
+    mode::HANDOFF_STAGE,
+    mode::HANDOFF_VOTE,
+    mode::TERM_MULTI,
+    mode::LOOKAHEAD_INSIDE,
 ];
 
 const ROLLBACK_AXES: &[&str] = &[
