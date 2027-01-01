@@ -27,23 +27,14 @@ bench = false
 
 [features]
 default = []
-exoware = [
-	"dep:alloy-consensus",
-	"dep:exoware-evm",
-	"dep:exoware-sdk",
-	"dep:futures",
-	"dep:serde_json",
-]
 fleet = [
 	"commonware-evm/submission",
 	"dep:alloy-eips",
 	"dep:axum",
-	"dep:bytes",
 	"dep:commonware-cryptography-keccak",
 	"dep:commonware-cryptography-wots-c",
 	"dep:commonware-deployer",
 	"dep:commonware-stream",
-	"dep:futures",
 	"dep:serde",
 	"dep:serde_yaml",
 	"dep:tokio",
@@ -51,12 +42,12 @@ fleet = [
 ]
 
 [dependencies]
-alloy-consensus = { workspace = true, optional = true }
+alloy-consensus.workspace = true
 alloy-eips = { workspace = true, optional = true }
 alloy-primitives.workspace = true
 anyhow = { workspace = true, features = ["std"] }
 axum = { workspace = true, optional = true }
-bytes = { workspace = true, optional = true }
+bytes.workspace = true
 clap = { workspace = true, features = ["derive"] }
 commonware-allocator = { workspace = true, features = ["mailloc"] }
 commonware-codec = { workspace = true, features = ["std"] }
@@ -73,17 +64,14 @@ commonware-parallel = { workspace = true, features = ["std"] }
 commonware-runtime.workspace = true
 commonware-stream = { workspace = true, optional = true }
 commonware-utils = { workspace = true, features = ["std"] }
-exoware-evm = { git = "https://github.com/exowarexyz/monorepo", rev = "a77ecc396193312ab20ac6dd9915cad4cef24d17", optional = true }
-exoware-sdk = { git = "https://github.com/exowarexyz/monorepo", rev = "a77ecc396193312ab20ac6dd9915cad4cef24d17", optional = true }
-futures = { workspace = true, optional = true }
+exoware-evm = { git = "https://github.com/exowarexyz/monorepo", rev = "dd8a7b01652d8f008f3d876ad307e7290ddd6214" }
+exoware-sdk = { git = "https://github.com/exowarexyz/monorepo", rev = "dd8a7b01652d8f008f3d876ad307e7290ddd6214" }
+futures.workspace = true
 rand = { workspace = true, features = ["thread_rng"] }
 serde = { workspace = true, features = ["derive"], optional = true }
-serde_json = { workspace = true, optional = true }
+serde_json.workspace = true
 serde_yaml = { workspace = true, optional = true }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net"], optional = true }
 tracing = { workspace = true, optional = true }
 tracing-subscriber.workspace = true
-
-[dev-dependencies]
-alloy-consensus.workspace = true

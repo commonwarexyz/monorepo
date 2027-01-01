@@ -1,8 +1,8 @@
 //! A disposable WOTS+C chain. A registered secondary publishes to Exoware.
 
-#[cfg(feature = "exoware")]
 mod exoware;
 
+use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Parser;
@@ -12,8 +12,8 @@ use commonware_consensus::types::Epoch;
 use commonware_cryptography::{Secret, Signer as _};
 use commonware_evm::{
     ChannelSink, EvmConfig, EvmNode, FinalizedBlock, FinalizedBlockSink, Fork, Forks,
-    GenesisAccount, NetworkLimits, NodeHandle, OrchestratorConfig, OutboxEvent, SchemeBuilder,
-    ValidatorNetwork, WotsCPreset,
+    GenesisAccount, NetworkLimits, NodeHandle, NoopSink, OrchestratorConfig, OutboxEvent,
+    SchemeBuilder, ValidatorNetwork, WotsCPreset,
     consensus::{start_validator, wots},
     lookup_peers,
     rules::{
@@ -24,6 +24,7 @@ use commonware_evm::{
     state::GenesisSnapshot,
     types::P2P_NAMESPACE,
 };
+use commonware_glue::stateful::Application as _;
 use commonware_macros::select;
 use commonware_p2p::{CheckedSender as _, LimitedSender as _, Recipients, authenticated::lookup};
 use commonware_parallel::Sequential;
@@ -33,16 +34,11 @@ use commonware_runtime::{
 };
 use commonware_utils::{NZU16, NZU32, NZUsize, channel::mpsc, ordered::Map};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::Ipv4Addr,
     num::NonZeroU16,
     sync::Arc,
     time::Duration,
-};
-#[cfg(feature = "exoware")]
-use {
-    alloy_consensus::Header, commonware_evm::NoopSink, commonware_glue::stateful::Application as _,
-    std::collections::BTreeMap,
 };
 
 #[global_allocator]
@@ -69,11 +65,9 @@ struct Args {
     #[arg(long, default_value_t = NZU16!(8228))]
     port: NonZeroU16,
     /// Loopback port for the secondary that publishes to Exoware.
-    #[cfg(feature = "exoware")]
     #[arg(long, default_value_t = NZU16!(8229))]
     secondary_port: NonZeroU16,
     /// Exoware Store or simulator endpoint.
-    #[cfg(feature = "exoware")]
     #[arg(long, default_value = "http://127.0.0.1:8080")]
     store_url: String,
 }
@@ -84,17 +78,14 @@ type Policy = AdminValidatorPolicy<wots::Identity>;
 struct Replica {
     node: NodeHandle<runtime::Context, Sequential>,
     engine: Handle<()>,
-    #[cfg(feature = "exoware")]
     publication: Option<SecondaryGenesis>,
 }
 
-#[cfg(feature = "exoware")]
 struct SecondaryGenesis {
     header: Header,
     alloc: BTreeMap<Address, GenesisAccount>,
 }
 
-#[cfg(feature = "exoware")]
 struct Local(NodeHandle<runtime::Context, Sequential>);
 
 // Take a ready prefix without waiting for a batch to fill. The first event
@@ -126,7 +117,6 @@ async fn next_blocks(
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    #[cfg(feature = "exoware")]
     ensure!(
         args.port != args.secondary_port,
         "validator and secondary ports must differ"
@@ -163,7 +153,6 @@ async fn start(
     ensure!(local.network_key == key.public_key(), "wrong handshake key");
 
     // Only a registered secondary supplies the Store's initial state.
-    #[cfg(feature = "exoware")]
     let publication = if voter.is_none() {
         Some(SecondaryGenesis {
             header: built.application.clone().genesis().await.header,
@@ -251,7 +240,6 @@ async fn start(
     Ok(Replica {
         node,
         engine,
-        #[cfg(feature = "exoware")]
         publication,
     })
 }
@@ -305,9 +293,7 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
     let peers = Map::try_from([(name.clone(), peer)]).expect("one validator");
     let policy = AdminValidatorPolicy::new(wallet.address(), peers).with_wots::<wots::ShortTree>();
 
-    // With Exoware, only the secondary has a publication channel. It owns
-    // a handshake key and verifies consensus without a voting key.
-    #[cfg(feature = "exoware")]
+    // The secondary authenticates with its handshake key and follows without a vote.
     let (policy, secondary, mut finalized) = {
         let handshake = wots::IdentityKey::from_seed(args.seed.wrapping_add(1));
         let name = wots::IdentityKey::from_seed(args.seed.wrapping_add(2)).public_key();
@@ -333,23 +319,19 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
         (policy, replica, finalized)
     };
 
-    // Without a Store the demo checks payments on the sole validator.
-    #[cfg(not(feature = "exoware"))]
-    let (sink, mut finalized) = ChannelSink::new();
-    #[cfg(feature = "exoware")]
-    let sink = NoopSink;
+    // The proposer accepts payments and votes. Only the secondary publishes.
     let validator = Box::pin(start(
         context.child("validator"),
         &config,
         policy,
         preset,
         key,
-        sink,
+        NoopSink,
     ))
     .await?;
     let mut head = (0, validator.node.state().genesis_hash());
 
-    #[cfg(feature = "exoware")]
+    // Publish genesis from the same replica that supplies the finalized blocks.
     let history = {
         let genesis = secondary
             .publication
@@ -366,18 +348,11 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
         )
         .await?
     };
+
     let mut stopped = Box::pin(async move {
-        #[cfg(feature = "exoware")]
-        {
-            select! {
-                _ = validator.engine => "validator",
-                _ = secondary.engine => "secondary",
-            }
-        }
-        #[cfg(not(feature = "exoware"))]
-        {
-            let _ = validator.engine.await;
-            "validator"
+        select! {
+            _ = validator.engine => "validator",
+            _ = secondary.engine => "secondary",
         }
     });
 
@@ -386,10 +361,7 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
     let mut pending = VecDeque::new();
     for raw in signed {
         let sent = context.current();
-        #[cfg(feature = "exoware")]
         let hash = history.submit(&raw).await?;
-        #[cfg(not(feature = "exoware"))]
-        let hash = validator.node.submit_raw_tx(raw.clone()).await?;
         let ack = context.current().duration_since(sent)?;
         ensure!(hash == keccak256(&raw), "wrong transaction acknowledgement");
         pending.push_back((raw, hash, sent, ack));
@@ -398,13 +370,12 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
     // Publish every height in order, including empty blocks with system writes.
     let mut credited = U256::ZERO;
     while let Some(&(_, hash, sent, _)) = pending.front() {
-        let deadline = sent + Duration::from_secs(30);
+        let deadline = sent + Duration::from_secs(180);
         let blocks = select! {
             role = &mut stopped => bail!("{role} stopped before finalization"),
             _ = context.sleep_until(deadline) => bail!("timed out waiting for {hash}"),
             blocks = next_blocks(&mut finalized, &mut head) => blocks?,
         };
-        #[cfg(feature = "exoware")]
         let publication = history.publish(&blocks).await?;
 
         // Balances are end-of-block values. Each receipt has its own index.
@@ -437,17 +408,16 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
                     ack.as_micros(),
                     applied.as_micros()
                 );
-                #[cfg(feature = "exoware")]
-                {
-                    let visible = history.check(block, index, hash, balance).await?;
-                    println!(
-                        "blocks={}  commit_us={}  committed_after_us={}  receipt_after_us={}",
-                        blocks.len(),
-                        publication.elapsed.as_micros(),
-                        publication.committed_at.duration_since(sent)?.as_micros(),
-                        visible.duration_since(sent)?.as_micros()
-                    );
-                }
+
+                // Read the receipt and closing balance back from the index.
+                let visible = history.check(block, index, hash, balance).await?;
+                println!(
+                    "blocks={}  commit_us={}  committed_after_us={}  receipt_after_us={}",
+                    blocks.len(),
+                    publication.elapsed.as_micros(),
+                    publication.committed_at.duration_since(sent)?.as_micros(),
+                    visible.duration_since(sent)?.as_micros()
+                );
             }
         }
     }

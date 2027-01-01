@@ -1,16 +1,33 @@
 # Commonware EVM example
 
-Run one local validator and send two 17 wei payments to the same address.
-Enable Exoware to run a registered secondary alongside it and publish
-the payments from that node.
-The first payment opens a WOTS+C account. The second uses the next one-time
-spending key. The example signs both in advance and submits them in order
-without waiting for finality between them. It checks the signed bytes,
-sender, receipts and end-of-block balances, then exits.
+Send two 17 wei payments through Exoware RPC to a local proposer.
+A registered secondary follows the chain over P2P and publishes the
+finalized payments to the Exoware Store. The example reads both receipts
+and the recipient's closing balance back from the Store.
+
+## Run locally
+
+Start the [Exoware simulator](https://github.com/exowarexyz/monorepo/tree/main/examples/simulator)
+from an Exoware checkout on a private network. It listens on all
+interfaces and accepts requests without credentials.
 
 ```bash
-cargo run -p commonware-evm-example
+cargo run -p exoware-simulator -- server run --port 8080
 ```
+
+In a second terminal, run the example from the Commonware workspace.
+Use a release build to keep voting key generation and signing fast.
+
+```bash
+cargo run --release -p commonware-evm-example
+```
+
+The example connects to `http://127.0.0.1:8080` by default. To use a
+different Store, append `-- --store-url <URL>` to the second command.
+
+The first payment opens a WOTS+C account. The second uses the next
+one-time spending key. The wallet signs both in advance and submits
+them in order without waiting for finality between them.
 
 ```text
                          account nonce   spending key   recipient
@@ -43,24 +60,12 @@ seed is discarded too. For persistent wallets, see the
 
 ## Publish to Exoware
 
-Start the [Exoware simulator](https://github.com/exowarexyz/monorepo/tree/main/examples/simulator)
-from an Exoware checkout. Run it on a private network. It listens on all
-interfaces and accepts requests without credentials.
-
-```bash
-cargo run -p exoware-simulator -- server run --port 8080
-```
-
-In another terminal, run the example from the Commonware workspace.
-The command starts two nodes in one process. Each has its own authenticated
-P2P listener, handshake key and database. The genesis registry gives the
-secondary network access only. It dials the proposer and independently
-verifies and applies finalized blocks. Its listener defaults to
-`127.0.0.1:8229`. Use `--secondary-port` to change it.
-
-```bash
-cargo run -p commonware-evm-example --features exoware -- --store-url http://127.0.0.1:8080
-```
+The proposer and secondary run in one process. Each has its own
+authenticated P2P listener, handshake key and database. The genesis
+registry gives the secondary network access only. It dials the
+proposer and independently verifies and applies finalized blocks.
+Its listener defaults to `127.0.0.1:8229`. Use `--secondary-port` to
+change it.
 
 ```text
 wallet --> eth_sendRawTransaction --> proposer
@@ -78,9 +83,9 @@ The [adapter](src/bin/node/exoware.rs) uses an in-process Exoware RPC
 server. Its submission hook forwards each request once to the proposer.
 Only the secondary feeds the Store writer. The example opens no public
 RPC port. Its codec indexes native `0x7a` transactions and receipts for
-the configured chain. It uses the
-server only for submission and indexed reads. A server exposing simulation
-or replay must also install the chain's execution rules and precompiles.
+the configured chain. The demo uses RPC for submission and indexed
+reads. A server exposing simulation or replay must also install the
+chain's execution rules and precompiles.
 
 The Store prefix includes the genesis hash. After publishing genesis, the
 example takes up to 32 consecutive blocks already waiting in the queue.
@@ -103,10 +108,18 @@ application of the finalized block by the secondary, Store publication and
 the first successful receipt read. `commit_us` measures the Store write itself.
 The example then verifies the block and balance through a fresh Store reader.
 
-The example exercises submission and indexed reads. Simulating or
-tracing native transactions requires an execution adapter for the chain.
-For separate RPC and validator processes, see
-[submission routes](../../evm/README.md#rpc-and-indexing).
+A separate RPC service can use
+[`routing::IndexedElection` and `routing::follow`](src/routing.rs).
+The service reads the roster and relay addresses from its published
+head and verifies Simplex certificates as they arrive. Each wallet
+request uses the elected relay held in memory. The one-proposer demo
+calls its local node directly.
+
+Connect the certificate feed with `EvmNodeBuilder::with_certificates`.
+Notify the follower after publishing a registry edit or epoch boundary.
+The [routing example](src/routing.rs) shows the server setup and
+[submission routes](../../evm/README.md#rpc-and-indexing) describes the
+validator's HTTPS endpoint.
 
 ## Stable-leader experiment
 
@@ -257,6 +270,14 @@ The fleet caps each broadcast queue at 192 MiB of payload per live view.
 If larger gas limits make that budget bind, a simultaneous burst can
 drop shards. Backfill and the other channels each use a separate 64 MiB
 budget with room for at least one message.
+
+The vote queue sizes each entry for a single signed vote. A committee
+certificate carries multiple signatures and has its own queue. The
+distinction matters when votes for several views arrive together.
+
+```text
+49 remote voters x 2 votes per view x 4 live views = 392 votes
+```
 
 Pass `--workers` to set the compute budget per validator. Each process
 also has four runtime workers. On a 32-core host, `--workers 28` assigns
