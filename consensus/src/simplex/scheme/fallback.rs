@@ -114,6 +114,7 @@ where
         scheme.verify_attestations::<_, D, _>(rng, subject, pending_rest, strategy)
     };
 
+    // Return early if the verified votes already form a quorum without fallback votes.
     let quorum: usize = Widen::widen(N3f1::quorum(participants));
     if !pending_fallback.is_empty()
         && result.invalid.is_empty()
@@ -143,6 +144,7 @@ where
         }
     }
 
+    // Assemble only if every pending vote is valid.
     if !result.invalid.is_empty() {
         return Err(result);
     }
@@ -158,7 +160,7 @@ where
     scheme.assemble(all, strategy).map_err(|_| result)
 }
 
-/// Fallback votes and the ordered keys authenticated by the checkpoint.
+/// Fallback votes and the ordered roster to check against a checkpoint.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Proof<P: PublicKey, F: PublicKey> {
     roster: BiMap<P, F>,
@@ -187,8 +189,7 @@ impl<P: PublicKey, F: PublicKey> Proof<P, F> {
         })
     }
 
-    /// Returns the ordered validator identities and fallback keys authenticated
-    /// by the checkpoint.
+    /// Returns the ordered validator identities and fallback keys carried by this proof.
     pub const fn roster(&self) -> &BiMap<P, F> {
         &self.roster
     }
@@ -245,6 +246,12 @@ impl<P: PublicKey, F: PublicKey> Read for Proof<P, F> {
     fn read_cfg(buf: &mut impl Buf, max: &usize) -> Result<Self, Error> {
         let roster = BiMap::read_cfg(buf, &((..=*max).into(), (), ()))?;
         let certificate = individual::Certificate::read_cfg(buf, max)?;
+        if certificate.signers().len() != roster.len() {
+            return Err(Error::Invalid(
+                "simplex::scheme::fallback::Proof",
+                "signer bitmap width must match roster",
+            ));
+        }
         Ok(Self {
             roster,
             certificate,
@@ -260,9 +267,24 @@ where
     F::Signature: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let certificate: individual::Certificate<F::Signature> = u.arbitrary()?;
+        let n = certificate.signers().len();
+        let mut pairs = Vec::with_capacity(n);
+        let mut seen_p = BTreeSet::new();
+        let mut seen_f = BTreeSet::new();
+        while pairs.len() < n {
+            let p: P = u.arbitrary()?;
+            let f: F = u.arbitrary()?;
+            if seen_p.insert(p.clone()) && seen_f.insert(f.clone()) {
+                pairs.push((p, f));
+            } else if u.is_empty() {
+                return Err(arbitrary::Error::NotEnoughData);
+            }
+        }
+        let roster = BiMap::try_from(pairs).expect("unique pairs must build a BiMap");
         Ok(Self {
-            roster: u.arbitrary()?,
-            certificate: u.arbitrary()?,
+            roster,
+            certificate,
         })
     }
 }
@@ -271,14 +293,15 @@ where
 mod tests {
     use super::*;
     use crate::types::Participant;
+    use bytes::BytesMut;
+    use commonware_codec::Decode;
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_math::algebra::Random as _;
     use commonware_utils::{NZU32, TestRng};
 
-    /// Checks that a quorum check with no bitmaps returns false without
-    /// allocating even at the maximum committee size.
+    /// A quorum check without bitmaps fails at the maximum committee size.
     #[test]
-    fn empty_quorum_returns_false_without_allocating() {
+    fn quorum_without_bitmaps_fails() {
         assert!(!has_quorum(NZU32!(u32::MAX), None, None));
     }
 
@@ -286,6 +309,7 @@ mod tests {
     /// and mismatched signature counts while accepting well-formed inputs.
     #[test]
     fn proof_new_rejects_mismatched_bitmap_and_signatures() {
+        // Use one signature throughout to isolate bitmap width and cardinality checks.
         let mut rng = TestRng::new(7);
         let keys: Vec<_> = (0..3)
             .map(|_| ed25519::PrivateKey::random(&mut rng))
@@ -298,12 +322,20 @@ mod tests {
         .unwrap();
         let sig = keys[0].sign(b"test", b"msg");
 
-        // Reject a signer bitmap whose width does not match the roster length.
+        // Reject a signer bitmap whose width does not match the roster length on both construction
+        // and wire decoding.
         let wrong_width = individual::Certificate::new(
             Signers::new(2, [Participant::new(0)]).unwrap(),
             vec![sig.clone().into()],
         );
-        assert!(Proof::new(roster.clone(), wrong_width).is_none());
+        assert!(Proof::new(roster.clone(), wrong_width.clone()).is_none());
+        let mut wrong_wire = BytesMut::new();
+        roster.write(&mut wrong_wire);
+        wrong_width.write(&mut wrong_wire);
+        assert!(matches!(
+            Proof::<ed25519::PublicKey, ed25519::PublicKey>::decode_cfg(wrong_wire.freeze(), &3),
+            Err(Error::Invalid("simplex::scheme::fallback::Proof", _))
+        ));
 
         // Reject an empty signer bitmap.
         let empty_signers = individual::Certificate::new(Signers::new(3, []).unwrap(), Vec::new());

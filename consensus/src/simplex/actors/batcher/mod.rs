@@ -8100,6 +8100,7 @@ mod tests {
                 let w2 = Notarize::sign(&schemes[2], prop.clone()).unwrap();
                 assert!(round.add_network(participants[2].clone(), Vote::Notarize(w2)));
 
+                // Restore the filtered vote through the selected path or leave it in the tracker.
                 match path {
                     RestorePath::TrackerOnly => {}
                     RestorePath::RecordedFinalization => {
@@ -8228,6 +8229,7 @@ mod tests {
                 7,
                 4,
             );
+            // Connect each peer to validator 0 on separate vote and certificate channels.
             let oracle =
                 start_test_network_with_peers(context.child("shrink_network"), p7.clone()).await;
             let me = p7[0].clone();

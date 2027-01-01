@@ -42,9 +42,9 @@
 //! network, WOTS+C hash family and fallback suite. Both suites must be secure because verifiers
 //! accept a fallback vote at any view.
 //!
-//! With `TreeLayout<4096, 5>`, a full tree has 4,096 roots and 131,072 slots.
-//! A W512 attestation carries 324 signature bytes plus a tag and the signer index. Use
-//! `simplex::max_payload_size` to allow for a full fallback certificate.
+//! With `TreeLayout<4096, 5>`, a full tree has 4,096 roots and 131,072 slots. A W512 attestation
+//! carries 324 signature bytes plus a tag and the signer index. Use `simplex::max_payload_size` to
+//! allow for a full fallback certificate.
 //!
 //! Simplex syncs each signed vote before publication. On restart, open a fresh signer with the same
 //! tree and replay the journal. If the WOTS+C state was lost, open a signer without a tree under

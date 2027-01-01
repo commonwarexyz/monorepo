@@ -71,11 +71,14 @@ pub fn fixture<V: Variant, E: EpochConfig, R: CryptoRng>(
     namespace: &[u8],
     n: u32,
 ) -> Fixture<Scheme<PublicKey, V, E>> {
+    // Register a WOTS+C tree for every validator.
     let Committee {
         identities,
         roots,
         trees,
     } = Committee::new(rng, n, n);
+
+    // Give each signer its own tree and the same public registrations.
     let schemes = trees
         .into_iter()
         .map(|tree| {
@@ -96,12 +99,12 @@ pub fn fixture<V: Variant, E: EpochConfig, R: CryptoRng>(
 }
 
 /// Builds a committee of `n` validators that all register fallback keys. Only the first
-/// `registered` validators also register WOTS+C roots.
+/// `registered` validators also register WOTS+C roots. Requires `E::SLOTS >= 2`.
 ///
 /// # Panics
 ///
-/// Panics if `registered` exceeds `n`, `n` is zero, `E::SLOTS` is less than two, or the RNG
-/// produces duplicate identities or fallback keys.
+/// Panics if `registered` exceeds `n`, `n` is zero, or the RNG produces duplicate identities or
+/// fallback keys.
 pub fn fallback<V: Variant, E: EpochConfig, K: Signer, R: CryptoRng>(
     rng: &mut R,
     namespace: &[u8],
@@ -110,12 +113,15 @@ pub fn fallback<V: Variant, E: EpochConfig, K: Signer, R: CryptoRng>(
     n: u32,
     registered: u32,
 ) -> Fixture<WithFallback<PublicKey, V, E, K>> {
+    // Build the ordered identities and optional WOTS+C trees.
     assert!(registered <= n, "registered must not exceed n");
     let Committee {
         identities,
         roots,
         trees,
     } = Committee::new(rng, n, registered);
+
+    // Pair each ordered identity with one independent fallback key.
     let secrets: Vec<_> = (0..n).map(|_| K::random(&mut *rng)).collect();
     let mut fallback_keys = secrets.iter().map(Signer::public_key);
     let registrations = roots.map_values_into(|_, wots| Registration {

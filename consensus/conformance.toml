@@ -404,7 +404,7 @@ hash = "16b2dec188a1bd12146d62909bffdbb560f5a54e81de57aec8ec4aef2e8a5e88"
 
 ["commonware_consensus::simplex::scheme::fallback::tests::conformance::CodecConformance<Proof<ed25519::PublicKey,ed25519::PublicKey>>"]
 n_cases = 64
-hash = "330e29a6224e2d97e6df46616c03b13abeb1fd6dfd64248c27ff117128244c02"
+hash = "3a79b6aa5a606be6fd0573370c627c8519b716543ce3a4b1c91ec6ad8cf690a9"
 
 ["commonware_consensus::simplex::scheme::wots_c::fallback::tests::conformance::CodecConformance<Artifact<TestScheme,Hash>>"]
 n_cases = 64
@@ -416,7 +416,7 @@ hash = "c57e5012838ec9ac78650d9b91cb18afdfee9dd2b77511d7be0b4b4d4bb81ba4"
 
 ["commonware_consensus::simplex::scheme::wots_c::fallback::tests::conformance::CodecConformance<LightCertificate>"]
 n_cases = 64
-hash = "2b44e38e908275e3d10d6c91c4b46a0bcad876eda6a61cd52cfd4d4ed2bf9efb"
+hash = "85aa174c1c64e9cb6a99a0a78a2539cf1f7c540348aefd76061c24f7232043e2"
 
 ["commonware_consensus::simplex::scheme::wots_c::fallback::tests::conformance::CodecConformance<Signature>"]
 n_cases = 64

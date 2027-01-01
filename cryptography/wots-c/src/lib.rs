@@ -117,9 +117,9 @@ commonware_macros::stability_scope!(ALPHA {
 
         /// Advances independent chains in place with the hash family `H`.
         ///
-        /// Returns immediately when `jobs` is empty. Otherwise `n` must be `16`, `24`, or `32`
-        /// bytes (panics for other widths). When `table` is
-        /// `Some((buf, stride))`, `stride` must be at least `jobs.len()` and `buf` must hold at
+        /// Returns immediately when `jobs` is empty. For nonempty jobs, pass a node width `n` of
+        /// `16`, `24`, or `32` bytes. When `table` is `Some((buf, stride))`, `stride` must be at
+        /// least `jobs.len()` and `buf` must hold at
         /// least `(max_steps + 1) * (n / 4) * stride` words. Each step `completed_steps` (starting
         /// at `0` for the initial node) writes word `w` (`0..n / 4`, little-endian `u32`) of job
         /// `j` at index `(completed_steps * (n / 4) + w) * stride + j`.

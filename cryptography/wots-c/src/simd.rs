@@ -3850,6 +3850,7 @@ mod tests {
         }
     }
 
+    /// SHA-256 chains and salt searches must agree with scalar results across all profiles.
     #[test]
     fn sha256_chains_and_grind_match_scalar_and_all_profiles() {
         // Use a fixed key and salt prefix for all SHA-256 parameter sets.
@@ -3862,7 +3863,7 @@ mod tests {
             (24, 256, 3060),
             (32, 256, 4080),
         ] {
-            // Compare chains of unequal lengths with independent scalar steps. Lane 1 uses an
+            // Compare chains of unequal lengths with independent scalar steps. Job 1 uses an
             // all-zero key to cover initialization of the midstate cache.
             let mut init = make_jobs(20, n, false);
             init[1].key = [0u8; 32];

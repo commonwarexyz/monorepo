@@ -262,9 +262,12 @@ impl<R: certificate::Attester> certificate::Attester for Counted<R> {
         I: IntoIterator<Item = certificate::Attestation<Self>>,
         J: IntoIterator<Item = &'a certificate::Attestation<Self>>,
     {
+        // Skip accounting when no signature can improve the certificate.
         if !self.inner.is_shrinkable(subject.clone(), &certificate) {
             return (certificate, Vec::new());
         }
+
+        // Record the pending batch size before delegating with unwrapped attestations.
         let pending: Vec<_> = pending.into_iter().map(unwrap_owned).collect();
         let verified: Vec<_> = verified.into_iter().map(unwrap).collect();
         self.record(pending.len());
