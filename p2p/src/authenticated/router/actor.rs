@@ -9,7 +9,7 @@ use crate::{
 use commonware_actor::mailbox;
 use commonware_macros::select_loop;
 use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
-use commonware_utils::{Array, channel::ring};
+use commonware_utils::Array;
 use std::collections::BTreeMap;
 use tracing::debug;
 
@@ -30,7 +30,6 @@ pub struct Actor<E: Spawner + Metrics, N: Array> {
 
     /// Connections ready for each peer with their identifiers, lowest first. Never empty.
     connections: BTreeMap<N, Vec<(u64, Relay<EncodedData>)>>,
-    open_subscriptions: Vec<ring::Sender<Vec<N>>>,
 }
 
 impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
@@ -46,7 +45,6 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
                 context: ContextCell::new(context),
                 control: control_receiver,
                 connections: BTreeMap::new(),
-                open_subscriptions: Vec::new(),
             },
             Mailbox::new(control_sender),
         )
@@ -96,6 +94,7 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
     /// Runs the [Actor] event loop, processing incoming control and content messages.
     /// Returns when the `control` channel is closed or shutdown is signaled.
     async fn run(mut self, routing: Channels<N>) {
+        let peers = routing.peers();
         select_loop! {
             self.context,
             on_stopped => {
@@ -116,10 +115,12 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
                     let first = relays.is_empty();
                     let position = relays.partition_point(|(ready, _)| *ready < id);
                     relays.insert(position, (id, relay));
-                    let _ = channels.send(routing.clone());
+
+                    // Publish before replying so applications can broadcast back to the peer.
                     if first {
-                        self.notify_subscribers();
+                        peers.set(self.connections.keys().cloned().collect());
                     }
+                    let _ = channels.send(routing.clone());
                 }
                 Message::Release { peer, id } => {
                     debug!(?peer, id, "peer released");
@@ -129,7 +130,7 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
                     });
                     if last {
                         self.connections.remove(&peer);
-                        self.notify_subscribers();
+                        peers.set(self.connections.keys().cloned().collect());
                     }
                 }
                 Message::Content {
@@ -139,39 +140,25 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
                 } => {
                     self.route(recipients, encoded, priority);
                 }
-                Message::SubscribePeers { sender } => {
-                    self.subscribe_peers(sender);
-                }
             },
         }
-    }
-
-    fn subscribe_peers(&mut self, sender: ring::Sender<Vec<N>>) {
-        let peers = self.connections.keys().cloned().collect();
-        if sender.send_lossy(peers) {
-            self.open_subscriptions.push(sender);
-        }
-    }
-
-    /// Notifies all open peer subscriptions with the current list of connected peers.
-    fn notify_subscribers(&mut self) {
-        let peers: Vec<N> = self.connections.keys().cloned().collect();
-        self.open_subscriptions
-            .retain(|subscriber| subscriber.send_lossy(peers.clone()));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{authenticated::router::ingress::Messenger, utils::limited::Connected as _};
+    use crate::authenticated::router::ingress::Messenger;
     use commonware_cryptography::{
         Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
-    use commonware_runtime::{IoBuf, Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::NZUsize;
+    use commonware_runtime::{
+        Clock as _, IoBuf, Quota, Runner as _, Supervisor as _, deterministic,
+    };
+    use commonware_utils::{NZU32, NZUsize};
     use rstest::rstest;
+    use std::time::Duration;
 
     /// An unmetered broadcast skips the named peer even when its connection is ready.
     #[test]
@@ -198,24 +185,35 @@ mod tests {
         });
     }
 
+    /// Checks that a channel registered before startup sees a peer when its first connection is
+    /// ready and stops listing it after its last connection closes.
     #[test]
-    fn subscribe_retains_only_open_initial_sender() {
+    fn channel_registered_before_start_reads_connected_peers() {
         deterministic::Runner::default().start(|context| async move {
-            let (mut actor, _) = Actor::<deterministic::Context, PublicKey>::new(
-                context,
+            // Register a channel before the router exists. It has no peers to send to.
+            let mut channels = Channels::new(Messenger::unbound(), 1_024, NZUsize!(2));
+            let (mut sender, _receiver) =
+                channels.register(0, Quota::per_second(NZU32!(1)), context.child("channel"));
+            assert_eq!(sender.available(Recipients::All), Ok(Vec::new()));
+
+            // Start the router and connect one peer.
+            let (router, mailbox) = Actor::<_, PublicKey>::new(
+                context.child("router"),
                 Config {
-                    mailbox_size: NZUsize!(1),
+                    mailbox_size: NZUsize!(8),
                 },
             );
-            let (sender, receiver) = ring::channel(NZUsize!(1));
-            drop(receiver);
+            channels.bind(mailbox.clone());
+            let _handle = router.start(channels);
+            let peer = PrivateKey::from_seed(1).public_key();
+            let (relay, _relay_receiver) = Relay::new(context.child("relay"), NZUsize!(8));
+            assert!(mailbox.ready(peer.clone(), 0, relay).await.is_some());
+            assert_eq!(sender.available(Recipients::All), Ok(vec![peer.clone()]));
 
-            actor.subscribe_peers(sender);
-            assert!(actor.open_subscriptions.is_empty());
-
-            let (sender, _receiver) = ring::channel(NZUsize!(1));
-            actor.subscribe_peers(sender);
-            assert_eq!(actor.open_subscriptions.len(), 1);
+            // Release the connection.
+            let _ = mailbox.release(peer, 0);
+            context.sleep(Duration::from_millis(10)).await;
+            assert_eq!(sender.available(Recipients::All), Ok(Vec::new()));
         });
     }
 
@@ -236,18 +234,18 @@ mod tests {
             );
             let messenger = Messenger::unbound();
             messenger.bind(mailbox.clone());
-            let _handle = router.start(Channels::new(messenger.clone(), 1_024, NZUsize!(2)));
+            let mut channels = Channels::new(messenger.clone(), 1_024, NZUsize!(2));
+            let (mut sender, _receiver) =
+                channels.register(0, Quota::per_second(NZU32!(1)), context.child("channel"));
+            let _handle = router.start(channels);
             let peer = PrivateKey::from_seed(1).public_key();
-            let mut peers = messenger.subscribe();
-            assert_eq!(peers.recv().await.unwrap(), Vec::<PublicKey>::new());
+            assert_eq!(sender.available(Recipients::All), Ok(Vec::new()));
             let mut receivers = Vec::new();
             for id in ready {
                 let (relay, receiver) =
                     Relay::new(context.child("relay").with_attribute("id", id), NZUsize!(8));
                 assert!(mailbox.ready(peer.clone(), id, relay).await.is_some());
-                if receivers.is_empty() {
-                    assert_eq!(peers.recv().await.unwrap(), std::slice::from_ref(&peer));
-                }
+                assert_eq!(sender.available(Recipients::All), Ok(vec![peer.clone()]));
                 receivers.push((id, receiver));
             }
             receivers.sort_by_key(|(id, _)| *id);
@@ -270,12 +268,13 @@ mod tests {
             assert!(receivers[1 - remaining].low.try_recv().is_err());
 
             // Neither installing a replacement nor releasing one of two links changes membership.
-            assert!(peers.try_recv().is_err());
+            assert_eq!(sender.available(Recipients::All), Ok(vec![peer.clone()]));
 
             // With no connection left, the message is dropped.
             let _ = mailbox.release(peer.clone(), 1 - released);
             let _ = send();
-            assert!(peers.recv().await.unwrap().is_empty());
+            context.sleep(Duration::from_millis(10)).await;
+            assert_eq!(sender.available(Recipients::All), Ok(Vec::new()));
             assert!(receivers.iter_mut().all(|r| r.low.try_recv().is_err()));
         });
     }

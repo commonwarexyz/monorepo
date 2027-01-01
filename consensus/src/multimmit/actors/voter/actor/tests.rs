@@ -45,12 +45,12 @@ use crate::{
     },
     types::{Epoch, Height, Participant, Round, View},
 };
-use commonware_actor::{Feedback, Unreliable, mailbox};
+use commonware_actor::mailbox;
 use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{Hasher as _, Sha256, ed25519, sha256::Digest as Sha256Digest};
 use commonware_macros::{select, test_traced};
 use commonware_p2p::{
-    CheckedSender, LimitedSender, Recipients, Sender,
+    Recipients, SendError, Sender,
     utils::mocks::{InertSender, NoopBlocker, inert_channel},
 };
 use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
@@ -1316,36 +1316,16 @@ struct RecordingSender {
     sent: Arc<Mutex<Vec<Option<ed25519::PublicKey>>>>,
 }
 
-/// The checked half of [`RecordingSender`].
-struct RecordingCheck {
-    recipients: Recipients<ed25519::PublicKey>,
-    sent: Arc<Mutex<Vec<Option<ed25519::PublicKey>>>>,
-}
-
-impl LimitedSender for RecordingSender {
+impl Sender for RecordingSender {
     type Name = ed25519::PublicKey;
-    type Checked<'a> = RecordingCheck;
 
-    fn check(
+    fn try_send(
         &mut self,
         recipients: Recipients<Self::Name>,
-    ) -> Result<Self::Checked<'_>, std::time::SystemTime> {
-        Ok(RecordingCheck {
-            recipients,
-            sent: Arc::clone(&self.sent),
-        })
-    }
-}
-
-impl CheckedSender for RecordingCheck {
-    type Name = ed25519::PublicKey;
-
-    fn recipients(&self) -> Vec<Self::Name> {
-        Vec::new()
-    }
-
-    fn send(self, _: impl Into<IoBufs> + Send, _: bool) -> Unreliable<Feedback> {
-        let recipient = match self.recipients {
+        _: impl Into<IoBufs> + Send,
+        _: bool,
+    ) -> Result<Vec<Self::Name>, SendError> {
+        let recipient = match recipients {
             Recipients::One(recipient) => Some(recipient),
             Recipients::All => None,
             Recipients::Some(_) | Recipients::AllBut(_) => {
@@ -1353,7 +1333,7 @@ impl CheckedSender for RecordingCheck {
             }
         };
         self.sent.lock().push(recipient);
-        Unreliable::Rejected
+        Err(SendError::Rejected)
     }
 }
 

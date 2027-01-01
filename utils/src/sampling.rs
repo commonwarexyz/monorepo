@@ -71,6 +71,11 @@ impl WeightedIndex {
         self.total
     }
 
+    /// Returns the number of positive weights.
+    pub const fn positive(&self) -> usize {
+        self.positive
+    }
+
     /// Returns the weight at `index`.
     ///
     /// # Panics
@@ -315,7 +320,7 @@ mod tests {
             start = end;
         }
         assert_eq!(index.total(), start);
-        assert_eq!(index.positive, positive);
+        assert_eq!(index.positive(), positive);
     }
 
     #[test]

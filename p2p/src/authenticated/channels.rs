@@ -1,7 +1,7 @@
 use super::router::{Messenger, OwnedMessenger};
 use crate::{
-    Channel, Message as NetworkMessage, Recipients,
-    utils::limited::{CheckedSender, LimitedSender},
+    Channel, Message as NetworkMessage, Recipients, SendError,
+    utils::limited::{LimitedSender, PeerList},
 };
 use commonware_actor::{
     Feedback, Unreliable,
@@ -14,7 +14,6 @@ use std::{
     fmt::Debug,
     num::NonZeroUsize,
     sync::Arc,
-    time::SystemTime,
 };
 use thiserror::Error;
 
@@ -71,9 +70,10 @@ impl<N: Array> crate::UnlimitedSender for UnlimitedSender<N> {
 ///
 /// The channel's quota is shared across clones and enforced independently for each recipient.
 /// All registered channels share one outbound router mailbox. Each channel contributes one quota
-/// burst for every configured peer, but does not reserve that capacity exclusively.
+/// burst for every configured peer, but does not reserve that capacity exclusively. Sends follow
+/// the rules of [`LimitedSender`].
 pub struct Sender<N: Array, C: Clock> {
-    limited_sender: LimitedSender<C, UnlimitedSender<N>, Messenger<N>>,
+    limited_sender: LimitedSender<C, UnlimitedSender<N>>,
 }
 
 impl<N: Array, C: Clock> Clone for Sender<N, C> {
@@ -92,32 +92,40 @@ impl<N: Array, C: Clock> Sender<N, C> {
         clock: C,
         quota: Quota,
     ) -> Self {
+        let peers = messenger.peers();
         let master_sender = UnlimitedSender {
             channel,
             max_size,
-            messenger: messenger.clone(),
+            messenger,
         };
-        let limited_sender = LimitedSender::new(master_sender, quota, clock, messenger);
+        let limited_sender = LimitedSender::new(master_sender, quota, clock, peers);
         Self { limited_sender }
+    }
+
+    /// Returns the unique `recipients` that are not rate-limited, without charging them.
+    #[cfg(test)]
+    pub(crate) fn available(
+        &mut self,
+        recipients: Recipients<N>,
+    ) -> Result<Vec<N>, std::time::SystemTime> {
+        self.limited_sender.available(recipients)
     }
 }
 
-impl<N, C> crate::LimitedSender for Sender<N, C>
+impl<N, C> crate::Sender for Sender<N, C>
 where
     N: Array,
     C: Clock,
 {
     type Name = N;
-    type Checked<'a>
-        = CheckedSender<'a, UnlimitedSender<N>>
-    where
-        Self: 'a;
 
-    fn check(
+    fn try_send(
         &mut self,
         recipients: Recipients<Self::Name>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
-        self.limited_sender.check(recipients)
+        message: impl Into<IoBufs> + Send,
+        priority: bool,
+    ) -> Result<Vec<Self::Name>, SendError> {
+        self.limited_sender.try_send(recipients, message, priority)
     }
 }
 
@@ -202,6 +210,11 @@ impl<N: Array> Channels<N> {
     /// Connects every registered channel sender to the router mailbox.
     pub(super) fn bind(&self, mailbox: super::router::Mailbox<N>) {
         self.messenger.bind(mailbox);
+    }
+
+    /// Returns the router's peer list, which all registered channels use for broadcasts.
+    pub(super) fn peers(&self) -> PeerList<N> {
+        self.messenger.peers()
     }
 
     pub fn register<C: Clock + Metrics>(

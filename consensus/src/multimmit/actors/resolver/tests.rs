@@ -21,10 +21,7 @@ use crate::{
     types::{Epoch, Height, Round, View},
 };
 use bytes::{Bytes, BytesMut};
-use commonware_actor::{
-    Feedback, Unreliable,
-    mailbox::{Overflow as _, Policy},
-};
+use commonware_actor::mailbox::{Overflow as _, Policy};
 use commonware_codec::{
     Copying, Decode as _, Encode as _, RangeCfg, Read as _, ReadExt as _, Write as _,
 };
@@ -32,7 +29,7 @@ use commonware_cryptography::{
     Hasher as _, Sha256, ed25519::PublicKey as Ed25519PublicKey, sha256::Digest,
 };
 use commonware_macros::select;
-use commonware_p2p::{CheckedSender, LimitedSender, Receiver as _, Recipients, Sender as _};
+use commonware_p2p::{Receiver as _, Recipients, SendError, Sender};
 use commonware_parallel::{Rayon, Sequential, Strategy, mocks, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
     Clock as _, IoBufs, Metrics as _, Runner as _, Supervisor as _, deterministic::Runner,
@@ -42,11 +39,7 @@ use commonware_utils::{
     channel::oneshot,
     sync::{Condvar, Mutex},
 };
-use std::{
-    num::NonZeroUsize,
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use tracing::Span;
 use tracing_subscriber::prelude::*;
 
@@ -133,41 +126,17 @@ struct PrioritySender<S> {
     priorities: Arc<Mutex<Vec<bool>>>,
 }
 
-struct PriorityCheckedSender<C> {
-    inner: C,
-    priorities: Arc<Mutex<Vec<bool>>>,
-}
-
-impl<C: CheckedSender> CheckedSender for PriorityCheckedSender<C> {
-    type Name = C::Name;
-
-    fn recipients(&self) -> Vec<Self::Name> {
-        self.inner.recipients()
-    }
-
-    fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
-        self.priorities.lock().push(priority);
-        self.inner.send(message, priority)
-    }
-}
-
-impl<S: LimitedSender> LimitedSender for PrioritySender<S> {
+impl<S: Sender> Sender for PrioritySender<S> {
     type Name = S::Name;
-    type Checked<'a>
-        = PriorityCheckedSender<S::Checked<'a>>
-    where
-        Self: 'a;
 
-    fn check(
+    fn try_send(
         &mut self,
         recipients: Recipients<Self::Name>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
-        self.inner
-            .check(recipients)
-            .map(|inner| PriorityCheckedSender {
-                inner,
-                priorities: Arc::clone(&self.priorities),
-            })
+        message: impl Into<IoBufs> + Send,
+        priority: bool,
+    ) -> Result<Vec<Self::Name>, SendError> {
+        self.priorities.lock().push(priority);
+        self.inner.try_send(recipients, message, priority)
     }
 }
 

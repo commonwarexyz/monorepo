@@ -6,12 +6,12 @@ use super::{
     metrics,
 };
 use crate::{
-    Channel, Message as NetworkMessage, PeerSetSubscription, PeerSetUpdate, Recipients,
+    Channel, Message as NetworkMessage, PeerSetSubscription, PeerSetUpdate, Recipients, SendError,
     TrackedPeers,
     sizing::{max_retained_peers, peer_set_size},
     utils::{
         PeerSetsAtIndex as PeerSetsAtIndexBase,
-        limited::{CheckedSender as LimitedCheckedSender, LimitedSender},
+        limited::{LimitedSender, PeerList},
     },
 };
 use commonware_actor::{Feedback, Unreliable};
@@ -23,7 +23,7 @@ use commonware_runtime::{
     telemetry::metrics::{CounterFamily, MetricsExt as _},
 };
 use commonware_utils::{
-    Array, NZUsize, TryCollect,
+    Array, TryCollect,
     channel::{fallible::FallibleExt, mpsc, oneshot, ring},
     ordered::Set,
 };
@@ -77,7 +77,11 @@ pub enum SplitOrigin {
 }
 
 /// Selects which of the requested peers receive a message from a [SplitOrigin].
-/// Peers outside the checked list cannot receive it. Returning `None` drops the message.
+///
+/// The forwarder sees every send attempt before the quota check. The sender ignores peers outside
+/// the request and peers over quota. Returning `None` drops all deliveries without spending quota.
+/// The sender still returns [`SendError::Limited`] if the request is nonempty and every peer is
+/// over quota. Otherwise, it returns [`SendError::Rejected`] for `None`.
 pub trait SplitForwarder<N: Array>:
     Fn(SplitOrigin, &Recipients<N>, &IoBuf) -> Option<Recipients<N>> + Send + Sync + Clone + 'static
 {
@@ -337,9 +341,6 @@ pub struct Network<E: Spawner + Rng + Clock + Metrics, N: Array> {
     // A map of peers blocking each other
     blocks: BTreeSet<(N, N)>,
 
-    // Membership updates for each channel sender, excluding its own identity.
-    peer_subscribers: BTreeMap<(N, Channel), ring::Sender<Vec<N>>>,
-
     // Subscribers to the set of peers a given peer blocks (used by `Blocker::blocked`).
     blocked_subscribers: Vec<(N, ring::Sender<Set<N>>)>,
 
@@ -374,7 +375,6 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                 peers: BTreeMap::new(),
                 network_tracker: Tracker::new(),
                 blocks: BTreeSet::new(),
-                peer_subscribers: BTreeMap::new(),
                 blocked_subscribers: Vec::new(),
                 received_messages,
                 sent_messages,
@@ -517,14 +517,14 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
             ingress::Message::Track { owner, id, peers } => {
                 if self.register_tracked_peer_set(owner.as_ref(), id, peers) {
                     self.disconnect_untracked(owner.as_ref());
-                    self.broadcast_peer_list();
+                    self.refresh_connected_peers();
                 }
             }
             ingress::Message::ResetPeerSets { owner } => {
                 // Dropping the tracker closes its peer-set subscriptions.
                 *self.tracker_mut(Some(&owner)) = Tracker::new();
                 self.disconnect_untracked(Some(&owner));
-                self.broadcast_peer_list();
+                self.refresh_connected_peers();
             }
             ingress::Message::Register {
                 channel,
@@ -550,13 +550,14 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                     .with_attribute("channel", channel)
                     .with_attribute("peer", &name);
 
-                // The initial snapshot is available even to a caller woken by the reply.
-                let (sender, guard, updates) = Sender::new(
+                // Populate the list first so the caller can send as soon as it wakes.
+                let peers = self.connected_peers(&name);
+                let (sender, guard) = Sender::new(
                     name.clone(),
                     channel,
                     self.max_size,
                     self.ingress_sender.clone(),
-                    self.connected_peers_for(&name),
+                    peers.clone(),
                     clock,
                     quota,
                 );
@@ -568,15 +569,15 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                     warn!(?name, ?channel, "overwriting existing channel");
                 }
                 let receiver = Receiver { receiver, capacity };
-                send_result(result, (sender, receiver));
 
                 // Replacement revokes the previous sender even when the new reply is
-                // canceled. Install the new subscription before the next command.
-                let key = (name, channel);
-                if updates.is_closed() {
-                    self.peer_subscribers.remove(&key);
-                } else {
-                    self.peer_subscribers.insert(key, updates);
+                // canceled. If the reply succeeds, install the list before the next command.
+                // Otherwise the caller has no new sender.
+                match result.send((sender, receiver)) {
+                    Ok(()) => {
+                        peer.connected.get_or_insert(peers);
+                    }
+                    Err(value) => error!(?value, "failed to send result to oracle"),
                 }
             }
             ingress::Message::PeerSet {
@@ -674,6 +675,7 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
         self.peers.entry(name.clone()).or_insert_with(|| Peer {
             tracker: self.network_tracker.fork(),
             mailboxes: BTreeMap::new(),
+            connected: None,
         });
     }
 
@@ -696,21 +698,31 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
         });
     }
 
-    /// Broadcast updated peer list to all connected peer subscribers.
-    ///
-    /// Notify subscribers when a tracker accepts a new set or resets its membership.
-    ///
-    /// Subscribers whose receivers have been dropped are removed to prevent
-    /// memory leaks.
-    fn broadcast_peer_list(&mut self) {
-        let mut subscribers = std::mem::take(&mut self.peer_subscribers);
-        subscribers.retain(|(exclude, _), subscriber| {
-            subscriber.send_lossy(self.connected_peers_for(exclude))
-        });
-        self.peer_subscribers = subscribers;
+    /// Returns `name`'s shared [`PeerList`] for broadcasts, building a new list from
+    /// current peer sets if `name` has none yet. `name` must exist.
+    fn connected_peers(&self, name: &N) -> PeerList<N> {
+        if let Some(peers) = &self.peers[name].connected {
+            return peers.clone();
+        }
+        let peers = PeerList::default();
+        peers.set(self.connected_peers_for(name));
+        peers
+    }
+
+    /// Refreshes the [`PeerList`] of each peer with a registered channel when a tracker accepts a
+    /// set or resets its membership. Peers must track each other, so updating one tracker can
+    /// change other peers' lists.
+    fn refresh_connected_peers(&self) {
+        for (name, peer) in &self.peers {
+            if let Some(peers) = &peer.connected {
+                peers.set(self.connected_peers_for(name));
+            }
+        }
     }
 
     /// Peers available for broadcasts from a sender.
+    ///
+    /// The list comes from tracked peer sets. Membership does not imply a live connection.
     fn connected_peers_for(&self, sender: &N) -> Vec<N> {
         self.peers
             .get(sender)
@@ -964,10 +976,9 @@ impl<N: Array, E: Clock> crate::UnlimitedSender for UnlimitedSender<N, E> {
 
 /// Implementation of a [crate::Sender] for the simulated network.
 ///
-/// Also implements [crate::LimitedSender] to support rate-limit checking
-/// before sending messages.
+/// Sends follow the rules of [`LimitedSender`].
 pub struct Sender<N: Array, E: Clock> {
-    limited_sender: LimitedSender<E, UnlimitedSender<N, E>, ()>,
+    limited_sender: LimitedSender<E, UnlimitedSender<N, E>>,
 }
 
 impl<N: Array, E: Clock> Clone for Sender<N, E> {
@@ -990,10 +1001,10 @@ impl<N: Array, E: Clock> Sender<N, E> {
         channel: Channel,
         max_size: u32,
         ingress: mpsc::UnboundedSender<ingress::Message<N, E>>,
-        connected_peers: Vec<N>,
+        peers: PeerList<N>,
         clock: E,
         quota: Quota,
-    ) -> (Self, RegistrationGuard, ring::Sender<Vec<N>>) {
+    ) -> (Self, RegistrationGuard) {
         let active = Arc::new(AtomicBool::new(true));
         let unlimited_sender = UnlimitedSender {
             me,
@@ -1002,27 +1013,16 @@ impl<N: Array, E: Clock> Sender<N, E> {
             sender: ingress,
             active: active.clone(),
         };
-        let (updates, subscription) = ring::channel(NZUsize!(1));
-        let limited_sender = LimitedSender::with_subscription(
-            unlimited_sender,
-            quota,
-            clock,
-            (),
-            connected_peers,
-            subscription,
-        );
+        let limited_sender = LimitedSender::new(unlimited_sender, quota, clock, peers);
 
-        (
-            Self { limited_sender },
-            RegistrationGuard { active },
-            updates,
-        )
+        (Self { limited_sender }, RegistrationGuard { active })
     }
 
     /// Split this [Sender] into a [SplitOrigin::Primary] and [SplitOrigin::Secondary] sender.
     ///
-    /// The two halves share quota. Each check reserves the eligible recipients before the
-    /// forwarder sees the message. The forwarder can drop any of those deliveries.
+    /// Both halves share quota. The forwarder simulates network loss. On an accepted send,
+    /// the sender charges and returns every requested peer with quota, even if the forwarder
+    /// drops some deliveries. If no deliveries remain, the send fails without spending quota.
     pub fn split_with<F: SplitForwarder<N>>(
         self,
         forwarder: F,
@@ -1040,20 +1040,24 @@ impl<N: Array, E: Clock> Sender<N, E> {
             },
         )
     }
+
+    /// Returns the unique `recipients` that are not rate-limited, without charging them.
+    #[cfg(test)]
+    pub(crate) fn available(&mut self, recipients: Recipients<N>) -> Result<Vec<N>, SystemTime> {
+        self.limited_sender.available(recipients)
+    }
 }
 
-impl<N: Array, E: Clock> crate::LimitedSender for Sender<N, E> {
+impl<N: Array, E: Clock> crate::Sender for Sender<N, E> {
     type Name = N;
-    type Checked<'a>
-        = crate::utils::limited::CheckedSender<'a, UnlimitedSender<N, E>>
-    where
-        Self: 'a;
 
-    fn check(
+    fn try_send(
         &mut self,
         recipients: Recipients<Self::Name>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
-        self.limited_sender.check(recipients)
+        message: impl Into<IoBufs> + Send,
+        priority: bool,
+    ) -> Result<Vec<Self::Name>, SendError> {
+        self.limited_sender.try_send(recipients, message, priority)
     }
 }
 
@@ -1083,59 +1087,27 @@ impl<N: Array, E: Clock, F: SplitForwarder<N>> std::fmt::Debug for SplitSender<N
     }
 }
 
-impl<N: Array, E: Clock, F: SplitForwarder<N>> crate::LimitedSender for SplitSender<N, E, F> {
+impl<N: Array, E: Clock, F: SplitForwarder<N>> crate::Sender for SplitSender<N, E, F> {
     type Name = N;
-    type Checked<'a> = SplitCheckedSender<'a, N, E, F>;
 
-    fn check(
+    fn try_send(
         &mut self,
         recipients: Recipients<Self::Name>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
-        Ok(SplitCheckedSender {
-            // Perform a rate limit check with the entire set of original recipients although
-            // the forwarder may filter these (based on message content) during send.
-            checked: self.inner.limited_sender.check(recipients.clone())?,
-            replica: self.replica,
-            forwarder: self.forwarder.clone(),
-            recipients,
-        })
-    }
-}
-
-/// A checked sender for [`SplitSender`] that defers the forwarder call to send time.
-///
-/// This is necessary because [`SplitForwarder`] may examine message content to determine
-/// routing, but the message is not available at [`LimitedSender::check`] time.
-pub struct SplitCheckedSender<'a, N: Array, E: Clock, F: SplitForwarder<N>> {
-    checked: LimitedCheckedSender<'a, UnlimitedSender<N, E>>,
-    replica: SplitOrigin,
-    forwarder: F,
-    recipients: Recipients<N>,
-}
-
-impl<'a, N: Array, E: Clock, F: SplitForwarder<N>> crate::CheckedSender
-    for SplitCheckedSender<'a, N, E, F>
-{
-    type Name = N;
-
-    fn recipients(&self) -> Vec<Self::Name> {
-        crate::CheckedSender::recipients(&self.checked)
-    }
-
-    fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
+        message: impl Into<IoBufs> + Send,
+        priority: bool,
+    ) -> Result<Vec<Self::Name>, SendError> {
         // Convert to IoBuf here since forwarder needs to inspect the message
         let message = message.into().coalesce();
 
         // Determine the set of recipients that will receive the message
-        let Some(recipients) = (self.forwarder)(self.replica, &self.recipients, &message) else {
-            return Unreliable::Rejected;
-        };
+        let selected = (self.forwarder)(self.replica, &recipients, &message)
+            .unwrap_or(Recipients::Some(Vec::new()));
 
-        // Expanding a broadcast again could include peers excluded by the check.
-        let Some(checked) = self.checked.restrict(&recipients) else {
-            return Unreliable::Rejected;
-        };
-        checked.send(message, priority)
+        // The forwarder only drops deliveries. Sending to `selected` directly could add
+        // unrequested peers and would check and charge `selected` instead of `recipients`.
+        self.inner
+            .limited_sender
+            .submit(recipients, Some(&selected), message, priority)
     }
 }
 
@@ -1221,15 +1193,14 @@ struct Peer<N: Array> {
     tracker: Tracker<N>,
     // Revoke the old sender before closing its inbox can wake a receiver.
     mailboxes: BTreeMap<Channel, (RegistrationGuard, mpsc::UnboundedSender<NetworkMessage<N>>)>,
+    // Shared list for broadcasts. The first successful registration reply installs it.
+    connected: Option<PeerList<N>>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        CheckedSender as _, LimitedSender as _, Manager as _, Provider, Receiver as _, Recipients,
-        Sender as _, TrackedPeers,
-    };
+    use crate::{Manager as _, Provider, Receiver as _, Recipients, Sender as _, TrackedPeers};
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_runtime::{
         Quota, Runner as _, Supervisor as _, deterministic, mocks::RecordingContext,
@@ -1255,9 +1226,8 @@ mod tests {
         priority: bool,
     ) -> SystemTime {
         loop {
-            let checked = sender.check(recipients.clone()).unwrap();
-            if checked.recipients().len() == expected_recipients {
-                checked.send(message, priority);
+            if sender.available(recipients.clone()).unwrap().len() == expected_recipients {
+                sender.send(recipients, message, priority);
                 return context.current();
             }
             context.sleep(Duration::from_millis(1)).await;
@@ -1318,7 +1288,9 @@ mod tests {
     #[rstest::rstest]
     #[case::before_reply(false)]
     #[case::after_reply(true)]
-    fn test_canceled_registration_releases_peer_subscription(#[case] after_reply: bool) {
+    fn test_canceled_registration_installs_peer_list_only_if_reply_succeeds(
+        #[case] after_reply: bool,
+    ) {
         deterministic::Runner::default().start(|ctx| async move {
             let (mut network, oracle) = Network::new(
                 ctx.child("network"),
@@ -1332,7 +1304,7 @@ mod tests {
             let name = ed25519::PrivateKey::from_seed(1).public_key();
             let control = oracle.control(name.clone());
 
-            // Keep the roster fixed so a membership broadcast cannot prune old subscriptions.
+            // Keep the roster fixed so no membership update runs between the requests.
             for _ in 0..2 {
                 let mut register = Box::pin(control.register(0, TEST_QUOTA));
                 assert!(register.as_mut().now_or_never().is_none());
@@ -1352,10 +1324,10 @@ mod tests {
                 network.handle_ingress(message);
             }
 
-            // At most the current registration can own a subscription. A canceled
-            // request whose sender never reached the reply needs none.
+            // The network installs the list if it sends the reply, even when the caller drops the
+            // reply unread.
             assert_eq!(network.peers[&name].mailboxes.len(), 1);
-            assert_eq!(network.peer_subscribers.len(), usize::from(after_reply));
+            assert_eq!(network.peers[&name].connected.is_some(), after_reply);
         });
     }
 
@@ -1469,7 +1441,7 @@ mod tests {
             let _peer = first.now_or_never().unwrap().unwrap();
             let (mut sender, _) = second.now_or_never().unwrap().unwrap();
             assert!(query.now_or_never().unwrap().is_some());
-            assert_eq!(sender.check(Recipients::All).unwrap().recipients(), vec![b]);
+            assert_eq!(sender.available(Recipients::All).unwrap(), vec![b]);
         });
     }
 
@@ -1519,10 +1491,7 @@ mod tests {
                 .unwrap();
 
             // Send across the link and expect delivery.
-            sender
-                .check(Recipients::One(recipient_name.clone()))
-                .unwrap()
-                .send(vec![7], false);
+            sender.send(Recipients::One(recipient_name.clone()), vec![7], false);
             let (origin, received) = context
                 .timeout(Duration::from_secs(1), async move { receiver.recv().await })
                 .await
@@ -2008,6 +1977,99 @@ mod tests {
         });
     }
 
+    /// A split sender charges both requested peers even when the forwarder keeps only one.
+    #[test]
+    fn test_split_sender_charges_requested_recipients() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                max_size: MAX_MESSAGE_SIZE,
+                max_peers_per_set: NZUsize!(3),
+                disconnect_on_block: true,
+                tracked_peer_sets: NZUsize!(3),
+            };
+            let (network, oracle) = Network::new(context.child("network"), cfg);
+            network.start();
+
+            let twin = ed25519::PrivateKey::from_seed(20).public_key();
+            let peer_a = ed25519::PrivateKey::from_seed(21).public_key();
+            let peer_b = ed25519::PrivateKey::from_seed(22).public_key();
+            let mut manager = oracle.manager();
+            manager.track(
+                0,
+                Set::try_from([twin.clone(), peer_a.clone(), peer_b.clone()]).unwrap(),
+            );
+            let (_peer_a_sender, mut peer_a_recv) = oracle
+                .control(peer_a.clone())
+                .register(0, TEST_QUOTA)
+                .await
+                .unwrap();
+            let (_peer_b_sender, mut peer_b_recv) = oracle
+                .control(peer_b.clone())
+                .register(0, TEST_QUOTA)
+                .await
+                .unwrap();
+
+            // Primary forwards only to peer_a and secondary drops every message
+            let quota = Quota::per_second(NonZeroU32::MIN);
+            let (twin_sender, _twin_receiver) = oracle
+                .control(twin.clone())
+                .register(0, quota)
+                .await
+                .unwrap();
+            let forwarded = peer_a.clone();
+            let (mut twin_primary_sender, mut twin_secondary_sender) =
+                twin_sender.split_with(move |origin, _, _| match origin {
+                    SplitOrigin::Primary => Some(Recipients::One(forwarded.clone())),
+                    SplitOrigin::Secondary => None,
+                });
+
+            let link = ingress::Link {
+                latency: Duration::from_millis(0),
+                jitter: Duration::from_millis(0),
+                success_rate: probability!(1.0),
+            };
+            for peer in [&peer_a, &peer_b] {
+                oracle
+                    .add_link(twin.clone(), peer.clone(), link.clone())
+                    .await
+                    .unwrap();
+            }
+
+            // A message dropped by the forwarder charges no one
+            let both = Recipients::Some(vec![peer_a.clone(), peer_b.clone()]);
+            assert_eq!(
+                twin_secondary_sender.try_send(both.clone(), b"dropped", false),
+                Err(SendError::Rejected)
+            );
+
+            // The forwarder cannot add peer_a to a send addressed only to peer_b
+            assert_eq!(
+                twin_primary_sender.try_send(Recipients::One(peer_b.clone()), b"added", false),
+                Err(SendError::Rejected)
+            );
+
+            // Both peers still have quota. The send returns both, but only peer_a gets the message
+            assert_eq!(
+                twin_primary_sender.try_send(both, b"forwarded", false),
+                Ok(vec![peer_a.clone(), peer_b.clone()])
+            );
+            let (sender, payload) = peer_a_recv.recv().await.unwrap();
+            assert_eq!(sender, twin);
+            assert_eq!(payload, b"forwarded");
+
+            // The secondary gets `Limited` for both peers even though its forwarder returns `None`
+            for peer in [peer_a, peer_b] {
+                let result =
+                    twin_secondary_sender.try_send(Recipients::One(peer), b"limited", false);
+                assert!(matches!(result, Err(SendError::Limited(_))));
+            }
+            context.sleep(Duration::from_millis(100)).await;
+            assert!(peer_a_recv.recv().now_or_never().is_none());
+            assert!(peer_b_recv.recv().now_or_never().is_none());
+        });
+    }
+
     /// [`Manager::track`] indices may arrive out of order: older indices are ignored; subscribers see updates in commit order
     /// and [`PeerSetUpdate::all`] accumulates primaries across applied sets.
     #[test]
@@ -2181,10 +2243,7 @@ mod tests {
             let mut expected = Vec::with_capacity(COUNT);
             for i in 0..COUNT {
                 let msg = vec![i as u8; 64];
-                sender
-                    .check(Recipients::One(recipient_pk.clone()))
-                    .unwrap()
-                    .send(msg.clone(), false);
+                sender.send(Recipients::One(recipient_pk.clone()), msg.clone(), false);
                 expected.push(msg);
             }
 
@@ -2371,9 +2430,7 @@ mod tests {
                 .unwrap();
 
             let msg = vec![42u8; 10];
-            let checked = sender1.check(Recipients::All).unwrap();
-            let sent_to = crate::CheckedSender::recipients(&checked);
-            checked.send(msg.clone(), true);
+            let sent_to = sender1.send(Recipients::All, msg.clone(), true);
 
             let pk2_count = sent_to.iter().filter(|pk| *pk == &pk2).count();
             assert_eq!(pk2_count, 1, "pk2 received duplicate sends");
@@ -2524,13 +2581,11 @@ mod tests {
                 .unwrap();
 
             let msg_1 = vec![1u8; 8];
-            sender_1
-                .check(Recipients::Some(vec![
-                    secondary_0.clone(),
-                    secondary_1.clone(),
-                ]))
-                .unwrap()
-                .send(msg_1.clone(), true);
+            sender_1.send(
+                Recipients::Some(vec![secondary_0.clone(), secondary_1.clone()]),
+                msg_1.clone(),
+                true,
+            );
             assert_eq!(receiver_0.recv().await.unwrap().1, msg_1.as_slice());
             assert_eq!(receiver_1.recv().await.unwrap().1, msg_1.as_slice());
 
@@ -2555,13 +2610,11 @@ mod tests {
                 .unwrap();
 
             let msg_2 = vec![2u8; 8];
-            sender_2
-                .check(Recipients::Some(vec![
-                    secondary_0.clone(),
-                    secondary_1.clone(),
-                ]))
-                .unwrap()
-                .send(msg_2.clone(), true);
+            sender_2.send(
+                Recipients::Some(vec![secondary_0.clone(), secondary_1.clone()]),
+                msg_2.clone(),
+                true,
+            );
             assert!(receiver_0.recv().now_or_never().is_none());
             assert_eq!(receiver_1.recv().await.unwrap().1, msg_2.as_slice());
         });
