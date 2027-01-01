@@ -388,14 +388,19 @@ Two cases sit outside plain stateless child operations:
 
 ### Testing
 
-When testing an operation, check both that it agrees across backends and that it
-matches an independent reference implementation. The testing helpers
-`check_consistent`, `check_dispatch`, and `test_dispatch` are `ALPHA`.
+Enable `commonware-simd`'s `test-utils` feature in your dev-dependencies to use
+the `ALPHA` helpers `check_consistent`, `check_dispatch`, and `test_dispatch`.
+If a fuzz target calls these helpers outside a test build, enable
+`commonware-simd/test-utils` in the target's crate as well.
+
+Check that an operation agrees across backends and matches an independent
+reference implementation.
 
 Use `check_consistent` in a fuzz test to compare all emulated backends. Using
 the `Add` operation above:
 
 ```rust
+# #[cfg(feature = "test-utils")]
 # #[cfg(not(any(
 #     commonware_stability_BETA,
 #     commonware_stability_GAMMA,
@@ -441,6 +446,7 @@ backend selected by `dispatch`, asserts that all results match, and returns
 the result:
 
 ```rust
+# #[cfg(feature = "test-utils")]
 # #[cfg(not(any(
 #     commonware_stability_BETA,
 #     commonware_stability_GAMMA,
@@ -469,6 +475,7 @@ assert_eq!(check_dispatch(Add(u64::MAX, 1)), 0);
 Use `test_dispatch` to compare the portable scalar result against a reference:
 
 ```rust
+# #[cfg(feature = "test-utils")]
 # #[cfg(not(any(
 #     commonware_stability_BETA,
 #     commonware_stability_GAMMA,

@@ -41,6 +41,7 @@ commonware-conformance.workspace = true
 commonware-cryptography-blake3.workspace = true
 commonware-cryptography-keccak.workspace = true
 commonware-cryptography-sha2.workspace = true
+commonware-macros = { workspace = true, features = ["test-utils"] }
 commonware-math.workspace = true
 commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-runtime = { workspace = true, features = ["test-utils"] }

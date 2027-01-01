@@ -74,6 +74,7 @@ tokio = { workspace = true, features = ["full"] }
 clap = { workspace = true, features = ["derive"] }
 commonware-allocator = { workspace = true, features = ["mimalloc"] }
 commonware-bench.workspace = true
+commonware-macros = { workspace = true, features = ["test-utils"] }
 commonware-parallel = { workspace = true, features = ["test-utils"] }
 rstest.workspace = true
 serde_json.workspace = true

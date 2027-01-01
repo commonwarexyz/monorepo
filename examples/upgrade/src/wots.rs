@@ -3,16 +3,16 @@
 //! Each node can derive every tree from public inputs. Use this only for a demo.
 //! A deployed network must keep seeds private and authenticate each validator's roots.
 //!
-//! The voter's journal is the only record of spent one-time keys. A validator that loses it
-//! must not sign again in that epoch, even with private seeds. The rebuilt tree looks unused, so
-//! the validator could sign two messages with one key.
+//! The voter's journal is the only record of spent one-time keys. A validator that loses it must
+//! not sign with that epoch's tree again, even with private seeds. The rebuilt tree looks unused,
+//! so the validator could sign two messages with one key.
 
 use crate::{
     keys::{SlhPrivateKey, SlhPublicKey},
     types::{Digest, PublicKey},
 };
 use commonware_consensus::{
-    simplex::scheme::wots_c::fallback::{self, Policy},
+    simplex::scheme::wots_c::fallback::{self, Policy, Registration},
     types::Epoch,
 };
 use commonware_cryptography::{
@@ -22,7 +22,11 @@ use commonware_cryptography::{
 use commonware_cryptography_wots_c::{
     LABEL_LEN, TreeLayout, WotsCBlake3W256Balanced, consensus::EpochTree,
 };
-use commonware_utils::{TryFromIterator as _, ordered::BiMap, sync::Mutex};
+use commonware_utils::{
+    TryFromIterator as _,
+    ordered::{BiMap, Map},
+    sync::Mutex,
+};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
@@ -114,10 +118,11 @@ impl Committees {
     }
 
     fn build(&self, epoch: Epoch, boundary: &Digest) -> Arc<Scheme> {
-        // Register a distinct tree per validator. Keep only the local signing tree.
+        // Register a distinct tree per validator alongside its SLH-DSA fallback key.
+        // Keep only the local signing tree.
         let state = &self.0;
         let mut local = None;
-        let roots = BiMap::try_from_iter(state.roster.keys().iter().map(|name| {
+        let participants = Map::try_from_iter(state.roster.iter_pairs().map(|(name, fallback)| {
             let seed = Blake3::hash(&[
                 NAMESPACE,
                 boundary.as_ref(),
@@ -135,17 +140,27 @@ impl Committees {
             {
                 local = Some((tree, key.clone()));
             }
-            (name.clone(), roots)
+            (
+                name.clone(),
+                Registration {
+                    wots: Some(roots),
+                    fallback: fallback.clone(),
+                },
+            )
         }))
-        .expect("validator roots must be distinct");
+        .expect("validator identities must be distinct");
 
-        // Observers verify votes under the same roots without a signing tree.
-        let roster = state.roster.clone();
+        // Observers verify votes under the same registrations without a signing key.
         let scheme = match local {
-            Some((tree, key)) => {
-                Scheme::signer(NAMESPACE, epoch, Policy::Assigned, roots, roster, tree, key)
-            }
-            None => Scheme::verifier(NAMESPACE, epoch, Policy::Assigned, roots, roster),
+            Some((tree, key)) => Scheme::signer(
+                NAMESPACE,
+                epoch,
+                Policy::Assigned,
+                participants,
+                Some(tree),
+                key,
+            ),
+            None => Scheme::verifier(NAMESPACE, epoch, Policy::Assigned, participants),
         }
         .expect("the signing tree and SLH-DSA key must name the same validator");
 

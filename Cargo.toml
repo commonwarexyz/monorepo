@@ -27,6 +27,7 @@ members = [
     "cryptography/keccak",
     "cryptography/ml-dsa",
     "cryptography/ml-kem",
+    "cryptography/quasi",
     "cryptography/sha2",
     "cryptography/slh-dsa",
     "cryptography/wots-c",
@@ -87,7 +88,7 @@ version = "2026.12.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 homepage = "https://commonware.xyz"
-rust-version = "1.95.0"
+rust-version = "1.96.0"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(benchmark_tracking)', 'cfg(fuzzing)', 'cfg(generate_conformance_tests)', 'cfg(commonware_stability_WIP)', 'cfg(commonware_stability_ALPHA)', 'cfg(commonware_stability_BETA)', 'cfg(commonware_stability_GAMMA)', 'cfg(commonware_stability_DELTA)', 'cfg(commonware_stability_EPSILON)', 'cfg(commonware_stability_RESERVED)'] }
@@ -168,6 +169,7 @@ commonware-cryptography-fn-dsa = { version = "2026.12.0", path = "cryptography/f
 commonware-cryptography-keccak = { version = "2026.12.0", path = "cryptography/keccak", default-features = false }
 commonware-cryptography-ml-dsa = { version = "2026.12.0", path = "cryptography/ml-dsa", default-features = false }
 commonware-cryptography-ml-kem = { version = "2026.12.0", path = "cryptography/ml-kem", default-features = false }
+commonware-cryptography-quasi = { version = "2026.12.0", path = "cryptography/quasi", default-features = false }
 commonware-cryptography-sha2 = { version = "2026.12.0", path = "cryptography/sha2", default-features = false }
 commonware-cryptography-slh-dsa = { version = "2026.12.0", path = "cryptography/slh-dsa", default-features = false }
 commonware-cryptography-wots-c = { version = "2026.12.0", path = "cryptography/wots-c", default-features = false }
@@ -368,6 +370,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-ml-kem]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-quasi]
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-sha2]

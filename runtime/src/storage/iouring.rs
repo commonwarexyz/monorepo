@@ -93,6 +93,7 @@ use crate::{
         },
         operation::{self, Operation},
     },
+    utils::thread::ThreadStartHook,
 };
 use commonware_formatting::hex;
 use commonware_utils::{NonZeroDuration, Widen, channel::oneshot};
@@ -119,7 +120,7 @@ pub(crate) mod open;
 mod pool;
 
 /// Configuration for a [Storage].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     /// Where to store blobs.
     pub storage_directory: PathBuf,
@@ -129,6 +130,8 @@ pub struct Config {
     pub max_threads: NonZeroU32,
     /// Retire surplus workers after this long without work.
     pub keep_alive: NonZeroDuration,
+    /// Run once on each worker as it starts.
+    pub thread_start_hook: ThreadStartHook,
 }
 
 /// Filesystem storage with one logical open per blob. Each ring request executes on the worker
@@ -233,6 +236,7 @@ impl Storage {
             blob_layouts,
             max_threads,
             keep_alive,
+            thread_start_hook,
         } = cfg;
 
         // A previous runner may still own the directory. Start the resident
@@ -245,7 +249,11 @@ impl Storage {
         });
 
         Self {
-            pool: Pool::start(max_threads.get() as usize, keep_alive.get()),
+            pool: Pool::start(
+                max_threads.get() as usize,
+                keep_alive.get(),
+                thread_start_hook,
+            ),
             storage_directory: Arc::new(storage_directory),
             blob_layouts,
             hold,
@@ -1069,6 +1077,7 @@ mod tests {
             blob_layouts: Layout::ALL,
             max_threads,
             keep_alive: NZDuration!(Duration::from_secs(60)),
+            thread_start_hook: ThreadStartHook::default(),
         });
 
         (storage, storage_directory)
@@ -3302,6 +3311,7 @@ mod tests {
                 blob_layouts: Layout::ALL,
                 max_threads: NZU32!(2),
                 keep_alive: NZDuration!(Duration::from_secs(10)),
+                thread_start_hook: ThreadStartHook::default(),
             });
 
             let err = storage
@@ -3340,6 +3350,7 @@ mod tests {
                 blob_layouts: Layout::ALL,
                 max_threads: NZU32!(2),
                 keep_alive: NZDuration!(Duration::from_secs(10)),
+                thread_start_hook: ThreadStartHook::default(),
             });
 
             let err = storage
@@ -4804,6 +4815,7 @@ mod tests {
                 blob_layouts: layout..=layout,
                 max_threads: NZU32!(2),
                 keep_alive: NZDuration!(Duration::from_secs(10)),
+                thread_start_hook: ThreadStartHook::default(),
             });
             iouring::Runner::default().start(|_| async {
                 let (blob, _) = storage.open("partition", b"blob").await.unwrap();
@@ -4913,6 +4925,7 @@ mod tests {
                 blob_layouts: layout..=layout,
                 max_threads: NZU32!(2),
                 keep_alive: NZDuration!(Duration::from_secs(10)),
+                thread_start_hook: ThreadStartHook::default(),
             });
             iouring::Runner::default().start(|_| async {
                 // The blob holds `data`, and its direct descriptor reads a second blob that
@@ -5276,6 +5289,7 @@ mod tests {
             blob_layouts: Layout::V1..=Layout::V1,
             max_threads: NZU32!(2),
             keep_alive: NZDuration!(Duration::from_secs(10)),
+            thread_start_hook: ThreadStartHook::default(),
         });
 
         // The range's superset is the two blocks after the header. The first open has no direct
