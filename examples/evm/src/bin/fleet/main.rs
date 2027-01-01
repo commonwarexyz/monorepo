@@ -648,7 +648,10 @@ fn queue_capacity(id: u64, max_size: u32, validators: usize, optimistic_views: u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_evm::BlockLimits;
+    use commonware_codec::MaxEncodeSize as _;
+    use commonware_consensus::simplex::types::Vote;
+    use commonware_evm::{BlockLimits, types::block::CodingCommitment};
+    use commonware_p2p::utils::mux::prefixed;
     use commonware_runtime::{Clock, deterministic};
 
     #[test]
@@ -683,6 +686,30 @@ mod tests {
             );
             assert!(connected.load(Ordering::Relaxed));
         });
+    }
+
+    #[test]
+    fn a_follower_can_queue_the_full_vote_burst() {
+        // The largest vote includes a fallback signature and the epoch prefix.
+        type Ballot = Vote<wots::Scheme<wots::ShortTree>, CodingCommitment<Identity>>;
+        let validators = 50;
+        let limits = BlockLimits::new(3_112_425_000).unwrap();
+        let sizes =
+            NetworkLimits::for_fixed_committee::<WotsCPreset<wots::ShortTree>>(validators, limits)
+                .unwrap();
+        let maximum = sizes.channel(channels::VOTES);
+        assert!(maximum as usize >= prefixed(Ballot::MAX_ENCODE_SIZE));
+
+        // Finalize votes can arrive alongside the next leader's notarize vote.
+        //
+        //   remote voters   49
+        //   live views       1 current + 3 optimistic
+        //   votes per view   1 notarize + 1 finalize or nullify
+        let ahead = 3;
+        let slots = queue_capacity(channels::VOTES, maximum, validators as usize, ahead).get();
+        let burst = 2 * (validators as usize - 1) * (1 + usize::from(ahead));
+        assert!(slots >= burst, "{slots} slots cannot hold {burst} votes");
+        assert!(slots * maximum as usize <= 64 << 20);
     }
 
     #[test]

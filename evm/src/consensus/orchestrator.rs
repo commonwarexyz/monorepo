@@ -24,7 +24,7 @@ use crate::{
     },
 };
 use commonware_broadcast::buffered;
-use commonware_codec::FixedSize as _;
+use commonware_codec::{FixedSize as _, MaxEncodeSize as _};
 use commonware_coding::Scheme as _;
 use commonware_coding_reed_solomon::ReedSolomon;
 use commonware_consensus::{
@@ -45,7 +45,7 @@ use commonware_consensus::{
             standard::{Deferred, Standard},
         },
         scheme::Scheme as SimplexScheme,
-        types::{Activity, Context as ConsensusContext},
+        types::{Activity, Context as ConsensusContext, Vote},
     },
     types::{Epoch, Epocher as _, Height, Participant, Round, TermLength, View, ViewDelta},
 };
@@ -321,6 +321,7 @@ type WholeVariant<P> = Standard<EvmBlock<P, Whole>>;
 /// and resolver framing. Size them for the largest supported committee.
 #[derive(Clone, Copy, Debug)]
 pub struct NetworkLimits {
+    vote: u32,
     consensus: u32,
     backfill: u32,
     broadcast: u32,
@@ -340,14 +341,19 @@ impl NetworkLimits {
             return Err(EvmError::Config("unsupported committee size".into()));
         }
 
-        // The whole-block and coded variants carry different commitments.
+        // A vote carries one signature. Sizing its queue for a whole certificate
+        // can leave too few slots for the leader's vote in a committee burst.
+        let mut vote = Vote::<SB::Scheme, keccak256::Digest>::MAX_ENCODE_SIZE;
         let mut consensus = prefixed(simplex::max_payload_size::<SB::Scheme, keccak256::Digest>(
             participants,
         ));
         let mut blocks =
             marshal::max_payload_size::<WholeVariant<SB::Name>, SB::Scheme>(participants, &limits);
         let mut probe = probe::max_payload_size::<WholeVariant<SB::Name>, SB::Scheme>(participants);
+
+        // The whole-block and coded variants carry different commitments.
         if coded {
+            vote = vote.max(Vote::<SB::Scheme, CodingCommitment<SB::Name>>::MAX_ENCODE_SIZE);
             consensus = consensus.max(prefixed(simplex::max_payload_size::<
                 SB::Scheme,
                 CodingCommitment<SB::Name>,
@@ -381,6 +387,7 @@ impl NetworkLimits {
         };
         let blocks = fit(blocks)?;
         Ok(Self {
+            vote: fit(prefixed(vote))?,
             consensus: fit(consensus)?,
             backfill: blocks,
             broadcast: blocks,
@@ -426,7 +433,8 @@ impl NetworkLimits {
     /// Limit for a single channel supplied by [ValidatorNetwork::register].
     pub const fn channel(self, id: Channel) -> u32 {
         match id {
-            channels::VOTES | channels::CERTIFICATES | channels::RESOLVER => self.consensus,
+            channels::VOTES => self.vote,
+            channels::CERTIFICATES | channels::RESOLVER => self.consensus,
             channels::BACKFILL => self.backfill,
             channels::BROADCAST => self.broadcast,
             channels::QMDB_SYNC => self.sync,
