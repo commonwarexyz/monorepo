@@ -5315,6 +5315,7 @@ pub(crate) fn hash_slice_single_dispatch(
 }
 
 /// Computes the chaining value of two full chunks below the root.
+#[derive(Clone, Copy)]
 pub(crate) struct Hash2ChunksOp<'a> {
     pub key: &'a [u32; 8],
     pub input: &'a [u8; 2048],
@@ -5322,28 +5323,22 @@ pub(crate) struct Hash2ChunksOp<'a> {
     pub flags: u32,
 }
 
-impl<S: Simd> Operation<S> for Hash2ChunksOp<'_> {
-    type Output = [u8; 32];
-
+impl Hash2ChunksOp<'_> {
     #[inline(always)]
-    fn portable(self, simd: S) -> [u8; 32] {
-        // The x86 kernel can put both chunks in a partially filled vector.
-        simd.execute(HashSliceOp {
-            key: self.key,
-            input: self.input,
-            base_counter: self.base_counter,
-            flags: self.flags,
-            is_root: false,
-        })
+    fn parent<S: Simd>(self, simd: S, children: &[[u8; 32]; 2]) -> [u8; 32] {
+        compress_parent_one_u32x4(
+            simd,
+            simd.u32x4_load(&self.key[..4]),
+            simd.u32x4_load(&self.key[4..]),
+            simd.u32x4_load(&IV[..4]),
+            &children.as_flattened().as_chunks::<64>().0[0],
+            self.flags | PARENT,
+        )
     }
 
-    #[inline(always)]
-    fn neon(self, _: S) -> [u8; 32]
-    where
-        S: Neon,
-    {
-        // Arm hashes two chunks individually. Their parent needs just one block,
-        // so it needs no batch buffers or traversal stack.
+    // Both Arm profiles hash two chunks individually. Share one copy of the scalar rounds.
+    #[inline(never)]
+    fn hash_two_chunks_scalar(self) -> [u8; 32] {
         let (a, b) = self.input.split_at(1024);
         let left = hash_single_chunk_scalar(self.key, a, self.base_counter, self.flags, false);
         let right = hash_single_chunk_scalar(self.key, b, self.base_counter + 1, self.flags, false);
@@ -5353,6 +5348,50 @@ impl<S: Simd> Operation<S> for Hash2ChunksOp<'_> {
         let block = &children.as_flattened().as_chunks::<64>().0[0];
         let flags = self.flags | PARENT;
         le_bytes_from_words_32(&compress_cv_scalar(self.key, block, 0, 64, flags))
+    }
+}
+
+impl<S: Simd> Operation<S> for Hash2ChunksOp<'_> {
+    type Output = [u8; 32];
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> [u8; 32] {
+        let mut cvs = [[0u8; 32]; 2];
+        hash_chunks_in_portable(
+            simd,
+            self.key,
+            self.input.as_chunks::<1024>().0,
+            self.base_counter,
+            self.flags,
+            &mut cvs,
+        );
+        self.parent(simd, &cvs)
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S) -> [u8; 32]
+    where
+        S: X86V4C,
+    {
+        // Two inputs fill the low lanes of a single four-lane group.
+        let mut cvs = [[0u8; 32]; 2];
+        hash_chunks_in_x86_v4c(
+            simd,
+            self.key,
+            self.input.as_chunks::<1024>().0,
+            self.base_counter,
+            self.flags,
+            &mut cvs,
+        );
+        self.parent(simd, &cvs)
+    }
+
+    #[inline(always)]
+    fn neon(self, _: S) -> [u8; 32]
+    where
+        S: Neon,
+    {
+        self.hash_two_chunks_scalar()
     }
 }
 
@@ -9937,7 +9976,7 @@ impl<S: Simd> Operation<S> for HashChainsOp<'_> {
 mod tests {
     use super::*;
     use commonware_invariants::minifuzz;
-    use commonware_simd::{check_consistent, check_dispatch, emulated::EmulatedX86V4C};
+    use commonware_simd::{check_dispatch, emulated::EmulatedX86V4C};
     use core::array;
 
     fn pattern(len: usize) -> Vec<u8> {
@@ -9976,7 +10015,7 @@ mod tests {
                 base_counter,
                 is_root: false,
             });
-            let actual = check_consistent(|| Hash2ChunksOp {
+            let actual = check_dispatch(Hash2ChunksOp {
                 key: &IV,
                 input: data.as_slice().try_into().unwrap(),
                 base_counter,

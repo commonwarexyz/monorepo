@@ -262,7 +262,6 @@ impl ChunkState {
 }
 
 /// Hashes an aligned subtree starting at chunk `base_counter` in one dispatch.
-#[inline]
 pub(crate) fn compress_subtree_non_root(
     key: &[u32; 8],
     input: &[u8],
