@@ -241,8 +241,7 @@ impl Drop for PinnedPlans {
 
 /// Runs `run` with the default engine knobs, congestion, heterogeneous settings
 /// and channel cut for every run on this thread, whatever the plans stream of
-/// its raw bytes draws: a fixed matrix whose checks assume the
-/// engine defaults and an unbroken network after `T` runs under it.
+/// its raw bytes draws.
 pub fn with_default_plans<T>(run: impl FnOnce() -> T) -> T {
     let _plans = PinnedPlans::defaults();
     run()
