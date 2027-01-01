@@ -359,6 +359,10 @@ jobs:
           # their features, which the workspace test build leaves off.
           - package: commonware-allocator
             flags: *mailloc-api
+          # Exercise the test attributes without other crates enabling std.
+          - os: ubuntu-latest
+            package: commonware-macros
+            flags: "--no-default-features --features commonware-macros/test-utils"
           - os: ubuntu-latest
             package: commonware-cryptography
             flags: "--cargo-profile release --target x86_64-unknown-linux-gnu --no-default-features --lib -p commonware-cryptography-crc -p commonware-cryptography-curve25519"
@@ -461,14 +465,8 @@ jobs:
         fi
     - name: Install Intel SDE
       if: ${{ matrix.sde && steps.native.outputs.supported != 'true' }}
-      env:
-        SDE_URL: https://downloadmirror.intel.com/924984/sde-external-10.13.1-2026-07-28-lin.tar.xz
-        SDE_SHA256: 94e97d623fec54385686e1e7ba65ebc9941748c05ee451423948334892bf2b50
       run: |
-        curl -sSfL "$SDE_URL" -o "$RUNNER_TEMP/sde.tar.xz"
-        echo "$SDE_SHA256  $RUNNER_TEMP/sde.tar.xz" | sha256sum -c -
-        mkdir -p "$RUNNER_TEMP/sde"
-        tar -xJf "$RUNNER_TEMP/sde.tar.xz" -C "$RUNNER_TEMP/sde" --strip-components=1
+        bash .github/scripts/install_sde.sh
         emulator="$RUNNER_TEMP/sde/sde64 -${{ matrix.sde }} --"
         echo "EMULATOR=$emulator" >> "$GITHUB_ENV"
         echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$emulator" >> "$GITHUB_ENV"
@@ -695,14 +693,8 @@ jobs:
         fi
     - name: Install Intel SDE
       if: ${{ matrix.sde && steps.native.outputs.supported != 'true' }}
-      env:
-        SDE_URL: https://downloadmirror.intel.com/924984/sde-external-10.13.1-2026-07-28-lin.tar.xz
-        SDE_SHA256: 94e97d623fec54385686e1e7ba65ebc9941748c05ee451423948334892bf2b50
       run: |
-        curl -sSfL "$SDE_URL" -o "$RUNNER_TEMP/sde.tar.xz"
-        echo "$SDE_SHA256  $RUNNER_TEMP/sde.tar.xz" | sha256sum -c -
-        mkdir -p "$RUNNER_TEMP/sde"
-        tar -xJf "$RUNNER_TEMP/sde.tar.xz" -C "$RUNNER_TEMP/sde" --strip-components=1
+        bash .github/scripts/install_sde.sh
         emulator="$RUNNER_TEMP/sde/sde64 -${{ matrix.sde }} --"
         echo "EMULATOR=$emulator" >> "$GITHUB_ENV"
         echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$emulator" >> "$GITHUB_ENV"
