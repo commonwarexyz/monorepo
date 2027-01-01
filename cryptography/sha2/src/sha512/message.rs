@@ -122,7 +122,7 @@ impl Hasher {
         let last = usize::from(used >= 112);
         tail[last][112..].copy_from_slice(&(self.bytes << 3).to_be_bytes());
         dispatch(Blocks(state, &tail[..=last]));
-        digest(*state)
+        digest(state)
     }
 
     /// Hashes the current message followed by each suffix, preserving order.
@@ -183,7 +183,7 @@ pub fn hash_parts(parts: &[&[u8]]) -> [u8; 64] {
     blocks[last][112..].copy_from_slice(&((used as u128) << 3).to_be_bytes());
     let mut state = IV;
     dispatch(Blocks(&mut state, &blocks[..=last]));
-    digest(state)
+    digest(&state)
 }
 
 /// Leave room for the delimiter and the 128-bit length.
@@ -209,7 +209,7 @@ pub(super) const fn total(prefix: u128, len: usize) -> u128 {
 }
 
 #[inline(always)]
-pub(super) fn digest(state: [u64; 8]) -> [u8; 64] {
+pub(super) fn digest(state: &[u64; 8]) -> [u8; 64] {
     let mut out = [0; 64];
     for (dst, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(state) {
         *dst = word.to_be_bytes();
@@ -244,7 +244,7 @@ fn finish(mut state: [u64; 8], tail: &[u8], bytes: u128) -> [u8; 64] {
     } else {
         dispatch(Blocks(&mut state, &pad(tail, bytes)));
     }
-    digest(state)
+    digest(&state)
 }
 
 pub(super) struct Blocks<'a>(pub &'a mut [u64; 8], pub &'a [[u8; 128]]);

@@ -6,7 +6,6 @@ use super::{
     lanes::{self, chunks},
 };
 use commonware_cryptography::hash::LaneKernel;
-use zeroize::{Zeroize, optimization_barrier};
 
 /// Largest staged input in bytes, including the public seed and address.
 pub(super) const MAX_SIMD_INPUT: usize = 128;
@@ -36,13 +35,6 @@ impl Lanes {
             && self.digests == Self::BLANK.digests
             && self.vals == Self::BLANK.vals
             && self.short == Self::BLANK.short
-    }
-}
-
-impl Zeroize for Lanes {
-    fn zeroize(&mut self) {
-        *self = Self::BLANK;
-        optimization_barrier(self);
     }
 }
 

@@ -10,7 +10,7 @@ use commonware_cryptography::{Digest, SecretHasher, secret::WipeOnDrop};
 use commonware_cryptography_keccak::{SHAKE256, Sponge, shake256};
 use commonware_cryptography_sha2::{Sha256, Sha512, sha256, sha512};
 use core::fmt::Debug;
-use zeroize::{Zeroize, optimization_barrier};
+use zeroize::{Zeroize, Zeroizing, optimization_barrier};
 
 /// Internal SLH-DSA tweakable hash suite.
 pub trait HashSuite: Copy + Debug + Ord + Send + Sync + 'static {
@@ -19,7 +19,7 @@ pub trait HashSuite: Copy + Debug + Ord + Send + Sync + 'static {
 
     /// Buffers that a batch leaves its last messages and outputs in. A signer wipes them after the
     /// last batch. A verifier does not.
-    type Lanes: Zeroize;
+    type Lanes;
 
     /// Lanes that no batch has used.
     const BLANK: Self::Lanes;
@@ -27,7 +27,8 @@ pub trait HashSuite: Copy + Debug + Ord + Send + Sync + 'static {
     /// Builds a reusable hash context for `pk_seed` (of length `n`).
     fn context(pk_seed: &[u8], n: usize) -> Self::Context;
 
-    /// `PRF_msg(SK.prf, opt_rand, message)` -> `out[..n]`. This wipes every buffer that it uses.
+    /// `PRF_msg(SK.prf, opt_rand, message)` -> `out[..n]`. This wipes the hash states and the
+    /// pads. For what stays with BLAKE3, see [blake3_secret_into].
     fn prf_msg(sk_prf: &[u8], opt_rand: &[u8], message: &Message<'_>, n: usize, out: &mut [u8]);
 
     /// `H_msg(R, PK.seed, PK.root, message)` -> `out[..m]` for a message that is public.
@@ -40,7 +41,8 @@ pub trait HashSuite: Copy + Debug + Ord + Send + Sync + 'static {
         out: &mut [u8],
     );
 
-    /// Computes [Self::h_msg] and wipes the buffers that hold a part of the message.
+    /// Computes [Self::h_msg] and wipes the hash states and the digests in them. The caller wipes
+    /// `out`. For what stays with BLAKE3, see [blake3_secret_into].
     fn h_msg_secret(
         r: &[u8],
         pk_seed: &[u8],
@@ -205,29 +207,32 @@ fn hmac<H: SecretHasher, const BLOCK: usize>(
     out.copy_from_slice(&digest[..out.len()]);
 }
 
-/// Expand R, PK.seed and the message digest with a big-endian MGF1 counter.
-fn mgf1<const SIZE: usize>(
-    hash: fn(&[&[u8]]) -> [u8; SIZE],
-    r: &[u8],
-    pk_seed: &[u8],
-    digest: &[u8; SIZE],
-    out: &mut [u8],
-) {
-    for (counter, chunk) in out.chunks_mut(SIZE).enumerate() {
-        let block = hash(&[r, pk_seed, digest, &(counter as u32).to_be_bytes()]);
-        chunk.copy_from_slice(&block[..chunk.len()]);
-    }
-}
-
-/// `H_msg` for SHA-2. `first` hashes the message, and `hash` expands its digest.
+/// `H_msg` for SHA-2, which expands R, PK.seed and the digest of all parts with a big-endian MGF1
+/// counter.
 fn h_msg_sha2<const SIZE: usize>(
-    first: fn(&[&[u8]]) -> [u8; SIZE],
     hash: fn(&[&[u8]]) -> [u8; SIZE],
     parts: &[&[u8]; 8],
     out: &mut [u8],
 ) {
-    let digest = first(parts);
-    mgf1(hash, parts[0], parts[1], &digest, out);
+    let digest = hash(parts);
+    for (counter, chunk) in out.chunks_mut(SIZE).enumerate() {
+        let block = hash(&[parts[0], parts[1], &digest, &(counter as u32).to_be_bytes()]);
+        chunk.copy_from_slice(&block[..chunk.len()]);
+    }
+}
+
+/// Computes [h_msg_sha2] with a `hash` that wipes its state, and wipes what it returns.
+fn h_msg_sha2_secret<const SIZE: usize>(
+    hash: fn(&[&[u8]]) -> [u8; SIZE],
+    parts: &[&[u8]; 8],
+    out: &mut [u8],
+) {
+    let digest = Zeroizing::new(hash(parts));
+    for (counter, chunk) in out.chunks_mut(SIZE).enumerate() {
+        let counter = (counter as u32).to_be_bytes();
+        let block = Zeroizing::new(hash(&[parts[0], parts[1], &digest[..], &counter]));
+        chunk.copy_from_slice(&block[..chunk.len()]);
+    }
 }
 
 impl HashSuite for Sha2 {
@@ -282,9 +287,9 @@ impl HashSuite for Sha2 {
         // Use the same digest size for the message hash and the MGF1 expansion.
         let parts = h_msg_parts(r, pk_seed, pk_root, message, n);
         if n == 16 {
-            h_msg_sha2(sha256::hash_parts, sha256::hash_parts, &parts, out);
+            h_msg_sha2(sha256::hash_parts, &parts, out);
         } else {
-            h_msg_sha2(sha512::hash_parts, sha512::hash_parts, &parts, out);
+            h_msg_sha2(sha512::hash_parts, &parts, out);
         }
     }
 
@@ -298,11 +303,9 @@ impl HashSuite for Sha2 {
     ) {
         let parts = h_msg_parts(r, pk_seed, pk_root, message, n);
         if n == 16 {
-            let first = |parts: &[&[u8]]| Sha256::hash_secret(parts).0;
-            h_msg_sha2(first, sha256::hash_parts, &parts, out);
+            h_msg_sha2_secret(|parts| Sha256::hash_secret(parts).0, &parts, out);
         } else {
-            let first = |parts: &[&[u8]]| Sha512::hash_secret(parts).0;
-            h_msg_sha2(first, sha512::hash_parts, &parts, out);
+            h_msg_sha2_secret(|parts| Sha512::hash_secret(parts).0, &parts, out);
         }
     }
 
@@ -653,24 +656,17 @@ fn blake3_nodes(
     }
 }
 
-/// Fills `out` like [blake3_short_into], and wipes the hasher, the reader and the output block.
+/// Fills `out` like [blake3_short_into], and wipes the hasher and the buffers of the output.
 ///
-/// The output has at most one block of 64 bytes. The rest of the block can be a part of a PRF output
-/// that no signature holds.
+/// Hashing an input of more than 1 KiB leaves chaining values and one block of the input in buffers
+/// of the BLAKE3 crate.
 fn blake3_secret_into(parts: &[&[u8]], out: &mut [u8]) {
     let mut h = commonware_cryptography_blake3::Hasher::new();
     let mut h = WipeOnDrop::new(&mut h);
     for part in parts {
         h.update(part);
     }
-    let mut reader = h.finalize_xof();
-    let mut reader = WipeOnDrop::new(&mut reader);
-
-    // The reader writes a whole block to its destination and has no copy of it.
-    let mut block = [0u8; 64];
-    let mut block = WipeOnDrop::new(&mut block);
-    reader.fill(&mut block[..]);
-    out.copy_from_slice(&block[..out.len()]);
+    h.snapshot_xof(out);
 }
 
 impl HashSuite for Blake3 {

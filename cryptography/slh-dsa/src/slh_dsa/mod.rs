@@ -48,11 +48,11 @@
 //! ```
 //!
 //! The signature holds only the siblings of its path, and a verifier derives only the nodes on the
-//! path. It learns no other leaf or node. These are not secret either, because each one is the image
-//! of a one-way function that another signature of the same key can publish.
+//! path. The other leaves and nodes are not secret either, because a signature on another path
+//! reveals them or lets a verifier compute them.
 //!
-//! [Scratch] and [Nodes] hold all secret values of an operation, and the nodes that replace them.
-//! They are wiped once, on return and on unwind. Verification uses the same hash suites with buffers
+//! [Scratch] and [Nodes] hold all secret values of an operation, the nodes that replace them, and the
+//! digest of the message. They are wiped once, on return and on unwind. Verification uses the same hash suites with buffers
 //! that it does not wipe. Hash kernels do not wipe their vectors, schedules and states.
 
 mod blake3_simd;
@@ -74,6 +74,9 @@ pub(crate) const MAX_N: usize = 32;
 /// Maximum message digest length `m` across all FIPS 205 parameter sets (256f = 49 B).
 pub(crate) const MAX_M: usize = 49;
 
+/// Maximum number of FORS trees across all parameter sets.
+const MAX_K: usize = 35;
+
 /// Maximum WOTS+ chain count `len = 2 * n + 3` across all FIPS 205 parameter sets (256 = 67).
 const MAX_WOTS_LEN: usize = 2 * MAX_N + 3;
 
@@ -91,12 +94,17 @@ struct Scratch<H: HashSuite> {
     /// Chain values from their secret starts on.
     chains: [[u8; MAX_N]; MAX_CHAINS],
     lanes: H::Lanes,
+    /// Digest of the message, and the FORS leaves that it selects.
+    digest: [u8; MAX_M],
+    indices: [u32; MAX_K],
 }
 
 impl<H: HashSuite> Scratch<H> {
     const BLANK: Self = Self {
         chains: [[0; MAX_N]; MAX_CHAINS],
         lanes: H::BLANK,
+        digest: [0; MAX_M],
+        indices: [0; MAX_K],
     };
 }
 
@@ -463,7 +471,7 @@ fn wots_sign<H: HashSuite>(
     for (i, a) in chain_adrs[..len].iter_mut().enumerate() {
         a.set_chain_address(i as u32);
     }
-    let Scratch { chains, lanes } = scratch;
+    let Scratch { chains, lanes, .. } = scratch;
     let vals = &mut chains[..len];
     H::prf_many(ctx, sk_seed, &chain_adrs[..len], n, vals, lanes);
 
@@ -665,27 +673,32 @@ fn xmss_pk_from_sig<H: HashSuite>(
     root_out[..n].copy_from_slice(&node[..n]);
 }
 
-/// FIPS 205 Algorithm 16 + 17 combined: signs `md` with FORS and returns the FORS public key.
+/// FIPS 205 Algorithm 16 + 17 combined: signs the start of `scratch.digest` with FORS and returns the
+/// FORS public key.
 #[allow(clippy::too_many_arguments)]
 fn fors_sign_and_pk<H: HashSuite>(
     ctx: &H::Context,
-    md: &[u8],
     sk_seed: &[u8],
     adrs: &Adrs,
     spec: &ParamSpec,
     sig_fors_out: &mut [u8],
     fors_pk_out: &mut [u8; MAX_N],
     nodes: &mut Nodes,
-    lanes: &mut H::Lanes,
+    scratch: &mut Scratch<H>,
 ) {
     let n = spec.n;
-    let mut indices = [0u32; 35];
-    base_2b(md, spec.a, &mut indices[..spec.k]);
+    let Scratch {
+        lanes,
+        digest,
+        indices,
+        ..
+    } = scratch;
+    base_2b(digest, spec.a, &mut indices[..spec.k]);
 
     let sk_adrs = retype(adrs, ADRS_FORS_PRF);
     let tree_adrs = retype(adrs, ADRS_FORS_TREE);
     let tree_sig_len = (1 + spec.a) * n;
-    let mut roots = [0u8; 35 * MAX_N];
+    let mut roots = [0u8; MAX_K * MAX_N];
     let mut root = [0u8; MAX_N];
     let (leaves, parents) = nodes.tree(spec.a);
     let mut leaf_adrs = [sk_adrs; MAX_JOBS];
@@ -752,9 +765,6 @@ fn fors_pk_from_sig<H: HashSuite>(
     fors_pk_out: &mut [u8; MAX_N],
     lanes: &mut H::Lanes,
 ) {
-    /// Maximum number of FORS trees in any profile.
-    const MAX_K: usize = 35;
-
     let n = spec.n;
     let k = spec.k;
     let mut indices = [0u32; MAX_K];
@@ -888,8 +898,8 @@ fn keygen_with<H: HashSuite>(
 
 /// FIPS 205 Algorithm 19: deterministic `slh_sign_internal` (`opt_rand = pk_seed`).
 ///
-/// The message can be secret. Its digest is not, because the signature confirms any guess of the
-/// message as well as the digest does.
+/// The message can be secret, and its digest stays in the scratch. The tree and the leaf that the
+/// digest selects also go into the addresses of the hashes, which are not wiped.
 pub(crate) fn sign_internal<H: HashSuite>(
     sk_seed: &[u8],
     sk_prf: &[u8],
@@ -929,16 +939,15 @@ fn sign_with<H: HashSuite>(
     H::prf_msg(sk_prf, pk_seed, message, spec.n, &mut sig[..spec.n]);
 
     // Hash R with the public key and message to select the FORS leaves and hypertree path.
-    let mut digest = [0u8; MAX_M];
     H::h_msg_secret(
         &sig[..spec.n],
         pk_seed,
         pk_root,
         message,
         spec.n,
-        &mut digest[..spec.m],
+        &mut scratch.digest[..spec.m],
     );
-    let (ka_bytes, mut idx_tree, mut idx_leaf) = split_digest(&digest[..spec.m], spec);
+    let (_, mut idx_tree, mut idx_leaf) = split_digest(&scratch.digest[..spec.m], spec);
 
     // The FORS public key becomes the message for the first XMSS layer.
     let mut adrs = Adrs::default();
@@ -950,14 +959,13 @@ fn sign_with<H: HashSuite>(
     let mut current_root = [0u8; MAX_N];
     fors_sign_and_pk::<H>(
         &ctx,
-        &digest[..ka_bytes],
         sk_seed,
         &adrs,
         spec,
         &mut sig[spec.n..spec.n + fors_len],
         &mut current_root,
         &mut nodes,
-        &mut scratch.lanes,
+        &mut scratch,
     );
 
     // Each layer signs the root from the preceding step and provides its own authentication path.
@@ -1013,7 +1021,7 @@ fn sign_with<H: HashSuite>(
     sig
 }
 
-/// FIPS 205 Algorithm 20: `slh_verify_internal`. All inputs are public, and nothing is wiped.
+/// FIPS 205 Algorithm 20: `slh_verify_internal`. This treats its inputs as public and wipes nothing.
 pub(crate) fn verify_internal<H: HashSuite>(
     pk_seed: &[u8],
     pk_root: &[u8],
@@ -1171,15 +1179,8 @@ mod tests {
             H::prf_msg(sk_prf, opt_rand, message, n, out);
         }
 
-        fn h_msg(
-            r: &[u8],
-            pk_seed: &[u8],
-            pk_root: &[u8],
-            message: &Message<'_>,
-            n: usize,
-            out: &mut [u8],
-        ) {
-            H::h_msg(r, pk_seed, pk_root, message, n, out);
+        fn h_msg(_: &[u8], _: &[u8], _: &[u8], _: &Message<'_>, _: usize, _: &mut [u8]) {
+            unreachable!("a signer hashes its message with h_msg_secret");
         }
 
         fn h_msg_secret(
@@ -1246,10 +1247,10 @@ mod tests {
     type Blank<H> = fn(&<H as HashSuite>::Lanes) -> bool;
 
     /// Runs key generation and signing to the end and until they unwind, and checks the scratch.
-    fn check<H: HashSuite>(blank: Blank<H>) {
+    fn check<H: HashSuite>(n: usize, blank: Blank<H>) {
         // Small trees keep the test short. The signature has no security.
         let spec = ParamSpec {
-            n: 24,
+            n,
             h: 4,
             d: 2,
             h_prime: 2,
@@ -1262,6 +1263,7 @@ mod tests {
         let assert_blank = |scratch: &Scratch<Limited<H>>| {
             assert_eq!(scratch.chains, [[0; MAX_N]; MAX_CHAINS]);
             assert!(blank(&scratch.lanes));
+            assert_eq!((scratch.digest, scratch.indices), ([0; MAX_M], [0; MAX_K]));
         };
 
         // A batch that is not wiped leaves the secrets in the lanes.
@@ -1287,11 +1289,11 @@ mod tests {
                 keygen_with(&sk_seed, &pk_seed, &spec, &mut scratch)
             }));
             assert_blank(&scratch);
+            assert_eq!(result.is_err(), left != usize::MAX);
             match result {
                 Ok(generated) => root = generated,
                 Err(panic) => assert!(panic.is::<Stopped>()),
             }
-            assert_eq!(left == usize::MAX, LEFT.get() != 0);
         }
 
         // The first batches derive the secret values of a FORS tree, and the later ones chains.
@@ -1310,19 +1312,22 @@ mod tests {
                 )
             }));
             assert_blank(&scratch);
+            assert_eq!(result.is_err(), left != usize::MAX);
             match result {
                 Ok(sig) => assert!(verify_internal::<H>(&pk_seed, &root, &message, &sig, &spec)),
                 Err(panic) => assert!(panic.is::<Stopped>()),
             }
-            assert_eq!(left == usize::MAX, LEFT.get() != 0);
         }
     }
 
     #[test]
     fn signer_wipes_its_scratch() {
-        check::<hashes::Sha2>(sha2_simd::Lanes::is_blank);
-        check::<hashes::Shake>(shake_simd::Lanes::is_blank);
-        check::<hashes::Blake3>(blake3_simd::Lanes::is_blank);
+        // BLAKE3 keeps chain values of 16 bytes in a buffer of their own.
+        for n in [16, 24] {
+            check::<hashes::Sha2>(n, sha2_simd::Lanes::is_blank);
+            check::<hashes::Shake>(n, shake_simd::Lanes::is_blank);
+            check::<hashes::Blake3>(n, blake3_simd::Lanes::is_blank);
+        }
     }
 
     /// One block serves trees of every height up to the largest.

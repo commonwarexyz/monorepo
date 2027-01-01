@@ -31,7 +31,6 @@ use super::{
 use commonware_cryptography::hash::{LaneKernel, MAX_LANES};
 use commonware_cryptography_sha2::sha256;
 use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
-use zeroize::{Zeroize, optimization_barrier};
 
 /// The first block of every PRF, F and SHA-256 H call is the same for a given key.
 pub(super) fn sha256_midstate(pk_seed: &[u8], n: usize) -> [u32; 8] {
@@ -68,8 +67,6 @@ pub(super) fn sha256_midstate(pk_seed: &[u8], n: usize) -> [u32; 8] {
 /// The messages of a batch, which its outputs replace.
 ///
 /// The backend decides which of the two layouts holds them. A signer wipes both.
-// A cache line has 64 bytes. Without the alignment, loads and stores of whole vectors cross lines.
-#[repr(align(64))]
 pub struct Lanes {
     words: [[u32; MAX_LANES]; 8],
     blocks: [[u8; 64]; HW_LANES],
@@ -85,13 +82,6 @@ impl Lanes {
     #[cfg(test)]
     pub(super) fn is_blank(&self) -> bool {
         self.words == Self::BLANK.words && self.blocks == Self::BLANK.blocks
-    }
-}
-
-impl Zeroize for Lanes {
-    fn zeroize(&mut self) {
-        *self = Self::BLANK;
-        optimization_barrier(self);
     }
 }
 
@@ -238,9 +228,11 @@ impl<S: Neon, const NB: usize, const MB: usize> LaneKernel for BlockLanes<'_, S,
         for (block, [abcd, efgh]) in self.block.iter_mut().zip(state) {
             simd.u32x4_store_be(abcd, &mut block[22..38]);
             if NB > 16 {
-                let mut tail = [0u8; 16];
-                simd.u32x4_store_be(efgh, &mut tail);
-                block[38..22 + NB].copy_from_slice(&tail[..NB - 16]);
+                // This always stores 16 bytes, so restore the padding that follows a shorter output.
+                simd.u32x4_store_be(efgh, &mut block[38..54]);
+                if NB == 24 {
+                    block[46..54].copy_from_slice(&[0x80, 0, 0, 0, 0, 0, 0, 0]);
+                }
             }
         }
     }

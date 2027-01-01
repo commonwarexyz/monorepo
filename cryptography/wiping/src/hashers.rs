@@ -64,6 +64,7 @@ fn hasher<H: SecretHasher>(name: &'static str) {
 #[test]
 fn hashers_wipe_their_state() {
     hasher::<sha2::Sha256>("sha256");
+    hasher::<sha2::Sha512>("sha512");
     transcript_hashers!(hasher);
 }
 
