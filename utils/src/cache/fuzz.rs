@@ -20,6 +20,7 @@ enum Op {
     IsReferenced(u8),
     ExpectReturningEvicted(u8),
     GetOrInsertMutExpectedWithPriorKey(u8, u16),
+    Evict,
     Clear,
 }
 
@@ -28,7 +29,7 @@ impl Op {
         let key = key % keys;
         let value = u16::from_le_bytes([low, high]);
         // Keep clears rare so most sequences can build up cache state.
-        match tag % 129 {
+        match tag % 137 {
             0..=7 => Self::Get(key),
             8..=15 => Self::Peek(key),
             16..=23 => Self::Put(key, value),
@@ -45,6 +46,7 @@ impl Op {
             104..=111 => Self::IsReferenced(key),
             112..=119 => Self::ExpectReturningEvicted(key),
             120..=127 => Self::GetOrInsertMutExpectedWithPriorKey(key, value),
+            128..=135 => Self::Evict,
             _ => Self::Clear,
         }
     }
@@ -278,6 +280,17 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
                 }
                 model.insert(key, value);
                 assert_eq!(cache.peek(&key).copied(), Some(value));
+            }
+            Op::Evict => {
+                let len = cache.len();
+                if let Some((Evicted { slot, key }, value)) = cache.evict() {
+                    assert_eq!(model.remove(&key), Some(*value));
+                    assert!(!cache.contains(&key));
+                    assert_eq!(cache.key_at(slot), None);
+                    assert_eq!(cache.len(), len - 1);
+                } else {
+                    assert_eq!(len, 0);
+                }
             }
             Op::Clear => {
                 cache.clear();

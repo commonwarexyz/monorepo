@@ -117,6 +117,15 @@ fn verified(mut frame: Viewing<'_>) -> Result<Viewing<'_>, Error> {
     Ok(data)
 }
 
+/// Returns the encoded size of `value`, before compression, given its frame of `size` bytes.
+fn encoded_size<V: Codec>(value: &V, size: u32, compressed: bool) -> usize {
+    if compressed {
+        value.encode_size()
+    } else {
+        size as usize - CHECKSUM_SIZE
+    }
+}
+
 /// Verify and decode one frame. The byte fields the value retains are copies, so it keeps no
 /// more of the frame's storage alive than it holds.
 fn decode<V: Codec>(frame: Viewing<'_>, compressed: bool, cfg: &V::Cfg) -> Result<V, Error> {
@@ -282,7 +291,8 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
             self.compressed,
             &self.codec_config,
         )?;
-        cache.fill(self.section, offset, size, &value);
+        let bytes = encoded_size(&value, size, self.compressed);
+        cache.fill(self.section, offset, size, bytes, &value);
         Ok(value)
     }
 
@@ -443,7 +453,8 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         let size = self.frame(value, &mut frame)?;
         let offset = self.write_frames(section, frame).await?;
         if let Some(cache) = &self.cache {
-            cache.append(section, offset, size, value);
+            let bytes = encoded_size(value, size, self.compression.is_some());
+            cache.append(section, offset, size, bytes, value);
         }
         Ok((offset, size))
     }
@@ -474,7 +485,8 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         }
         if let Some(cache) = &self.cache {
             for (value, &(start, size)) in values.iter().zip(&locations) {
-                cache.append(section, start, size, value);
+                let bytes = encoded_size::<V>(value, size, self.compression.is_some());
+                cache.append(section, start, size, bytes, value);
             }
         }
         Ok(locations)
@@ -511,7 +523,8 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
             self.compression.is_some(),
             &self.codec_config,
         )?;
-        cache.fill(section, offset, size, &value);
+        let bytes = encoded_size(&value, size, self.compression.is_some());
+        cache.fill(section, offset, size, bytes, &value);
         Ok(value)
     }
 
@@ -944,6 +957,7 @@ pub async fn corrupt_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::journal::segmented::value_cache::Capacity;
     use commonware_codec::{Buf, Encode as _, EncodeSize, Error as CodecError, Read, Write};
     use commonware_macros::test_traced;
     use commonware_runtime::{
@@ -1636,6 +1650,40 @@ mod tests {
 
             glob.destroy().await.expect("Failed to destroy");
         });
+    }
+
+    /// The value cache charges a value its encoded size, not the size it compresses to.
+    #[test_traced]
+    fn test_value_cache_charges_encoded_size() {
+        for compression in [None, Some(3)] {
+            deterministic::Runner::default().start(|context| async move {
+                let cache = ValueCache::bounded(Capacity {
+                    values: NZUsize!(16),
+                    bytes: NZUsize!(2048),
+                });
+                let cfg = Config {
+                    value_cache: Some(cache.clone()),
+                    compression,
+                    ..test_cfg()
+                };
+                let glob: Glob<_, [u8; 1024]> =
+                    init_glob(context.child("storage"), cfg).await.unwrap();
+                let (glob, first, first_size) = glob.append(1, &[1; 1024]).await.unwrap();
+                let (glob, _) = glob
+                    .append_many(1, vec![&[2; 1024], &[3; 1024]])
+                    .await
+                    .unwrap();
+                let stats = cache.stats();
+                assert_eq!((stats.entries, stats.bytes, stats.evictions), (2, 2048, 1));
+
+                // The evicted value is read back at the same charge.
+                let value = glob.get(1, first, first_size).await.unwrap();
+                assert_eq!(value, [1; 1024]);
+                let stats = cache.stats();
+                assert_eq!((stats.entries, stats.bytes, stats.filled), (2, 2048, 1));
+                glob.destroy().await.unwrap();
+            });
+        }
     }
 
     /// A journal serves the values it appended or read without reading its blobs, asks the OS not

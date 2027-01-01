@@ -1,7 +1,7 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use commonware_utils::cache::{Cache, SlotEntry};
+use commonware_utils::cache::{Cache, Evicted, SlotEntry};
 use libfuzzer_sys::fuzz_target;
 use std::{
     collections::{HashMap, HashSet},
@@ -30,6 +30,7 @@ enum Op {
     RemoveReturningSlot(u8),
     RemoveAt(u8),
     Retain(u8),
+    Evict,
     Len,
     IsEmpty,
     Clear,
@@ -153,6 +154,18 @@ fn run(plan: Plan) {
                 let k = k % KEY_SPACE;
                 cache.retain(|key, _| *key < k);
                 model.retain(|key, _| *key < k);
+            }
+            Op::Evict => {
+                let len = cache.len();
+                match cache.evict() {
+                    Some((Evicted { slot, key }, value)) => {
+                        assert_eq!(model.remove(&key), Some(*value));
+                        assert!(!cache.contains(&key));
+                        assert_eq!(cache.key_at(slot), None);
+                        assert_eq!(cache.len(), len - 1);
+                    }
+                    None => assert_eq!(len, 0),
+                }
             }
             Op::Len => {
                 assert!(cache.len() <= cap);

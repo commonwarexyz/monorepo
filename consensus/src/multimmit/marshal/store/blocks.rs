@@ -27,7 +27,10 @@ use commonware_cryptography::{Digest, Hasher};
 use commonware_cryptography_crc as crc32;
 use commonware_storage::{
     Context,
-    journal::segmented::{oversized::Record, value_cache::ValueCache},
+    journal::segmented::{
+        oversized::Record,
+        value_cache::{Capacity, ValueCache},
+    },
 };
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -247,8 +250,8 @@ pub(crate) struct Config<C> {
     pub(crate) buffers: Buffers,
     /// Decoding bounds for block bodies.
     pub(crate) body_codec: C,
-    /// Most blocks cached across both streams, or `None` to read every block from storage.
-    pub(crate) cached_blocks: Option<NonZeroUsize>,
+    /// Blocks cached across both streams, or `None` to read every block from storage.
+    pub(crate) cached_blocks: Option<Capacity>,
     /// Epoch every held block belongs to.
     pub(crate) epoch: Epoch,
     /// Blocks in each segment. It is fixed when the stores are created.
@@ -306,7 +309,7 @@ impl<E: Context, H: Hasher, B: Body<H>> Blocks<E, H, B> {
         floors: Vec<Height>,
     ) -> Result<Self, Error> {
         let mut index = Index::new(config.epoch, floors);
-        let value_cache = config.cached_blocks.map(ValueCache::new);
+        let value_cache = config.cached_blocks.map(ValueCache::bounded);
         let open = |stream: Stream| {
             StreamLog::<E, H, B>::open(
                 context.child(stream.name()),
