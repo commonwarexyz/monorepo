@@ -2,7 +2,15 @@
 n_cases = 65536
 hash = "67fb3c069963a0776176bc1c0d3abd7cb439048413a0bcdf3eda53c8efb56df8"
 
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<Certificate<SugarBlake3S3W1024,TreeLayout<8,0>>>"]
+n_cases = 65536
+hash = "131aa90abac885c1deef48d0c3e6902f21bc3c3e5d8127cb2b017a2d1d5032e2"
+
 ["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<CertificateProof<EdPublicKey,QuasiBlake3Q1,TreeLayout<\n8,0>>>"]
+n_cases = 65536
+hash = "7c6ac8448131f6ff945c98114ca3ea76dbf54309de4ec952ce3f50d87edc30ef"
+
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<CertificateProof<EdPublicKey,SugarBlake3S3W1024,\nTreeLayout<8,0>>>"]
 n_cases = 65536
 hash = "7c6ac8448131f6ff945c98114ca3ea76dbf54309de4ec952ce3f50d87edc30ef"
 
@@ -10,13 +18,25 @@ hash = "7c6ac8448131f6ff945c98114ca3ea76dbf54309de4ec952ce3f50d87edc30ef"
 n_cases = 65536
 hash = "eadb17f3df4f90af757aeb6564bdb590e2d08796f07188fe161e78fb12ae0286"
 
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<EpochRegistration<EdPublicKey,SugarBlake3S3W1024,\nTreeLayout<8,0>>>"]
+n_cases = 65536
+hash = "eadb17f3df4f90af757aeb6564bdb590e2d08796f07188fe161e78fb12ae0286"
+
 ["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<EpochRoots<QuasiBlake3Q1,TreeLayout<8,0>>>"]
+n_cases = 65536
+hash = "b8eca02bdc9667a4af8308022ac4f3585e9bf46d2254dd88c7374314280ef7b8"
+
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<EpochRoots<SugarBlake3S3W1024,TreeLayout<8,0>>>"]
 n_cases = 65536
 hash = "b8eca02bdc9667a4af8308022ac4f3585e9bf46d2254dd88c7374314280ef7b8"
 
 ["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<LightCertificate<EdPublicKey,QuasiBlake3Q1,TreeLayout<\n8,0>>>"]
 n_cases = 65536
 hash = "3137a8a17e424ffbb473333e36fa3a123741dcd5de0f944802ad769939c30f3b"
+
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<LightCertificate<EdPublicKey,SugarBlake3S3W1024,\nTreeLayout<8,0>>>"]
+n_cases = 65536
+hash = "5526133a41bb74438c23abea582426bcba47bfb48c23bdd17900a4951d564d1c"
 
 ["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<VoteSignature<QuasiBlake3Q1,TreeLayout<4,2>>>"]
 n_cases = 65536
@@ -25,6 +45,14 @@ hash = "34d9cdfce6ed4e5593d951dd583824f110053a73941238dc32ec74cd3b76a6dd"
 ["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<VoteSignature<QuasiBlake3Q1,TreeLayout<8,0>>>"]
 n_cases = 65536
 hash = "3f365e679d7969bdc8a8f6cb5c92debe7ec65cd9e44260de013b313d9cf7b0b5"
+
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<VoteSignature<SugarBlake3S3W1024,TreeLayout<4,2>>>"]
+n_cases = 65536
+hash = "1fc374d07664a961dbcbcec7a8c15fa0b2283914b3257a24586961b477c5de3a"
+
+["commonware_cryptography_quasi::consensus::tests::conformance::CodecConformance<VoteSignature<SugarBlake3S3W1024,TreeLayout<8,0>>>"]
+n_cases = 65536
+hash = "f0d335fa31980c328b1daba787a98ec2316344889ddf1fe74c26ed6591efa4e2"
 
 ["commonware_cryptography_quasi::scheme::tests::conformance::CodecConformance<PublicKey<QuasiBlake3Q1>>"]
 n_cases = 64
@@ -53,3 +81,19 @@ hash = "19639081e1ff530787708b86784a9de5e7d0db93e0b4b456ecca54556581a63b"
 ["commonware_cryptography_quasi::scheme::tests::conformance::CodecConformance<Signature<QuasiSha3Q1>>"]
 n_cases = 64
 hash = "19639081e1ff530787708b86784a9de5e7d0db93e0b4b456ecca54556581a63b"
+
+["commonware_cryptography_quasi::sugar::scheme::tests::conformance::CodecConformance<PublicKey<SugarBlake3S3W1024>>"]
+n_cases = 64
+hash = "60c2a8205e68fc3a3d7d993794b1ea302dc7cab590c32e9f4f28cbdb5560db19"
+
+["commonware_cryptography_quasi::sugar::scheme::tests::conformance::CodecConformance<Signature<SugarBlake3S2W1024>>"]
+n_cases = 64
+hash = "d6cbf1cfffa43f5f6063c4e81c7c07010f9fd7d35e22a8e164205bc971d8560f"
+
+["commonware_cryptography_quasi::sugar::scheme::tests::conformance::CodecConformance<Signature<SugarBlake3S3W1024>>"]
+n_cases = 64
+hash = "60f9188c64c4cf3b3bb653a60a2cb2cfa1db92970cb6ec3f24594acace7c5789"
+
+["commonware_cryptography_quasi::sugar::scheme::tests::conformance::CodecConformance<Signature<SugarBlake3S3W512K1Compact>>"]
+n_cases = 64
+hash = "60f9188c64c4cf3b3bb653a60a2cb2cfa1db92970cb6ec3f24594acace7c5789"
