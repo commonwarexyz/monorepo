@@ -26,6 +26,7 @@ pub trait StretchFamily: HashFamily + private::Sealed {
 }
 
 impl private::Sealed for Blake3 {}
+
 impl StretchFamily for Blake3 {
     fn stretch(digest: &[u8; DIGEST_LEN], steps: u32) -> [u8; DIGEST_LEN] {
         if steps <= 1 {
@@ -44,6 +45,7 @@ impl StretchFamily for Blake3 {
 }
 
 impl private::Sealed for Sha256 {}
+
 impl StretchFamily for Sha256 {
     fn stretch(digest: &[u8; DIGEST_LEN], steps: u32) -> [u8; DIGEST_LEN] {
         if steps <= 1 {
@@ -59,6 +61,7 @@ impl StretchFamily for Sha256 {
 }
 
 impl private::Sealed for Sha3 {}
+
 impl StretchFamily for Sha3 {
     fn stretch(digest: &[u8; DIGEST_LEN], steps: u32) -> [u8; DIGEST_LEN] {
         if steps <= 1 {
@@ -121,6 +124,7 @@ impl Sha256Op {
             [abcd, efgh] = compress(&[mid], [input])[0];
         }
 
+        // Store the stretched 32-byte digest in big-endian order.
         let mut out = [0u8; DIGEST_LEN];
         simd.u32x4_store_be(abcd, &mut out);
         simd.u32x4_store_be(efgh, &mut out[16..]);
@@ -180,6 +184,7 @@ impl<S: Simd> Operation<S> for Sha256Op {
             state = sha256::compress_scalar(mid, block);
         }
 
+        // Store the stretched 32-byte digest in big-endian order.
         let mut out = [0u8; DIGEST_LEN];
         for (dst, &word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&state) {
             *dst = word.to_be_bytes();
@@ -201,6 +206,7 @@ impl<S: Simd> Operation<S> for Sha3Op {
 
     #[inline(always)]
     fn portable(self, simd: S) -> [u8; DIGEST_LEN] {
+        // Unpack the 32-byte key and initial digest into little-endian words.
         let mut k = [0u64; 4];
         for (dst, bytes) in k.iter_mut().zip(self.key.as_chunks::<8>().0) {
             *dst = u64::from_le_bytes(*bytes);
@@ -225,6 +231,7 @@ impl<S: Simd> Operation<S> for Sha3Op {
             s = [a[0], a[1], a[2], a[3]];
         }
 
+        // Pack the final four state words into the stretched 32-byte digest.
         let mut out = [0u8; DIGEST_LEN];
         for (dst, &word) in out.as_chunks_mut::<8>().0.iter_mut().zip(&s) {
             *dst = word.to_le_bytes();

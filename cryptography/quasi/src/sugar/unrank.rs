@@ -218,7 +218,7 @@ pub fn positions(
         let max_rest = (rem_k as u32).saturating_mul(max_digit);
         let lo_y = rem_sum.saturating_sub(max_rest);
         let top = count_max_sum(rem_k, radix, i64::from(rem_sum - lo_y))
-            .expect("profile unranking parameters must fit in u128");
+            .expect("cumulative codeword count must fit in u128");
 
         // skipped is the number of codewords whose digit is below lo.
         let mut lo = lo_y;
@@ -227,7 +227,7 @@ pub fn positions(
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let below = count_max_sum(rem_k, radix, i64::from(rem_sum) - i64::from(mid) - 1)
-                .expect("profile unranking parameters must fit in u128");
+                .expect("cumulative codeword count must fit in u128");
             let prefix = top - below;
             if prefix > rank {
                 hi = mid;
@@ -284,12 +284,12 @@ mod tests {
     #[case::c4_r6_s0(4, 6, 0)]
     // Maximum verify steps on 4 chains (singleton space at starts).
     #[case::c4_r6_s20(4, 6, 20)]
-    #[test]
     fn exhaustive_bijection_and_incomparability_on_small_spaces(
         #[case] chains: usize,
         #[case] radix: usize,
         #[case] verify_steps: u32,
     ) {
+        // Allocate tracking state for every codeword in this space.
         let total = count_sum(chains, radix, verify_steps).unwrap();
         let mut seen = BTreeSet::new();
         let mut prev_y: Option<Vec<u16>> = None;
@@ -332,21 +332,20 @@ mod tests {
     /// Checks for every Sugar-QUASI chain layout that the space covers all `word_bits`-bit ranks
     /// and that boundary ranks unrank to valid codewords.
     #[rstest]
-    // S3W1024 production profile.
+    // S3W1024 and S2W1024Compact chain layout.
     #[case::s3w1024(8, 1024, 1731, 63)]
-    // S3W2048 production profile.
+    // S3W2048 chain layout.
     #[case::s3w2048(7, 2048, 4478, 63)]
-    // S3W512Compact production profile.
+    // S3W512Compact chain layout.
     #[case::s3w512_compact(7, 512, 1704, 53)]
-    // S3W2048Compact production profile.
+    // S3W2048Compact chain layout.
     #[case::s3w2048_compact(6, 2048, 4253, 53)]
-    // S3W512K1Compact production profile.
+    // S3W512K1Compact chain layout.
     #[case::s3w512_k1_compact(8, 512, 1344, 60)]
-    // S3W1024K1 / S2W1024Compact production profile.
+    // S3W1024K1 chain layout.
     #[case::s3w1024_k1(9, 1024, 1929, 72)]
-    // S2W1024 production profile.
+    // S2W1024 chain layout.
     #[case::s2w1024(10, 1024, 3259, 86)]
-    #[test]
     fn boundary_ranks_on_production_profiles(
         #[case] chains: usize,
         #[case] radix: usize,

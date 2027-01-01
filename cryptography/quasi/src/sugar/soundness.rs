@@ -285,9 +285,9 @@ mod tests {
             40
         ));
 
-        // At n = 134 (H = 90), C(90, 2) = 4005 <= 4096 meets the classical break bound but C(90,
-        // 1)^2 = 8100 > 4096 misses the classical split bound. The committee must fail once V * 90
-        // > 2^63.
+        // At n = 134 (H = 90), C(90, 2) = 4005 <= 4096 meets the classical break bound, whereas
+        // C(90, 1)^2 = 8100 > 4096 misses the classical split bound. The committee must fail once
+        // V * 90 > 2^63.
         assert!(is_sound(NZU32!(134), v_32k, b63, k16k, 2, 0));
         assert!(!is_sound(
             NZU32!(134),

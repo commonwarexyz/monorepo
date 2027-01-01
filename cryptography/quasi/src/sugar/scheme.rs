@@ -208,6 +208,7 @@ macro_rules! define_profile {
         };
 
         impl private::SealedParams for $name {}
+
         impl Parameters for $name {
             const N: usize = 16;
             const L: usize = $l;
@@ -226,7 +227,7 @@ macro_rules! define_profile {
 define_profile!(
     "Recommended g >= 3 profile with 8 chains of W = 1024, 63-bit words, K = 16,384 stretching and \
     a 2^-64 split margin. Signatures are 144 bytes and take 1,731 verify steps. Sound for \
-    n = 3f + 3 <= 258 at 32,768 views.",
+    n = 3f + 3 up to at least 258 at 32,768 views.",
     S3W1024,
     8,
     1024,
@@ -240,7 +241,7 @@ define_profile!(
 define_profile!(
     "Long-chain g >= 3 profile with 7 chains of W = 2048, 63-bit words, K = 16,384 stretching and \
     a 2^-64 split margin. Signatures are 128 bytes and take 4,478 verify steps. Sound for \
-    n = 3f + 3 <= 258 at 32,768 views.",
+    n = 3f + 3 up to at least 258 at 32,768 views.",
     S3W2048,
     7,
     2048,
@@ -254,7 +255,7 @@ define_profile!(
 define_profile!(
     "Short-chain g >= 3 profile with 7 chains of W = 512, 53-bit words, K = 16,384 stretching and \
     a 2^-40 split margin. Signatures are 128 bytes and take 1,704 verify steps. Sound for \
-    n = 3f + 3 <= 258 at 32,768 views.",
+    n = 3f + 3 up to at least 258 at 32,768 views.",
     S3W512Compact,
     7,
     512,
@@ -268,7 +269,7 @@ define_profile!(
 define_profile!(
     "Smallest-signature g >= 3 profile with 6 chains of W = 2048, 53-bit words, K = 16,384 \
     stretching and a 2^-40 split margin. Signatures are 112 bytes and take 4,253 verify steps. \
-    Sound for n = 3f + 3 <= 258 at 32,768 views.",
+    Sound for n = 3f + 3 up to at least 258 at 32,768 views.",
     S3W2048Compact,
     6,
     2048,
@@ -281,8 +282,8 @@ define_profile!(
 );
 define_profile!(
     "Unstretched g >= 3 profile with 8 chains of W = 512, 60-bit words and a 2^-40 split margin. \
-    Signatures are 144 bytes and take 1,344 verify steps. Sound for n = 3f + 3 <= 258 at 32,768 \
-    views.",
+    Signatures are 144 bytes and take 1,344 verify steps. Sound for n = 3f + 3 up to at least 258 \
+    at 32,768 views.",
     S3W512K1Compact,
     8,
     512,
@@ -295,8 +296,8 @@ define_profile!(
 );
 define_profile!(
     "Unstretched g >= 3 profile with 9 chains of W = 1024, 72-bit words and a 2^-64 split margin. \
-    Signatures are 160 bytes and take 1,929 verify steps. Sound for n = 3f + 3 <= 258 at 32,768 \
-    views.",
+    Signatures are 160 bytes and take 1,929 verify steps. Sound for n = 3f + 3 up to at least 258 \
+    at 32,768 views.",
     S3W1024K1,
     9,
     1024,
@@ -310,7 +311,7 @@ define_profile!(
 define_profile!(
     "Unstretched g >= 2 profile with 10 chains of W = 1024, 86-bit words and a 2^-64 split margin. \
     Signatures are 176 bytes and take 3,259 verify steps. Sound for n = 3f + 2 <= 191 or \
-    n = 3f + 3 <= 258 at 32,768 views.",
+    n = 3f + 3 up to at least 258 at 32,768 views.",
     S2W1024,
     10,
     1024,
@@ -324,7 +325,7 @@ define_profile!(
 define_profile!(
     "Stretched g >= 2 profile with 8 chains of W = 1024, 63-bit words, K = 16,384 stretching and a \
     2^-40 split margin. Signatures are 144 bytes and take 1,731 verify steps. Sound for \
-    n = 3f + 2 <= 134 or n = 3f + 3 <= 258 at 32,768 views.",
+    n = 3f + 2 <= 134 or n = 3f + 3 up to at least 258 at 32,768 views.",
     S2W1024Compact,
     8,
     1024,
@@ -399,8 +400,8 @@ impl<H: StretchFamily, P: Parameters> QuorumVariant for Sugar<H, P> {
         soundness::is_sound(
             participants,
             slots,
-            const { NonZeroU32::new(P::WORD_BITS).expect("WORD_BITS must be at least one") },
-            const { NonZeroU32::new(P::STRETCH_STEPS).expect("STRETCH_STEPS must be at least one") },
+            const { NonZeroU32::new(P::WORD_BITS).expect("WORD_BITS must be non-zero") },
+            const { NonZeroU32::new(P::STRETCH_STEPS).expect("STRETCH_STEPS must be non-zero") },
             P::MIN_OVERLAP,
             P::SPLIT_MARGIN_BITS,
         )
@@ -724,9 +725,11 @@ pub struct PreparedKey<V: Variant> {
     /// Per-epoch randomizer label bound to this key.
     #[zeroize(skip)]
     label: Label,
+
     /// One-time key counter bound to this key.
     #[zeroize(skip)]
     counter: u64,
+
     /// Public key derived from the salt and chain tips.
     #[zeroize(skip)]
     public_key: PublicKey<V>,
@@ -747,10 +750,10 @@ impl<V: Variant> PreparedKey<V> {
         counter: u64,
         table: Option<&mut [u32]>,
     ) -> (Zeroizing<[u8; MAX_N]>, PublicKey<V>) {
+        // Derive the secret salt, per-key tweak and secret chain starts.
         let n = V::N;
         let l = V::L;
         let max_pos = (V::W - 1) as u32;
-
         let salt = derive_salt::<V>(seed, &label, counter);
         let key = derive_key_tweak::<V::Hasher>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
@@ -769,6 +772,7 @@ impl<V: Variant> PreparedKey<V> {
         starts.zeroize();
         chains::run::<V::Hash>(&mut jobs[..l], n, table.map(|t| (t, l)));
 
+        // Commit the salt and finished chain tips to the one-time public key.
         let mut tips = [[0u8; MAX_N]; MAX_L];
         for i in 0..l {
             tips[i] = jobs[i].val;
@@ -873,6 +877,7 @@ impl<V: Variant> PreparedKey<V> {
         counter: u64,
         stretched_digest: &[u8; DIGEST_LEN],
     ) -> Signature<V> {
+        // Derive the salt, signing positions and secret chain starts.
         let n = V::N;
         let l = V::L;
         let salt = derive_salt::<V>(seed, &label, counter);
@@ -884,7 +889,6 @@ impl<V: Variant> PreparedKey<V> {
             &salt[..n],
             &mut positions[..l],
         );
-
         let key = derive_key_tweak::<V::Hasher>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
         derive_chain_starts::<V>(seed, &label, counter, &mut starts);
@@ -934,6 +938,7 @@ impl<V: Variant> PreparedKey<V> {
 
     /// Consumes this one-time key and signs `stretched_digest` from the precomputed table.
     pub fn sign(self, stretched_digest: &[u8; DIGEST_LEN]) -> Signature<V> {
+        // Map the stretched digest and committed salt to one signing position per chain.
         let n = V::N;
         let l = V::L;
         let words = n / 4;
@@ -986,12 +991,12 @@ pub fn recover_public_key<V: Variant>(
     stretched_digest: &[u8; DIGEST_LEN],
     signature: &Signature<V>,
 ) -> PublicKey<V> {
+    // Split the revealed salt and chain nodes, then map the digest to chain positions.
     let n = V::N;
     let l = V::L;
     let max_pos = (V::W - 1) as u32;
     let sig_bytes = signature.as_ref();
     let (salt, nodes) = sig_bytes.split_at(n);
-
     let mut positions = [0u16; MAX_L];
     derive_positions::<V>(&label, counter, stretched_digest, salt, &mut positions[..l]);
 
@@ -1011,6 +1016,7 @@ pub fn recover_public_key<V: Variant>(
     }
     chains::run::<V::Hash>(&mut jobs[..l], n, None);
 
+    // Commit the salt and recovered chain tips to a candidate public key.
     let mut tips = [[0u8; MAX_N]; MAX_L];
     for i in 0..l {
         tips[i] = jobs[i].val;
@@ -1099,7 +1105,7 @@ pub fn verify_batch<V: Variant>(items: &[BatchItem<'_, V>]) -> Vec<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LABEL_LEN, TreeLayout};
+    use crate::{LABEL_LEN, TreeLayout, consensus::parameters};
     use commonware_codec::Encode as _;
     use commonware_utils::TestRng;
     use rand_core::Rng as _;
@@ -1120,7 +1126,7 @@ mod tests {
     #[case::b3_s3w512_k1_compact(PhantomData::<SugarBlake3S3W512K1Compact>, 144usize)]
     // BLAKE3 S3W1024K1 unstretched profile (160-byte signature).
     #[case::b3_s3w1024_k1(PhantomData::<SugarBlake3S3W1024K1>, 160usize)]
-    // BLAKE3 S2W1024 g >= 2 stretched profile (176-byte signature).
+    // BLAKE3 S2W1024 g >= 2 unstretched profile (176-byte signature).
     #[case::b3_s2w1024(PhantomData::<SugarBlake3S2W1024>, 176usize)]
     // BLAKE3 S2W1024Compact g >= 2 stretched profile (144-byte signature).
     #[case::b3_s2w1024_compact(PhantomData::<SugarBlake3S2W1024Compact>, 144usize)]
@@ -1132,14 +1138,13 @@ mod tests {
     #[case::sha3_s3w512_k1_compact(PhantomData::<SugarSha3S3W512K1Compact>, 144usize)]
     // SHA3-256 S3W1024 stretched profile (144-byte signature).
     #[case::sha3_s3w1024(PhantomData::<SugarSha3S3W1024>, 144usize)]
-    #[test]
     fn sign_verify_equivalence<V: Variant>(
         #[case] _variant: PhantomData<V>,
         #[case] expected_sig_size: usize,
     ) {
+        // Check encoded widths and sample deterministic key material.
         assert_eq!(PublicKey::<V>::SIZE, 16);
         assert_eq!(Signature::<V>::SIZE, expected_sig_size);
-
         let mut rng = TestRng::new(9090);
         let mut seed = [0u8; SEED_LEN];
         let mut label = [0u8; LABEL_LEN];
@@ -1257,9 +1262,9 @@ mod tests {
     /// Checks that encoded parameters differ between profiles and between tree layouts.
     #[test]
     fn parameters_distinguish_profiles_and_layouts() {
-        let a = crate::consensus::parameters::<SugarBlake3S3W1024, TreeLayout<64, 0>>();
-        let b = crate::consensus::parameters::<SugarBlake3S2W1024Compact, TreeLayout<64, 0>>();
-        let c = crate::consensus::parameters::<SugarBlake3S3W1024, TreeLayout<128, 0>>();
+        let a = parameters::<SugarBlake3S3W1024, TreeLayout<64, 0>>();
+        let b = parameters::<SugarBlake3S2W1024Compact, TreeLayout<64, 0>>();
+        let c = parameters::<SugarBlake3S3W1024, TreeLayout<128, 0>>();
         assert_ne!(a.as_ref(), b.as_ref());
         assert_ne!(a.as_ref(), c.as_ref());
         assert_ne!(b.as_ref(), c.as_ref());

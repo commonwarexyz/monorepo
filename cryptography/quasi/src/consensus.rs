@@ -3550,9 +3550,8 @@ mod tests {
     #[case::sha256_k1(PhantomData::<(SugarSha256S3W512K1Compact, SlotMajor64)>, 6, 2, 603)]
     // SHA3-256 unstretched g >= 3 profile.
     #[case::sha3_k1(PhantomData::<(SugarSha3S3W512K1Compact, SlotMajor64)>, 6, 2, 604)]
-    // BLAKE3 stretched g >= 2 profile.
+    // BLAKE3 unstretched g >= 2 profile.
     #[case::b3_s2(PhantomData::<(SugarBlake3S2W1024, SlotMajor64)>, 5, 2, 605)]
-    #[test]
     fn sugar_committee_roundtrips<V: QuorumVariant, E: EpochConfig>(
         #[case] _types: PhantomData<(V, E)>,
         #[case] n: usize,
@@ -3565,6 +3564,7 @@ mod tests {
     /// Pins encoded sizes for 65 of 96 validators over 4,096 slots and rejects a tampered salt.
     #[test]
     fn sugar_slot_major_sizes() {
+        // Sign slot 0 with a quorum of 65 validators and build both full and light certificates.
         let strategy = Sequential;
         let n = 96usize;
         let quorum = 65usize;
@@ -3575,7 +3575,6 @@ mod tests {
             tag: b"notarize",
             digest: Sha256Digest::from([0xbb; 32]),
         };
-
         let atts: Vec<Attestation<QuorumVerifier<EdPublicKey, SugarBlake3S3W1024, SlotMajor4096>>> =
             trees
                 .into_iter()
@@ -3616,6 +3615,7 @@ mod tests {
         assert_eq!(proof.encode().len(), 3_698);
         assert_eq!(light.encode().len(), 13_338);
 
+        // Verify the light certificate against the epoch commitment.
         let lc =
             LightClientVerifier::<EdPublicKey, SugarBlake3S3W1024, SlotMajor4096, TestNs>::new(
                 ns,
@@ -3654,6 +3654,7 @@ mod tests {
     /// certificate.
     #[test]
     fn sugar_mixed_slots_rejected() {
+        // Open five signers and a verifier over a 6-validator committee.
         let strategy = Sequential;
         let ns = b"sugar-mixed-slot";
         let (p, trees) =
