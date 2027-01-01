@@ -3,7 +3,7 @@
 use crate::{
     fn_dsa::{
         DOMAIN_NONE, FN_DSA_LOGN_512, FN_DSA_LOGN_1024, HASH_ID_EXTMU, compute_mu_start,
-        kgen::KeyPairGenerator, sign::SigningKey, sign_key_size, signature_size,
+        kgen::KeyPairGenerator, shake::SHAKE256, sign::SigningKey, sign_key_size, signature_size,
         vrfy::VerifyingKey, vrfy_key_size,
     },
     simd::{
@@ -13,13 +13,13 @@ use crate::{
     },
 };
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, sync::Arc, vec};
+use alloc::{sync::Arc, vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
     FixedSize, Read, ReadExt, Write, varint::MAX_U64_VARINT_SIZE,
 };
-use commonware_cryptography::{Secret, Signer, Verifier};
+use commonware_cryptography::{Secret, Signer, Verifier, secret::WipeOnDrop};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_utils::{Array, Span, sequence::FixedBytes};
@@ -33,7 +33,7 @@ use core::{
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::sync::Arc;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing, optimization_barrier};
 
 const SEED_LENGTH: usize = 32;
 
@@ -77,7 +77,7 @@ mod private {
         type Generator: KeyPairGenerator;
 
         /// fn-dsa signer for this degree.
-        type SigningKey: SigningKey + Clone + Send + Sync;
+        type SigningKey: SigningKey + Send + Sync;
 
         /// fn-dsa verifier for this degree.
         type VerifyingKey: VerifyingKey + Send + Sync;
@@ -121,16 +121,19 @@ impl private::Sealed for FnDsa1024 {
 /// The encoding is the 32 byte seed. Decoding expands it once, and clones share the expansion.
 #[derive(Clone)]
 pub struct PrivateKey<V: Variant> {
-    keys: Arc<Keys<V>>,
+    keys: Arc<Secret<Keys<V>>>,
 }
 
 /// Keys expanded from one seed.
+///
+/// They stay in the block of one [Secret], which wipes all of it, also the bytes between the
+/// fields. The pointer in the public key leads to public values only.
 struct Keys<V: Variant> {
     /// Seed retained for private key encoding.
     seed: Secret<[u8; SEED_LENGTH]>,
 
-    /// Expanded signing state. The production signer clears the basis and LDL tree on drop.
-    signer: Box<V::SigningKey>,
+    /// Expanded signing state.
+    signer: V::SigningKey,
 
     /// Derived public key shared by all clones.
     public_key: PublicKey<V>,
@@ -139,24 +142,49 @@ struct Keys<V: Variant> {
 impl<V: Variant> PrivateKey<V> {
     /// Expands `seed` with fn-dsa's key generation.
     fn expand(seed: &[u8; SEED_LENGTH]) -> Self {
-        // The generator zeroizes its buffers when it drops
         let mut signing_key = Zeroizing::new(vec![0u8; sign_key_size(V::LOGN)]);
         let mut public_key = vec![0u8; vrfy_key_size(V::LOGN)];
         V::Generator::default().keygen(V::LOGN, seed, &mut signing_key, &mut public_key);
-
-        // Moving the signer out of `decode` can leave a copy on the stack
-        let signer = Box::new(
-            V::SigningKey::decode(&signing_key)
-                .expect("fn-dsa must decode a signing key it generated"),
-        );
         let public_key = PublicKey::decode(public_key)
             .expect("fn-dsa must generate a well formed public key of its degree");
+
+        // Expand the key where it stays, because a move would leave a copy behind.
+        let mut keys = Secret::new(Keys {
+            seed: Secret::new(*seed),
+            signer: V::SigningKey::blank(),
+            public_key,
+        });
+        keys.expose_mut(|keys: &mut Keys<V>| keys.signer.load(&signing_key))
+            .expect("fn-dsa must decode a signing key it generated");
         Self {
-            keys: Arc::new(Keys {
-                seed: Secret::new(*seed),
-                signer,
-                public_key,
-            }),
+            keys: Arc::new(keys),
+        }
+    }
+
+    /// Signs with blank working values, and wipes them on return and unwind.
+    fn sign_with(&self, scratch: &mut MuScratch, namespace: &[u8], msg: &[u8]) -> Signature<V> {
+        let mut scratch = WipeOnDrop::new(scratch);
+        let mut signature = vec![0u8; Signature::<V>::SIZE];
+        self.keys.expose(|keys| {
+            compute_union_mu(
+                &mut scratch,
+                keys.public_key.verifier.hashed_key(),
+                namespace,
+                msg,
+            );
+            keys.signer
+                .sign_shared(
+                    &RND,
+                    &DOMAIN_NONE,
+                    &HASH_ID_EXTMU,
+                    &scratch.mu,
+                    &mut signature,
+                )
+                .expect("fn-dsa must sign with a key it generated");
+        });
+        Signature {
+            raw: signature.into(),
+            _variant: PhantomData,
         }
     }
 }
@@ -168,23 +196,11 @@ impl<V: Variant> Signer for PrivateKey<V> {
     type PublicKey = PublicKey<V>;
 
     fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
-        let mu = compute_union_mu(self.keys.public_key.verifier.hashed_key(), namespace, msg);
-
-        // Each signature has its own scratch buffers. They are wiped on drop, but the compiler may
-        // leave copies of derived seeds on the stack.
-        let mut signature = vec![0u8; Signature::<V>::SIZE];
-        self.keys
-            .signer
-            .sign_shared(&RND, &DOMAIN_NONE, &HASH_ID_EXTMU, &mu, &mut signature)
-            .expect("fn-dsa must sign with a key it generated");
-        Signature {
-            raw: signature.into(),
-            _variant: PhantomData,
-        }
+        self.sign_with(&mut MuScratch::blank(), namespace, msg)
     }
 
     fn public_key(&self) -> Self::PublicKey {
-        self.keys.public_key.clone()
+        self.keys.expose(|keys| keys.public_key.clone())
     }
 }
 
@@ -198,7 +214,8 @@ impl<V: Variant> Random for PrivateKey<V> {
 
 impl<V: Variant> Write for PrivateKey<V> {
     fn write(&self, buf: &mut impl BufMut) {
-        self.keys.seed.expose(|seed| seed.write(buf));
+        self.keys
+            .expose(|keys| keys.seed.expose(|seed| seed.write(buf)));
     }
 }
 
@@ -217,7 +234,8 @@ impl<V: Variant> FixedSize for PrivateKey<V> {
 
 impl<V: Variant> PartialEq for PrivateKey<V> {
     fn eq(&self, other: &Self) -> bool {
-        self.keys.seed == other.keys.seed
+        self.keys
+            .expose(|keys| other.keys.expose(|other| keys.seed == other.seed))
     }
 }
 
@@ -225,7 +243,7 @@ impl<V: Variant> Eq for PrivateKey<V> {}
 
 impl<V: Variant> Debug for PrivateKey<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("PrivateKey").field(&self.keys.seed).finish()
+        f.debug_tuple("PrivateKey").field(&*self.keys).finish()
     }
 }
 
@@ -243,22 +261,45 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for PrivateKey<V> {
     }
 }
 
+/// The hash of a message and its state. A message can be secret, so a signer wipes them.
+#[cfg_attr(test, derive(PartialEq))]
+struct MuScratch {
+    hash: SHAKE256,
+    mu: [u8; 64],
+}
+
+impl MuScratch {
+    /// The values before a hash.
+    const fn blank() -> Self {
+        Self {
+            hash: SHAKE256::new(),
+            mu: [0; 64],
+        }
+    }
+}
+
+impl Zeroize for MuScratch {
+    fn zeroize(&mut self) {
+        *self = Self::blank();
+        optimization_barrier(self);
+    }
+}
+
 /// Streams `union_unique(namespace, msg)` directly into FN-DSA's `mu` SHAKE256 digest without
-/// allocating an intermediate message buffer.
-fn compute_union_mu(hashed_key: &[u8; 64], namespace: &[u8], msg: &[u8]) -> [u8; 64] {
+/// allocating an intermediate message buffer. `scratch` must be blank and receives the digest.
+fn compute_union_mu(scratch: &mut MuScratch, hashed_key: &[u8; 64], namespace: &[u8], msg: &[u8]) {
     let mut len_buf = [0u8; MAX_U64_VARINT_SIZE];
     let mut cursor = &mut len_buf[..];
     namespace.len().write(&mut cursor);
     let len_bytes = MAX_U64_VARINT_SIZE - cursor.len();
 
-    let mut sh = compute_mu_start(hashed_key, &DOMAIN_NONE);
-    sh.inject(&len_buf[..len_bytes]);
-    sh.inject(namespace);
-    sh.inject(msg);
-    sh.flip();
-    let mut mu = [0u8; 64];
-    sh.extract(&mut mu);
-    mu
+    let MuScratch { hash, mu } = scratch;
+    compute_mu_start(hash, hashed_key, &DOMAIN_NONE);
+    hash.inject(&len_buf[..len_bytes]);
+    hash.inject(namespace);
+    hash.inject(msg);
+    hash.flip();
+    hash.extract(mu);
 }
 
 /// FN-DSA public key of the parameter set `V`.
@@ -310,7 +351,7 @@ impl<V: Variant> Hash for PublicKey<V> {
 
 impl<V: Variant> From<PrivateKey<V>> for PublicKey<V> {
     fn from(value: PrivateKey<V>) -> Self {
-        value.keys.public_key.clone()
+        value.public_key()
     }
 }
 
@@ -320,9 +361,10 @@ impl<V: Variant> Verifier for PublicKey<V> {
     type Signature = Signature<V>;
 
     fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Self::Signature) -> bool {
-        let mu = compute_union_mu(self.verifier.hashed_key(), namespace, msg);
+        let mut hash = MuScratch::blank();
+        compute_union_mu(&mut hash, self.verifier.hashed_key(), namespace, msg);
         self.verifier
-            .verify(sig.raw.as_ref(), &DOMAIN_NONE, &HASH_ID_EXTMU, &mu)
+            .verify(sig.raw.as_ref(), &DOMAIN_NONE, &HASH_ID_EXTMU, &hash.mu)
     }
 }
 
@@ -1023,8 +1065,20 @@ mod tests {
                 &HASH_ID_RAW,
                 &union_unique(ns, msg),
             );
-            assert_eq!(compute_union_mu(&hashed_key, ns, msg), expected);
+            let mut scratch = MuScratch::blank();
+            compute_union_mu(&mut scratch, &hashed_key, ns, msg);
+            assert_eq!(scratch.mu, expected);
         }
+    }
+
+    /// The hash of a message that was signed must not stay.
+    #[test]
+    fn signing_wipes_the_message_hash() {
+        let key = PrivateKey::<FnDsa512>::random(TestRng::new(0));
+        let mut scratch = MuScratch::blank();
+        let signature = key.sign_with(&mut scratch, NAMESPACE, MESSAGE);
+        assert!(scratch == MuScratch::blank());
+        assert_eq!(signature, key.sign(NAMESPACE, MESSAGE));
     }
 
     #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

@@ -7,6 +7,7 @@
 use super::PRNG;
 use commonware_cryptography_keccak as keccak;
 use commonware_simd::dispatch;
+use zeroize::{Zeroize, optimization_barrier};
 
 macro_rules! sha3_impl {
     ($typename:ident, $size:expr) => {
@@ -127,8 +128,9 @@ impl<const SZ: usize> SHA3Core<SZ> {
 /// be extracted with the `extract()` method. The `reset()` method sets
 /// back the instance to its starting state (input mode, and empty).
 ///
-/// Instances are cloneable, which captures the current engine state.
-#[derive(Clone, Copy, Debug)]
+/// An instance has no destructor, because verification uses it too. An owner that hashes a secret
+/// zeroizes it.
+#[cfg_attr(test, derive(PartialEq))]
 pub struct SHAKE<const SZ: usize> {
     state: [u64; keccak::WORDS],
     ptr: usize,
@@ -152,7 +154,7 @@ impl<const SZ: usize> SHAKE<SZ> {
     const RATE: usize = 200 - (SZ >> 2);
 
     /// Create a new instance.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             state: [0; keccak::WORDS],
             ptr: 0,
@@ -230,12 +232,19 @@ impl<const SZ: usize> SHAKE<SZ> {
     }
 }
 
+impl<const SZ: usize> Zeroize for SHAKE<SZ> {
+    fn zeroize(&mut self) {
+        *self = Self::new();
+        optimization_barrier(self);
+    }
+}
+
 /// PRNG based on SHAKE256.
 ///
 /// This is just a wrapper SHAKE256 itself, with an extra buffer to speed
 /// up common usage. 16-bit and 64-bit words are obtained from the
 /// corresponding number of bytes, interpreted in little-endian order.
-#[derive(Copy, Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct SHAKE256_PRNG {
     sh: SHAKE256,
     buf: [u8; 136],
@@ -249,16 +258,27 @@ impl SHAKE256_PRNG {
     }
 }
 
+impl Zeroize for SHAKE256_PRNG {
+    fn zeroize(&mut self) {
+        *self = Self::blank();
+        optimization_barrier(self);
+    }
+}
+
 impl PRNG for SHAKE256_PRNG {
-    fn new(seed: &[u8]) -> Self {
-        let mut sh = SHAKE256::new();
-        sh.inject(seed);
-        sh.flip();
+    fn blank() -> Self {
         Self {
-            sh,
+            sh: SHAKE256::new(),
             buf: [0u8; 136],
             ptr: 136,
         }
+    }
+
+    fn seed(&mut self, seed: &[u8]) {
+        self.sh.reset();
+        self.sh.inject(seed);
+        self.sh.flip();
+        self.ptr = self.buf.len();
     }
 
     #[inline]
@@ -321,6 +341,23 @@ impl PRNG for SHAKE256_PRNG {
 mod tests {
     use super::*;
     use commonware_formatting::from_hex;
+
+    // A PRNG must lose its state when it is wiped, and a new seed must replace all of it.
+    #[test]
+    fn prng_wipes_and_reseeds() {
+        let mut prng = SHAKE256_PRNG::new(b"first");
+        prng.next_u8();
+        prng.zeroize();
+        assert!(prng == SHAKE256_PRNG::blank());
+
+        let [mut expected, mut output] = [[0u8; 200]; 2];
+        SHAKE256_PRNG::new(b"second").next_bytes(&mut expected);
+        prng.seed(b"first");
+        prng.next_u64();
+        prng.seed(b"second");
+        prng.next_bytes(&mut output);
+        assert_eq!(output, expected);
+    }
 
     fn inner_shake<const SZ: usize>(kat: &[&str]) {
         for i in 0..(kat.len() >> 1) {

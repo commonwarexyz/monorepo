@@ -60,6 +60,18 @@
 //! treats as a conflicting vote. A change that alters key generation changes public keys, and
 //! every key it changes must be registered again.
 //!
+//! # Zeroization
+//!
+//! Clones of a private key share one expansion, and the last clone to drop zeroizes it with the seed.
+//!
+//! Key generation and signing zeroize the buffers that hold the seed, the basis, hash states, the
+//! sampler, and the values of every attempt, on every way out. Nothing of a rejected attempt reaches
+//! the signature that the signer returns. A message can be secret, so signing makes no copy of it and
+//! also zeroizes its hash. Verification treats the message as public and leaves its hash on the stack.
+//!
+//! Vectors that a kernel works on, temporaries that the compiler spills on the stack and values left
+//! in registers are not cleared.
+//!
 //! # Example
 //! ```rust
 //! # #[cfg(not(any(

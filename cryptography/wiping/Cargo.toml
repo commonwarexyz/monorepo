@@ -18,6 +18,7 @@ commonware-cryptography-aes.workspace = true
 commonware-cryptography-blake3 = { workspace = true, features = ["std"] }
 commonware-cryptography-curve25519 = { workspace = true, features = ["std"] }
 commonware-cryptography-faest = { workspace = true, features = ["std"] }
+commonware-cryptography-fn-dsa = { workspace = true, features = ["std"] }
 commonware-cryptography-keccak = { workspace = true, features = ["std"] }
 commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
 commonware-cryptography-ml-kem = { workspace = true, features = ["std"] }

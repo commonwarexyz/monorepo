@@ -28,7 +28,7 @@
 //!
 //! Key generation accepts a 32-byte seed and signing accepts 40 bytes of `rnd`. The module takes
 //! these bytes directly and has no `rand_core` interface. Signing keys retain a precomputed basis.
-//! The default `SigningKey::sign_shared` signs with a clone.
+//! `SigningKey::load` decodes a key into an instance that its owner keeps in one place.
 //!
 //! The SIMD kernels share the key decoder, `kgen` and `sign` helpers, the bits of `FLR` and the
 //! `INV_SIGMA` table through crate-local visibility. The transform roots for signature
@@ -42,8 +42,9 @@
 //! # Local conventions
 //!
 //! The small `FLR` add and multiply routines request inlining. `SHAKE::extract` copies aligned
-//! output in whole words and the `SHAKE256_PRNG` reads are inline. The PRNG trait's `Copy` bound
-//! also implies `Clone`.
+//! output in whole words and the `SHAKE256_PRNG` reads are inline. Values with a `blank` function
+//! start as zeros, are filled in place and are zeroized by their owner. SHAKE engines and `PRNG`
+//! instances cannot be copied.
 //!
 //! Tests use [`commonware_formatting::from_hex`] and compare the value, reference and assignment
 //! forms of `FLR` operators. The vendored code follows workspace formatting with the lint
@@ -81,6 +82,7 @@ pub mod vrfy;
 mod tests;
 
 use shake::SHAKE256;
+use zeroize::Zeroize;
 
 /// Symbolic constant for FN-DSA with degree 512 (`logn = 9`).
 pub const FN_DSA_LOGN_512: u32 = 9;
@@ -287,8 +289,8 @@ pub fn compute_mu(
 ///  - `hashed_vrfy_key`:  SHAKE256 hash of public (verifying) key (64 bytes)
 ///  - `ctx`:              domain separation context
 ///
-/// Returned value is a newly initialized SHAKE256 context, with the hashed
-/// public key and context string already injected. The caller should then
+/// The caller provides a new SHAKE256 context, which receives the hashed
+/// public key and context string. The caller should then
 /// inject the message itself into the SHAKE256 instance, and then obtain
 /// from it a 64-byte output, which is the `mu` value. The message
 /// representative `mu` can be used as input message to the signing and
@@ -297,35 +299,53 @@ pub fn compute_mu(
 /// `hashed_vrfykey_from_signkey()` and `hashed_vrfykey_from_vrfykey()`
 /// for functions that can yield that value from the signing and verifying
 /// keys, respectively.
-pub fn compute_mu_start(hashed_vrfy_key: &[u8], ctx: &DomainContext) -> SHAKE256 {
+pub fn compute_mu_start(sh: &mut SHAKE256, hashed_vrfy_key: &[u8], ctx: &DomainContext) {
     assert!(hashed_vrfy_key.len() == 64);
     assert!(ctx.0.len() <= 255);
-    let mut sh = SHAKE256::new();
     sh.inject(hashed_vrfy_key);
     sh.inject(&[0u8]);
     sh.inject(&[ctx.0.len() as u8]);
     sh.inject(ctx.0);
-    sh
+}
+
+/// Working values of [hash_to_point].
+#[cfg_attr(test, derive(PartialEq))]
+pub struct PointHash {
+    sh: SHAKE256,
+    buf: [u8; 136],
+}
+
+impl PointHash {
+    /// The values before a hash.
+    pub const fn blank() -> Self {
+        Self {
+            sh: SHAKE256::new(),
+            buf: [0u8; 136],
+        }
+    }
 }
 
 /// Hash a message into a polynomial modulo q = 12289.
 ///
 /// Parameters are:
 ///
+///  - `hash`:             working values, which must be blank
 ///  - `nonce`:            40-byte random nonce
 ///  - `mu`:               message representative (64 bytes)
-pub fn hash_to_point(nonce: &[u8], mu: &[u8], c: &mut [u16]) {
+///
+/// The nonce of a rejected signature is never published, so the signer
+/// wipes the working values.
+pub fn hash_to_point(hash: &mut PointHash, nonce: &[u8], mu: &[u8], c: &mut [u16]) {
     assert!(nonce.len() == 40);
     assert!(mu.len() == 64);
-    let mut sh = SHAKE256::new();
+    let PointHash { sh, buf } = hash;
     sh.inject(nonce);
     sh.inject(mu);
     sh.flip();
-    let mut buf = [0u8; 136];
     let mut i = 0;
     let len = c.len();
     while i < len {
-        sh.extract(&mut buf);
+        sh.extract(buf);
         for pair in buf.chunks_exact(2) {
             let w = u16::from_le_bytes([pair[0], pair[1]]);
             if w < 61445 {
@@ -349,13 +369,22 @@ pub fn hash_to_point(nonce: &[u8], mu: &[u8], c: &mut [u16]) {
 /// indistinguishable from uniform randomness up to exhaustive enumeration
 /// of the possible values of the seed.
 ///
-/// `PRNG` instances must also implement `Copy` and `Clone` so that they
-/// may be embedded in clonable structures. This implies that copying a
-/// `PRNG` instance is supposed to clone its internal state, and the copy
-/// will output the same values as the original.
-pub trait PRNG: Copy {
+/// The state of a `PRNG` is as secret as its seed. Its owner seeds it in
+/// place and zeroizes it.
+pub trait PRNG: Sized + Zeroize {
+    /// An instance without a seed.
+    fn blank() -> Self;
+
+    /// Starts over with the provided seed.
+    fn seed(&mut self, seed: &[u8]);
+
     /// Create a new instance over the provided seed.
-    fn new(seed: &[u8]) -> Self;
+    fn new(seed: &[u8]) -> Self {
+        let mut prng = Self::blank();
+        prng.seed(seed);
+        prng
+    }
+
     /// Get the next byte from the PRNG.
     fn next_u8(&mut self) -> u8;
     /// Get the 16-bit value from the PRNG.

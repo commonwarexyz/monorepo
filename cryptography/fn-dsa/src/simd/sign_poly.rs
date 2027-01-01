@@ -3,13 +3,83 @@
 //! [UseVectorFlr] selects profiles with a leading-zero count per 64-bit lane. Both paths must round
 //! each intermediate value as in the scalar signing polynomial operations.
 
-use super::flr::{UseVectorFlr, flc_mul, flr_add, flr_div, flr_half, flr_mul, flr_neg, flr_sub};
+use super::{
+    Buffer,
+    flr::{UseVectorFlr, flc_mul, flr_add, flr_div, flr_half, flr_mul, flr_neg, flr_sub},
+};
 use crate::fn_dsa::sign::{flr::FLR, poly::GM};
+use commonware_cryptography::secret::WipeOnDrop;
 use commonware_simd::Simd;
-use zeroize::Zeroize;
 
 /// Maximum number of butterflies gathered into a single vector.
 const MAX_U64_LANES: usize = 8;
+
+/// Lanes of up to eight vectors in memory.
+type Lanes = Buffer<[u64; MAX_U64_LANES], 8>;
+
+/// Stage `lm` of [fft] with butterflies of several blocks in one vector.
+#[inline(always)]
+fn fft_adjacent<S: Simd>(simd: S, logn: u32, lm: u32, f: &mut [u64], lanes: &mut Lanes) {
+    const { assert!(S::U64_LANES <= MAX_U64_LANES) };
+    let mut lanes = WipeOnDrop::new(lanes);
+    let [x_re_b, x_im_b, y_re_b, y_im_b, o1_re, o1_im, o2_re, o2_im] = &mut lanes.0;
+    let mut s_re_b = [0u64; MAX_U64_LANES];
+    let mut s_im_b = [0u64; MAX_U64_LANES];
+    let hn = 1usize << (logn - 1);
+    let m = 1usize << lm;
+    let hm = m >> 1;
+    let t = 1usize << (logn - lm);
+    let ht = t >> 1;
+    let blocks_per_vec = S::U64_LANES / ht;
+
+    let mut i_base = 0;
+    while i_base < hm {
+        let mut lane = 0;
+        for b in 0..blocks_per_vec {
+            let i = i_base + b;
+            let j0 = i * t;
+            let sr = GM[(m + i) << 1].0;
+            let si = GM[((m + i) << 1) + 1].0;
+            for j in 0..ht {
+                let j1 = j0 + j;
+                let j2 = j1 + ht;
+                x_re_b[lane] = f[j1];
+                x_im_b[lane] = f[j1 + hn];
+                y_re_b[lane] = f[j2];
+                y_im_b[lane] = f[j2 + hn];
+                s_re_b[lane] = sr;
+                s_im_b[lane] = si;
+                lane += 1;
+            }
+        }
+        let vx_re = simd.u64_load(x_re_b);
+        let vx_im = simd.u64_load(x_im_b);
+        let vy_re = simd.u64_load(y_re_b);
+        let vy_im = simd.u64_load(y_im_b);
+        let vs_re = simd.u64_load(&s_re_b);
+        let vs_im = simd.u64_load(&s_im_b);
+        let (vz_re, vz_im) = flc_mul(simd, vy_re, vy_im, vs_re, vs_im);
+        simd.u64_store(flr_add(simd, vx_re, vz_re), o1_re);
+        simd.u64_store(flr_add(simd, vx_im, vz_im), o1_im);
+        simd.u64_store(flr_sub(simd, vx_re, vz_re), o2_re);
+        simd.u64_store(flr_sub(simd, vx_im, vz_im), o2_im);
+
+        let mut lane = 0;
+        for b in 0..blocks_per_vec {
+            let j0 = (i_base + b) * t;
+            for j in 0..ht {
+                let j1 = j0 + j;
+                let j2 = j1 + ht;
+                f[j1] = o1_re[lane];
+                f[j1 + hn] = o1_im[lane];
+                f[j2] = o2_re[lane];
+                f[j2 + hn] = o2_im[lane];
+                lane += 1;
+            }
+        }
+        i_base += blocks_per_vec;
+    }
+}
 
 /// Forward FFT in place on `f[..1 << logn]` (normal -> FFT representation).
 #[inline(always)]
@@ -49,74 +119,7 @@ pub(crate) fn fft<S: Simd>(simd: S, logn: u32, f: &mut [u64]) {
         } else if vector && hm * ht >= lanes {
             // Adjacent blocks supply enough butterflies to fill a vector when the stride within a
             // block is too small.
-            const { assert!(S::U64_LANES <= MAX_U64_LANES) };
-            let blocks_per_vec = lanes / ht;
-            let mut x_re_b = [0u64; MAX_U64_LANES];
-            let mut x_im_b = [0u64; MAX_U64_LANES];
-            let mut y_re_b = [0u64; MAX_U64_LANES];
-            let mut y_im_b = [0u64; MAX_U64_LANES];
-            let mut s_re_b = [0u64; MAX_U64_LANES];
-            let mut s_im_b = [0u64; MAX_U64_LANES];
-            let mut o1_re = [0u64; MAX_U64_LANES];
-            let mut o1_im = [0u64; MAX_U64_LANES];
-            let mut o2_re = [0u64; MAX_U64_LANES];
-            let mut o2_im = [0u64; MAX_U64_LANES];
-
-            let mut i_base = 0;
-            while i_base < hm {
-                let mut lane = 0;
-                for b in 0..blocks_per_vec {
-                    let i = i_base + b;
-                    let j0 = i * t;
-                    let sr = GM[(m + i) << 1].0;
-                    let si = GM[((m + i) << 1) + 1].0;
-                    for j in 0..ht {
-                        let j1 = j0 + j;
-                        let j2 = j1 + ht;
-                        x_re_b[lane] = f[j1];
-                        x_im_b[lane] = f[j1 + hn];
-                        y_re_b[lane] = f[j2];
-                        y_im_b[lane] = f[j2 + hn];
-                        s_re_b[lane] = sr;
-                        s_im_b[lane] = si;
-                        lane += 1;
-                    }
-                }
-                let vx_re = simd.u64_load(&x_re_b);
-                let vx_im = simd.u64_load(&x_im_b);
-                let vy_re = simd.u64_load(&y_re_b);
-                let vy_im = simd.u64_load(&y_im_b);
-                let vs_re = simd.u64_load(&s_re_b);
-                let vs_im = simd.u64_load(&s_im_b);
-                let (vz_re, vz_im) = flc_mul(simd, vy_re, vy_im, vs_re, vs_im);
-                simd.u64_store(flr_add(simd, vx_re, vz_re), &mut o1_re);
-                simd.u64_store(flr_add(simd, vx_im, vz_im), &mut o1_im);
-                simd.u64_store(flr_sub(simd, vx_re, vz_re), &mut o2_re);
-                simd.u64_store(flr_sub(simd, vx_im, vz_im), &mut o2_im);
-
-                let mut lane = 0;
-                for b in 0..blocks_per_vec {
-                    let j0 = (i_base + b) * t;
-                    for j in 0..ht {
-                        let j1 = j0 + j;
-                        let j2 = j1 + ht;
-                        f[j1] = o1_re[lane];
-                        f[j1 + hn] = o1_im[lane];
-                        f[j2] = o2_re[lane];
-                        f[j2 + hn] = o2_im[lane];
-                        lane += 1;
-                    }
-                }
-                i_base += blocks_per_vec;
-            }
-            x_re_b.zeroize();
-            x_im_b.zeroize();
-            y_re_b.zeroize();
-            y_im_b.zeroize();
-            o1_re.zeroize();
-            o1_im.zeroize();
-            o2_re.zeroize();
-            o2_im.zeroize();
+            fft_adjacent(simd, logn, lm, f, &mut Lanes::blank());
         } else {
             let mut j0 = 0;
             for i in 0..hm {
@@ -372,6 +375,54 @@ pub(crate) fn poly_ldl_fft<S: Simd>(
     }
 }
 
+/// Vector part of [poly_split_fft]. Returns the number of points that it wrote.
+#[inline(always)]
+fn split_lanes<S: Simd>(
+    simd: S,
+    logn: u32,
+    f0: &mut [u64],
+    f1: &mut [u64],
+    f: &[u64],
+    buffer: &mut Lanes,
+) -> usize {
+    const { assert!(S::U64_LANES <= MAX_U64_LANES) };
+    let mut buffer = WipeOnDrop::new(buffer);
+    let [a_re_b, a_im_b, b_re_b, b_im_b, ..] = &mut buffer.0;
+    let mut s_re_b = [0u64; MAX_U64_LANES];
+    let mut s_im_b = [0u64; MAX_U64_LANES];
+    let hn = 1usize << (logn - 1);
+    let qn = hn >> 1;
+    let lanes = S::U64_LANES;
+    let mut i = 0;
+    while i + lanes <= qn {
+        for l in 0..lanes {
+            let k = i + l;
+            a_re_b[l] = f[k << 1];
+            a_im_b[l] = f[(k << 1) + hn];
+            b_re_b[l] = f[(k << 1) + 1];
+            b_im_b[l] = f[(k << 1) + 1 + hn];
+            s_re_b[l] = GM[(k + hn) << 1].0;
+            s_im_b[l] = (-GM[((k + hn) << 1) + 1]).0;
+        }
+        let a_re = simd.u64_load(a_re_b);
+        let a_im = simd.u64_load(a_im_b);
+        let b_re = simd.u64_load(b_re_b);
+        let b_im = simd.u64_load(b_im_b);
+        let s_re = simd.u64_load(&s_re_b);
+        let s_im = simd.u64_load(&s_im_b);
+
+        simd.u64_store(flr_half(simd, flr_add(simd, a_re, b_re)), &mut f0[i..]);
+        simd.u64_store(flr_half(simd, flr_add(simd, a_im, b_im)), &mut f0[i + qn..]);
+        let d_re = flr_sub(simd, a_re, b_re);
+        let d_im = flr_sub(simd, a_im, b_im);
+        let (u_re, u_im) = flc_mul(simd, d_re, d_im, s_re, s_im);
+        simd.u64_store(flr_half(simd, u_re), &mut f1[i..]);
+        simd.u64_store(flr_half(simd, u_im), &mut f1[i + qn..]);
+        i += lanes;
+    }
+    i
+}
+
 /// FFT split `f = f0(x^2) + x * f1(x^2)`.
 #[inline(always)]
 pub(crate) fn poly_split_fft<S: Simd>(
@@ -388,43 +439,7 @@ pub(crate) fn poly_split_fft<S: Simd>(
     let vector = simd.execute(UseVectorFlr);
     let mut i = 0;
     if vector && qn >= lanes {
-        const { assert!(S::U64_LANES <= MAX_U64_LANES) };
-        let mut a_re_b = [0u64; MAX_U64_LANES];
-        let mut a_im_b = [0u64; MAX_U64_LANES];
-        let mut b_re_b = [0u64; MAX_U64_LANES];
-        let mut b_im_b = [0u64; MAX_U64_LANES];
-        let mut s_re_b = [0u64; MAX_U64_LANES];
-        let mut s_im_b = [0u64; MAX_U64_LANES];
-        while i + lanes <= qn {
-            for l in 0..lanes {
-                let k = i + l;
-                a_re_b[l] = f[k << 1];
-                a_im_b[l] = f[(k << 1) + hn];
-                b_re_b[l] = f[(k << 1) + 1];
-                b_im_b[l] = f[(k << 1) + 1 + hn];
-                s_re_b[l] = GM[(k + hn) << 1].0;
-                s_im_b[l] = (-GM[((k + hn) << 1) + 1]).0;
-            }
-            let a_re = simd.u64_load(&a_re_b);
-            let a_im = simd.u64_load(&a_im_b);
-            let b_re = simd.u64_load(&b_re_b);
-            let b_im = simd.u64_load(&b_im_b);
-            let s_re = simd.u64_load(&s_re_b);
-            let s_im = simd.u64_load(&s_im_b);
-
-            simd.u64_store(flr_half(simd, flr_add(simd, a_re, b_re)), &mut f0[i..]);
-            simd.u64_store(flr_half(simd, flr_add(simd, a_im, b_im)), &mut f0[i + qn..]);
-            let d_re = flr_sub(simd, a_re, b_re);
-            let d_im = flr_sub(simd, a_im, b_im);
-            let (u_re, u_im) = flc_mul(simd, d_re, d_im, s_re, s_im);
-            simd.u64_store(flr_half(simd, u_re), &mut f1[i..]);
-            simd.u64_store(flr_half(simd, u_im), &mut f1[i + qn..]);
-            i += lanes;
-        }
-        a_re_b.zeroize();
-        a_im_b.zeroize();
-        b_re_b.zeroize();
-        b_im_b.zeroize();
+        i = split_lanes(simd, logn, f0, f1, f, &mut Lanes::blank());
     }
     while i < qn {
         let (a_re, a_im) = (FLR(f[i << 1]), FLR(f[(i << 1) + hn]));
@@ -437,6 +452,48 @@ pub(crate) fn poly_split_fft<S: Simd>(
         f1[i + qn] = (t_re * s_im + t_im * s_re).half().0;
         i += 1;
     }
+}
+
+/// Vector part of [poly_split_selfadj_fft]. Returns the number of points that it wrote.
+#[inline(always)]
+fn split_selfadj_lanes<S: Simd>(
+    simd: S,
+    logn: u32,
+    f0: &mut [u64],
+    f1: &mut [u64],
+    f: &[u64],
+    buffer: &mut Lanes,
+) -> usize {
+    const { assert!(S::U64_LANES <= MAX_U64_LANES) };
+    let mut buffer = WipeOnDrop::new(buffer);
+    let [a_re_b, b_re_b, ..] = &mut buffer.0;
+    let mut s_re_b = [0u64; MAX_U64_LANES];
+    let mut s_im_b = [0u64; MAX_U64_LANES];
+    let hn = 1usize << (logn - 1);
+    let qn = hn >> 1;
+    let lanes = S::U64_LANES;
+    let zero = simd.u64_splat(0);
+    let mut i = 0;
+    while i + lanes <= qn {
+        for l in 0..lanes {
+            let k = i + l;
+            a_re_b[l] = f[k << 1];
+            b_re_b[l] = f[(k << 1) + 1];
+            s_re_b[l] = GM[(k + hn) << 1].0;
+            s_im_b[l] = (-GM[((k + hn) << 1) + 1]).0;
+        }
+        let a_re = simd.u64_load(a_re_b);
+        let b_re = simd.u64_load(b_re_b);
+        let s_re = simd.u64_load(&s_re_b);
+        let s_im = simd.u64_load(&s_im_b);
+        simd.u64_store(flr_half(simd, flr_add(simd, a_re, b_re)), &mut f0[i..]);
+        simd.u64_store(zero, &mut f0[i + qn..]);
+        let t_re = flr_half(simd, flr_sub(simd, a_re, b_re));
+        simd.u64_store(flr_mul(simd, t_re, s_re), &mut f1[i..]);
+        simd.u64_store(flr_mul(simd, t_re, s_im), &mut f1[i + qn..]);
+        i += lanes;
+    }
+    i
 }
 
 /// Self-adjoint FFT split.
@@ -453,35 +510,9 @@ pub(crate) fn poly_split_selfadj_fft<S: Simd>(
     let qn = hn >> 1;
     let lanes = S::U64_LANES;
     let vector = simd.execute(UseVectorFlr);
-    let zero = simd.u64_splat(0);
     let mut i = 0;
     if vector && qn >= lanes {
-        const { assert!(S::U64_LANES <= MAX_U64_LANES) };
-        let mut a_re_b = [0u64; MAX_U64_LANES];
-        let mut b_re_b = [0u64; MAX_U64_LANES];
-        let mut s_re_b = [0u64; MAX_U64_LANES];
-        let mut s_im_b = [0u64; MAX_U64_LANES];
-        while i + lanes <= qn {
-            for l in 0..lanes {
-                let k = i + l;
-                a_re_b[l] = f[k << 1];
-                b_re_b[l] = f[(k << 1) + 1];
-                s_re_b[l] = GM[(k + hn) << 1].0;
-                s_im_b[l] = (-GM[((k + hn) << 1) + 1]).0;
-            }
-            let a_re = simd.u64_load(&a_re_b);
-            let b_re = simd.u64_load(&b_re_b);
-            let s_re = simd.u64_load(&s_re_b);
-            let s_im = simd.u64_load(&s_im_b);
-            simd.u64_store(flr_half(simd, flr_add(simd, a_re, b_re)), &mut f0[i..]);
-            simd.u64_store(zero, &mut f0[i + qn..]);
-            let t_re = flr_half(simd, flr_sub(simd, a_re, b_re));
-            simd.u64_store(flr_mul(simd, t_re, s_re), &mut f1[i..]);
-            simd.u64_store(flr_mul(simd, t_re, s_im), &mut f1[i + qn..]);
-            i += lanes;
-        }
-        a_re_b.zeroize();
-        b_re_b.zeroize();
+        i = split_selfadj_lanes(simd, logn, f0, f1, f, &mut Lanes::blank());
     }
     while i < qn {
         let a_re = FLR(f[i << 1]);
@@ -495,6 +526,54 @@ pub(crate) fn poly_split_selfadj_fft<S: Simd>(
     }
 }
 
+/// Vector part of [poly_merge_fft]. Returns the number of points that it wrote.
+#[inline(always)]
+fn merge_lanes<S: Simd>(
+    simd: S,
+    logn: u32,
+    f: &mut [u64],
+    f0: &[u64],
+    f1: &[u64],
+    buffer: &mut Lanes,
+) -> usize {
+    const { assert!(S::U64_LANES <= MAX_U64_LANES) };
+    let mut buffer = WipeOnDrop::new(buffer);
+    let [e_re, e_im, o_re, o_im, ..] = &mut buffer.0;
+    let mut s_re_b = [0u64; MAX_U64_LANES];
+    let mut s_im_b = [0u64; MAX_U64_LANES];
+    let hn = 1usize << (logn - 1);
+    let qn = hn >> 1;
+    let lanes = S::U64_LANES;
+    let mut i = 0;
+    while i + lanes <= qn {
+        for l in 0..lanes {
+            let k = i + l;
+            s_re_b[l] = GM[(k + hn) << 1].0;
+            s_im_b[l] = GM[((k + hn) << 1) + 1].0;
+        }
+        let a_re = simd.u64_load(&f0[i..]);
+        let a_im = simd.u64_load(&f0[i + qn..]);
+        let f1_re = simd.u64_load(&f1[i..]);
+        let f1_im = simd.u64_load(&f1[i + qn..]);
+        let s_re = simd.u64_load(&s_re_b);
+        let s_im = simd.u64_load(&s_im_b);
+        let (b_re, b_im) = flc_mul(simd, f1_re, f1_im, s_re, s_im);
+        simd.u64_store(flr_add(simd, a_re, b_re), e_re);
+        simd.u64_store(flr_add(simd, a_im, b_im), e_im);
+        simd.u64_store(flr_sub(simd, a_re, b_re), o_re);
+        simd.u64_store(flr_sub(simd, a_im, b_im), o_im);
+        for l in 0..lanes {
+            let k = i + l;
+            f[k << 1] = e_re[l];
+            f[(k << 1) + hn] = e_im[l];
+            f[(k << 1) + 1] = o_re[l];
+            f[(k << 1) + 1 + hn] = o_im[l];
+        }
+        i += lanes;
+    }
+    i
+}
+
 /// FFT merge `f = f0(x^2) + x * f1(x^2)`.
 #[inline(always)]
 pub(crate) fn poly_merge_fft<S: Simd>(simd: S, logn: u32, f: &mut [u64], f0: &[u64], f1: &[u64]) {
@@ -505,43 +584,7 @@ pub(crate) fn poly_merge_fft<S: Simd>(simd: S, logn: u32, f: &mut [u64], f0: &[u
     let vector = simd.execute(UseVectorFlr);
     let mut i = 0;
     if vector && qn >= lanes {
-        const { assert!(S::U64_LANES <= MAX_U64_LANES) };
-        let mut s_re_b = [0u64; MAX_U64_LANES];
-        let mut s_im_b = [0u64; MAX_U64_LANES];
-        let mut e_re = [0u64; MAX_U64_LANES];
-        let mut e_im = [0u64; MAX_U64_LANES];
-        let mut o_re = [0u64; MAX_U64_LANES];
-        let mut o_im = [0u64; MAX_U64_LANES];
-        while i + lanes <= qn {
-            for l in 0..lanes {
-                let k = i + l;
-                s_re_b[l] = GM[(k + hn) << 1].0;
-                s_im_b[l] = GM[((k + hn) << 1) + 1].0;
-            }
-            let a_re = simd.u64_load(&f0[i..]);
-            let a_im = simd.u64_load(&f0[i + qn..]);
-            let f1_re = simd.u64_load(&f1[i..]);
-            let f1_im = simd.u64_load(&f1[i + qn..]);
-            let s_re = simd.u64_load(&s_re_b);
-            let s_im = simd.u64_load(&s_im_b);
-            let (b_re, b_im) = flc_mul(simd, f1_re, f1_im, s_re, s_im);
-            simd.u64_store(flr_add(simd, a_re, b_re), &mut e_re);
-            simd.u64_store(flr_add(simd, a_im, b_im), &mut e_im);
-            simd.u64_store(flr_sub(simd, a_re, b_re), &mut o_re);
-            simd.u64_store(flr_sub(simd, a_im, b_im), &mut o_im);
-            for l in 0..lanes {
-                let k = i + l;
-                f[k << 1] = e_re[l];
-                f[(k << 1) + hn] = e_im[l];
-                f[(k << 1) + 1] = o_re[l];
-                f[(k << 1) + 1 + hn] = o_im[l];
-            }
-            i += lanes;
-        }
-        e_re.zeroize();
-        e_im.zeroize();
-        o_re.zeroize();
-        o_im.zeroize();
+        i = merge_lanes(simd, logn, f, f0, f1, &mut Lanes::blank());
     }
     while i < qn {
         let (a_re, a_im) = (FLR(f0[i]), FLR(f0[i + qn]));
@@ -635,5 +678,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Runs the kernels that keep secret lanes in memory.
+    struct LaneKernels;
+
+    impl<S: Simd> Operation<S> for LaneKernels {
+        type Output = ();
+
+        fn portable(self, simd: S) {
+            let logn = 9;
+            let mut f = [0u64; 512];
+            poly_set_small(logn, &mut f, &[3i8; 512]);
+            let (mut f0, mut f1) = ([0u64; 256], [0u64; 256]);
+            let mut lanes = Lanes::blank();
+
+            // A vector then holds the butterflies of two blocks. A single lane has no such stage.
+            if S::U64_LANES > 1 {
+                let lm = logn - S::U64_LANES.trailing_zeros();
+                fft_adjacent(simd, logn, lm, &mut f, &mut lanes);
+                assert!(lanes == Lanes::blank());
+            }
+            split_lanes(simd, logn, &mut f0, &mut f1, &f, &mut lanes);
+            assert!(lanes == Lanes::blank());
+            split_selfadj_lanes(simd, logn, &mut f0, &mut f1, &f, &mut lanes);
+            assert!(lanes == Lanes::blank());
+            merge_lanes(simd, logn, &mut f, &f0, &f1, &mut lanes);
+            assert!(lanes == Lanes::blank());
+        }
+    }
+
+    #[test]
+    fn kernels_wipe_their_lanes() {
+        check_consistent(|| LaneKernels);
+        dispatch(LaneKernels);
     }
 }

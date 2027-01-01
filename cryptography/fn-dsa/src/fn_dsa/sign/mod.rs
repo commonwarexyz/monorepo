@@ -48,10 +48,11 @@ pub(crate) mod poly;
 pub(crate) mod sampler;
 
 use crate::fn_dsa::{
-    DomainContext, HashIdentifier, PRNG, codec, compute_mu, hash_to_point, mq,
+    DomainContext, HashIdentifier, PRNG, PointHash, codec, compute_mu, hash_to_point, mq,
     shake::{SHAKE256, SHAKE256_PRNG},
     sign_key_size, signature_size, vrfy_key_size,
 };
+use commonware_cryptography::secret::WipeOnDrop;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Signing key handler and temporary buffers.
@@ -60,18 +61,28 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// 42 or 84 kB, for the two standard degrees), which is why they are
 /// part of the `SigningKey` instance instead of being allocated on the
 /// stack. An instance can be used for several successive signature
-/// generations. Implementations of this trait are expected to handle
-/// automatic zeroization (overwrite of all contained secret values when
-/// the object is released).
+/// generations. The owner of an instance keeps it in one place and wipes
+/// it.
 pub trait SigningKey: Sized {
-    /// Create the instance by decoding the signing key from its storage
-    /// format.
+    /// The instance before a key is decoded into it.
+    fn blank() -> Self;
+
+    /// Decode the signing key from its storage format into this instance,
+    /// which must be blank.
     ///
     /// If the source uses a degree not supported by this `SigningKey`
     /// type, or does not have the exact length expected for the degree
     /// it uses, or is otherwise invalidly encoded, then this function
-    /// returns `None`; otherwise, it returns the new instance.
-    fn decode(sec: &[u8]) -> Option<Self>;
+    /// returns `None`, and the instance is not usable.
+    fn load(&mut self, sec: &[u8]) -> Option<()>;
+
+    /// Create an instance by decoding the signing key.
+    #[cfg(test)]
+    fn decode(sec: &[u8]) -> Option<Self> {
+        let mut key = Self::blank();
+        key.load(sec)?;
+        Some(key)
+    }
 
     /// Get the degree associated with this key.
     ///
@@ -115,7 +126,7 @@ pub trait SigningKey: Sized {
     ) -> Option<()>;
 
     /// Signs with the same inputs and output as `sign()` while allowing concurrent use of a shared
-    /// key. The default implementation signs with a clone.
+    /// key.
     fn sign_shared(
         &self,
         rnd: &[u8; 40],
@@ -123,12 +134,7 @@ pub trait SigningKey: Sized {
         id: &HashIdentifier,
         hv: &[u8],
         sig: &mut [u8],
-    ) -> Option<()>
-    where
-        Self: Clone,
-    {
-        self.clone().sign(rnd, ctx, id, hv, sig)
-    }
+    ) -> Option<()>;
 }
 
 macro_rules! sign_key_impl {
@@ -186,39 +192,36 @@ macro_rules! sign_key_impl {
         }
 
         impl SigningKey for $typename {
-            fn decode(src: &[u8]) -> Option<Self> {
-                let f = [0i8; 1 << ($logn_max)];
-                let g = [0i8; 1 << ($logn_max)];
-                let F = [0i8; 1 << ($logn_max)];
-                let G = [0i8; 1 << ($logn_max)];
-                let vrfy_key = [0u8; vrfy_key_size($logn_max)];
-                let hashed_vrfy_key = [0u8; 64];
-                let hashed_sign_key = [0u8; 40];
-                let tmp_i16 = [0i16; 1 << ($logn_max)];
-                let tmp_u16 = [0u16; 2 << ($logn_max)];
-                let tmp_flr = [flr::FLR::ZERO; 9 << ($logn_max)];
+            fn blank() -> Self { Self {
+                f: [0i8; 1 << ($logn_max)],
+                g: [0i8; 1 << ($logn_max)],
+                F: [0i8; 1 << ($logn_max)],
+                G: [0i8; 1 << ($logn_max)],
+                vrfy_key: [0u8; vrfy_key_size($logn_max)],
+                hashed_vrfy_key: [0u8; 64],
+                hashed_sign_key: [0u8; 40],
+                tmp_i16: [0i16; 1 << ($logn_max)],
+                tmp_u16: [0u16; 2 << ($logn_max)],
+                tmp_flr: [flr::FLR::ZERO; 9 << ($logn_max)],
+                basis: [flr::FLR::ZERO; 4 << ($logn_max)],
+                logn: 0,
+            }}
 
-                let basis = [flr::FLR::ZERO; 4 << ($logn_max)];
+            fn load(&mut self, src: &[u8]) -> Option<()> {
+                self.logn = self.decode_key(src)?;
+                self.compute_basis();
+                Some(())
+            }
 
-                let mut sk = Self {
-                    f,
-                    g,
-                    F,
-                    G,
-                    vrfy_key,
-                    hashed_vrfy_key,
-                    hashed_sign_key,
-                    tmp_i16,
-                    tmp_u16,
-                    tmp_flr,
-                    basis,
-                    logn: 0,
-                };
-                sk.logn = sk.decode_key(src)?;
-
-                sk.compute_basis();
-
-                Some(sk)
+            fn sign_shared(
+                &self,
+                rnd: &[u8; 40],
+                ctx: &DomainContext,
+                id: &HashIdentifier,
+                hv: &[u8],
+                sig: &mut [u8],
+            ) -> Option<()> {
+                self.clone().sign(rnd, ctx, id, hv, sig)
             }
 
             fn get_logn(&self) -> u32 {
@@ -350,10 +353,7 @@ pub(crate) fn decode_inner(
     let j = 1 + codec::trim_i8_decode(&src[1..], f, nbits_fg)?;
     let j = j + codec::trim_i8_decode(&src[j..], g, nbits_fg)?;
     // We also hash the (f,g) part of the private key.
-    let mut sh = SHAKE256::new();
-    sh.inject(&src[1..j]);
-    sh.flip();
-    sh.extract(hashed_sign_key);
+    hash_sign_key(&mut SHAKE256::new(), &src[1..j], hashed_sign_key);
     // Decode F.
     let j = j + codec::trim_i8_decode(&src[j..], F, 8)?;
     // We already checked the length of src; any mismatch at this point
@@ -420,6 +420,14 @@ pub(crate) fn decode_inner(
     Some(logn)
 }
 
+// Hash the (f,g) part of a private key with a new engine, which is wiped.
+fn hash_sign_key(sh: &mut SHAKE256, fg: &[u8], hashed_sign_key: &mut [u8]) {
+    let mut sh = WipeOnDrop::new(sh);
+    sh.inject(fg);
+    sh.flip();
+    sh.extract(hashed_sign_key);
+}
+
 fn compute_basis_inner(logn: u32, f: &[i8], g: &[i8], F: &[i8], G: &[i8], basis: &mut [flr::FLR]) {
     let n = 1usize << logn;
 
@@ -484,7 +492,7 @@ fn sign_inner<P: PRNG>(
 
         // Hash the nonce and message representative into a polynomial.
         let hm = &mut tmp_u16[0..n];
-        hash_to_point(&nonce, mu, hm);
+        hash_to_point(&mut PointHash::blank(), &nonce, mu, hm);
 
         // Lattice basis is B = [[g, -f], [G, -F]]. We need it in FFT
         // format, then we compute the Gram matrix G = B*adj(B).
@@ -674,6 +682,16 @@ pub(crate) mod tests {
         DOMAIN_NONE, HASH_ID_EXTMU, HASH_ID_RAW, hashed_vrfykey_from_signkey,
         hashed_vrfykey_from_vrfykey, shake::SHAKE256_PRNG,
     };
+
+    // The engine that hashes the private key must not keep it.
+    #[test]
+    fn sign_key_hash_is_wiped() {
+        let mut sh = SHAKE256::new();
+        let mut hashed = [0u8; 40];
+        hash_sign_key(&mut sh, &[1u8; 300], &mut hashed);
+        assert!(hashed != [0u8; 40]);
+        assert!(sh == SHAKE256::new());
+    }
 
     #[test]
     fn sign_512() {

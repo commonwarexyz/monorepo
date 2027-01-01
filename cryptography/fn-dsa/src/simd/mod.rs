@@ -44,3 +44,27 @@ pub(crate) mod sign;
 pub(crate) mod sign_poly;
 pub(crate) mod vrfy;
 pub(crate) mod zint31;
+
+use zeroize::{Zeroize, optimization_barrier};
+
+/// Working values that a kernel keeps in memory, such as the lanes of a vector.
+///
+/// The caller provides them blank and the kernel wipes them. One store clears all of them.
+#[cfg_attr(test, derive(PartialEq))]
+pub(crate) struct Buffer<T, const N: usize>(pub(crate) [T; N]);
+
+impl<T: Copy + Default, const N: usize> Buffer<T, N> {
+    /// The values before a kernel uses them.
+    #[inline(always)]
+    pub(crate) fn blank() -> Self {
+        Self([T::default(); N])
+    }
+}
+
+impl<T: Copy + Default, const N: usize> Zeroize for Buffer<T, N> {
+    #[inline(always)]
+    fn zeroize(&mut self) {
+        *self = Self::blank();
+        optimization_barrier(self);
+    }
+}
