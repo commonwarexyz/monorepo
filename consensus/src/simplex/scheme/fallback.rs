@@ -270,13 +270,60 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_utils::NZU32;
+    use crate::types::Participant;
+    use commonware_cryptography::{Signer as _, ed25519};
+    use commonware_math::algebra::Random as _;
+    use commonware_utils::{NZU32, TestRng};
 
     /// Checks that a quorum check with no bitmaps returns false without
     /// allocating even at the maximum committee size.
     #[test]
     fn empty_quorum_returns_false_without_allocating() {
         assert!(!has_quorum(NZU32!(u32::MAX), None, None));
+    }
+
+    /// Checks that [Proof::new] rejects wrong bitmap widths, empty signer sets,
+    /// and mismatched signature counts while accepting well-formed inputs.
+    #[test]
+    fn proof_new_rejects_mismatched_bitmap_and_signatures() {
+        let mut rng = TestRng::new(7);
+        let keys: Vec<_> = (0..3)
+            .map(|_| ed25519::PrivateKey::random(&mut rng))
+            .collect();
+        let roster: BiMap<ed25519::PublicKey, ed25519::PublicKey> = BiMap::try_from(
+            keys.iter()
+                .map(|k| (k.public_key(), k.public_key()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let sig = keys[0].sign(b"test", b"msg");
+
+        // Reject a signer bitmap whose width does not match the roster length.
+        let wrong_width = individual::Certificate::new(
+            Signers::new(2, [Participant::new(0)]).unwrap(),
+            vec![sig.clone().into()],
+        );
+        assert!(Proof::new(roster.clone(), wrong_width).is_none());
+
+        // Reject an empty signer bitmap.
+        let empty_signers = individual::Certificate::new(Signers::new(3, []).unwrap(), Vec::new());
+        assert!(Proof::new(roster.clone(), empty_signers).is_none());
+
+        // Reject a signature list whose length does not match the signer count.
+        let wrong_count = individual::Certificate::new(
+            Signers::new(3, [Participant::new(0), Participant::new(1)]).unwrap(),
+            vec![sig.clone().into()],
+        );
+        assert!(Proof::new(roster.clone(), wrong_count).is_none());
+
+        // Accept a matching roster, bitmap, and signature list.
+        let valid = individual::Certificate::new(
+            Signers::new(3, [Participant::new(0)]).unwrap(),
+            vec![sig.into()],
+        );
+        let proof = Proof::new(roster.clone(), valid).unwrap();
+        assert_eq!(proof.roster(), &roster);
+        assert_eq!(proof.certificate().signatures().len(), 1);
     }
 
     #[cfg(feature = "arbitrary")]
