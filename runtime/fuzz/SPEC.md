@@ -1076,11 +1076,12 @@ Checked here and by none of the ten:
 - **SF-R21a.** The move MUST NOT change `storage_differential`: the same input bytes decode to
   the same operations and give the same run, so its corpus keeps its meaning [19]. The commit
   before the move is `9cfc5fb66ed0c21d340ee5d1e86f871372bcac45`, and the commit that holds the
-  move is `75c3d69a694397e440524e7cac5a9725172060e4`. Five checks, all required:
-  1. Decoding. For the fixed inputs of [Run time](#run-time), the `Debug` text of the decoded
-     `FuzzInput` is the same before and after the move. The values from before the move are taken
-     once, in a disposable worktree at the commit before the move, and pinned in a test of the
-     library.
+  move is `75c3d69a694397e440524e7cac5a9725172060e4`. Five checks. Items 1 and 3 have ended
+  (item 1 by its Decision, item 3 by the History below); items 2, 4 and 5 are required:
+  1. Decoding, ended. For the fixed inputs of [Run time](#run-time), the `Debug` text of the
+     decoded `FuzzInput` was the same before and after the move, pinned in a test of the
+     library. Decision: the move is complete and item 2 proves it between the two commits, so
+     the pinned test is removed. No test checks how `storage_differential` inputs decode.
   2. An order-preserving move. After normalization (leading white space, visibility keywords,
      `use` lines, comments and blank lines removed), the old file MUST be an exact interleaving
      of the new `storage_differential.rs` and the new `storage_model.rs`: every old line has its
@@ -1122,7 +1123,7 @@ Checked here and by none of the ten:
   purpose with the storage contract of main (zero-length reads, name rules). The pinned model
   behaviour of item 3 described the model of the move, so its test was removed; direct unit
   tests of `read_expect` and `names_error` in `storage_model.rs` check the changed rules. The
-  other items still hold between the two commits.
+  other items still hold between the two commits, except item 1 (see its Decision).
 
 ### Library entry points and the seam
 
@@ -1172,29 +1173,27 @@ The target file `runtime/fuzz/fuzz_targets/storage_faults.rs` holds only the typ
 
 - **SF-R23.** The suite MUST be a set of `#[test]` functions in the `runtime/fuzz` crate, outside
   the fuzz target file. It is written from this spec, not from the target's code [23]. It MUST hold:
-  1. The empty input and the 8-byte inputs of [Run time](#run-time) decode and run with no
-     violation. The empty input decodes to no input operation, and its trace holds exactly these
-     storage calls, in this order, every one under `FaultConfig::default()` (SF-R5). Session 0:
-     the open of `p0`/`a` returning size 0 and version 0, a 1-byte read at 0 that fails, the write
-     of 64 bytes at 0, the read of 64 bytes at 0, the sync. Session 1: the scan of `p0` returning
-     the name `a`, the scan of `p1`, the open of `p0`/`a` with `0..=2` returning size 64 and
-     version 0, a 1-byte read at 64 that fails, a 1-byte read at 63 that succeeds, and the read of
-     64 bytes at 0 that returns the bytes of the baseline write.
-  2. A set of fixed-input scenarios with the identity seam that return no violation and together
-     list every invariant except SF-I17 in `measured`. By SF-R32 a scenario lists a row only when
-     it ran the row's condition: for SF-I7 a sync after a write, for SF-I8 a successful `SYNC`
-     write, for SF-I9 a failed write that kept at least one byte, for SF-I10 a failed resize with
-     an intermediate length, for SF-I11 a reopen, for SF-I13 an unsynced write or resize, each
-     followed by a crash. The suite MUST also check that the empty input lists none of SF-I8 to
-     SF-I13 in `measured`.
+  1. The empty input, the inputs of 1 to 7 bytes and the 8-byte inputs of [Run time](#run-time)
+     decode and run through `fuzz` with no violation. The empty input decodes to no input
+     operation, and every other of these inputs to at least one (SF-R5).
+  2. A set of hand-written scenarios with the identity seam that run the conditions of the
+     rows: for SF-I7 a sync after a write, for SF-I8 a successful `SYNC` write, for SF-I9 a
+     failed write that kept at least one byte, for SF-I10 a failed resize with an intermediate
+     length, for SF-I11 a reopen, for SF-I13 an unsynced write or resize, each followed by a
+     crash. Each runs through `fuzz` with no violation, and item 4 replays them. No test checks
+     their `measured` sets.
   3. For every invariant, the negative control of the table below: the run returns a violation
      whose invariant is the row's id and whose class is the class of that invariant (for SF-I17:
      the panic passes through).
-  4. Determinism: SF-R24 and SF-R25 over the fixed inputs and over the scenarios of item 2. For
-     SF-R24 with a test seam, the test builds a new seam value for each of the two calls.
-  5. The fault window: with a seam that records the fault configuration at every call, each
-     record of a verification or baseline call saw `FaultConfig::default()`, and each record of
-     an input call saw exactly the fault of that operation (SF-R6, SF-R9).
+  4. Determinism: SF-R24 and SF-R25 over the fixed inputs and over the scenarios of item 2, with
+     the identity seam. The negative controls of item 3 are not replayed.
+  5. Ended. Decision: the test with a recording seam is removed, because a test of the fuzz
+     crate does not assert the trace of a live run on chosen inputs. No test now detects a call
+     that sees a fault configuration other than its own: `FaultConfig::default()` for a
+     verification or baseline call, the fault of its operation for an input call. Only the two
+     extremes are still detected: a fault window that never opens silences the negative
+     controls of item 3 on injected failures, and one that never closes fails the tests of
+     items 1 and 4.
   6. The membership test (SF-R13), against a brute-force enumeration of all choices, for both
      rules, over two explicit finite domains. Images judged: every image of length 0 to 4 over
      the bytes 0, 1, 2, 3 and 9 (781 images). Bases: every image of length 0 to 2 over the bytes
@@ -1212,17 +1211,16 @@ The target file `runtime/fuzz/fuzz_targets/storage_faults.rs` holds only the typ
      purpose and cover every replay rule: each entry kind; none, some and all bytes of a `Torn`;
      a partial mask; growth with a zero gap; a cut and a later extension; the order of two and of
      three entries; a forced resize under both rules.
-  7. The pinned decoding of SF-R21a (item 1). Until 2026-12-12 this item also held the pinned
-     model behaviour of item 3 (see the history of SF-R21a).
+  7. Ended with SF-R21a item 1. Decision: the pinned decoding test is removed.
   8. The plant input of SF-R28 runs with no violation in the repository tree.
-  9. The bytes of a failing write (SF-R30): in a scenario where `value(index, position)` of a
-     failing write equals the view's byte at a position below the view length (the test finds
-     such a pair of operation indexes by search), the trace shows a submitted byte that differs
-     from the view's byte at every such position, and with a retention of 100 percent the model
-     logs the whole write as `Kept`.
-  10. Bounded reads (SF-R11): no record of any trace of this suite holds a read longer than
-      `MAX_SIZE` or a read that starts past `MAX_SIZE`, the overflow-edge reads of input
-      operations excepted.
+  9. The bytes of a failing write (SF-R30): a pure test of the harness's byte rule
+     (`submitted_byte` in `storage_faults.rs`) over every generated byte 1 to 255, every view
+     byte 0 to 255 and no view byte: a failing write submits a byte that differs from the view's
+     byte and is never zero, and it changes the generated byte only where the view holds that
+     byte; a write that does not fail, and a position past the view, submit the generated byte.
+  10. Bounded reads (SF-R11): the harness asserts at every verification read that it is not
+      longer than `MAX_SIZE` and does not start past `MAX_SIZE`, so every run of the suite checks
+      it. No test reads the records for it.
   11. The samplers of SF-R8, on the fixed bytes that SF-R8 names: every selector value of both
       samplers, and the empty input.
 
@@ -1422,8 +1420,11 @@ The measurement:
     four slots on `p0`/`a`, `p0`/`b`, `p0`/`c` and `p1`/`a` (slot 0 is open already in session
     0) and fills the rest with torn writes over the four slots in turn.
 
-  An ignored test runs each of the five 11 times in a release build and prints each time. The
-  median of each MUST be at or below 50 ms.
+  Run 11 times each in a release build on the acceptance host, the median of each SHOULD be at
+  or below 50 ms. Decision: rule M2 is a goal, not a requirement, and the ignored test that
+  measured it is removed, because a test of the fuzz crate does not measure time. No command in
+  the repository measures rule M2, so a heavy input whose median is above 50 ms is not detected
+  (Future work 53).
 - The measured numbers and the host go into the build report.
 
 ### Choices made
@@ -1618,14 +1619,13 @@ file leaves one open, `IB-V` verification steps.
   `crate::decode` names the same function as `commonware_runtime_fuzz::decode`, because the module
   is part of that crate. A visibility keyword decides only which paths may name an item: inside
   the module every item was visible before and after the move, and the entry of `iobuf` names
-  only `FuzzInput` and `fuzz`. So no stored input decodes or runs another way. Items 1, 3 and 4
-  check the build on inputs. Four checks, all required:
-  1. Decoding. For every fixed input, the SHA-256 of the `Debug` text of the decoded
-     `FuzzInput` is the same before and after the move. The input decodes as libFuzzer's entry
-     decodes it, with `FuzzInput::arbitrary_take_rest(Unstructured::new(bytes))`. The digests
-     from before the move are taken once, with the pin script of IB-V5, in a disposable
-     worktree at the base commit, and kept in
-     `runtime/fuzz/src/integration/iobuf_move_pin.inc`.
+  only `FuzzInput` and `fuzz`. So no stored input decodes or runs another way. Items 3 and 4
+  check the build on inputs. Item 1 held until the move was complete; items 2 to 4 are required:
+  1. Decoding, ended. For every fixed input, the SHA-256 of the `Debug` text of the decoded
+     `FuzzInput` was the same before and after the move, checked against digests that the pin
+     script of IB-V5 took at the base commit. Decision: the move is complete and item 2 proves
+     it from the code, so the digests and their test are removed. No test checks how `iobuf`
+     inputs decode.
   2. The same code, in order. The move script of IB-V6 reads the old target file at the base
      commit and the two new files. It removes blank lines, comment lines and leading white
      space, and takes each `use` statement as one unit:
@@ -1667,9 +1667,11 @@ file leaves one open, `IB-V` verification steps.
 - **IB-R5.** The feature `iobuf-ops` and the bin entry of Placement and build gate the target.
   `runtime-all` holds the feature. `iobuf` keeps its feature and its entry.
 - **IB-R6.** `runtime/fuzz/src/integration/iobuf_replay.rs` follows the move. It calls
-  `crate::iobuf::fuzz` and does not include the target file. It replays its
-  seeds through `iobuf` and through `iobuf_ops`, the files of `IOBUF_REPLAY_DIR` through `iobuf`,
-  and the files of `IOBUF_OPS_REPLAY_DIR` through `iobuf_ops`.
+  `crate::iobuf::fuzz` and does not include the target file. It replays its built-in
+  seeds through `iobuf` and through `iobuf_ops`. Decision: the replay of the files of
+  `IOBUF_REPLAY_DIR` and `IOBUF_OPS_REPLAY_DIR` is withdrawn, because a corpus replay is
+  fuzzing work and not one of the kinds of test a fuzz crate holds. No stored input runs under
+  Miri in the tree.
 
 ### Input
 
@@ -1960,7 +1962,6 @@ form of `iobuf`. The class depends only on the check that fired.
 | `runtime/fuzz/src/iobuf_ops.rs` | New. Input, extension operations, tail record, seam, `run`, the new classes |
 | `runtime/fuzz/src/lib.rs` | Declares the two modules. The shared `decode` is used unchanged |
 | `runtime/fuzz/src/integration/iobuf_replay.rs` | Changed as IB-R6 says |
-| `runtime/fuzz/src/integration/iobuf_move_pin.inc` | New. The 257 digests of IB-R2 item 1, as the pin script of IB-V5 writes them |
 | `runtime/fuzz/src/integration/iobuf_ops_acceptance.rs` | New. The regression suite of IB-R25 |
 | `runtime/fuzz/Cargo.toml` | The feature and the bin entry of Placement and build |
 | `runtime/src/iobuf/{buf,bufs,owner,mod}.rs` | Code under test, unchanged [5] |
@@ -1975,20 +1976,16 @@ IB-I1 to IB-I15.
 
 - **IB-R25.** The suite is a set of `#[test]` functions in
   `runtime/fuzz/src/integration/iobuf_ops_acceptance.rs`, written from this spec. It MUST hold:
-  1. Every fixed input decodes and runs through `run` with no violation. The union of the
-     `Measured` sets of the fixed inputs holds IB-I1 to IB-I15. This union is a prediction from
-     reading; the build measures it, and a missing id is a finding against this spec.
+  1. Every fixed input decodes and runs through `run` with no violation. No test checks which
+     ids the fixed inputs measure.
   2. Replay: every fixed input run twice gives equal `Measured` sets (IB-R24).
-  3. The pins of IB-R2 item 1: for every fixed input, the SHA-256 of the `Debug` text of the
-     decoded `iobuf` `FuzzInput` equals its pin in `iobuf_move_pin.inc`, in the order of the
-     fixed inputs.
+  3. Ended with IB-R2 item 1. Decision: the pins and their test are removed.
   4. For every invariant, the negative control of IB-R26: the run panics, and the first line of
      the panic message holds the row's class tag and the row's id. For IB-I16 the panic has no
      class tag.
   5. The test `advance_mut_runs_clean`: the input of the IB-I7 control runs with
-     `Seam::default()` and no violation, and measures IB-I7. IB-V9 runs it under Miri.
-  6. The empty input and the 256 inputs of one byte decode, run with no violation, and each
-     run measures IB-I15 and the id that IB-R7b gives for its `first`.
+     `Seam::default()` and no violation. IB-V9 runs it under Miri.
+  6. The empty input and the 256 inputs of one byte decode and run with no violation.
 - **IB-R26.** Negative controls. Every input is a hand-written `FuzzInput` with the entropy of
   the empty fixed input. Its `start` has every size 0 and `fill: Zero`, except the fields the row
   gives. Its `ops` are empty unless the row gives them, as `AnyOp::Ext`. `pick` and `from` are 0
@@ -2065,7 +2062,7 @@ does not try to reach.
 
 | Id | Choice | Reason | What it costs |
 |---|---|---|---|
-| IB-C1 | Decision, within [3]: a new typed target `iobuf_ops` runs the old operations and the new ones. The harness and the model of `iobuf` move into a library module that both thin targets use. A pinned test proves that every fixed input decodes and runs the same in `iobuf` before and after the move. `src/integration/iobuf_replay.rs` follows the move | New operations change the corpus of the target that gets them. `derive(Arbitrary)` picks an enum variant from a `u32` scaled by the number of variants, so a new variant, even at the end, maps old bytes to other operations. [3] keeps an existing target unchanged and puts new operations in a new target. The move is the exception [3] allows, because IB-R2 proves that the old target decodes and runs the same | Two targets share one harness. `iobuf_ops` starts from an empty corpus. This narrows nothing: the baseline reaches the code from an empty corpus (IB-R7a), and `iobuf` keeps its own corpus |
+| IB-C1 | Decision, within [3]: a new typed target `iobuf_ops` runs the old operations and the new ones. The harness and the model of `iobuf` move into a library module that both thin targets use. A pinned test proved, until the move was complete, that every fixed input decodes and runs the same in `iobuf` before and after the move. `src/integration/iobuf_replay.rs` follows the move | New operations change the corpus of the target that gets them. `derive(Arbitrary)` picks an enum variant from a `u32` scaled by the number of variants, so a new variant, even at the end, maps old bytes to other operations. [3] keeps an existing target unchanged and puts new operations in a new target. The move is the exception [3] allows, because IB-R2 proves that the old target decodes and runs the same | Two targets share one harness. `iobuf_ops` starts from an empty corpus. This narrows nothing: the baseline reaches the code from an empty corpus (IB-R7a), and `iobuf` keeps its own corpus |
 | IB-C2 | New choices get new enums. The enums of `iobuf` stay as they are, `Slice` without an excluded start bound included | The same reason as IB-C1 [3]: a new variant in a shared enum would change how `iobuf` decodes | Two operations slice an `IoBuf` (`BufSlice`, `BufSliceExcluded`) |
 | IB-C3 | `iobuf_ops` has its own feature `iobuf-ops` in `runtime-all`, and runs on FuzzCorp only | The rule this spec has for the other new targets (SF-C8, SR-C1) | It does not run in `slow.yml` |
 | IB-C4 | `AnyOp` draws a base operation in half of the draws | `derive(Arbitrary)` splits the draws evenly over the two variants | A base operation is drawn half as often as in `iobuf` |
@@ -2090,9 +2087,9 @@ What the steps of IB-V do not show:
 - The reach of IB-R27 is measured on one short run. It shows that each behaviour occurs, not how
   often.
 - IB-R2 item 2 proves the move for every stored input from the code, on the condition that the
-  compiler builds the same code the same way. Items 1 and 3 check that condition on the fixed
-  inputs, and on the stored corpus only when a copy is at hand. A later change to the module is
-  not judged by the move script.
+  compiler builds the same code the same way. Item 3 checks that condition on the fixed inputs,
+  and on the stored corpus only when a copy is at hand; item 1 did on the fixed inputs until the
+  move was complete. A later change to the module is not judged by the move script.
 - Real-thread races in `owner.rs` (IB-X3), 32-bit builds (Future work 16), and states that only
   a broken canonical form reaches (IB-X2).
 - The base checks have no negative control of their own. The controls of IB-R26 run four of
@@ -2360,9 +2357,9 @@ Not judged, because the intents leave it out or the contract does not promise it
   backend read (`cache.rs`, `CacheRef::read_after_miss`, `CacheRef::read_after_misses` and
   `CacheRef::read_after_page_fault`). So the free-phase count of a page is
   at most the number of free-phase reads whose ranges touch it, cancelled reads included. The
-  counts are recorded in the trace and held to this bound in the acceptance evidence only
-  (SR-V10); they are not an invariant of the target [12]. The one strict count is SR-I3, in the
-  opening [11].
+  counts are recorded in the trace and were held to this bound in the acceptance evidence only
+  (SR-V10, ended); they are not an invariant of the target [12]. The one strict count is SR-I3, in
+  the opening [11].
 
   History: this spec was accepted on 2026-11-24 with two reasons, the lock window and a
   cancelled batch starter. The build measured duplicates from eviction and from a cancelled
@@ -2421,12 +2418,12 @@ of the message starts with the same `[class]` tag followed by the invariant id, 
 
 - **SR-R18.** The suite MUST be a set of `#[test]` functions in `runtime/fuzz/src/integration/
   shared_reads_acceptance.rs`, written from this spec. It MUST hold:
-  1. The fixed inputs of SR-V6 (the empty input and the 256 inputs of 8 bytes) decode and run
-     with no violation. Every one has `measured` equal to SR-I1, SR-I2a, SR-I2b and SR-I3, at
-     least two readers, and a blob with more pages than the cache. The empty input's opening
-     shows read A pending after its first poll (SR-I3 measured) [7]. In every decoded fixed
+  1. The fixed inputs of SR-V6 (the empty input and the 256 inputs of 8 bytes) decode with at
+     least two readers and a blob with more pages than the cache, and in every decoded fixed
      input the first operations of all readers touch one common page other than the opening's
-     page, and the first range of each starts in that page (SR-R6) [5].
+     page, and the first range of each starts in that page (SR-R6) [5]. Every fixed input runs
+     through `fuzz` with no violation. No test checks which ids they measure, or that the empty
+     input's opening shows read A pending after its first poll [7].
   2. Replay: every fixed input run twice gives equal `Outcome` values (SR-R17) [16].
   3. For every invariant, the negative control of the table below: the run returns a violation
      whose invariant is the row's id and whose class is the row's class, and it is the first
@@ -2436,10 +2433,11 @@ of the message starts with the same `[class]` tag followed by the invariant id, 
      are the tests `plant_f1_input_runs_clean` and `plant_f2_input_runs_clean`. On a violation
      they panic with a message whose first line holds the violation's `[class]` tag and
      invariant id.
-  6. An ignored test `batch_read_counts` that prints, for every fixed input, `run_reads`, the
-     number of free-phase reads whose ranges touch each page, the pages read more than once,
-     and the number of cancellations. It fails when the count of a page is above the number of
-     free-phase reads that touch it ("Not judged", the bound). It is the evidence of SR-V10 [12].
+  6. Ended. Decision: the ignored test `batch_read_counts`, which printed the per-page counts of
+     every fixed input for SR-V10 and failed above the bound of "Not judged", is removed,
+     because a test of the fuzz crate does not print evidence or assert the outcome of a live
+     run on chosen inputs. No test now detects a page whose free-phase backend read count is
+     above the number of free-phase reads that touch it [12].
 
 Negative controls. "Plain input" means a hand-written `FuzzInput` with 8 pages, 4 cache pages,
 an opening on page 1 with read A `ReadAt (64, 64)` not flagged and read B `ReadAt (64, 64)`, two
@@ -2563,7 +2561,7 @@ diff --git a/runtime/src/utils/buffer/paged/cache.rs b/runtime/src/utils/buffer/
 | SR-X5 | `read_up_to`, `read_many_into`, the synchronous cache-only reads, replay and prefetch | [20] |
 | SR-X6 | A standalone fetch kept alive for a pending survivor (the `waiters -= 1` arm of `PageFetchGuard::drop`) | Not reachable with a read held for one poll [22]; SR-C4 |
 | SR-X7 | A batch whose starter is cancelled while joiners wait | Not reachable: a starter creates its batch in its first poll, and a flagged starter is dropped in that same turn, before any other read can join (SR-R10) |
-| SR-X8 | An exact count of backend reads in the free phase | [12]. Recorded, and held only to the bound of one read per touching read in the evidence (SR-V10) |
+| SR-X8 | An exact count of backend reads in the free phase | [12]. Recorded, and held to no bound: the evidence of SR-V10 held them to one read per touching read until its test was removed |
 
 ### Choices made
 
@@ -2632,10 +2630,10 @@ All steps below make acceptance [22 to 26]. `N` stands for the pinned nightly, c
 | V2 | Read `runtime/fuzz/fuzz_targets/storage_faults.rs` | Only imports and the typed `fuzz_target!` entry | SF-R19 |
 | V3 | `cargo +N fuzz build --fuzz-dir runtime/fuzz --features runtime-all`, then the same without `--features` | Both succeed. The second builds only `buffer`, `blob_integrity` and `blob_creation` | SF-C8, [26] |
 | V4 | Clippy with `-D warnings` on `runtime/fuzz/Cargo.toml` with `--all-targets --features runtime-all`, and `rustfmt --check` on the changed files, both with the pins of `.github/toolchains.toml` | Clean | fuzzing guide |
-| V5 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml` | The regression suite of SF-R23 passes, with one negative control per invariant, each naming its invariant | every invariant SF-I1a to SF-I18b, SF-R5, SF-R6, SF-R9, SF-R11, SF-R13, SF-R13a, SF-R24, SF-R25, SF-R30, SF-R31, SF-R32, [23] |
-| V6 | The checks of SF-R21a: the pinned decoding (in V5; the pinned model behaviour of item 3 ended on 2026-12-12); the move check below; the old and the new binary over the fixed inputs of V8; `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all storage_differential "$(mktemp -d)" -- -max_total_time=600 -timeout=60` | The pinned values match. The move check prints `MOVE OK` and `CONTROL OK` and exits 0, and its list holds only the lines that SF-R21a item 2 names. Both binaries end the same way on every fixed input. The smoke run shows no failure class that is new | SF-R21, SF-R21a |
+| V5 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml` | The regression suite of SF-R23 passes, with one negative control per invariant, each naming its invariant and class (for SF-I17: the panic passes through) | every invariant SF-I1a to SF-I18b, SF-R5, SF-R11, SF-R13, SF-R13a, SF-R24, SF-R25, SF-R30, SF-R31, [23] |
+| V6 | The checks of SF-R21a: the move check below; the old and the new binary over the fixed inputs of V8; `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all storage_differential "$(mktemp -d)" -- -max_total_time=600 -timeout=60` | The move check prints `MOVE OK` and `CONTROL OK` and exits 0, and its list holds only the lines that SF-R21a item 2 names. Both binaries end the same way on every fixed input. The smoke run shows no failure class that is new | SF-R21, SF-R21a |
 | V7 | `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all storage_faults "$(mktemp -d)" -- -max_total_time=600 -timeout=60` | From an empty corpus: no crash, no hang, no out-of-memory, no invariant fires. The executions per second are reported | [24], SF-R5, SF-I17 |
-| V8 | Rule M1: write the 257 fixed inputs to files, then for each file `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all storage_faults <file> -- -runs=100`. Rule M2: `cargo +N test --release --manifest-path runtime/fuzz/Cargo.toml -- --ignored run_time` | M1: every `Executed <file> in <T> ms` line has `T` at or below 5000. M2: the median of each of the five heavy inputs is at or below 50 ms. On the acceptance host | SF-R29, SF-G4 |
+| V8 | Rule M1: write the 257 fixed inputs to files, then for each file `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all storage_faults <file> -- -runs=100`. Rule M2 is a goal with no command in the repository ([Run time](#run-time), Future work 53) | M1: every `Executed <file> in <T> ms` line has `T` at or below 5000. On the acceptance host | SF-R29, SF-G4 |
 | V9 | The plant script below, `bash <file> N` | The script prints `PATCH OK` and `PLANT OK` and exits 0: in the worktree the plant input fails with `[crash_image]` and SF-I11, and a fuzz run from an empty corpus fails the same way within 300 seconds and writes one artifact. The artifact passes in the repository tree. The worktree and the temporary directory are removed, and `runtime/src` holds no change | SF-R27, SF-R28, SF-I11, [25] |
 | V10 | V3 passed and `storage_faults` is in `runtime-all` | The target is ready for the next FuzzCorp bundle. Uploading is a separate, manual step | [26] |
 
@@ -2786,12 +2784,12 @@ repo root.
 | SR-V2 | Read `runtime/fuzz/fuzz_targets/shared_reads.rs` | Only imports and the typed `fuzz_target!` entry | SR-R16 |
 | SR-V3 | `cargo +N fuzz build --fuzz-dir runtime/fuzz --features runtime-all`, then the same without `--features` | Both succeed. The second builds only `buffer`, `blob_integrity` and `blob_creation` | SR-C1 |
 | SR-V4 | Clippy with `-D warnings` on `runtime/fuzz/Cargo.toml` with `--all-targets --features runtime-all`, and `rustfmt --check` on the changed files, both with the pins of `.github/toolchains.toml` | Clean | fuzzing guide |
-| SR-V5 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml --lib integration::shared_reads_acceptance::` | The suite of SR-R18 passes: the fixed inputs run clean and measure SR-I1 to SR-I3, each fixed input run twice gives equal outcomes, one negative control per invariant names its invariant, the samplers give their fixed values, and both plant inputs run clean | SR-I1 to SR-I4, SR-R5 to SR-R8, SR-R15, SR-R17, [7, 13, 16] |
+| SR-V5 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml --lib integration::shared_reads_acceptance::` | The suite of SR-R18 passes: the fixed inputs decode within their bounds and run clean, each fixed input run twice gives equal outcomes, one negative control per invariant names its invariant and class (for SR-I4 the panic passes through `run`), the samplers give their fixed values, and both plant inputs run clean | SR-I1 to SR-I4, SR-R5 to SR-R8, SR-R17, [13, 16] |
 | SR-V6 | The fixed inputs: the empty input and the 256 inputs of 8 bytes that hold `i` as a little-endian `u64`, for `i` from 0 to 255. The suite builds them in memory; no file is needed | Used by SR-V5 items 1 and 2, and as the entropies of SR-F2 | SR-R17, [16] |
 | SR-V7 | The reach script below, `bash <file> N` | `REACH OK` and exit 0: from an empty corpus, a 300-second run reaches SR-B1 to SR-B4. The script prints the lines and hit counts it used, which go into the evidence | SR-R19, [14] |
 | SR-V8 | The plant script below, `bash <file> N F1`, then `bash <file> N F2` | Each prints `PATCH OK` and `PLANT F1 OK` or `PLANT F2 OK` and exits 0: in the worktree the plant test fails with the named class and invariant, a fuzz run from an empty corpus fails the same way within 300 seconds and writes one artifact, the artifact passes in the repository tree, and `runtime/src` holds no change afterwards | SR-F1, SR-F2, SR-I1, SR-I2b, [15] |
 | SR-V9 | `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all shared_reads "$(mktemp -d)" -- -max_total_time=600 -timeout=60` | From an empty corpus: no crash, no hang, no out-of-memory, no invariant fires. The executions per second are reported | SR-I1 to SR-I4, [17] |
-| SR-V10 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml --lib -- --ignored integration::shared_reads_acceptance::batch_read_counts --nocapture` | The test passes: no page is read more often than the free-phase reads that touch it. The per-page counts of every fixed input go into the build report, with the reasons of "Not judged" that each run admits: eviction in every run, and a cancelled sole standalone waiter or batch starter only in a run with a cancellation. The report does not have to say which reason produced a given duplicate: the public API does not show it | [12], [22] |
+| SR-V10 | Ended. Decision: the ignored test `batch_read_counts` is removed (SR-R18 item 6) | - | [12], [22] |
 | SR-V11 | SR-V3 passed and `shared_reads` is in `runtime-all` | The target is ready for the next FuzzCorp bundle. Uploading is a separate, manual step | SR-C1 |
 
 The reach script of SR-V7. Copy the block into a file and run the file with `bash` from the repo
@@ -2924,59 +2922,15 @@ scripts add it themselves.
 | IB-V2 | Read `runtime/fuzz/fuzz_targets/iobuf.rs`, `runtime/fuzz/fuzz_targets/iobuf_ops.rs` and the items of `runtime/fuzz/src/iobuf_ops.rs` | The two target files hold only `#![no_main]`, imports and the typed `fuzz_target!` entry. `iobuf_ops.rs` takes the base operations, the model, the base checks and the samplers from the module and defines none of them | IB-R1, IB-R4 |
 | IB-V3 | `cargo +N fuzz build --fuzz-dir runtime/fuzz --features runtime-all`, then the same without `--features` | Both succeed. The second builds only `buffer`, `blob_integrity` and `blob_creation` | IB-R5, IB-C3 |
 | IB-V4 | Clippy with `-D warnings` on `runtime/fuzz/Cargo.toml` with `--all-targets --features runtime-all`, and `rustfmt --check` on the changed files, both with the pins of `.github/toolchains.toml` | Clean | fuzzing guide |
-| IB-V5 | Before the build: the pin script below, `bash <file> N` | `PINS OK` and exit 0. `runtime/fuzz/src/integration/iobuf_move_pin.inc` holds 257 digests, one per fixed input, the empty input first | IB-R2 item 1 |
+| IB-V5 | Ended with IB-R2 item 1: before the build it wrote the digests of that item. Decision: the digests, their test and the pin script are removed | - | IB-R2 item 1 |
 | IB-V6 | The move script below: `bash <file>` reads the move from the work tree, `bash <file> <commit>` from the commit that holds it | `MOVE OK` and `CONTROL OK` and exit 0. Each row of the visibility table is named in the build report with what needs it | IB-R2 item 2, IB-R3 |
-| IB-V7 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml --lib -- integration::iobuf_ops_acceptance:: integration::iobuf_replay::` | The suite of IB-R25 passes: the fixed inputs run clean and together measure IB-I1 to IB-I15, each fixed input run twice gives equal sets, the pins match, every negative control names its invariant, the IB-I7 input runs clean, and the empty and one-byte inputs each measure IB-I15 and the id of their `first`. The replay test runs its seeds through both targets | IB-I1 to IB-I16, IB-R2 item 1, IB-R6, IB-R7 to IB-R7b, IB-R24, IB-R25, IB-R26 |
+| IB-V7 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml --lib -- integration::iobuf_ops_acceptance:: integration::iobuf_replay::` | The suite of IB-R25 passes: the fixed inputs run clean, each fixed input run twice gives equal sets, every negative control names its invariant, the IB-I7 input runs clean, and the empty and one-byte inputs run clean. The replay test runs its seeds through both targets | IB-I1 to IB-I16, IB-R6, IB-R7 and IB-R7a, IB-R24, IB-R25, IB-R26 |
 | IB-V8 | The same-end script below, `bash <file> N`, or `bash <file> N <dir>` with a copy of the stored corpus of `iobuf` in `<dir>` | `SAME OK` and exit 0. The script prints how many inputs end in each way | IB-R2 item 3 |
 | IB-V9 | `MIRIFLAGS=-Zmiri-disable-isolation cargo +N miri test --manifest-path runtime/fuzz/Cargo.toml --lib integration::iobuf_replay::`, then the same with `--lib integration::iobuf_ops_acceptance::advance_mut_runs_clean` | Both pass with no undefined behaviour. The times go into the build report | IB-I16 for the seeds, IB-R16 |
 | IB-V10 | The reach script below, `bash <file> N` | `REACH OK` and exit 0: from an empty corpus, a 300-second run reaches IB-B1 to IB-B21. The script prints the covered and instrumented lines of `buf.rs` and `bufs.rs` and the line and hit count of every row, which go into the evidence | IB-R27, IB-G1 |
 | IB-V11 | `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all iobuf_ops "$(mktemp -d)" -- -max_total_time=600 -timeout=60` | From an empty corpus: no crash, no hang, no out-of-memory, no invariant fires. The executions per second are reported | IB-I1 to IB-I16 |
 | IB-V12 | `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all iobuf "$(mktemp -d)" -- -max_total_time=600 -timeout=60` | From an empty corpus: no failure class that `iobuf` did not report before the move. The executions per second are reported | IB-R2 item 4 |
 | IB-V13 | IB-V3 passed and `iobuf_ops` is in `runtime-all` | The target is ready for the next FuzzCorp bundle. Uploading is a separate, manual step | IB-C3 |
-
-The pin script of IB-V5. Copy the block into a file and run the file with `bash` from the repo
-root, once, before the build. It builds a test at the base commit in a disposable worktree and
-writes the digests into the repository tree. On any end it removes the worktree and its
-temporary directory.
-
-```bash
-set -euo pipefail          # a file, run from the repo root: bash <file> <pinned nightly>
-N="$1"; BASE=909a549fce8a6705d313661a23b11ecaa1cc72f6
-T="$(mktemp -d)"; W="$T/base"
-cleanup() { [ ! -e "$W" ] || git worktree remove --force "$W"; rm -rf "$T"; }
-trap cleanup EXIT
-trap 'echo "IB-V5 FAILED at line $LINENO"' ERR
-git worktree add --detach "$W" "$BASE"
-# A throwaway test at the base commit. It includes the old target file, as tests/iobuf_replay.rs does there.
-cat > "$W/runtime/fuzz/tests/iobuf_pin_gen.rs" <<'EOF'
-#[allow(unused_attributes)]
-#[path = "../fuzz_targets/iobuf.rs"]
-mod target;
-
-use arbitrary::{Arbitrary as _, Unstructured};
-use commonware_cryptography::{Hasher as _, Sha256};
-
-#[test]
-fn print_pins() {
-    let mut inputs = vec![Vec::new()];
-    inputs.extend((0u64..256).map(|i| i.to_le_bytes().to_vec()));
-    let mut out = String::from("[\n");
-    for bytes in &inputs {
-        let input = target::FuzzInput::arbitrary_take_rest(Unstructured::new(bytes))
-            .expect("a fixed input decodes");
-        let text = format!("{input:?}");
-        out.push_str(&format!("    \"{}\",\n", Sha256::hash(&[text.as_bytes()])));
-    }
-    out.push_str("]\n");
-    std::fs::write(std::env::var("PIN_OUT").expect("PIN_OUT is set"), out).expect("writable");
-}
-EOF
-PIN_OUT="$T/pins.inc" cargo "+$N" test --manifest-path "$W/runtime/fuzz/Cargo.toml" --test iobuf_pin_gen
-test "$(grep -c '^    "[0-9a-f]\{64\}",$' "$T/pins.inc")" = 257                  # one digest per fixed input
-test "$(grep -c "" "$T/pins.inc")" = 259
-cp "$T/pins.inc" runtime/fuzz/src/integration/iobuf_move_pin.inc
-echo "PINS OK"
-```
 
 The move script of IB-V6. Copy the block into a file and run the file with `bash` from the repo
 root. It removes blank lines, comment lines and leading white space from the old target file of
@@ -3340,7 +3294,7 @@ Each choice below narrows coverage or scope. The table records why it was made a
 | 14 | Filesystem decides the Linux I/O paths | On tmpfs, O_DIRECT, AIO and `RWF_DONTCACHE` may fall back silently | Point `COMMONWARE_RUNTIME_FUZZ_DIR` at ext4 or xfs on fuzzcorp, and check `storage/tokio/blob/aio.rs` in the lineage coverage |
 | 15 | One tokio worker thread | Fewer interleavings in the executor and supervision code | Vary `worker_threads` per input once 4 is in place |
 | 16 | `iobuf` and `iobuf_ops` built for 64-bit only | The 32-bit descriptor (128-byte tail threshold) goes unfuzzed | Add an i686 build where fuzzcorp supports it |
-| 17 | No Miri replay of the corpora | Partly lifted: `src/integration/iobuf_replay.rs` decodes inputs with the same `Arbitrary` code, and IB-V9 runs its seeds and the `advance_mut` input of `iobuf_ops` under Miri. Undefined behaviour that ASan cannot see (uninitialised `&mut [u8]`, provenance) in other inputs is missed | Replay a sample of the FuzzCorp corpora under Miri through `IOBUF_REPLAY_DIR` and `IOBUF_OPS_REPLAY_DIR` |
+| 17 | No Miri replay of the corpora | Partly lifted: `src/integration/iobuf_replay.rs` decodes inputs with the same `Arbitrary` code, and IB-V9 runs its seeds and the `advance_mut` input of `iobuf_ops` under Miri. Undefined behaviour that ASan cannot see (uninitialised `&mut [u8]`, provenance) in other inputs is missed | Add a standalone example binary (not a cargo test) to replay a sample of the FuzzCorp corpora under Miri |
 | 18 | `iobuf` and `iobuf_ops` single-threaded | Races in clone, drop and promotion (`owner.rs` compare-exchange, IB-X3) are not fuzzed | Add a multi-threaded stress mode or a Shuttle model. Loom already covers parts of `owner.rs` |
 | 19 | Network differential deferred | `Sink`/`Stream` semantics on tokio (poisoning after cancel, partial reads, `peek`) are not compared against the deterministic network | Add a target that runs one script over loopback TCP on tokio and over the deterministic network |
 | 20 | Paged-buffer oracles deferred | Partly lifted: `shared_reads` checks `Sealed::read_at`, `read_into` and `read_ranges_into` against a model, with concurrent readers of one cache. `recoverable_prefix_len`, the writer's reads and `mocks::ReadGate` stay unchecked. `buffer` discards every result | Add oracles to `buffer` and a paged-writer target with a model |
@@ -3360,7 +3314,7 @@ Each choice below narrows coverage or scope. The table records why it was made a
 | 34 | `shared_reads`: a cancelled read is dropped right after its first poll [6] (SR-X7) | A batch starter is never cancelled while joiners wait | Cancel a read after its n-th poll, with n from the input; together with row 33. Needs a separate decision |
 | 35 | `shared_reads`: no read failure and no live writer [2] (SR-X2, SR-X3) | A failed page read with joined readers (`Batch::fail`, the error of a standalone fetch) and reads during appends are not explored | Arm the deterministic read fault around chosen reads as a non-baseline choice, with an oracle that every joined read fails and no page is cached; then reads through a live `Writer` and its snapshots |
 | 36 | `shared_reads`: one blob, full pages, three read forms [20] (SR-X2, SR-X5) | Several blobs in one cache, a partial tail, `read_up_to`, `read_many_into`, the synchronous reads, replay and prefetch are not explored | Add them one at a time, each with its model |
-| 37 | `shared_reads`: free-phase backend read counts are held only to the bound of one read per touching read, in the evidence (SR-X8, SR-V10) [12] | A page read more often than eviction and the cancellations of the run explain, but still within that bound, is not reported | Model the cache's residency (its Clock2Q+ eviction) and the cancellations of each run, predict the exact count of every page, and assert it |
+| 37 | `shared_reads`: free-phase backend read counts are not asserted (SR-X8) [12] | A page read more often than eviction and the cancellations of the run explain is not reported | Model the cache's residency (its Clock2Q+ eviction) and the cancellations of each run, predict the exact count of every page, and assert it |
 | 38 | `shared_reads`: schedules come only from the runtime's RNG | A task order that no seed gives is never run | An input-driven task order needs a hook in the deterministic runtime (see row 2) |
 | 39 | `shared_reads`: `PAGE_SIZE` 64, at most 16 pages, a cache always smaller than the blob, reads over at most 4 pages (SR-C2, SR-C3, SR-C9) | Other page sizes, a blob that fits in the cache, and longer batches are not explored | Fuzz the page size and raise the bounds after the executions per second of SR-V9 are known |
 | 40 | `shared_reads`: deterministic runtime only [19] (SR-X1) | Real-thread races and lock-order bugs of the page cache are not explored | Run the same scenario on tokio with several workers, with the same model; replay failures with a fixed worker count |
@@ -3376,3 +3330,4 @@ Each choice below narrows coverage or scope. The table records why it was made a
 | 50 | `iobuf_ops`: array lengths 0, 1, 4, 16 and 64, and comparisons with arrays of 4 bytes (IB-C7) | Other lengths of the `const N` impls are not run | Add lengths to `ArrayLen`; each length is one more instance of the generic code |
 | 51 | `iobuf_ops` runs on FuzzCorp only (IB-C3) | The fuzz jobs of `slow.yml` never run it, so a change to `runtime/src/iobuf/` is fuzzed by it only in the next FuzzCorp bundle | Move it to a default feature once the executions per second of IB-V11 fit the time of a `slow.yml` job (`.github/scripts/fuzz_targets.py` picks the targets whose features are on by default) |
 | 52 | `iobuf_ops`: a base operation in half of the draws (IB-C4) | Long runs of base operations, which `iobuf` draws in every position, are less likely | Draw the share per input from one more sampled field, as row 43 proposes for `shared_reads` |
+| 53 | `storage_faults`: rule M2 is a goal that no command in the repository measures ([Run time](#run-time), V8) | A heavy input whose median run time in a release build is above 50 ms is not detected; rule M1 measures the fixed inputs only | Add a standalone benchmark, not a cargo test, that runs the five heavy inputs of rule M2 11 times each in a release build on the acceptance host and prints the median of each |

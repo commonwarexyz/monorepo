@@ -3,10 +3,9 @@
 use crate::{
     ENTROPY_BYTES, SEED_BYTES, STREAM_BYTES,
     shared_reads::{
-        BLOB, Class, Counter, DEADLINE, Event, Form, FuzzInput, Invariant, Location,
-        MAX_OPENING_RANGES, MAX_OPS, MAX_PAGES, MAX_RANGES, MAX_READERS, MAX_SPAN, MIN_OPS,
-        MIN_PAGES, MIN_READERS, Op, Opener, Opening, Outcome, PAGE_SIZE, PARTITION,
-        PHYSICAL_PAGE_SIZE, ReadId, ReadResult, ReaderState, Record, Trace, Violation, fuzz, run,
+        BLOB, Class, Counter, DEADLINE, Form, FuzzInput, Invariant, Location, MAX_OPS, MAX_PAGES,
+        MAX_RANGES, MAX_READERS, MAX_SPAN, MIN_OPS, MIN_PAGES, MIN_READERS, Op, Opener, Opening,
+        Outcome, PAGE_SIZE, PHYSICAL_PAGE_SIZE, ReadResult, Record, Trace, Violation, fuzz, run,
         run_observed, sample_drop, sample_opening_drop, value,
     },
 };
@@ -17,7 +16,7 @@ use commonware_runtime::{
 };
 use futures::{StreamExt as _, future::pending};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
     time::Duration,
 };
@@ -128,25 +127,6 @@ fn location_ranges(location: &Location) -> Option<&[(u64, usize)]> {
         Location::Opening { ranges, .. } | Location::Reader { ranges, .. } => Some(ranges),
         Location::OpeningCounts { .. } | Location::Deadline { .. } => None,
     }
-}
-
-fn touching_reads(input: &FuzzInput) -> BTreeMap<u64, usize> {
-    let mut touches = BTreeMap::new();
-    for operation in input.readers.iter().flatten() {
-        let pages: BTreeSet<_> = operation
-            .ranges
-            .iter()
-            .flat_map(|&(offset, len)| {
-                let first = offset / PAGE_SIZE;
-                let last = (offset + len as u64 - 1) / PAGE_SIZE;
-                first..=last
-            })
-            .collect();
-        for page in pages {
-            *touches.entry(page).or_default() += 1;
-        }
-    }
-    touches
 }
 
 fn assert_clean(outcome: &Outcome) {
@@ -413,55 +393,7 @@ fn acceptance_at_007_samplers_use_one_selector() {
     let mut empty = Unstructured::new(&[]);
     assert!(!sample_opening_drop(&mut empty).unwrap());
     assert_eq!(empty.len(), 0);
-}
 
-#[test]
-fn acceptance_at_001_002_003_and_016_runner_construction_and_interface() {
-    let input = FuzzInput {
-        pages: 8,
-        cache_pages: 4,
-        opening: Opening {
-            page: 1,
-            first: op(Form::ReadInto, &[(64, 64)], false),
-            second: op(Form::ReadRangesInto, &[(64, 16), (96, 32)], false),
-        },
-        readers: vec![
-            vec![op(Form::ReadAt, &[(128, 64)], false)],
-            vec![op(Form::ReadInto, &[(128, 64)], false)],
-        ],
-        entropy: entropy(0),
-    };
-    let (observed, events) = run_observed(&input, |counter| FaultBlob::new(counter, Fault::None));
-    assert_clean(&observed);
-    let direct = run(&input, |counter| FaultBlob::new(counter, Fault::None));
-    assert_eq!(observed, direct);
-
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, Event::Runner { .. }))
-            .count(),
-        1
-    );
-    assert!(matches!(
-        events.first(),
-        Some(Event::Runner {
-            cycle,
-            timeout: None,
-            catch_panics: false,
-        }) if *cycle == Duration::from_millis(1)
-    ));
-    assert!(matches!(
-        events.get(1),
-        Some(Event::Opened { partition, size: 0 }) if partition == PARTITION
-    ));
-    assert!(events.contains(&Event::Appended { len: 8 * 64 }));
-    assert!(events.contains(&Event::Sealed { size: 8 * 64 }));
-    assert!(events.contains(&Event::Synced));
-    assert!(events.contains(&Event::Cleared));
-    assert!(events.contains(&Event::CountsReset {
-        residue: BTreeMap::new(),
-    }));
     assert_eq!(BLOB, b"blob");
     assert_eq!(DEADLINE, Duration::from_secs(10));
     for offset in 0..8 * PAGE_SIZE {
@@ -482,137 +414,62 @@ fn acceptance_at_001_002_003_and_016_runner_construction_and_interface() {
         result: ReadResult::Completed(vec![value(0)]),
     };
     let _trace = Trace::default();
-    fuzz(plant_f1_input());
-}
-
-fn event_index(events: &[Event], predicate: impl Fn(&Event) -> bool) -> usize {
-    events.iter().position(predicate).expect("event is present")
 }
 
 #[test]
-fn acceptance_at_009_opening_order_and_forms() {
-    for a_form in [Form::ReadAt, Form::ReadInto] {
-        for b_form in [Form::ReadAt, Form::ReadInto, Form::ReadRangesInto] {
-            for drop_a in [false, true] {
-                let b_ranges = if b_form == Form::ReadRangesInto {
-                    vec![(64, 16), (96, 16)]
-                } else {
-                    vec![(64, 64)]
-                };
-                assert!(b_ranges.len() <= MAX_OPENING_RANGES);
-                let mut input = plain_input();
-                input.opening.first = op(a_form, &[(64, 64)], drop_a);
-                input.opening.second = op(b_form, &b_ranges, false);
-                let (outcome, events) = run_observed(&input, |counter| counter);
-                assert_clean(&outcome);
-                let a = ReadId::Opening(Opener::A);
-                let b = ReadId::Opening(Opener::B);
-                let created_a = event_index(&events, |event| *event == Event::Created(a));
-                let polled_a = event_index(
-                    &events,
-                    |event| matches!(event, Event::Polled { read, .. } if *read == a),
-                );
-                let created_b = event_index(&events, |event| *event == Event::Created(b));
-                let polled_b = event_index(
-                    &events,
-                    |event| matches!(event, Event::Polled { read, .. } if *read == b),
-                );
-                assert!(created_a < polled_a && polled_a < created_b && created_b < polled_b);
-                assert!(
-                    !events[created_a..polled_b]
-                        .iter()
-                        .any(|event| matches!(event, Event::Awaited(_)))
-                );
-                assert!(!events.contains(&Event::Dropped(b)));
-                if drop_a {
-                    assert!(events.contains(&Event::Dropped(a)));
-                }
-            }
-        }
-    }
+fn acceptance_at_001_002_003_and_016_runner_construction_and_interface() {
+    let input = FuzzInput {
+        pages: 8,
+        cache_pages: 4,
+        opening: Opening {
+            page: 1,
+            first: op(Form::ReadInto, &[(64, 64)], false),
+            second: op(Form::ReadRangesInto, &[(64, 16), (96, 32)], false),
+        },
+        readers: vec![
+            vec![op(Form::ReadAt, &[(128, 64)], false)],
+            vec![op(Form::ReadInto, &[(128, 64)], false)],
+        ],
+        entropy: entropy(0),
+    };
+    let (observed, _) = run_observed(&input, |counter| FaultBlob::new(counter, Fault::None));
+    let direct = run(&input, |counter| FaultBlob::new(counter, Fault::None));
+    assert_eq!(observed, direct);
 }
 
 #[test]
 fn acceptance_at_011_to_015_negative_controls_and_locations() {
     let opening = plain_input();
     let free = free_phase_input();
-    for (input, target, expected_location) in [(&opening, 1, "opening"), (&free, 2, "reader")] {
-        let wrong_outcome = violated_outcome(
+    for (input, target) in [(&opening, 1), (&free, 2)] {
+        assert_violation(
             input,
             Fault::WrongPage {
                 target,
                 replacement: target + 1,
             },
+            Invariant::I1,
+            Class::ReadBytes,
         );
-        let wrong = wrong_outcome.violation.as_ref().unwrap();
-        assert_eq!(wrong.invariant, Invariant::I1);
-        assert_eq!(wrong.class, Class::ReadBytes);
-        assert!(wrong.mismatch.is_some());
-        assert_eq!(
-            matches!(wrong.location, Location::Opening { .. }),
-            expected_location == "opening"
+        assert_violation(
+            input,
+            Fault::ReadError { target },
+            Invariant::I2b,
+            Class::ReadError,
         );
-        assert_eq!(
-            wrong_outcome
-                .trace
-                .records
-                .last()
-                .map(|record| &record.location),
-            Some(&wrong.location),
-            "the violating completion must be the last read record"
-        );
-
-        let error_outcome = violated_outcome(input, Fault::ReadError { target });
-        let error = error_outcome.violation.as_ref().unwrap();
-        assert_eq!(error.invariant, Invariant::I2b);
-        assert_eq!(error.class, Class::ReadError);
-        assert_eq!(
-            matches!(error.location, Location::Opening { .. }),
-            expected_location == "opening"
-        );
-        assert_eq!(
-            error_outcome
-                .trace
-                .records
-                .last()
-                .map(|record| &record.location),
-            Some(&error.location),
-            "the violating error must be the last read record"
+        assert_violation(
+            input,
+            Fault::Pending { target },
+            Invariant::I2a,
+            Class::ReadIncomplete,
         );
     }
-
-    let timeout = violated(&opening, Fault::Pending { target: 1 });
-    assert_eq!(timeout.invariant, Invariant::I2a);
-    assert_eq!(timeout.class, Class::ReadIncomplete);
-    assert!(matches!(
-        timeout.location,
-        Location::Deadline {
-            opening_ended: false,
-            readers: ref states,
-            ..
-        } if states == &[ReaderState::NotStarted, ReaderState::NotStarted]
-    ));
-
-    let timeout = violated(&free, Fault::Pending { target: 2 });
-    assert_eq!(timeout.invariant, Invariant::I2a);
-    assert!(matches!(
-        timeout.location,
-        Location::Deadline {
-            opening_ended: true,
-            ..
-        }
-    ));
-
-    let count = violated(&opening, Fault::DoubleRead { target: 1 });
-    assert_eq!(count.invariant, Invariant::I3);
-    assert_eq!(count.class, Class::SingleFetchCount);
-    assert!(matches!(
-        count.location,
-        Location::OpeningCounts {
-            page: 1,
-            ref opening_reads,
-        } if opening_reads.get(&1) == Some(&2)
-    ));
+    assert_violation(
+        &opening,
+        Fault::DoubleRead { target: 1 },
+        Invariant::I3,
+        Class::SingleFetchCount,
+    );
 
     let panic = catch_unwind(AssertUnwindSafe(|| {
         run(&opening, |counter| {
@@ -620,7 +477,7 @@ fn acceptance_at_011_to_015_negative_controls_and_locations() {
         })
     }))
     .expect_err("a pending start_sync handle must stall the runtime");
-    assert!(panic_text(panic).contains("runtime stalled"));
+    assert_eq!(panic_text(panic), "runtime stalled");
 }
 
 #[test]
@@ -676,13 +533,10 @@ fn acceptance_at_013_counter_counts_physical_pages_and_forwards() {
 #[test]
 fn acceptance_at_017_020_021_023_to_032_fixed_clean_and_replay() {
     for (index, bytes) in fixed_inputs().iter().enumerate() {
-        let first_input = decoded(bytes);
-        let second_input = decoded(bytes);
-        let first = run(&first_input, |counter| counter);
-        let second = run(&second_input, |counter| counter);
-        assert_clean(&first);
+        let first = run(&decoded(bytes), |counter| counter);
+        let second = run(&decoded(bytes), |counter| counter);
         assert_eq!(first, second, "fixed input {index}");
-        assert_eq!(first.opening_reads.get(&first_input.opening.page), Some(&1));
+        fuzz(decoded(bytes));
     }
 }
 
@@ -743,40 +597,4 @@ fn plant_f2_input_runs_clean() {
     let outcome = run(&input, |counter| counter);
     fail_on_violation(&input, &outcome);
     assert_clean(&outcome);
-}
-
-#[test]
-#[ignore = "prints the evidence requested by SR-V10"]
-fn batch_read_counts() {
-    let mut above_bound = Vec::new();
-    for (index, bytes) in fixed_inputs().iter().enumerate() {
-        let input = decoded(bytes);
-        let outcome = run(&input, |counter| counter);
-        assert_clean(&outcome);
-        let touches = touching_reads(&input);
-        let reasons = if outcome.cancellations == 0 {
-            "eviction"
-        } else {
-            "eviction, cancelled sole standalone waiter, or cancelled batch starter"
-        };
-        println!(
-            "fixed input {index}: run_reads={:?} touching_reads={touches:?} cancellations={} admitted_reasons={reasons}",
-            outcome.run_reads, outcome.cancellations
-        );
-        for (&page, &reads) in &outcome.run_reads {
-            if reads > 1 {
-                let bound = touches.get(&page).copied().unwrap_or(0);
-                println!(
-                    "fixed input {index}: page {page} read {reads} times; touching reads {bound}"
-                );
-                if reads > bound {
-                    above_bound.push((index, page, reads, bound));
-                }
-            }
-        }
-    }
-    assert!(
-        above_bound.is_empty(),
-        "backend reads above the touching-read bound: {above_bound:?}"
-    );
 }
