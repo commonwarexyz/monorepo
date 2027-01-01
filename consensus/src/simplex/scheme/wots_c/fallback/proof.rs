@@ -89,27 +89,80 @@ impl<'a, W: arbitrary::Arbitrary<'a>, F: arbitrary::Arbitrary<'a>> arbitrary::Ar
     }
 }
 
-/// One quorum grouped by signature type. Each part lists signatures in ascending
-/// signer order. The two signer bitmaps must be disjoint.
+/// A quorum certificate grouped by signing path.
+///
+/// [Self::Hybrid] combines WOTS+C and fallback votes from distinct signers.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub struct Certificate<W, F> {
-    /// Signatures and optional membership evidence under the registered roots.
-    pub wots: Option<W>,
-    /// Signatures and optional membership evidence under the fallback keys.
-    pub fallback: Option<F>,
+pub enum Certificate<W, F> {
+    /// Pure WOTS+C quorum certificate.
+    Wots(W),
+    /// Pure stateless fallback quorum certificate.
+    Fallback(F),
+    /// Mixed WOTS+C and stateless fallback quorum certificate.
+    Hybrid(W, F),
+}
+
+impl<W, F> Certificate<W, F> {
+    /// Splits this certificate into its optional WOTS+C and fallback parts.
+    pub(super) const fn parts(&self) -> (Option<&W>, Option<&F>) {
+        match self {
+            Self::Wots(w) => (Some(w), None),
+            Self::Fallback(f) => (None, Some(f)),
+            Self::Hybrid(w, f) => (Some(w), Some(f)),
+        }
+    }
+
+    /// Consumes this certificate into its optional WOTS+C and fallback parts.
+    pub(super) fn into_parts(self) -> (Option<W>, Option<F>) {
+        match self {
+            Self::Wots(w) => (Some(w), None),
+            Self::Fallback(f) => (None, Some(f)),
+            Self::Hybrid(w, f) => (Some(w), Some(f)),
+        }
+    }
+
+    /// Combines optional WOTS+C and fallback parts into a certificate.
+    ///
+    /// # Panics
+    ///
+    /// Panics if both parts are `None`.
+    pub(super) fn from_parts(wots: Option<W>, fallback: Option<F>) -> Self {
+        match (wots, fallback) {
+            (Some(w), None) => Self::Wots(w),
+            (None, Some(f)) => Self::Fallback(f),
+            (Some(w), Some(f)) => Self::Hybrid(w, f),
+            (None, None) => panic!("certificate must have at least one part"),
+        }
+    }
 }
 
 impl<W: Write, F: Write> Write for Certificate<W, F> {
     fn write(&self, buf: &mut impl BufMut) {
-        self.wots.write(buf);
-        self.fallback.write(buf);
+        match self {
+            Self::Wots(w) => {
+                0u8.write(buf);
+                w.write(buf);
+            }
+            Self::Fallback(f) => {
+                1u8.write(buf);
+                f.write(buf);
+            }
+            Self::Hybrid(w, f) => {
+                2u8.write(buf);
+                w.write(buf);
+                f.write(buf);
+            }
+        }
     }
 }
 
 impl<W: EncodeSize, F: EncodeSize> EncodeSize for Certificate<W, F> {
     fn encode_size(&self) -> usize {
-        self.wots.encode_size() + self.fallback.encode_size()
+        1 + match self {
+            Self::Wots(w) => w.encode_size(),
+            Self::Fallback(f) => f.encode_size(),
+            Self::Hybrid(w, f) => w.encode_size() + f.encode_size(),
+        }
     }
 }
 
@@ -117,10 +170,25 @@ impl<W: Read<Cfg = usize>, F: Read<Cfg = usize>> Read for Certificate<W, F> {
     type Cfg = usize;
 
     fn read_cfg(buf: &mut impl Buf, max: &usize) -> Result<Self, Error> {
-        Ok(Self {
-            wots: Option::<W>::read_cfg(buf, max)?,
-            fallback: Option::<F>::read_cfg(buf, max)?,
-        })
+        match u8::read(buf)? {
+            0 => W::read_cfg(buf, max).map(Self::Wots),
+            1 => F::read_cfg(buf, max).map(Self::Fallback),
+            2 => Ok(Self::Hybrid(W::read_cfg(buf, max)?, F::read_cfg(buf, max)?)),
+            tag => Err(Error::InvalidEnum(tag)),
+        }
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<'a, W: arbitrary::Arbitrary<'a>, F: arbitrary::Arbitrary<'a>> arbitrary::Arbitrary<'a>
+    for Certificate<W, F>
+{
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        match u.int_in_range(0u8..=2u8)? {
+            0 => u.arbitrary().map(Self::Wots),
+            1 => u.arbitrary().map(Self::Fallback),
+            _ => Ok(Self::Hybrid(u.arbitrary()?, u.arbitrary()?)),
+        }
     }
 }
 

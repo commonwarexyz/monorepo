@@ -2497,19 +2497,11 @@ mod tests {
         let Certificate::Notarization(cert) = result.certificate.unwrap() else {
             panic!("certificate must be a notarization");
         };
-        assert_eq!(
-            cert.certificate.wots.as_ref().unwrap().signatures().len(),
-            2
-        );
-        assert_eq!(
-            cert.certificate
-                .fallback
-                .as_ref()
-                .unwrap()
-                .signatures()
-                .len(),
-            2
-        );
+        assert!(matches!(
+            &cert.certificate,
+            crate::simplex::scheme::wots_c::fallback::Certificate::Hybrid(wots, fb)
+                if wots.signatures().len() == 2 && fb.signatures().len() == 2
+        ));
         assert!(cert.verify(&mut rng, &verifier, &Sequential));
     }
 }
