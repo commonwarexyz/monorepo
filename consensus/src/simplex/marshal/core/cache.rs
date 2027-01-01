@@ -867,8 +867,8 @@ where
         })
     }
 
-    /// Keep at most one candidate across all epochs. A translated key can match
-    /// several blocks, and the same block can be stored in several caches.
+    /// Prepare at most one archive across all epochs. It can check several records,
+    /// and the same block can be stored in several archives.
     pub(super) fn prepare_block_read(
         &self,
         digest: <V::Block as Digestible>::Digest,

@@ -1538,8 +1538,8 @@ where
         });
     }
 
-    /// Select at most one candidate in each store. A cache prefix match need not be
-    /// the full key, so the finalized archive can still supply the answer.
+    /// Prepare both stores. A cache prefix match can miss the full key, so
+    /// the finalized archive can still supply the answer.
     fn prepare_block_read(
         &self,
         commitment: V::Commitment,
