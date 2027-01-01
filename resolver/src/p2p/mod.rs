@@ -238,6 +238,35 @@
 //!
 //! The peer supports arbitrarily many concurrent fetches, but resource usage generally
 //! depends on the rate-limiting configuration of the underlying P2P network.
+//!
+//! ## Sizing a Backfill Channel
+//!
+//! A timeout retires the request ID. If replies keep arriving after their requests time
+//! out, retries can fill the download link with data the resolver discards.
+//!
+//! Use the same channel quota across validators. Authenticated P2P applies it separately
+//! to each outbound recipient and each inbound connection. A receiver that waits for
+//! quota can delay messages on other channels sharing that connection.
+//!
+//! Budget for the largest reply from every peer that can serve at once. Their combined
+//! traffic should fit the bandwidth available for backfill, and a full burst should
+//! arrive within [`Config::fetch_timeout`].
+//!
+//! [`Quota::per_second`](commonware_runtime::Quota::per_second) sets both the rate and
+//! burst. Use [`Quota::allow_burst`](commonware_runtime::Quota::allow_burst) to set the
+//! burst separately.
+//!
+//! Suppose three peers serve 64 KiB values over a shared 512 KiB/s download link.
+//! Each peer can send two messages per second with a burst of two.
+//!
+//! ```text
+//! Sustained rate   3 x 2 replies/s x 64 KiB = 384 KiB/s
+//! Full burst       3 x 2 replies   x 64 KiB = 384 KiB
+//! Transfer time    384 KiB / 512 KiB/s      = 0.75 s
+//! ```
+//!
+//! A two-second timeout leaves 1.25 s for round-trip latency, serving the data and
+//! protocol overhead.
 
 use bytes::Bytes;
 use commonware_utils::{Span, channel::oneshot};
