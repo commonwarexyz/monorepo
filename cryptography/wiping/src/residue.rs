@@ -379,8 +379,8 @@ fn hex(word: &[u8]) -> String {
 /// The stack guard of the process, a random number that code from a C compiler puts into its frames.
 ///
 /// glibc takes it from the random bytes that the kernel gives to each process, and clears the byte at
-/// the lowest address. It does so on every architecture. Other C libraries clear another byte, so
-/// there the guard is not known.
+/// the lowest address. It does so on every architecture. Other C libraries derive it in another way,
+/// so there the guard is not known.
 static STACK_GUARD: LazyLock<Option<usize>> = LazyLock::new(|| {
     /// Type of the entry with the address of the random bytes, `AT_RANDOM` in `getauxval(3)`.
     const RANDOM: usize = 25;
