@@ -434,6 +434,25 @@ impl Info {
         Ok((poly, Summary::random(rng)))
     }
 
+    /// Returns the weights that combine the dealings of the selected `dealers` in a reshare round.
+    fn weights<'a>(
+        &self,
+        dealers: impl Iterator<Item = &'a PublicKey>,
+    ) -> Option<Interpolator<PublicKey, Scalar>> {
+        let previous = self.previous.as_ref()?;
+        let dealers: Set<PublicKey> = dealers
+            .cloned()
+            .try_collect()
+            .expect("selected dealers are unique");
+        Some(
+            previous
+                .public()
+                .mode()
+                .subset_interpolator(previous.players(), &dealers)
+                .expect("the result of select should produce a valid subset"),
+        )
+    }
+
     const fn num_players(&self) -> NonZeroU32 {
         // Will not panic because `Info::new` rejects empty player sets.
         NZU32!(self.players.len() as u32)
@@ -582,20 +601,8 @@ fn select(
     // As a sanity check, make sure that we're emitting exactly what's needed.
     assert_eq!(checked.len(), required);
 
-    let weights = info.previous.as_ref().map(|previous| {
-        let dealers: Set<PublicKey> = checked
-            .keys()
-            .cloned()
-            .try_collect()
-            .expect("selected dealers are unique");
-        previous
-            .public()
-            .mode()
-            .subset_interpolator(previous.players(), &dealers)
-            .expect("the result of select should produce a valid subset")
-    });
     Ok(Selection {
-        weights,
+        weights: info.weights(checked.keys()),
         dealings: checked,
     })
 }
@@ -667,8 +674,8 @@ fn recover(
     let Some(weights) = weights else {
         return Private::sum(dealings.values());
     };
-    Private::new(
-        weights
+    Private::copy(
+        &weights
             .interpolate(dealings, strategy)
             .expect("select ensures that we can recover"),
     )
@@ -787,14 +794,7 @@ pub mod fuzz {
             .into_iter()
             .map(|(dealer, dealing)| (dealer, dealing.0))
             .collect();
-        let weights = info.previous.as_ref().map(|previous| {
-            let dealers = dealings.keys().cloned().try_collect().unwrap();
-            previous
-                .public()
-                .mode()
-                .subset_interpolator(previous.players(), &dealers)
-                .unwrap()
-        });
+        let weights = info.weights(dealings.keys());
         let shares = unmask(me, &me.public(), &dealings);
         recover(weights.as_ref(), &shares, &Sequential)
     }
@@ -1660,18 +1660,20 @@ mod tests {
             .expect("plan should succeed");
     }
 
-    /// The functions without a proof share the draws, the dealing and the result with the real ones.
+    /// The functions without a proof give the dealings of [deal] and the shares of [play], in a fresh
+    /// round and in a reshare. All `n` participants deal and play.
     #[cfg(feature = "fuzz")]
-    #[test]
-    fn unproven_round_matches() {
+    fn check_unproven(n: u64) {
         use commonware_utils::TestRng;
 
-        let me = PrivateKey::random(&mut TestRng::new(0));
-        let me_pub = me.public();
-        let players: Set<_> = [me_pub.clone()].try_into().unwrap();
-        let mut previous: Option<(Output<PublicKey>, Share)> = None;
+        let mut keys: Vec<_> = (0..n)
+            .map(|seed| PrivateKey::random(&mut TestRng::new(seed)))
+            .collect();
+        keys.sort_by_key(PrivateKey::public);
+        let players: Set<_> = keys.iter().map(PrivateKey::public).try_collect().unwrap();
+        let mut previous: Option<(Output<PublicKey>, Vec<Share>)> = None;
         for round in 0..2 {
-            let (output, share) = previous.take().unzip();
+            let (output, shares) = previous.take().unzip();
             let info = Info::new::<N3f1>(
                 TEST_NAMESPACE,
                 round,
@@ -1680,45 +1682,62 @@ mod tests {
                 players.clone(),
             )
             .unwrap();
-            let seed = 1 + round;
 
-            // The dealing in the log is the one that the function without a proof returns.
-            let (_, log) = deal(
-                &mut TestRng::new(seed),
-                &TEST_SETUP,
-                &info,
-                &me,
-                share.clone(),
-                &Sequential,
-            )
-            .unwrap()
-            .identify(&info)
-            .unwrap();
-            let unproven = fuzz::deal_unproven(&mut TestRng::new(seed), &info, &me, share).unwrap();
-            assert_eq!(unproven.encoded(), log.dealing.encode());
+            // The dealing in a log is the one that the function without a proof returns.
+            let mut logs = BTreeMap::new();
+            let mut dealings = BTreeMap::new();
+            for (at, key) in keys.iter().enumerate() {
+                let seed = 100 + 10 * round + at as u64;
+                let share = shares.as_ref().map(|shares| shares[at].clone());
+                let rng = &mut TestRng::new(seed);
+                let log = deal(rng, &TEST_SETUP, &info, key, share.clone(), &Sequential).unwrap();
+                let (dealer, log) = log.identify(&info).unwrap();
+                let unproven =
+                    fuzz::deal_unproven(&mut TestRng::new(seed), &info, key, share).unwrap();
+                assert_eq!(unproven.encoded(), log.dealing.encode());
+                logs.insert(dealer.clone(), log);
+                dealings.insert(dealer, unproven);
+            }
 
-            // Both recover the same share.
-            let private =
-                fuzz::recover_unproven(&info, &me, BTreeMap::from([(me_pub.clone(), unproven)]));
-            let logs = BTreeMap::from([(me_pub.clone(), log)]);
-            let (output, share) = play(
-                &mut TestRng::new(seed),
-                &TEST_SETUP,
-                &info,
-                logs,
-                &me,
-                &Sequential,
-            )
-            .unwrap();
-            assert!(share.private == private);
-            previous = Some((output, share));
+            // A player selects the first dealers, and recovers the same share from their dealings.
+            let required = info.required_commitments().get() as usize;
+            let selected: BTreeMap<_, _> = dealings.into_iter().take(required).collect();
+            let mut recovered = Vec::new();
+            let mut output = None;
+            for key in &keys {
+                let rng = &mut TestRng::new(0);
+                let (played, share) =
+                    play(rng, &TEST_SETUP, &info, logs.clone(), key, &Sequential).unwrap();
+                let private = fuzz::recover_unproven(&info, key, selected.clone());
+                assert!(share.private == private);
+                output = Some(played);
+                recovered.push(share);
+            }
+            previous = Some((output.unwrap(), recovered));
         }
 
         // Neither accepts a dealer from outside of the round.
         let info = Info::new::<N3f1>(TEST_NAMESPACE, 0, None, players.clone(), players).unwrap();
-        let stranger = PrivateKey::random(&mut TestRng::new(9));
-        let dealt = fuzz::deal_unproven(&mut TestRng::new(0), &info, &stranger, None);
+        let stranger = PrivateKey::random(&mut TestRng::new(99));
+        let rng = &mut TestRng::new(0);
+        let dealt = deal(rng, &TEST_SETUP, &info, &stranger, None, &Sequential);
         assert!(matches!(dealt, Err(Error::UnknownDealer(_))));
+        let dealt = fuzz::deal_unproven(rng, &info, &stranger, None);
+        assert!(matches!(dealt, Err(Error::UnknownDealer(_))));
+    }
+
+    #[cfg(feature = "fuzz")]
+    #[test]
+    fn unproven_round_matches() {
+        check_unproven(1);
+    }
+
+    /// Several participants show the order of the masks and the weights of the dealers.
+    #[cfg(feature = "fuzz")]
+    #[test_group("slow")]
+    #[test]
+    fn unproven_round_with_several_participants_matches() {
+        check_unproven(4);
     }
 
     #[test_group("slow")]

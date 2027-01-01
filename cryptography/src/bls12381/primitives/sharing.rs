@@ -306,7 +306,8 @@ pub struct Sharing<V: Variant> {
     poly: Arc<Poly<V::Public>>,
     #[cfg(feature = "std")]
     // A cell without a value holds only null pointers. One with space for the value could hold what
-    // other code left on the stack, and with it a part of a share.
+    // other code left on the stack, and with it a part of a share. This holds for the layout that
+    // `once_cell` has without its feature `parking_lot`, which adds a state of one byte and padding.
     evals: Arc<Vec<OnceCell<Box<V::Public>>>>,
 }
 

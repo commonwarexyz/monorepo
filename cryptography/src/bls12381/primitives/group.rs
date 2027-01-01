@@ -510,6 +510,11 @@ impl Private {
     /// Creates a new private key from a scalar.
     pub fn new(private: Scalar) -> Self {
         // Copy instead of a move, so that the parameter wipes itself on drop.
+        Self::copy(&private)
+    }
+
+    /// Creates a new private key from a scalar that stays with the caller.
+    pub(crate) fn copy(private: &Scalar) -> Self {
         let mut scalar = Secret::new(Scalar::zero());
         scalar.expose_mut(|scalar| scalar.0.clone_from(&private.0));
         Self { scalar }

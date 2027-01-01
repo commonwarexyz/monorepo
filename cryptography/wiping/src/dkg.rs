@@ -1,12 +1,12 @@
 //! Checks the two DKGs on the paths of the dealer and of the player.
 
 use crate::{
-    recorder::freed,
+    recorder::{FILL, freed},
     residue::{Inconclusive, Public, Residue, Seed, nothing, residue, residue_beside},
 };
-use commonware_codec::{Copying, Decode as _, DecodeExt as _, Encode as _};
+use commonware_codec::{Copying, Decode as _, DecodeExt as _, Encode as _, FixedSize as _};
 use commonware_cryptography::{
-    PublicKey, Signer, bls12381,
+    PublicKey, Signer, Verifier, bls12381,
     bls12381::{
         dkg::{
             feldman_desmedt::{
@@ -58,15 +58,15 @@ const DEALER: usize = 1;
 type Pk = ed25519::PublicKey;
 type Sk = ed25519::PrivateKey;
 
-/// Returns the blocks of `size` coordinates that dropping `value` frees.
+/// Returns the `count` blocks with a commitment of `coefficients` points that dropping `value` frees.
 ///
 /// A commitment is published, but its block has the points in projective form, as the products with
 /// the secret coefficients left them. What this form reveals is not analysed. The cases recompute
 /// the value for every secret and take out one block for each copy, which must have its exact bytes.
-fn commitments<T: Send>(coefficients: usize, value: T) -> Vec<Vec<u8>> {
+fn commitments<T: Send>(coefficients: usize, count: usize, value: T) -> Vec<Vec<u8>> {
     let mut blocks = freed(|| drop(black_box(value)));
     blocks.retain(|block| block.len() == coefficients * size_of::<G1>());
-    assert!(!blocks.is_empty());
+    assert_eq!(blocks.len(), count);
     blocks
 }
 
@@ -281,7 +281,7 @@ fn trusted(mut seed: Seed) -> (Output<MinPk, Pk>, Map<Pk, Share>) {
 #[test]
 fn trusted_deal() {
     let found = residue_beside(
-        |seed| commitments(REQUIRED, trusted(seed).0),
+        |seed| commitments(REQUIRED, 1, trusted(seed).0),
         |seed| vec![trusted(seed).0.encode().to_vec()],
         |seed| {
             black_box(trusted(seed));
@@ -320,14 +320,35 @@ fn dealing<const AT: usize>(rounds: &'static [Round], published: Public, public:
 fn dealer() {
     dealing::<DEALER>(
         &FRESH,
-        |seed| commitments(REQUIRED, FRESH[index(seed)].deal(DEALER)),
+        |seed| commitments(REQUIRED, 2, FRESH[index(seed)].deal(DEALER)),
         |seed| FRESH[index(seed)].observe(),
     );
     dealing::<DEALER>(
         &RESHARE,
-        |seed| commitments(REQUIRED, RESHARE[index(seed)].deal(DEALER)),
+        |seed| commitments(REQUIRED, 2, RESHARE[index(seed)].deal(DEALER)),
         |seed| RESHARE[index(seed)].observe(),
     );
+}
+
+/// A dealer keeps a tag and one word for each player, and writes both.
+///
+/// The first players have not answered, and the word is a pointer to the share. The others have an
+/// index that counts from zero.
+#[test]
+fn collected_answers() {
+    let round = &FRESH[0];
+    let blocks = freed(|| {
+        black_box(round.deal(DEALER));
+    });
+    let pointer = usize::from_ne_bytes([FILL; size_of::<usize>()]);
+    let mut expected = vec![[0, pointer]; REVEALS];
+    expected.extend((0..N as usize - REVEALS).map(|index| [1, index]));
+    let expected: Vec<_> = expected
+        .into_iter()
+        .flatten()
+        .flat_map(usize::to_ne_bytes)
+        .collect();
+    assert_eq!(blocks.iter().filter(|block| **block == expected).count(), 1);
 }
 
 /// Returns what the dealer publishes that no player answers. This includes no share.
@@ -343,12 +364,12 @@ fn omitted(round: &Round) -> Vec<Vec<u8>> {
 fn dealer_without_answers() {
     dealing::<OMITTED>(
         &FRESH,
-        |seed| commitments(REQUIRED, FRESH[index(seed)].deal(OMITTED)),
+        |seed| commitments(REQUIRED, 2, FRESH[index(seed)].deal(OMITTED)),
         |seed| omitted(&FRESH[index(seed)]),
     );
     dealing::<OMITTED>(
         &RESHARE,
-        |seed| commitments(REQUIRED, RESHARE[index(seed)].deal(OMITTED)),
+        |seed| commitments(REQUIRED, 2, RESHARE[index(seed)].deal(OMITTED)),
         |seed| omitted(&RESHARE[index(seed)]),
     );
 }
@@ -391,7 +412,7 @@ fn dealer_without_signatures() {
         (message, dealer.finalize::<N3f1>())
     }
     let found = residue_beside(
-        |seed| commitments(3, start(seed)),
+        |seed| commitments(3, 2, start(seed)),
         |seed| {
             let (message, log) = start(seed);
             vec![message.encode().to_vec(), log.encode().to_vec()]
@@ -414,28 +435,28 @@ fn soil(secret: u64) {
 /// Selecting logs keeps the outcome of each check. Neither that of a usable log nor that of one
 /// without results has unused space, and neither has the log.
 ///
-/// The first dealers have no results here, so the selection checks every log and fails.
+/// Three dealers omit their results here, so the selection checks every log and fails.
 #[test]
 fn unavailable_logs() {
     let round = &FRESH[0];
-    let dealing = &round.dealings[OMITTED];
+    let logs: Vec<_> = (0..3)
+        .map(|at| round.start(at).0.finalize::<N3f1>().encode())
+        .collect();
     let found = residue(nothing, |mut seed| {
         let secret = seed.next_u64();
-        let mut logs = Logs::<MinPk, Pk, N3f1>::new(round.info.clone());
-        for at in 0..3 {
+        let mut recorded = Logs::<MinPk, Pk, N3f1>::new(round.info.clone());
+        for log in &logs {
             soil(secret);
-            let encoded = dealing.log.encode();
+            let log = SignedDealerLog::<MinPk, Pk>::decode_cfg(log.clone(), &NZU32!(N)).unwrap();
+            let (dealer, log) = log.check(&round.info).unwrap();
             soil(secret);
-            let log = SignedDealerLog::<MinPk, Pk>::decode_cfg(encoded, &NZU32!(N)).unwrap();
-            let (_, log) = log.check(&round.info).unwrap();
-            soil(secret);
-            logs.record(round.dealer(at), log);
+            assert!(!recorded.record(dealer, log));
         }
         soil(secret);
-        logs.pre_verify(&mut TestRng::new(0), &Sequential);
+        recorded.pre_verify(&mut TestRng::new(0), &Sequential);
         soil(secret);
-        logs.pre_verify(&mut TestRng::new(0), &Sequential);
-        let failure = observe(&mut TestRng::new(0), logs, &Sequential).unwrap_err();
+        recorded.pre_verify(&mut TestRng::new(0), &Sequential);
+        let failure = observe(&mut TestRng::new(0), recorded, &Sequential).unwrap_err();
         let Failure::InsufficientLogs {
             faults,
             unavailable,
@@ -446,6 +467,36 @@ fn unavailable_logs() {
         black_box(failure);
     });
     assert_eq!(found, CLEAN);
+}
+
+/// A log that ends after its players reserves no space for their acknowledgements.
+#[test]
+fn truncated_log() {
+    let round = &FRESH[0];
+    let cfg = NZU32!(N);
+    let acks = N as usize * <Pk as Verifier>::Signature::SIZE;
+    let reserved = |log: &[u8], valid: bool| {
+        let blocks = freed(|| {
+            let decoded = SignedDealerLog::<MinPk, Pk>::decode_cfg(Copying(log), &cfg);
+            assert_eq!(decoded.is_ok(), valid);
+        });
+        blocks.iter().filter(|block| block.len() == acks).count()
+    };
+
+    // A complete log does, also if two players have no acknowledgement in it.
+    let log = round.dealings[DEALER].log.encode();
+    assert_eq!(reserved(&log, true), 1);
+
+    // The results follow the dealer, its commitment, a tag, the players and their number.
+    let dealing = &round.dealings[DEALER];
+    let players = participants(&round.keys);
+    let head = (
+        (round.dealer(DEALER), dealing.public.clone()),
+        (0u8, players, N as usize),
+    )
+        .encode();
+    assert!(log.starts_with(&head));
+    assert_eq!(reserved(&head, false), 0);
 }
 
 /// Gives the player the message of every dealer twice, and one that does not match.
@@ -470,12 +521,8 @@ fn finalize(round: &Round, player: Player<MinPk, Sk>) -> Result<Share, FinalizeE
         .map(|(_, share)| share)
 }
 
-#[test]
-fn player() {
-    fn run(rounds: &'static [Round], seed: Seed) {
-        let round = &rounds[index(seed)];
-        black_box(finalize(round, receive(round)).unwrap());
-    }
+/// Checks what a player leaves in a fresh round and in a reshare.
+fn both_rounds(run: fn(&'static [Round], Seed)) {
     let found = residue(
         |seed| FRESH[index(seed)].observe(),
         |seed| run(&FRESH, seed),
@@ -488,67 +535,69 @@ fn player() {
     assert_eq!(found, CLEAN);
 }
 
+#[test]
+fn player() {
+    both_rounds(|rounds, seed| {
+        let round = &rounds[index(seed)];
+        black_box(finalize(round, receive(round)).unwrap());
+    });
+}
+
 /// A player that restarts replays its messages. Without one of them it can neither resume nor
 /// finalize.
 #[test]
 fn restarted_player() {
-    let found = residue(
-        |seed| RESHARE[index(seed)].observe(),
-        |seed| {
-            let round = &RESHARE[index(seed)];
-            let logs: BTreeMap<_, _> = round
-                .dealings
-                .iter()
-                .map(|dealing| dealing.log.clone().check(&round.info).unwrap())
-                .collect();
-            let resume = |from| {
-                let messages = (from..round.dealings.len()).map(|at| {
-                    let public = round.dealings[at].public.clone();
-                    (round.dealer(at), public, round.message(at, PLAYER))
-                });
-                let key = round.keys[PLAYER].clone();
-                Player::resume::<N3f1>(round.info.clone(), key, &logs, messages)
-            };
-            let (player, _) = resume(0).unwrap();
-            black_box(finalize(round, player).unwrap());
-            assert!(matches!(
-                resume(DEALER + 1),
-                Err(Error::MissingPlayerDealing)
-            ));
+    fn run(rounds: &'static [Round], seed: Seed) {
+        let round = &rounds[index(seed)];
+        let logs: BTreeMap<_, _> = round
+            .dealings
+            .iter()
+            .map(|dealing| dealing.log.clone().check(&round.info).unwrap())
+            .collect();
+        let resume = |from| {
+            let messages = (from..round.dealings.len()).map(|at| {
+                let public = round.dealings[at].public.clone();
+                (round.dealer(at), public, round.message(at, PLAYER))
+            });
+            let key = round.keys[PLAYER].clone();
+            Player::resume::<N3f1>(round.info.clone(), key, &logs, messages)
+        };
+        let (player, _) = resume(0).unwrap();
+        black_box(finalize(round, player).unwrap());
+        assert!(matches!(
+            resume(DEALER + 1),
+            Err(Error::MissingPlayerDealing)
+        ));
 
-            let mut player = round.player(PLAYER);
-            let public = round.dealings[0].public.clone();
-            player
-                .dealer_message::<N3f1>(round.dealer(0), public, round.message(0, PLAYER))
-                .unwrap();
-            let missing = finalize(round, player);
-            assert!(matches!(
-                missing,
-                Err(FinalizeError::Error(Error::MissingPlayerDealing))
-            ));
-        },
-    );
-    assert_eq!(found, CLEAN);
+        let mut player = round.player(PLAYER);
+        let public = round.dealings[0].public.clone();
+        player
+            .dealer_message::<N3f1>(round.dealer(0), public, round.message(0, PLAYER))
+            .unwrap();
+        let missing = finalize(round, player);
+        assert!(matches!(
+            missing,
+            Err(FinalizeError::Error(Error::MissingPlayerDealing))
+        ));
+    }
+    both_rounds(run);
 }
 
 /// A player without some messages takes these shares from the logs.
 #[test]
 fn revealed_player() {
-    let found = residue(
-        |seed| FRESH[index(seed)].observe(),
-        |seed| {
-            let round = &FRESH[index(seed)];
-            let mut player = round.player(0);
-            for at in DEALER + 1..round.dealings.len() {
-                let public = round.dealings[at].public.clone();
-                player
-                    .dealer_message::<N3f1>(round.dealer(at), public, round.message(at, 0))
-                    .unwrap();
-            }
-            black_box(finalize(round, player).unwrap());
-        },
-    );
-    assert_eq!(found, CLEAN);
+    fn run(rounds: &'static [Round], seed: Seed) {
+        let round = &rounds[index(seed)];
+        let mut player = round.player(0);
+        for at in DEALER + 1..round.dealings.len() {
+            let public = round.dealings[at].public.clone();
+            player
+                .dealer_message::<N3f1>(round.dealer(at), public, round.message(at, 0))
+                .unwrap();
+        }
+        black_box(finalize(round, player).unwrap());
+    }
+    both_rounds(run);
 }
 
 /// The vectors of shares are wiped in full and hold nothing between the shares.
@@ -700,6 +749,7 @@ fn golden_dealer() {
         let mut published = hashes(round, (0..round.keys.len()).map(|player| (0, player)));
         published.extend(commitments(
             REQUIRED,
+            1,
             round.deal(&mut TestRng::new(round.start), 0),
         ));
         published

@@ -1235,33 +1235,12 @@ impl<P: PublicKey> DealerResult<P> {
         }
     }
 
-    /// Returns the results before any player answers, with one share for each player.
-    fn unanswered(players: Set<P>, reveals: Vec<(usize, DealerPrivMsg)>) -> Self {
-        Self {
-            publication: Publication::Published,
-            acks: Vec::with_capacity(players.len()),
-            players,
-            reveals,
-        }
-    }
-
     /// Returns the index of a player's share in `reveals`, or else that of its acknowledgement in
     /// `acks`.
     fn find(&self, player: usize) -> Result<usize, usize> {
         self.reveals
             .binary_search_by_key(&player, |(player, _)| *player)
             .map_err(|earlier| player - earlier)
-    }
-
-    /// Stores the acknowledgement of a player in place of its share or of an earlier one.
-    fn acknowledge(&mut self, player: usize, ack: PlayerAck<P>) {
-        match self.find(player) {
-            Ok(reveal) => {
-                self.reveals.remove(reveal);
-                self.acks.insert(player - reveal, ack);
-            }
-            Err(at) => self.acks[at] = ack,
-        }
     }
 
     /// Reveals a share for a player in place of its result.
@@ -1367,7 +1346,8 @@ impl<P: PublicKey> Read for DealerResult<P> {
         let range = RangeCfg::from(0..=max_players.get() as usize);
         let players = Set::read_cfg(buf, &(range, ()))?;
         let count = usize::read_cfg(buf, &RangeCfg::exact(players.len()))?;
-        let mut acks = Vec::with_capacity(count);
+        // The players are already read, but a truncated input has no results for them.
+        let mut acks = Vec::with_capacity(count.min(buf.remaining()));
         let mut reveals = Vec::new();
         for player in 0..count {
             match u8::read(buf)? {
@@ -1866,11 +1846,83 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
     }
 }
 
+/// What a dealer holds for a player. Both variants have a word of contents, so neither has space that
+/// nobody writes.
+enum Answer {
+    /// The share of a player that has not answered.
+    Missing(DealerPrivMsg),
+    /// The index of the acknowledgement in [Answers::acks].
+    Received(usize),
+}
+
+/// Collects the acknowledgements of the players in any order of arrival.
+///
+/// An answer changes one entry and appends one acknowledgement. [Self::publish] brings them into the
+/// order of the players:
+///
+/// ```text
+///     answers   [Received(1)]  [Missing(s1)]  [Received(0)]  [Received(2)]
+///     acks      [a2]  [a0]  [a3]                                  in order of arrival
+///
+///     DealerResult
+///     acks      [a0]  [a2]  [a3]
+///     reveals   [(1, s1)]
+/// ```
+struct Answers<P: PublicKey> {
+    /// One entry for each player.
+    answers: Vec<Answer>,
+    acks: Vec<PlayerAck<P>>,
+}
+
+impl<P: PublicKey> Answers<P> {
+    /// Starts with the `shares` of all players.
+    fn new(shares: impl ExactSizeIterator<Item = DealerPrivMsg>) -> Self {
+        Self {
+            acks: Vec::with_capacity(shares.len()),
+            answers: shares.map(Answer::Missing).collect(),
+        }
+    }
+
+    /// Stores the acknowledgement of a player in place of its share or of an earlier one.
+    fn receive(&mut self, player: usize, ack: PlayerAck<P>) {
+        match self.answers[player] {
+            Answer::Missing(_) => {
+                self.answers[player] = Answer::Received(self.acks.len());
+                self.acks.push(ack);
+            }
+            Answer::Received(index) => self.acks[index] = ack,
+        }
+    }
+
+    /// Returns the number of players that have not answered.
+    const fn missing(&self) -> usize {
+        self.answers.len() - self.acks.len()
+    }
+
+    /// Returns the results of `players`, and reveals the share of each one that has not answered.
+    fn publish(self, players: Set<P>) -> DealerResult<P> {
+        let mut acks = Vec::with_capacity(self.acks.len());
+        let mut reveals = Vec::with_capacity(self.missing());
+        for (player, answer) in self.answers.into_iter().enumerate() {
+            match answer {
+                Answer::Missing(share) => reveals.push((player, share)),
+                Answer::Received(index) => acks.push(self.acks[index].clone()),
+            }
+        }
+        DealerResult {
+            publication: Publication::Published,
+            players,
+            acks,
+            reveals,
+        }
+    }
+}
+
 pub struct Dealer<V: Variant, S: Signer> {
     me: S,
     info: Info<V, S::PublicKey>,
     pub_msg: DealerPubMsg<V>,
-    results: DealerResult<S::PublicKey>,
+    answers: Answers<S::PublicKey>,
     transcript: Transcript,
 }
 
@@ -1909,16 +1961,14 @@ impl<V: Variant, S: Signer> Dealer<V, S> {
         let share = info.unwrap_or_random_share(&mut rng, share.as_ref())?;
         let my_poly = Poly::new_with_constant(&mut rng, info.degree::<M>(), share);
         let mut priv_msgs = Vec::with_capacity(info.players.len());
-        let mut reveals = Vec::with_capacity(info.players.len());
-        for (index, pk) in info.players.iter().enumerate() {
-            let priv_msg = DealerPrivMsg::new(my_poly.eval_msm(
+        for pk in &info.players {
+            let share = Private::copy(&my_poly.eval_msm(
                 &info.player_scalar(pk).expect("player should exist"),
                 &Sequential,
             ));
-            reveals.push((index, priv_msg.clone()));
-            priv_msgs.push((pk.clone(), priv_msg));
+            priv_msgs.push((pk.clone(), DealerPrivMsg { share }));
         }
-        let results = DealerResult::unanswered(info.players.clone(), reveals);
+        let answers = Answers::new(priv_msgs.iter().map(|(_, priv_msg)| priv_msg.clone()));
         let commitment = Poly::commit(my_poly);
         let pub_msg = DealerPubMsg { commitment };
         let transcript = {
@@ -1929,7 +1979,7 @@ impl<V: Variant, S: Signer> Dealer<V, S> {
             me,
             info,
             pub_msg: pub_msg.clone(),
-            results,
+            answers,
             transcript,
         };
         Ok((this, pub_msg, priv_msgs))
@@ -1954,7 +2004,7 @@ impl<V: Variant, S: Signer> Dealer<V, S> {
         if !self.transcript.verify(&player, &ack.sig) {
             return Err(PlayerAckError::InvalidAck);
         }
-        self.results.acknowledge(index, ack);
+        self.answers.receive(index, ack);
         Ok(())
     }
 
@@ -1963,11 +2013,11 @@ impl<V: Variant, S: Signer> Dealer<V, S> {
     /// This should be called at the point where no more acks will be processed.
     pub fn finalize<M: Faults>(self) -> SignedDealerLog<V, S::PublicKey> {
         // Omit results if there are too many reveals.
-        let reveals = self.results.reveals.len();
-        let results = if reveals > Widen::widen(self.info.max_reveals::<M>()) {
+        let max_reveals = self.info.max_reveals::<M>();
+        let results = if self.answers.missing() > Widen::widen(max_reveals) {
             DealerResult::too_many_reveals()
         } else {
-            self.results
+            self.answers.publish(self.info.players.clone())
         };
         let log = DealerLog {
             pub_msg: self.pub_msg,
@@ -2265,8 +2315,8 @@ impl<V: Variant, S: Signer> Player<V, S> {
         let private = weights.map_or_else(
             || Private::sum(dealings.values()),
             |weights| {
-                Private::new(
-                    weights
+                Private::copy(
+                    &weights
                         .interpolate(&dealings, strategy)
                         .expect("Logs::select ensures that we can recover"),
                 )
@@ -2301,7 +2351,7 @@ pub fn deal<V: Variant, P: Clone + Ord, M: Faults>(
                 .expect("player index should be valid"),
             &Sequential,
         );
-        shares.push(Share::new(participant, Private::new(eval)));
+        shares.push(Share::new(participant, Private::copy(&eval)));
     }
     let shares = Map::from_parts(players.clone(), shares).expect("one share for each player");
     let output = Output {
@@ -2861,12 +2911,8 @@ mod test_plan {
                                     )
                                 })
                                 .collect::<Vec<_>>();
-                            let reveals = priv_msgs
-                                .iter()
-                                .enumerate()
-                                .map(|(index, (_, share))| (index, share.clone()))
-                                .collect();
-                            let results = DealerResult::unanswered(info.players.clone(), reveals);
+                            let answers =
+                                Answers::new(priv_msgs.iter().map(|(_, share)| share.clone()));
                             let commitment = Poly::commit(my_poly);
                             let pub_msg = DealerPubMsg { commitment };
                             let transcript = {
@@ -2877,7 +2923,7 @@ mod test_plan {
                                 me: sk,
                                 info: info.clone(),
                                 pub_msg: pub_msg.clone(),
-                                results,
+                                answers,
                                 transcript,
                             };
                             (dealer, pub_msg, priv_msgs)
@@ -3498,23 +3544,32 @@ mod test {
         let ack = |tag: u8| PlayerAck::<ed25519::PublicKey> {
             sig: key(0).sign(NAMESPACE, &[tag]),
         };
-        let share = |at: u64| DealerPrivMsg::new(Scalar::from(at + 1));
+        let share = |at: usize| DealerPrivMsg::new(Scalar::from(at as u64 + 1));
         let players: Set<_> = (0..5)
             .map(|seed| key(seed).public_key())
             .try_collect()
             .unwrap();
         let answered = |answers: &[(usize, u8)]| {
-            let reveals = (0..5).map(|at| (at, share(at as u64))).collect();
-            let mut results = DealerResult::unanswered(players.clone(), reveals);
+            let mut collected = Answers::new((0..5).map(share));
             for &(player, tag) in answers {
-                results.acknowledge(player, ack(tag));
+                collected.receive(player, ack(tag));
             }
-            results
+            assert_eq!(collected.missing(), 2);
+            collected.publish(players.clone())
         };
 
         // The order of the answers and a replaced answer leave no trace.
-        let results = answered(&[(3, 9), (0, 0), (4, 4), (3, 3)]);
-        assert_eq!(results, answered(&[(0, 0), (3, 3), (4, 4)]));
+        let ascending = answered(&[(0, 0), (3, 3), (4, 4)]);
+        let results = answered(&[(4, 4), (3, 3), (0, 0)]);
+        for other in [
+            &ascending,
+            &answered(&[(3, 3), (0, 0), (4, 4)]),
+            &answered(&[(3, 9), (0, 0), (4, 4), (3, 3)]),
+            &answered(&[(4, 9), (4, 8), (0, 0), (3, 3), (0, 0), (4, 4)]),
+        ] {
+            assert_eq!(results, *other);
+            assert_eq!(results.encode(), other.encode());
+        }
         assert_ne!(results, answered(&[(0, 0), (3, 9), (4, 4)]));
 
         // Every player has its own result, by index and in the encoding of a map.
@@ -3528,7 +3583,7 @@ mod test {
                 }
                 AckOrReveal::Reveal(actual) => {
                     assert!([1, 2].contains(&at));
-                    assert_eq!(*actual, share(at as u64));
+                    assert_eq!(*actual, share(at));
                     map.extend((1u8, actual.clone()).encode());
                 }
             }
@@ -3537,7 +3592,7 @@ mod test {
         assert_eq!(DealerResult::decode_cfg(map, &NZU32!(5)).unwrap(), results);
 
         // A result without players is not an omitted one.
-        let empty = DealerResult::<ed25519::PublicKey>::unanswered(Set::default(), Vec::new());
+        let empty = Answers::<ed25519::PublicKey>::new([].into_iter()).publish(Set::default());
         assert_ne!(empty, DealerResult::too_many_reveals());
     }
 
@@ -5321,9 +5376,9 @@ mod test {
             )
             .sign(&player_sk),
         };
-        let reveals = vec![(0, DealerPrivMsg::new(Scalar::one()))];
-        let mut results = DealerResult::unanswered(info.players.clone(), reveals);
-        results.acknowledge(0, bad_ack);
+        let mut answers = Answers::new([DealerPrivMsg::new(Scalar::one())].into_iter());
+        answers.receive(0, bad_ack);
+        let results = answers.publish(info.players.clone());
         let mut logs = BTreeMap::new();
         logs.insert(dealer_pk, DealerLog { pub_msg, results });
 
