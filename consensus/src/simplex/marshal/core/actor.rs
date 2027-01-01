@@ -56,7 +56,7 @@ use commonware_utils::{
 };
 use futures::{
     FutureExt as _, StreamExt as _, TryFutureExt as _,
-    future::{self, join, join_all},
+    future::{self, join},
     try_join,
 };
 use rand::rngs::StdRng;
@@ -1427,13 +1427,13 @@ where
             .await?;
 
         // Handle produce requests in parallel.
-        join_all(
+        try_join_all(
             produces
                 .into_iter()
                 .filter(|(_, response)| !response.is_closed())
                 .map(|(key, response)| self.handle_produce(key, response, buffer)),
         )
-        .await;
+        .await?;
 
         Ok(self)
     }
@@ -1445,7 +1445,7 @@ where
         key: ResolverRequestFor<V>,
         response: oneshot::Sender<Bytes>,
         buffer: &Buf,
-    ) {
+    ) -> Result<(), Interrupted> {
         // A notarization names the block by commitment. If the cache can already
         // identify both records, the reader can fetch their values together.
         let (commitment, proof) = match key {
@@ -1455,7 +1455,7 @@ where
                     height,
                     response,
                 });
-                return;
+                return Ok(());
             }
             Key::Block(commitment) => (commitment, None),
             Key::Notarized { round } => {
@@ -1463,13 +1463,13 @@ where
                     self.forward_read(response, async move {
                         Ok(reader::prepared(read.await)?.map(|pair| pair.encode()))
                     });
-                    return;
+                    return Ok(());
                 }
 
                 // A cold index or competing proposals require the proof first.
                 let Some(proof) = self.cache.get_notarization(round).await else {
                     debug!(?round, "notarization missing on request");
-                    return;
+                    return Ok(());
                 };
                 (proof.proposal.payload, Some(proof))
             }
@@ -1482,21 +1482,47 @@ where
         };
         if let Some(block) = buffer.find_by_commitment(commitment).await {
             response.send_lossy(encode(block));
-            return;
+            return Ok(());
         }
 
-        // A lookup that cannot leave the actor uses the same search as subscriptions.
+        // Resolve stores with an in-memory index together. A disk-backed index
+        // should cost nothing when a recent block answers the request.
         match self.prepare_block_read(commitment) {
             Lookup::Missing => debug!(?commitment, "block missing on request"),
             Lookup::Read(read) => {
                 self.forward_read(response, async move { Ok(read.await?.map(encode)) })
             }
             Lookup::Fallback => {
-                if let Some(block) = self.find_block_in_storage_by_commitment(commitment).await {
+                if let Some(block) = self.cached_by_commitment(commitment).await {
                     response.send_lossy(encode(block));
+                    return Ok(());
+                }
+
+                // Pin the chain head before the actor resumes appending to the archive.
+                let digest = V::commitment_to_inner(commitment);
+                let lookup = self
+                    .finalized_blocks
+                    .prepare_read_after_cache_miss(digest)
+                    .await;
+                match reader::prepared(lookup)? {
+                    Lookup::Missing => {}
+                    Lookup::Read(read) => self.forward_read(response, async move {
+                        Ok(reader::prepared(read.await)?
+                            .and_then(|stored| Self::matching_block(stored, commitment))
+                            .map(encode))
+                    }),
+                    Lookup::Fallback => {
+                        let stored = self.finalized_blocks.get(ArchiveID::Key(&digest)).await;
+                        if let Some(block) = reader::prepared(stored)?
+                            .and_then(|stored| Self::matching_block(stored, commitment))
+                        {
+                            response.send_lossy(encode(block));
+                        }
+                    }
                 }
             }
         }
+        Ok(())
     }
 
     /// Forward an owned read without waiting for the peer's reply.
@@ -1534,10 +1560,7 @@ where
 
         // A peer can request the right digest with a different coding commitment.
         Lookup::Read(async move {
-            let restore = |stored| {
-                let block = V::restore(stored, digest);
-                (V::commitment(&block) == commitment).then_some(block)
-            };
+            let restore = |stored| Self::matching_block(stored, commitment);
             if let Lookup::Read(read) = cached
                 && let Some(block) = reader::prepared(read.await)?.and_then(restore)
             {
@@ -2868,28 +2891,35 @@ where
         }
     }
 
+    /// A coding commitment also binds the root, context and coding configuration.
+    fn matching_block(stored: V::StoredBlock, commitment: V::Commitment) -> Option<V::Block> {
+        let block = V::restore(stored, V::commitment_to_inner(commitment));
+        (V::commitment(&block) == commitment).then_some(block)
+    }
+
+    async fn cached_by_commitment(&self, commitment: V::Commitment) -> Option<V::Block> {
+        self.cache
+            .find_block_matching(V::commitment_to_inner(commitment), |block| {
+                V::commitment(block) == commitment
+            })
+            .await
+    }
+
     /// Looks for a block in cache and finalized storage by full consensus commitment.
     async fn find_block_in_storage_by_commitment(
         &self,
         commitment: V::Commitment,
     ) -> Option<V::Block> {
-        let digest = V::commitment_to_inner(commitment);
-        if let Some(block) = self
-            .cache
-            .find_block_matching(digest, |block| V::commitment(block) == commitment)
-            .await
-        {
+        if let Some(block) = self.cached_by_commitment(commitment).await {
             return Some(block);
         }
 
-        match self.finalized_blocks.get(ArchiveID::Key(&digest)).await {
-            Ok(Some(stored)) => {
-                let block = V::restore(stored, digest);
-                (V::commitment(&block) == commitment).then_some(block)
-            }
-            Ok(None) => None,
-            Err(e) => panic!("failed to get block: {e}"),
-        }
+        let digest = V::commitment_to_inner(commitment);
+        self.finalized_blocks
+            .get(ArchiveID::Key(&digest))
+            .await
+            .unwrap_or_else(|e| panic!("failed to get block: {e}"))
+            .and_then(|stored| Self::matching_block(stored, commitment))
     }
 
     /// Looks for a block anywhere in local storage using only the digest.

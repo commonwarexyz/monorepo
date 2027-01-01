@@ -229,12 +229,28 @@ pub trait Blocks: Send + Sync + Sized + 'static {
 
     /// Prepare an owned read without starting I/O. Its result must match [get](Self::get)
     /// at preparation time, even if the store is later pruned or dropped.
-    /// Return [Lookup::Fallback] to leave the lookup on the actor.
+    /// [Lookup::Fallback] leaves the recent cache search on the actor. On a miss
+    /// it can still hand off the read through [Self::prepare_read_after_cache_miss].
     fn prepare_read_by_digest(
         &self,
         _digest: <Self::Block as Digestible>::Digest,
     ) -> Lookup<impl Future<Output = BlockReadResult<Self::Reader>> + Send + 'static> {
         Lookup::Fallback::<std::future::Ready<_>>
+    }
+
+    /// Prepare a peer read after a live cache miss. The store may read its index here.
+    /// The owned read must match [get](Self::get) at preparation time, even after
+    /// pruning or store drop. [Lookup::Fallback] requires a live read.
+    fn prepare_read_after_cache_miss(
+        &self,
+        digest: <Self::Block as Digestible>::Digest,
+    ) -> impl Future<
+        Output = Result<
+            Lookup<impl Future<Output = BlockReadResult<Self::Reader>> + Send + 'static>,
+            Self::Error,
+        >,
+    > + Send {
+        std::future::ready(Ok(self.prepare_read_by_digest(digest)))
     }
 
     /// Buffer a finalized block for storage, keyed by height and `digest`, which must be the
@@ -476,6 +492,16 @@ where
 
     fn reader(&self) -> Self::Reader {
         Self::reader(self)
+    }
+
+    async fn prepare_read_after_cache_miss(
+        &self,
+        digest: B::Digest,
+    ) -> Result<
+        Lookup<impl Future<Output = BlockReadResult<Self::Reader>> + Send + 'static>,
+        Self::Error,
+    > {
+        self.prepare_read_by_key(digest).await
     }
 
     async fn put(self, digest: B::Digest, block: &Self::Block) -> Result<Self, Self::Error> {

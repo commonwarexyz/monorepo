@@ -58,6 +58,13 @@
 //! the actor can prepare the read before forwarding the request. The selected records stay
 //! readable even if the actor prunes them while the request waits in the queue.
 //!
+//! ```text
+//! immutable archive, block by commitment
+//! actor    recent miss -> read bucket head -> resume writing
+//!                                |
+//! reader                         +-> walk pinned keys -> check block -> reply
+//! ```
+//!
 //! Peer rate limits govern arrivals. The reader runs requests concurrently without a separate
 //! limit, even during a floor update. A miss lets the peer retry.
 //!
@@ -458,10 +465,10 @@ mod tests {
                 mocks::{
                     application::Application,
                     harness::{
-                        ActorConfig, B, CodingHarness, Finalized, HeldBlocks, Marshal, NAMESPACE,
-                        NUM_VALIDATORS, Prunable, QUORUM, S, StandardHarness, Stores, TestHarness,
-                        V, actor_config, finalized_chain, finalized_response, has_block,
-                        seed_cache, seed_stores, start_actor,
+                        ActorConfig, B, CodingHarness, Finalized, HeldBlocks, Immutable, Marshal,
+                        NAMESPACE, NUM_VALIDATORS, Prunable, QUORUM, S, StandardHarness, Stores,
+                        TestHarness, V, actor_config, finalized_chain, finalized_response,
+                        has_block, immutable_blocks_config, seed_cache, seed_stores, start_actor,
                     },
                     store::{Controls, Gate, Held},
                 },
@@ -482,11 +489,14 @@ mod tests {
     };
     use commonware_macros::select;
     use commonware_runtime::{
-        Clock as _, Runner as _, Supervisor as _, deterministic,
+        Clock as _, Runner as _, Supervisor as _,
+        buffer::paged::CacheRef,
+        deterministic,
         mocks::{DelayedReadContext, Gates},
         utils::reschedule,
     };
-    use commonware_utils::{NZU64, NZUsize, channel::oneshot, probability};
+    use commonware_storage::archive::immutable;
+    use commonware_utils::{NZU16, NZU64, NZUsize, channel::oneshot, probability};
     use std::{
         future::Future,
         pin::{Pin, pin},
@@ -1301,6 +1311,65 @@ mod tests {
                     .enqueue(Message::FloorStarted)
                     .accepted()
             );
+        });
+    }
+
+    /// A cold key page can wait while the actor persists another block.
+    #[rstest::rstest]
+    fn immutable_peer_lookup_leaves_the_writer_free(#[values(true, false)] hit: bool) {
+        runner().start(|mut context| async move {
+            // A single bucket puts the missing digest on the same chain as genesis.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let genesis = H::genesis_block(NUM_VALIDATORS as u16);
+            let [(one, first)] = finalized_chain::<H, 1>(&schemes);
+            let (certificates, _) = <Immutable as Stores<H>>::open(&context, "cert").await;
+            let reads = Gates::default();
+            let cache = CacheRef::new(NZU16!(32), NZUsize!(4));
+            let mut cfg = immutable_blocks_config("peer", cache.clone());
+            cfg.freezer_table_initial_size = 1;
+            let blocks = immutable::Archive::init(
+                DelayedReadContext {
+                    inner: context.child("blocks"),
+                    pending: reads.clone(),
+                },
+                cfg,
+            )
+            .await
+            .unwrap();
+            let config = actor_config::<H>(
+                "peer",
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            );
+            let marshal = start_actor::<H, _, _, _>(
+                &context,
+                certificates,
+                blocks,
+                config,
+                Application::default(),
+                None,
+            )
+            .await;
+            marshal.mailbox.get_processed().await.unwrap();
+
+            // Let the head read finish, then hold the first key page.
+            cache.clear();
+            let head = reads.arm();
+            let record = reads.arm();
+            let digest = if hit { genesis.digest() } else { one.digest() };
+            let response = request(&marshal, handler::Key::Block(digest));
+            head.blocked.await.unwrap();
+            head.release.send(()).unwrap();
+            record.blocked.await.unwrap();
+
+            // Wait for the write to finish before allowing the lookup to complete.
+            select! {
+                written = marshal.mailbox.verified(first.round(), one) => assert!(written),
+                _ = context.sleep(Duration::from_secs(1)) => panic!("peer key read blocked the writer"),
+            }
+            record.release.send(()).unwrap();
+            assert_eq!(response.await.ok(), hit.then(|| genesis.encode()));
         });
     }
 

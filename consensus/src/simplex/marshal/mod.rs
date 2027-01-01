@@ -233,19 +233,21 @@
 //!
 //! ## Serving Blocks and Notarizations
 //!
-//! Marshal uses its live index to prepare a read without copying the index. The reader
-//! keeps the selected records alive across I/O.
+//! The actor selects records without copying the index. The reader keeps them alive
+//! across I/O. For an immutable block archive the actor reads the bucket head only
+//! after the buffer and recent block cache miss.
 //!
 //! ```text
-//! peer asks for       actor selects                    reader checks
-//! block commitment    one candidate per store  ----->  key and full commitment
-//! notarized round     proof and block by view  ----->  round and full commitment
+//! peer asks for       actor selects                     reader checks
+//! block, prunable     one flushed candidate    ------>  key and full commitment
+//! block, immutable    bucket head and sections ------>  key chain and full commitment
+//! notarized round     proof and block by view  ------>  round and full commitment
 //! ```
 //!
 //! The actor pairs a proof and block only when both index entries are in memory and name
 //! the same digest. Otherwise it reads the proof first and looks up the commitment it names.
-//! If the key is ambiguous, the record is unflushed or the store cannot prepare the read,
-//! the actor handles the lookup itself.
+//! When a store cannot pin its records, for example because a write is still buffered,
+//! the actor searches that store itself.
 //!
 //! ## Durability
 //!

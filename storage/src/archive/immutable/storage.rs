@@ -1,6 +1,6 @@
 use crate::{
     Context,
-    archive::{Error, Identifier, immutable::Config},
+    archive::{Error, Identifier, Lookup, immutable::Config},
     freezer::{self, Checkpoint, Cursor, Freezer},
     journal::segmented::glob,
     metadata::{self, Metadata},
@@ -153,6 +153,9 @@ struct Inner<E: Context, K: Array, V: CodecShared> {
     /// Freezer for the archive.
     freezer: Freezer<E, K, V>,
 
+    /// Flushed key records for reads that start from a freezer chain head.
+    keys: Map<Arc<freezer::KeyReader<E::Blob, K>>>,
+
     /// Ordinal for the archive.
     ordinal: Ordinal<E, Cursor>,
 
@@ -254,6 +257,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         .await?;
 
         // Hand readers every committed section.
+        let mut keys = Map::new();
         let publisher = {
             let mut view = View {
                 present: Map::new(),
@@ -273,6 +277,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             }
             Self::capture(
                 &mut view,
+                &mut keys,
                 &ordinal,
                 &freezer,
                 ordinal.sections(),
@@ -290,6 +295,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             items_per_section: cfg.items_per_section.get(),
             metadata,
             freezer,
+            keys,
             ordinal,
             publisher,
             gets,
@@ -301,6 +307,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
     /// Capture the flushed ordinal and freezer sections in `view`.
     fn capture(
         view: &mut View<E, V>,
+        keys: &mut Map<Arc<freezer::KeyReader<E::Blob, K>>>,
         ordinal: &Ordinal<E, Cursor>,
         freezer: &Freezer<E, K, V>,
         cursors: impl IntoIterator<Item = u64>,
@@ -314,8 +321,8 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         }
         for section in values {
             let reader = freezer
-                .capture(section)
-                .expect("a synced value section must be flushed");
+                .capture(section, keys)
+                .expect("a synced freezer section must be flushed");
             view.values.insert(section, Arc::new(reader));
         }
     }
@@ -447,6 +454,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         let (cursors, values) = flushed;
         Self::capture(
             self.publisher.view_mut(),
+            &mut self.keys,
             &self.ordinal,
             &self.freezer,
             cursors,
@@ -519,6 +527,37 @@ impl<E: Context, K: Array, V: CodecShared> Archive<E, K, V> {
     /// Initialize a new [Archive] with the given [Config].
     pub async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
+    }
+
+    /// Read the bucket head and pin its key and value sections. The returned lookup
+    /// survives later writes and archive drop. Finish it before reopening the archive.
+    /// Buffered writes require a live lookup.
+    pub async fn prepare_read_by_key(
+        &self,
+        key: K,
+    ) -> Result<Lookup<impl Future<Output = Result<Option<V>, Error>> + Send + use<E, K, V>>, Error>
+    {
+        // The live table can reach records beyond the last published flush.
+        let inner = &self.0;
+        if inner.freezer.modified().next().is_some() {
+            return Ok(Lookup::Fallback);
+        }
+        inner.gets.inc();
+        let Some(read) = inner.freezer.prepare_key(key, &inner.keys).await? else {
+            return Ok(Lookup::Missing);
+        };
+
+        // Both maps describe the same flush, even if a new value replaces this key.
+        let values = inner.publisher.view().values.clone();
+        Ok(Lookup::Read(async move {
+            let Some(cursor) = read.await? else {
+                return Ok(None);
+            };
+            let section = values
+                .get(cursor.section())
+                .ok_or(crate::journal::Error::SectionOutOfRange(cursor.section()))?;
+            Ok(Some(section.get(cursor.offset(), cursor.size()).await?))
+        }))
     }
 
     /// Returns a shareable handle for reads by index.
