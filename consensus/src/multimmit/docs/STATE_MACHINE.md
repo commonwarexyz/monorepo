@@ -519,8 +519,9 @@ the end of the proven order. Marshal records a cut at each such endpoint. `floor
 the newest durable floor at or below the requested index.
 
 `install_floor` verifies the certificate, checks the boundary against the certificate's sweep,
-and authenticates each boundary block against its tip. It pauses dispatch, rechecks freshness
-against the durable acknowledgement, and stores the parts and Meta before resuming.
+and authenticates each boundary block against its tip. It pauses dispatch and acknowledgement
+draining, rechecks freshness against the acknowledged and delivered cuts, and stores the parts
+and Meta before resuming.
 
 `prune(below)` selects the newest floor at or below both `below` and the acknowledged index.
 It retains all blocks the engine may still verify. Marshal persists the base and retention
@@ -1080,7 +1081,8 @@ journaled DA reservations independently. The [properties guide] lists additional
 - **Acknowledgements.** Only a contiguous acknowledged prefix advances the cut. Persist the
   new base and retention heights in Meta before deleting anything they supersede.
 - **Floors.** Verify the certificate, boundary placement, and block identities before installing
-  a floor. After pausing dispatch, check freshness against the durable acknowledgement again.
+  a floor. After pausing dispatch and acknowledgement draining, check freshness against the
+  acknowledged and delivered cuts again.
 - **Peer data.** Decode within protocol limits and authenticate each response against its
   request key before storing it. Verify peer L-QCs before use.
 - **Capacity.** Limit every queue, window, cache, and outstanding request class.

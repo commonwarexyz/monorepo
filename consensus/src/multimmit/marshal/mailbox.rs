@@ -230,8 +230,17 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
 
     /// Verifies and installs a newer floor, resuming delivery after it.
     ///
+    /// Delivery and acknowledgements continue normally while the floor verifies and resolves its
+    /// boundary blocks, so the application may still receive [`Update`](super::Update)s at or
+    /// below the floor while this call is in flight. Keep or acknowledge their
+    /// [`Exact`](commonware_utils::acknowledgement::Exact) handles until this call returns:
+    /// dropping an unacknowledged handle before installation succeeds may stop marshal. Once
+    /// `Ok(())` returns, marshal stops awaiting acknowledgements of updates delivered before the
+    /// floor, and acknowledging or dropping those retired handles is a no-op.
+    ///
     /// Fails with [`Error::Rejected`], leaving marshal unchanged, when the floor does not verify,
-    /// is not newer than the installed one, or is behind the acknowledged output.
+    /// is not newer than the installed one, is not ahead of the acknowledged output, or has been
+    /// passed by delivered outputs or boundaries.
     pub async fn install_floor(&self, floor: Floor<S, H::Digest>) -> Result<(), Error> {
         self.request(|reply| Message::Install { floor, reply })
             .await

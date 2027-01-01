@@ -85,7 +85,7 @@ pub(super) fn runner(seed: u64) -> deterministic::Runner {
 
 /// Verifies L-QCs against the test committee, pausing where its [`VerificationGate`] says.
 #[derive(Clone)]
-pub(super) struct Verifier<C: Fixture>(Generic<C>, VerificationGate);
+pub(super) struct Verifier<C: Fixture>(pub(super) Generic<C>, pub(super) VerificationGate);
 
 type VerificationRelease = oneshot::Receiver<Result<(), Rejected>>;
 

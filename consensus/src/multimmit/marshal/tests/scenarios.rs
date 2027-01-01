@@ -2,20 +2,37 @@
 
 use super::harness::*;
 use crate::{
-    Epochable as _, Reporter as _,
+    Epochable as _, Reporter,
     multimmit::{
-        marshal::{Error, OutputIndex, epochs::Epochs},
+        marshal::{
+            Config, Error, Limits, LqcVerifier, OutputIndex, SchemeVerifier, ServiceHandle, Update,
+            epochs::Epochs, open,
+        },
+        mocks::cluster::{BOUNDED_QUOTA, link_all, start_network},
         testing::metric_total,
         types::{Activity, BlockRef, DigestedLeader, Extension, Position, VoteBody},
     },
     types::Height,
 };
+use commonware_actor::Feedback;
+use commonware_broadcast::buffered;
 use commonware_codec::Encode;
-use commonware_cryptography::Sha256;
+use commonware_cryptography::{Sha256, ed25519};
+use commonware_p2p::simulated;
 use commonware_parallel::Sequential;
-use commonware_runtime::{Metrics as _, Runner as _, Spawner as _, Supervisor as _};
-use commonware_utils::{NZU64, test_rng};
+use commonware_resolver::p2p;
+use commonware_runtime::{
+    Clock as _, Handle, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
+    buffer::paged::CacheRef,
+    deterministic,
+    mocks::{DelayedSyncContext, PendingSyncs, next_pending_sync},
+};
+use commonware_utils::{
+    Acknowledgement as _, NZDuration, NZU16, NZU64, NZUsize, acknowledgement::Exact, sync::Mutex,
+    test_rng,
+};
 use std::{
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -511,6 +528,1331 @@ fn a_floor_overtaken_during_verification_cannot_rewind_delivery() {
         let progress = harness.mailbox(0).progress().await.unwrap();
         assert_eq!(progress.acknowledged, through);
         assert_eq!(progress.floor, None);
+    });
+}
+
+const PUBLIC_RESOLVER_CHANNEL: u64 = 4;
+const PUBLIC_BROADCAST_CHANNEL: u64 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamUpdate {
+    Block(OutputIndex),
+    Boundary(OutputIndex, D),
+}
+
+struct StreamState {
+    blocks: Vec<OutputIndex>,
+    boundaries: Vec<(OutputIndex, D)>,
+    pending: VecDeque<(StreamUpdate, Exact)>,
+}
+
+/// Records every block and boundary update in delivery order and holds every `Exact` handle in a
+/// single FIFO queue when `auto` is disabled.
+#[derive(Clone)]
+struct StreamApp {
+    state: Arc<Mutex<StreamState>>,
+    auto: Arc<Mutex<bool>>,
+}
+
+impl StreamApp {
+    fn new(auto: bool) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(StreamState {
+                blocks: Vec::new(),
+                boundaries: Vec::new(),
+                pending: VecDeque::new(),
+            })),
+            auto: Arc::new(Mutex::new(auto)),
+        }
+    }
+
+    fn blocks(&self) -> Vec<u64> {
+        self.state
+            .lock()
+            .blocks
+            .iter()
+            .map(|index| index.get())
+            .collect()
+    }
+
+    fn boundaries(&self) -> Vec<(u64, D)> {
+        self.state
+            .lock()
+            .boundaries
+            .iter()
+            .map(|(through, record)| (through.get(), *record))
+            .collect()
+    }
+
+    fn pending_len(&self) -> usize {
+        self.state.lock().pending.len()
+    }
+
+    fn ack_next(&self) -> Option<StreamUpdate> {
+        let (update, ack) = self.state.lock().pending.pop_front()?;
+        ack.acknowledge();
+        Some(update)
+    }
+
+    fn ack_all(&self) -> Vec<StreamUpdate> {
+        let mut acked = Vec::new();
+        while let Some(update) = self.ack_next() {
+            acked.push(update);
+        }
+        acked
+    }
+
+    fn drop_pending(&self) {
+        self.state.lock().pending.clear();
+    }
+
+    fn drop_pending_front(&self, count: usize) {
+        let mut state = self.state.lock();
+        for _ in 0..count {
+            state.pending.pop_front();
+        }
+    }
+
+    fn clear(&self) {
+        let mut state = self.state.lock();
+        state.blocks.clear();
+        state.boundaries.clear();
+    }
+}
+
+impl Reporter for StreamApp {
+    type Activity = Update<TestBlock>;
+
+    fn report(&mut self, update: Self::Activity) -> Feedback {
+        let auto = *self.auto.lock();
+        let (item, ack) = match update {
+            Update::Block {
+                index,
+                acknowledgement,
+                ..
+            } => (StreamUpdate::Block(index), acknowledgement),
+            Update::Boundary {
+                through,
+                record,
+                acknowledgement,
+            } => (StreamUpdate::Boundary(through, record), acknowledgement),
+        };
+        let mut state = self.state.lock();
+        match item {
+            StreamUpdate::Block(index) => state.blocks.push(index),
+            StreamUpdate::Boundary(through, record) => state.boundaries.push((through, record)),
+        }
+        if auto {
+            drop(state);
+            ack.acknowledge();
+        } else {
+            state.pending.push_back((item, ack));
+        }
+        Feedback::Ok
+    }
+}
+
+struct PublicNode {
+    mailbox: TestMailbox,
+    marshal: ServiceHandle,
+    resolver: Handle<()>,
+    broadcast: Handle<()>,
+}
+
+impl PublicNode {
+    async fn stop(mut self, app: &StreamApp) {
+        self.marshal.abort();
+        let _ = self.marshal.join().await;
+        self.resolver.abort();
+        self.broadcast.abort();
+        let _ = self.resolver.await;
+        let _ = self.broadcast.await;
+        app.drop_pending();
+    }
+}
+
+fn public_test_limits() -> Limits {
+    let mut limits = Limits::for_block_bytes(NZUsize!(64 * 1024));
+    limits.blocks_per_segment = NZU64!(8);
+    limits.proofs_per_segment = NZU64!(8);
+    limits.write_buffer = NZUsize!(4096);
+    limits.replay_buffer = NZUsize!(4096);
+    limits
+}
+
+struct PublicEnv<'a> {
+    context: &'a deterministic::Context,
+    oracle: &'a simulated::Oracle<ed25519::PublicKey, deterministic::Context>,
+    script: &'a Script,
+    identity: ed25519::PublicKey,
+}
+
+impl PublicEnv<'_> {
+    /// Starts a single marshal node through the public API with the supplied storage context and
+    /// verifier.
+    async fn start_with<M, V>(
+        &self,
+        limits: Limits,
+        app: StreamApp,
+        launch: usize,
+        storage: impl FnOnce(deterministic::Context) -> M,
+        verifier: impl FnOnce(&deterministic::Context) -> V,
+    ) -> PublicNode
+    where
+        M: commonware_storage::Context + commonware_runtime::Spawner,
+        V: LqcVerifier<Sha256, S> + Clone,
+    {
+        let node_ctx = self
+            .context
+            .child("node")
+            .with_attribute("index", 0)
+            .with_attribute("launch", launch);
+        let control = self.oracle.control(self.identity.clone());
+        let resolver_net = control
+            .register(PUBLIC_RESOLVER_CHANNEL, BOUNDED_QUOTA)
+            .await
+            .unwrap();
+        let broadcast_net = control
+            .register(PUBLIC_BROADCAST_CHANNEL, BOUNDED_QUOTA)
+            .await
+            .unwrap();
+        let (broadcast_engine, buffer) = buffered::Engine::new(
+            node_ctx.child("broadcast"),
+            buffered::Config {
+                name: self.identity.clone(),
+                mailbox_size: NZUsize!(64),
+                deque_size: 16,
+                priority: false,
+                codec_config: (),
+                peer_provider: self.oracle.manager(),
+                blocker: control.clone(),
+                strategy: Sequential,
+            },
+        );
+        let protocol = self.script.committee.config.clone();
+        let config = Config::new(
+            &protocol,
+            format!("public_node_{}", protocol.epoch().get()),
+            CacheRef::new(NZU16!(1024), NZUsize!(8)),
+            (),
+        )
+        .with_limits(limits);
+        let (service, bridge) = open::<_, Sha256, S, TestBody, ed25519::PublicKey>(
+            storage(node_ctx.child("marshal")),
+            config,
+            buffer.clone(),
+        )
+        .await
+        .unwrap();
+        let broadcast = broadcast_engine.start(broadcast_net);
+        let (resolver_engine, resolver) = p2p::Engine::new(
+            node_ctx.child("resolver"),
+            p2p::Config {
+                peer_provider: self.oracle.manager(),
+                blocker: control,
+                consumer: bridge.clone(),
+                producer: bridge,
+                mailbox_size: NZUsize!(256),
+                me: Some(self.identity.clone()),
+                fetch_timeout: NZDuration!(Duration::from_millis(100)),
+                fetch_retry_delay: Duration::from_millis(20),
+                priority_requests: false,
+                priority_responses: false,
+            },
+        );
+        let resolver_handle = resolver_engine.start(resolver_net);
+        let verifier = verifier(&node_ctx);
+        let (mailbox, marshal) = service.start(resolver, verifier, app);
+        PublicNode {
+            mailbox,
+            marshal,
+            resolver: resolver_handle,
+            broadcast,
+        }
+    }
+}
+
+async fn start_public_node(
+    context: &deterministic::Context,
+    oracle: &simulated::Oracle<ed25519::PublicKey, deterministic::Context>,
+    script: &Script,
+    identity: ed25519::PublicKey,
+    limits: Limits,
+    app: StreamApp,
+    launch: usize,
+) -> PublicNode {
+    PublicEnv {
+        context,
+        oracle,
+        script,
+        identity,
+    }
+    .start_with(
+        limits,
+        app,
+        launch,
+        |c| c,
+        |node_ctx| {
+            SchemeVerifier::new(
+                node_ctx.child("verifier"),
+                script.committee.verifier.clone(),
+                Sequential,
+            )
+        },
+    )
+    .await
+}
+
+async fn start_sync_gated_node(
+    context: &deterministic::Context,
+    oracle: &simulated::Oracle<ed25519::PublicKey, deterministic::Context>,
+    script: &Script,
+    limits: Limits,
+    app: StreamApp,
+    syncs: PendingSyncs,
+    launch: usize,
+) -> PublicNode {
+    PublicEnv {
+        context,
+        oracle,
+        script,
+        identity: script.committee.identities[0].clone(),
+    }
+    .start_with(
+        limits,
+        app,
+        launch,
+        |inner| DelayedSyncContext {
+            inner,
+            pending: syncs,
+        },
+        |node_ctx| {
+            SchemeVerifier::new(
+                node_ctx.child("verifier"),
+                script.committee.verifier.clone(),
+                Sequential,
+            )
+        },
+    )
+    .await
+}
+
+async fn wait_stream_blocks(context: &deterministic::Context, app: &StreamApp, count: usize) {
+    for _ in 0..4_000 {
+        if app.blocks().len() >= count {
+            return;
+        }
+        context.sleep(Duration::from_millis(5)).await;
+    }
+    panic!("expected {count} delivered blocks, got {:?}", app.blocks());
+}
+
+async fn wait_stream_boundaries(context: &deterministic::Context, app: &StreamApp, count: usize) {
+    for _ in 0..4_000 {
+        if app.boundaries().len() >= count {
+            return;
+        }
+        context.sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "expected {count} delivered boundaries, got {:?}",
+        app.boundaries()
+    );
+}
+
+async fn wait_public_ack(
+    context: &deterministic::Context,
+    mailbox: &TestMailbox,
+    expected: OutputIndex,
+) {
+    for _ in 0..4_000 {
+        if mailbox.progress().await.unwrap().acknowledged == expected {
+            return;
+        }
+        context.sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "expected acknowledged output {expected}, got {:?}",
+        mailbox.progress().await
+    );
+}
+
+#[test]
+fn a_floor_behind_unacknowledged_delivery_is_rejected_without_rewinding() {
+    runner(20).start(|context| async move {
+        let mut script = Script::new(20);
+        let first = script.certify([2, 1]).clone();
+        let second = script.certify([1, 1]).clone();
+        let h0 = first.history.commitment::<Sha256>();
+        let h1 = second.history.commitment::<Sha256>();
+        let id0 = script.committee.identities[0].clone();
+        let oracle = start_network(&context, vec![id0.clone()], 4 * 1024 * 1024).await;
+        link_all(&oracle, std::slice::from_ref(&id0)).await;
+        let app = StreamApp::new(false);
+        let limits = public_test_limits();
+        let node = start_public_node(&context, &oracle, &script, id0, limits, app.clone(), 0).await;
+
+        for view in 0..2 {
+            script.stage(&node.mailbox, view).await;
+        }
+        script.prove(&node.mailbox, 0);
+        script.prove(&node.mailbox, 1);
+        wait_stream_blocks(&context, &app, 5).await;
+
+        // Outputs above the floor are already delivered without any acknowledgement.
+        let floor = first.floor(script.tips[1].clone());
+        assert!(matches!(
+            node.mailbox.install_floor(floor).await,
+            Err(Error::Rejected(_))
+        ));
+        let after_install = node.mailbox.progress().await.unwrap();
+        assert_eq!(after_install.acknowledged, OutputIndex::zero());
+        assert_eq!(after_install.floor, None);
+
+        // Delivery neither rewinds nor repeats blocks or boundaries.
+        context.sleep(Duration::from_millis(500)).await;
+        let after_settle = node.mailbox.progress().await.unwrap();
+        assert_eq!(after_settle.acknowledged, OutputIndex::zero());
+        assert_eq!(after_settle.delivered, OutputIndex::new(5));
+        assert_eq!(after_settle.floor, None);
+        assert_eq!(app.blocks(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(app.boundaries(), vec![(0, h0), (3, h1)]);
+
+        // Unchanged marshal still persists all pending acknowledgements afterwards.
+        app.ack_all();
+        wait_public_ack(&context, &node.mailbox, OutputIndex::new(5)).await;
+        assert_eq!(app.blocks(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(app.boundaries(), vec![(0, h0), (3, h1)]);
+        node.stop(&app).await;
+    });
+}
+
+#[test]
+fn a_floor_behind_a_dispatched_boundary_at_the_same_index_is_rejected() {
+    runner(20).start(|context| async move {
+        let mut script = Script::new(20);
+        let first = script.certify([2, 1]).clone();
+        let second = script.certify([0, 0]).clone();
+        let third = script.certify([1, 1]).clone();
+        let h0 = first.history.commitment::<Sha256>();
+        let h1 = second.history.commitment::<Sha256>();
+        let h2 = third.history.commitment::<Sha256>();
+        let id0 = script.committee.identities[0].clone();
+        let oracle = start_network(&context, vec![id0.clone()], 4 * 1024 * 1024).await;
+        link_all(&oracle, std::slice::from_ref(&id0)).await;
+        let app = StreamApp::new(false);
+        let limits = public_test_limits();
+        let node = start_public_node(&context, &oracle, &script, id0, limits, app.clone(), 0).await;
+
+        for view in 0..3 {
+            script.stage(&node.mailbox, view).await;
+        }
+        // View 1 emits no blocks, so delivery reaches index 3 and dispatches Boundary(3, h1)
+        // without dispatching any block above index 3.
+        script.prove(&node.mailbox, 0);
+        script.prove(&node.mailbox, 1);
+        wait_stream_blocks(&context, &app, 3).await;
+        wait_stream_boundaries(&context, &app, 2).await;
+
+        // A floor through view 0 shares index 3, but delivery has already passed it with
+        // Boundary(3, h1).
+        let floor = first.floor(script.tips[1].clone());
+        assert!(matches!(
+            node.mailbox.install_floor(floor).await,
+            Err(Error::Rejected(_))
+        ));
+        context.sleep(Duration::from_millis(500)).await;
+        let progress = node.mailbox.progress().await.unwrap();
+        assert_eq!(progress.acknowledged, OutputIndex::zero());
+        assert_eq!(progress.delivered, OutputIndex::new(3));
+        assert_eq!(progress.floor, None);
+        assert_eq!(app.blocks(), vec![1, 2, 3]);
+        assert_eq!(app.boundaries(), vec![(0, h0), (3, h1)]);
+
+        // Later views continue cleanly without repeating any boundary.
+        script.prove(&node.mailbox, 2);
+        wait_stream_blocks(&context, &app, 5).await;
+        app.ack_all();
+        wait_public_ack(&context, &node.mailbox, OutputIndex::new(5)).await;
+        assert_eq!(app.blocks(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(app.boundaries(), vec![(0, h0), (3, h1), (3, h2)]);
+        node.stop(&app).await;
+    });
+}
+
+#[test]
+fn a_floor_overtaken_by_unacknowledged_delivery_during_verification_is_rejected() {
+    runner(20).start(|context| async move {
+        let mut harness = Harness::new(context, 20, 1).await;
+        harness.start(0).await;
+        let first = harness.script.certify([2, 1]).clone();
+        harness.script.certify([1, 1]);
+        let node = harness.mailbox(0);
+        for view in 0..2 {
+            harness.script.stage(&node, view).await;
+        }
+        let app = harness.applications[0].clone();
+        app.set_auto(false);
+
+        let id = first.lqc.id::<Sha256>();
+        let gate = harness.nodes[0].as_ref().unwrap().verifier.clone();
+        let release = gate.pause_for(id);
+        let floor = first.floor(harness.script.tips[1].clone());
+        let mut install = Box::pin(node.install_floor(floor));
+        assert!(futures::poll!(&mut install).is_pending());
+        while gate.started_for(&id) == 0 {
+            harness.settle(Duration::from_millis(5)).await;
+        }
+
+        // Unacknowledged delivery passes the floor while verification is in flight.
+        harness.script.prove(&node, 0);
+        harness.script.prove(&node, 1);
+        harness.wait_delivered(0, 5).await;
+
+        release.send(Ok(())).unwrap();
+        assert!(matches!(install.await, Err(Error::Rejected(_))));
+        harness.settle(Duration::from_millis(500)).await;
+        let progress = node.progress().await.unwrap();
+        assert_eq!(progress.acknowledged, OutputIndex::zero());
+        assert_eq!(progress.delivered, OutputIndex::new(5));
+        assert_eq!(progress.floor, None);
+        let indices: Vec<u64> = app.delivered().iter().map(|d| d.index.get()).collect();
+        assert_eq!(indices, vec![1, 2, 3, 4, 5]);
+        assert_eq!(app.boundaries(), closes(&harness, 0..2));
+
+        // All delivered outputs still acknowledge normally afterwards.
+        app.set_auto(true);
+        harness
+            .wait_progress(0, |p| p.acknowledged == OutputIndex::new(5))
+            .await;
+    });
+}
+
+#[test]
+fn a_floor_racing_acknowledgements_cannot_lose_them_or_rewind_delivery() {
+    runner(20).start(|context| async move {
+        let mut script = Script::new(20);
+        let first = script.certify([2, 1]).clone();
+        let second = script.certify([1, 1]).clone();
+        let h0 = first.history.commitment::<Sha256>();
+        let h1 = second.history.commitment::<Sha256>();
+        let id0 = script.committee.identities[0].clone();
+        let oracle = start_network(&context, vec![id0.clone()], 4 * 1024 * 1024).await;
+        link_all(&oracle, std::slice::from_ref(&id0)).await;
+        let app = StreamApp::new(false);
+        let limits = public_test_limits();
+        let node = start_public_node(
+            &context,
+            &oracle,
+            &script,
+            id0.clone(),
+            limits,
+            app.clone(),
+            0,
+        )
+        .await;
+
+        for view in 0..2 {
+            script.stage(&node.mailbox, view).await;
+        }
+        script.prove(&node.mailbox, 0);
+        script.prove(&node.mailbox, 1);
+        wait_stream_blocks(&context, &app, 5).await;
+
+        // Start installing the stale floor, then acknowledge all delivered updates while it runs.
+        let floor = first.floor(script.tips[1].clone());
+        let mut install = Box::pin(node.mailbox.install_floor(floor));
+        assert!(futures::poll!(&mut install).is_pending());
+        context.sleep(Duration::from_millis(10)).await;
+        app.ack_all();
+        assert!(matches!(install.await, Err(Error::Rejected(_))));
+        wait_public_ack(&context, &node.mailbox, OutputIndex::new(5)).await;
+        context.sleep(Duration::from_millis(500)).await;
+
+        let live_progress = node.mailbox.progress().await.unwrap();
+        assert_eq!(live_progress.acknowledged, OutputIndex::new(5));
+        assert_eq!(live_progress.delivered, OutputIndex::new(5));
+        assert_eq!(live_progress.floor, None);
+        assert_eq!(app.blocks(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(app.boundaries(), vec![(0, h0), (3, h1)]);
+
+        // A restart keeps acknowledged output 5 and redelivers nothing.
+        node.stop(&app).await;
+        app.clear();
+        let node2 =
+            start_public_node(&context, &oracle, &script, id0, limits, app.clone(), 1).await;
+        let reopen_progress = node2.mailbox.progress().await.unwrap();
+        assert_eq!(reopen_progress.acknowledged, OutputIndex::new(5));
+        assert_eq!(reopen_progress.floor, None);
+        context.sleep(Duration::from_millis(500)).await;
+        assert!(app.blocks().is_empty());
+        assert!(app.boundaries().is_empty());
+        node2.stop(&app).await;
+    });
+}
+
+#[test]
+fn a_floor_with_single_pending_ack_cannot_discard_drained_acknowledgements() {
+    runner(20).start(|context| async move {
+        let mut script = Script::new(20);
+        let first = script.certify([2, 1]).clone();
+        let second = script.certify([1, 1]).clone();
+        let h0 = first.history.commitment::<Sha256>();
+        let h1 = second.history.commitment::<Sha256>();
+        let id0 = script.committee.identities[0].clone();
+        let oracle = start_network(&context, vec![id0.clone()], 4 * 1024 * 1024).await;
+        link_all(&oracle, std::slice::from_ref(&id0)).await;
+        let app = StreamApp::new(false);
+        let mut limits = public_test_limits();
+        limits.max_pending_acks = NZUsize!(1);
+        let syncs = PendingSyncs::default();
+        syncs.unblock();
+        let node = start_sync_gated_node(
+            &context,
+            &oracle,
+            &script,
+            limits,
+            app.clone(),
+            syncs.clone(),
+            0,
+        )
+        .await;
+
+        for view in 0..2 {
+            script.stage(&node.mailbox, view).await;
+        }
+        script.prove(&node.mailbox, 0);
+        script.prove(&node.mailbox, 1);
+
+        // Acknowledge Boundary(0) so Block(1) arrives in the single-slot window.
+        for _ in 0..4_000 {
+            if app.pending_len() > 0 {
+                break;
+            }
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            app.ack_next(),
+            Some(StreamUpdate::Boundary(OutputIndex::zero(), h0))
+        );
+        wait_stream_blocks(&context, &app, 1).await;
+        context.sleep(Duration::from_millis(30)).await;
+
+        // Hold the Meta sync for Block(1) in flight while blocks 2..=5 stream and acknowledge.
+        syncs.arm();
+        let gate = next_pending_sync(&syncs);
+        assert_eq!(
+            app.ack_next(),
+            Some(StreamUpdate::Block(OutputIndex::new(1)))
+        );
+        gate.blocked.await.unwrap();
+
+        while app.blocks().len() < 5 || app.pending_len() > 0 {
+            app.ack_all();
+            if app.blocks().len() >= 5 && app.pending_len() == 0 {
+                break;
+            }
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        context.sleep(Duration::from_millis(20)).await;
+
+        // Request floor 3 while Meta still holds ack 0 and Writer::Ack(1) is in flight.
+        let floor = first.floor(script.tips[1].clone());
+        let mut install = Box::pin(node.mailbox.install_floor(floor));
+        assert!(futures::poll!(&mut install).is_pending());
+        context.sleep(Duration::from_millis(50)).await;
+
+        gate.release.send(Ok(())).unwrap();
+        assert!(matches!(
+            install.await,
+            Err(Error::Rejected(
+                "the floor is behind the acknowledged output"
+            ))
+        ));
+        wait_public_ack(&context, &node.mailbox, OutputIndex::new(5)).await;
+        context.sleep(Duration::from_millis(500)).await;
+
+        let live_progress = node.mailbox.progress().await.unwrap();
+        assert_eq!(live_progress.acknowledged, OutputIndex::new(5));
+        assert_eq!(live_progress.floor, None);
+        assert_eq!(app.blocks(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(app.boundaries(), vec![(0, h0), (3, h1)]);
+
+        // A restart keeps acknowledged output 5 and redelivers nothing.
+        node.stop(&app).await;
+        app.clear();
+        let node2 =
+            start_public_node(&context, &oracle, &script, id0, limits, app.clone(), 1).await;
+        let reopen_progress = node2.mailbox.progress().await.unwrap();
+        assert_eq!(reopen_progress.acknowledged, OutputIndex::new(5));
+        assert_eq!(reopen_progress.floor, None);
+        context.sleep(Duration::from_millis(500)).await;
+        assert!(app.blocks().is_empty());
+        assert!(app.boundaries().is_empty());
+        node2.stop(&app).await;
+    });
+}
+
+#[test]
+fn a_floor_at_drained_acknowledgements_is_rejected_while_meta_write_is_in_flight() {
+    runner(20).start(|context| async move {
+        let mut script = Script::new(20);
+        let first = script.certify([2, 1]).clone();
+        let h0 = first.history.commitment::<Sha256>();
+        let id0 = script.committee.identities[0].clone();
+        let oracle = start_network(&context, vec![id0.clone()], 4 * 1024 * 1024).await;
+        link_all(&oracle, std::slice::from_ref(&id0)).await;
+        let app = StreamApp::new(false);
+        let limits = public_test_limits();
+        let syncs = PendingSyncs::default();
+        syncs.unblock();
+        let node = start_sync_gated_node(
+            &context,
+            &oracle,
+            &script,
+            limits,
+            app.clone(),
+            syncs.clone(),
+            0,
+        )
+        .await;
+
+        // Only view 0 is proven, so delivery stands exactly at the floor (index 3) with no
+        // post-floor output or boundary dispatched.
+        script.stage(&node.mailbox, 0).await;
+        script.prove(&node.mailbox, 0);
+        wait_stream_blocks(&context, &app, 3).await;
+        while node
+            .mailbox
+            .floor_at(OutputIndex::new(3))
+            .await
+            .unwrap()
+            .is_none()
+        {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            app.ack_next(),
+            Some(StreamUpdate::Boundary(OutputIndex::zero(), h0))
+        );
+        context.sleep(Duration::from_millis(30)).await;
+
+        // Hold Writer::Ack(1) in flight while blocks 2 and 3 drain into delivery.acknowledged().
+        syncs.arm();
+        let gate = next_pending_sync(&syncs);
+        assert_eq!(
+            app.ack_next(),
+            Some(StreamUpdate::Block(OutputIndex::new(1)))
+        );
+        gate.blocked.await.unwrap();
+        assert_eq!(
+            app.ack_next(),
+            Some(StreamUpdate::Block(OutputIndex::new(2)))
+        );
+        assert_eq!(
+            app.ack_next(),
+            Some(StreamUpdate::Block(OutputIndex::new(3)))
+        );
+        context.sleep(Duration::from_millis(20)).await;
+
+        // Delivery has not passed floor 3, but drained acknowledgements already reached it.
+        let floor = first.floor(script.tips[1].clone());
+        let mut install = Box::pin(node.mailbox.install_floor(floor));
+        assert!(futures::poll!(&mut install).is_pending());
+        context.sleep(Duration::from_millis(50)).await;
+        gate.release.send(Ok(())).unwrap();
+        assert!(matches!(
+            install.await,
+            Err(Error::Rejected(
+                "the floor is behind the acknowledged output"
+            ))
+        ));
+        wait_public_ack(&context, &node.mailbox, OutputIndex::new(3)).await;
+        let progress = node.mailbox.progress().await.unwrap();
+        assert_eq!(progress.acknowledged, OutputIndex::new(3));
+        assert_eq!(progress.floor, None);
+        assert_eq!(app.blocks(), vec![1, 2, 3]);
+        assert_eq!(app.boundaries(), vec![(0, h0)]);
+
+        node.stop(&app).await;
+        app.clear();
+        let node2 =
+            start_public_node(&context, &oracle, &script, id0, limits, app.clone(), 1).await;
+        let reopen_progress = node2.mailbox.progress().await.unwrap();
+        assert_eq!(reopen_progress.acknowledged, OutputIndex::new(3));
+        assert_eq!(reopen_progress.floor, None);
+        context.sleep(Duration::from_millis(200)).await;
+        assert!(app.blocks().is_empty());
+        assert!(app.boundaries().is_empty());
+        node2.stop(&app).await;
+    });
+}
+
+#[test]
+fn acknowledgements_during_fenced_install_stages_reach_meta_on_success() {
+    #[derive(Clone, Copy)]
+    enum FencedStage {
+        Fencing,
+        Storing,
+        Publishing,
+    }
+
+    for stage in [
+        FencedStage::Fencing,
+        FencedStage::Storing,
+        FencedStage::Publishing,
+    ] {
+        runner(20).start(move |context| async move {
+            let mut script = Script::new(20);
+            let first = script.certify([2, 1]).clone();
+            let second = script.certify([1, 1]).clone();
+            let h0 = first.history.commitment::<Sha256>();
+            let h1 = second.history.commitment::<Sha256>();
+            let id0 = script.committee.identities[0].clone();
+            let oracle = start_network(&context, vec![id0.clone()], 4 * 1024 * 1024).await;
+            link_all(&oracle, std::slice::from_ref(&id0)).await;
+            let app = StreamApp::new(false);
+            let mut limits = public_test_limits();
+            if matches!(stage, FencedStage::Storing) {
+                // Keep Boundary(3, h1) undispatched while view 1's opening delivers blocks 1..=3.
+                limits.max_pending_acks = NZUsize!(3);
+            }
+            let syncs = PendingSyncs::default();
+            syncs.unblock();
+            let node = start_sync_gated_node(
+                &context,
+                &oracle,
+                &script,
+                limits,
+                app.clone(),
+                syncs.clone(),
+                0,
+            )
+            .await;
+
+            script.stage(&node.mailbox, 0).await;
+            match stage {
+                FencedStage::Fencing | FencedStage::Publishing => {
+                    script.prove(&node.mailbox, 0);
+                    wait_stream_blocks(&context, &app, 3).await;
+                    while node
+                        .mailbox
+                        .floor_at(OutputIndex::new(3))
+                        .await
+                        .unwrap()
+                        .is_none()
+                    {
+                        context.sleep(Duration::from_millis(5)).await;
+                    }
+                    assert_eq!(
+                        app.ack_next(),
+                        Some(StreamUpdate::Boundary(OutputIndex::zero(), h0))
+                    );
+                    context.sleep(Duration::from_millis(50)).await;
+                }
+                FencedStage::Storing => {
+                    // Report only view 1 with both records so blocks 1..=3 deliver without making
+                    // view 0's L-QC or cut entry durable before Stage::Storing.
+                    let mut reporter = node.mailbox.clone();
+                    assert_eq!(
+                        reporter.report(second.proven(
+                            script.codec(),
+                            vec![Arc::clone(&first.history), Arc::clone(&second.history)]
+                        )),
+                        Feedback::Ok
+                    );
+                    wait_stream_boundaries(&context, &app, 1).await;
+                    assert_eq!(
+                        app.ack_next(),
+                        Some(StreamUpdate::Boundary(OutputIndex::zero(), h0))
+                    );
+                    wait_stream_blocks(&context, &app, 3).await;
+                    context.sleep(Duration::from_millis(100)).await;
+                    assert!(
+                        node.mailbox
+                            .floor_at(OutputIndex::new(3))
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert_eq!(app.boundaries(), vec![(0, h0)]);
+                }
+            }
+
+            let floor = first.floor(script.tips[1].clone());
+            match stage {
+                FencedStage::Fencing => {
+                    // Hold Writer::Ack(1) in flight so install_floor pauses in Stage::Fencing.
+                    syncs.arm();
+                    let gate = next_pending_sync(&syncs);
+                    assert_eq!(
+                        app.ack_next(),
+                        Some(StreamUpdate::Block(OutputIndex::new(1)))
+                    );
+                    gate.blocked.await.unwrap();
+
+                    let mut install = Box::pin(node.mailbox.install_floor(floor));
+                    assert!(futures::poll!(&mut install).is_pending());
+                    context.sleep(Duration::from_millis(50)).await;
+                    // Drive two turns past verification and boundary checks so the install sits in
+                    // Stage::Fencing waiting on Writer::Ack(1).
+                    assert_eq!(
+                        node.mailbox.progress().await.unwrap().acknowledged,
+                        OutputIndex::zero()
+                    );
+                    assert_eq!(
+                        node.mailbox.progress().await.unwrap().acknowledged,
+                        OutputIndex::zero()
+                    );
+                    assert!(futures::poll!(&mut install).is_pending());
+
+                    // Acknowledge blocks 2..=3 while fenced in Stage::Fencing.
+                    assert_eq!(
+                        app.ack_all(),
+                        vec![
+                            StreamUpdate::Block(OutputIndex::new(2)),
+                            StreamUpdate::Block(OutputIndex::new(3)),
+                        ]
+                    );
+                    context.sleep(Duration::from_millis(50)).await;
+                    assert!(futures::poll!(&mut install).is_pending());
+                    gate.release.send(Ok(())).unwrap();
+                    install.await.unwrap();
+                }
+                FencedStage::Storing | FencedStage::Publishing => {
+                    // Gate the Proofs cut sync (Storing) or Writer::Install Meta sync (Publishing).
+                    syncs.arm();
+                    let gate = next_pending_sync(&syncs);
+                    let mut install = Box::pin(node.mailbox.install_floor(floor));
+                    assert!(futures::poll!(&mut install).is_pending());
+                    gate.blocked.await.unwrap();
+
+                    // Acknowledge blocks 1..=3 while fenced in Storing or Publishing.
+                    assert_eq!(
+                        app.ack_all(),
+                        vec![
+                            StreamUpdate::Block(OutputIndex::new(1)),
+                            StreamUpdate::Block(OutputIndex::new(2)),
+                            StreamUpdate::Block(OutputIndex::new(3)),
+                        ]
+                    );
+                    context.sleep(Duration::from_millis(50)).await;
+                    gate.release.send(Ok(())).unwrap();
+                    install.await.unwrap();
+                }
+            }
+
+            let after_install = node.mailbox.progress().await.unwrap();
+            assert_eq!(after_install.acknowledged, OutputIndex::new(3));
+            assert_eq!(after_install.floor, Some(first.lqc.id::<Sha256>()));
+            assert_eq!(app.blocks(), vec![1, 2, 3]);
+
+            // Restart confirms Meta durably covers all pre-floor acknowledgements and resumes
+            // strictly after the floor without duplicates.
+            node.stop(&app).await;
+            app.clear();
+            let node2 = start_public_node(
+                &context,
+                &oracle,
+                &script,
+                id0,
+                public_test_limits(),
+                app.clone(),
+                1,
+            )
+            .await;
+            let reopen = node2.mailbox.progress().await.unwrap();
+            assert_eq!(reopen.acknowledged, OutputIndex::new(3));
+            assert_eq!(reopen.floor, Some(first.lqc.id::<Sha256>()));
+
+            script.stage(&node2.mailbox, 1).await;
+            script.prove(&node2.mailbox, 1);
+            wait_stream_blocks(&context, &app, 2).await;
+            wait_stream_boundaries(&context, &app, 1).await;
+            app.ack_all();
+            wait_public_ack(&context, &node2.mailbox, OutputIndex::new(5)).await;
+            assert_eq!(app.blocks(), vec![4, 5]);
+            assert_eq!(app.boundaries(), vec![(3, h1)]);
+            node2.stop(&app).await;
+        });
+    }
+}
+
+#[test]
+fn acknowledgements_during_fencing_behind_meta_write_reach_meta_when_rejected() {
+    runner(20).start(|context| async move {
+        let mut script = Script::new(20);
+        let first = script.certify([2, 1]).clone();
+        let second = script.certify([1, 1]).clone();
+        let h0 = first.history.commitment::<Sha256>();
+        let h1 = second.history.commitment::<Sha256>();
+        let id0 = script.committee.identities[0].clone();
+        let oracle = start_network(&context, vec![id0.clone()], 4 * 1024 * 1024).await;
+        link_all(&oracle, std::slice::from_ref(&id0)).await;
+        let app = StreamApp::new(false);
+        let limits = public_test_limits();
+        let syncs = PendingSyncs::default();
+        syncs.unblock();
+
+        let verifier_gate = VerificationGate::default();
+        let node = PublicEnv {
+            context: &context,
+            oracle: &oracle,
+            script: &script,
+            identity: id0.clone(),
+        }
+        .start_with(
+            limits,
+            app.clone(),
+            0,
+            |inner| DelayedSyncContext {
+                inner,
+                pending: syncs.clone(),
+            },
+            |_| Verifier(script.committee.verifier.clone(), verifier_gate.clone()),
+        )
+        .await;
+
+        for view in 0..2 {
+            script.stage(&node.mailbox, view).await;
+        }
+        // Start install_floor(3) while empty and pause it in Stage::Verifying.
+        let id = first.lqc.id::<Sha256>();
+        let release_verify = verifier_gate.pause_for(id);
+        let floor = first.floor(script.tips[1].clone());
+        let mut install = Box::pin(node.mailbox.install_floor(floor));
+        assert!(futures::poll!(&mut install).is_pending());
+        while verifier_gate.started_for(&id) == 0 {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+
+        // Deliver 1..=5 while verifying, wait for durable cuts, and ack Boundary(0).
+        script.prove(&node.mailbox, 0);
+        script.prove(&node.mailbox, 1);
+        wait_stream_blocks(&context, &app, 5).await;
+        while node
+            .mailbox
+            .floor_at(OutputIndex::new(3))
+            .await
+            .unwrap()
+            .is_none()
+        {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            app.ack_next(),
+            Some(StreamUpdate::Boundary(OutputIndex::zero(), h0))
+        );
+        context.sleep(Duration::from_millis(50)).await;
+
+        // Hold Writer::Ack(1) in flight, then let install_floor advance into Stage::Fencing.
+        syncs.arm();
+        let sync_gate = next_pending_sync(&syncs);
+        assert_eq!(
+            app.ack_next(),
+            Some(StreamUpdate::Block(OutputIndex::new(1)))
+        );
+        sync_gate.blocked.await.unwrap();
+        release_verify.send(Ok(())).unwrap();
+        context.sleep(Duration::from_millis(50)).await;
+        // Drive two turns past verification and boundary checks so the install sits in
+        // Stage::Fencing waiting on Writer::Ack(1).
+        assert_eq!(
+            node.mailbox.progress().await.unwrap().acknowledged,
+            OutputIndex::zero()
+        );
+        assert_eq!(
+            node.mailbox.progress().await.unwrap().acknowledged,
+            OutputIndex::zero()
+        );
+        assert!(futures::poll!(&mut install).is_pending());
+
+        // Acknowledge blocks 2..=5 and Boundary(3, h1) while Stage::Fencing waits on Writer::Ack(1).
+        assert_eq!(
+            app.ack_all(),
+            vec![
+                StreamUpdate::Block(OutputIndex::new(2)),
+                StreamUpdate::Block(OutputIndex::new(3)),
+                StreamUpdate::Boundary(OutputIndex::new(3), h1),
+                StreamUpdate::Block(OutputIndex::new(4)),
+                StreamUpdate::Block(OutputIndex::new(5)),
+            ]
+        );
+        context.sleep(Duration::from_millis(50)).await;
+        assert!(futures::poll!(&mut install).is_pending());
+
+        // Releasing Writer::Ack(1) rejects the stale floor, unfences ack draining, and persists
+        // all acknowledgements through 5 to Meta.
+        sync_gate.release.send(Ok(())).unwrap();
+        assert!(matches!(install.await, Err(Error::Rejected(_))));
+        wait_public_ack(&context, &node.mailbox, OutputIndex::new(5)).await;
+        context.sleep(Duration::from_millis(200)).await;
+
+        let live = node.mailbox.progress().await.unwrap();
+        assert_eq!(live.acknowledged, OutputIndex::new(5));
+        assert_eq!(live.floor, None);
+        assert_eq!(app.blocks(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(app.boundaries(), vec![(0, h0), (3, h1)]);
+
+        node.stop(&app).await;
+        app.clear();
+        let node2 =
+            start_public_node(&context, &oracle, &script, id0, limits, app.clone(), 1).await;
+        let reopen = node2.mailbox.progress().await.unwrap();
+        assert_eq!(reopen.acknowledged, OutputIndex::new(5));
+        assert_eq!(reopen.floor, None);
+        context.sleep(Duration::from_millis(200)).await;
+        assert!(app.blocks().is_empty());
+        assert!(app.boundaries().is_empty());
+        node2.stop(&app).await;
+    });
+}
+
+#[test]
+fn a_floor_ahead_of_unacknowledged_delivery_installs_without_duplicates() {
+    runner(20).start(|context| async move {
+        let mut script = Script::new(20);
+        let first = script.certify([2, 1]).clone();
+        let second = script.certify([1, 1]).clone();
+        let third = script.certify([1, 1]).clone();
+        let h0 = first.history.commitment::<Sha256>();
+        let h2 = third.history.commitment::<Sha256>();
+        let id0 = script.committee.identities[0].clone();
+        let oracle = start_network(&context, vec![id0.clone()], 4 * 1024 * 1024).await;
+        link_all(&oracle, std::slice::from_ref(&id0)).await;
+        let app = StreamApp::new(false);
+        let limits = public_test_limits();
+        let node = start_public_node(&context, &oracle, &script, id0, limits, app.clone(), 0).await;
+
+        for view in 0..3 {
+            script.stage(&node.mailbox, view).await;
+        }
+        // Only view 0 (blocks 1..=3) is delivered and left unacknowledged.
+        script.prove(&node.mailbox, 0);
+        wait_stream_blocks(&context, &app, 3).await;
+        let pre_floor = app.pending_len();
+
+        // A floor at index 5 is ahead of delivered output 3 and installs cleanly.
+        let floor = second.floor(script.tips[2].clone());
+        node.mailbox.install_floor(floor).await.unwrap();
+        let after_install = node.mailbox.progress().await.unwrap();
+        assert_eq!(after_install.acknowledged, OutputIndex::new(5));
+        assert_eq!(after_install.floor, Some(second.lqc.id::<Sha256>()));
+
+        // Pre-floor handles are retired once installation returns Ok(()).
+        app.drop_pending_front(pre_floor);
+
+        // Later outputs resume strictly after the floor with no duplicate blocks or boundaries.
+        script.prove(&node.mailbox, 2);
+        wait_stream_blocks(&context, &app, 5).await;
+        context.sleep(Duration::from_millis(200)).await;
+        assert_eq!(app.blocks(), vec![1, 2, 3, 6, 7]);
+        assert_eq!(app.boundaries(), vec![(0, h0), (5, h2)]);
+        node.stop(&app).await;
+    });
+}
+
+#[test]
+fn a_floor_behind_durable_acknowledgements_is_rejected_without_changing_state() {
+    runner(20).start(|context| async move {
+        let mut script = Script::new(20);
+        let first = script.certify([2, 1]).clone();
+        let second = script.certify([1, 1]).clone();
+        let h0 = first.history.commitment::<Sha256>();
+        let h1 = second.history.commitment::<Sha256>();
+        let id0 = script.committee.identities[0].clone();
+        let oracle = start_network(&context, vec![id0.clone()], 4 * 1024 * 1024).await;
+        link_all(&oracle, std::slice::from_ref(&id0)).await;
+        let app = StreamApp::new(false);
+        let limits = public_test_limits();
+        let node = start_public_node(
+            &context,
+            &oracle,
+            &script,
+            id0.clone(),
+            limits,
+            app.clone(),
+            0,
+        )
+        .await;
+
+        for view in 0..2 {
+            script.stage(&node.mailbox, view).await;
+        }
+        script.prove(&node.mailbox, 0);
+        script.prove(&node.mailbox, 1);
+        wait_stream_blocks(&context, &app, 5).await;
+
+        app.ack_all();
+        wait_public_ack(&context, &node.mailbox, OutputIndex::new(5)).await;
+
+        let floor = first.floor(script.tips[1].clone());
+        assert!(matches!(
+            node.mailbox.install_floor(floor).await,
+            Err(Error::Rejected(
+                "the floor is behind the acknowledged output"
+            ))
+        ));
+        context.sleep(Duration::from_millis(500)).await;
+        let live_progress = node.mailbox.progress().await.unwrap();
+        assert_eq!(live_progress.acknowledged, OutputIndex::new(5));
+        assert_eq!(live_progress.floor, None);
+        assert_eq!(app.blocks(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(app.boundaries(), vec![(0, h0), (3, h1)]);
+
+        node.stop(&app).await;
+        app.clear();
+        let node2 =
+            start_public_node(&context, &oracle, &script, id0, limits, app.clone(), 1).await;
+        context.sleep(Duration::from_millis(500)).await;
+        let restart_progress = node2.mailbox.progress().await.unwrap();
+        assert_eq!(restart_progress.acknowledged, OutputIndex::new(5));
+        assert_eq!(restart_progress.floor, None);
+        assert!(app.blocks().is_empty());
+        assert!(app.boundaries().is_empty());
+        node2.stop(&app).await;
+    });
+}
+
+#[test]
+fn a_floor_at_the_delivered_index_respects_open_and_closed_boundaries() {
+    runner(20).start(|context| async move {
+        let mut script = Script::new(20);
+        let first = script.certify([2, 1]).clone();
+        let second = script.certify([0, 0]).clone();
+        let third = script.certify([1, 1]).clone();
+        let h0 = first.history.commitment::<Sha256>();
+        let h1 = second.history.commitment::<Sha256>();
+        let h2 = third.history.commitment::<Sha256>();
+        let id0 = script.committee.identities[0].clone();
+        let oracle = start_network(&context, vec![id0.clone()], 4 * 1024 * 1024).await;
+        link_all(&oracle, std::slice::from_ref(&id0)).await;
+        let app = StreamApp::new(false);
+        let limits = public_test_limits();
+        let node = start_public_node(&context, &oracle, &script, id0, limits, app.clone(), 0).await;
+
+        for view in 0..3 {
+            script.stage(&node.mailbox, view).await;
+        }
+        // Report only view 1 with both records so view 1's opening emits blocks 1..=3 and leaves
+        // h1 open until Boundary(3, h1) is acknowledged.
+        let mut reporter = node.mailbox.clone();
+        assert_eq!(
+            reporter.report(second.proven(
+                script.codec(),
+                vec![Arc::clone(&first.history), Arc::clone(&second.history)]
+            )),
+            Feedback::Ok
+        );
+        wait_stream_blocks(&context, &app, 3).await;
+        wait_stream_boundaries(&context, &app, 2).await;
+
+        // Acknowledge Boundary(0, h0) and blocks 1..=3, leaving Boundary(3, h1) pending.
+        for expected in [
+            StreamUpdate::Boundary(OutputIndex::zero(), h0),
+            StreamUpdate::Block(OutputIndex::new(1)),
+            StreamUpdate::Block(OutputIndex::new(2)),
+            StreamUpdate::Block(OutputIndex::new(3)),
+        ] {
+            assert_eq!(app.ack_next(), Some(expected));
+        }
+        wait_public_ack(&context, &node.mailbox, OutputIndex::new(3)).await;
+        assert_eq!(node.mailbox.progress().await.unwrap().closed_history, None);
+
+        // View 0's floor does not advance past the already-acknowledged blocks 1..=3.
+        assert!(matches!(
+            node.mailbox
+                .install_floor(first.floor(script.tips[1].clone()))
+                .await,
+            Err(Error::Rejected(
+                "the floor is behind the acknowledged output"
+            ))
+        ));
+
+        // View 1's floor covers the owed Boundary(3, h1) while delivery stands at it, so it
+        // installs cleanly and retires the pending boundary handle.
+        let pre_floor = app.pending_len();
+        assert_eq!(pre_floor, 1);
+        node.mailbox
+            .install_floor(second.floor(script.tips[2].clone()))
+            .await
+            .unwrap();
+        let after_install = node.mailbox.progress().await.unwrap();
+        assert_eq!(after_install.acknowledged, OutputIndex::new(3));
+        assert_eq!(after_install.closed_history, Some(h1));
+        assert_eq!(after_install.floor, Some(second.lqc.id::<Sha256>()));
+        app.drop_pending_front(pre_floor);
+
+        // View 2 delivers only Boundary(3, h2) and blocks 4..=5 with no repeated Boundary(3, h1).
+        script.prove(&node.mailbox, 2);
+        wait_stream_blocks(&context, &app, 5).await;
+        app.ack_all();
+        wait_public_ack(&context, &node.mailbox, OutputIndex::new(5)).await;
+        assert_eq!(app.blocks(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(app.boundaries(), vec![(0, h0), (3, h1), (3, h2)]);
+        node.stop(&app).await;
+    });
+}
+
+#[test]
+fn a_floor_before_an_undispatched_boundary_at_the_same_index_installs() {
+    runner(20).start(|context| async move {
+        let mut script = Script::new(20);
+        let first = script.certify([2, 1]).clone();
+        let second = script.certify([1, 1]).clone();
+        let h0 = first.history.commitment::<Sha256>();
+        let h1 = second.history.commitment::<Sha256>();
+        let id0 = script.committee.identities[0].clone();
+        let oracle = start_network(&context, vec![id0.clone()], 4 * 1024 * 1024).await;
+        link_all(&oracle, std::slice::from_ref(&id0)).await;
+        let app = StreamApp::new(false);
+        let mut limits = public_test_limits();
+        limits.max_pending_acks = NZUsize!(3);
+        let node = start_public_node(&context, &oracle, &script, id0, limits, app.clone(), 0).await;
+
+        for view in 0..2 {
+            script.stage(&node.mailbox, view).await;
+        }
+        // Report only view 1 with both records so view 1's opening delivers blocks 1..=3 with
+        // delivered.history == h1 and delivered.closed == false while max_pending_acks == 3 holds
+        // Boundary(3, h1) back.
+        let mut reporter = node.mailbox.clone();
+        assert_eq!(
+            reporter.report(second.proven(
+                script.codec(),
+                vec![Arc::clone(&first.history), Arc::clone(&second.history)]
+            )),
+            Feedback::Ok
+        );
+        wait_stream_boundaries(&context, &app, 1).await;
+        assert_eq!(
+            app.ack_next(),
+            Some(StreamUpdate::Boundary(OutputIndex::zero(), h0))
+        );
+        wait_stream_blocks(&context, &app, 3).await;
+        context.sleep(Duration::from_millis(50)).await;
+        assert_eq!(app.boundaries(), vec![(0, h0)]);
+        let pre_floor = app.pending_len();
+        assert_eq!(pre_floor, 3);
+
+        // Because Boundary(3, h1) has not been dispatched yet, view 0's floor at index 3 still
+        // installs without duplicating any block or boundary.
+        node.mailbox
+            .install_floor(first.floor(script.tips[1].clone()))
+            .await
+            .unwrap();
+        let after_install = node.mailbox.progress().await.unwrap();
+        assert_eq!(after_install.acknowledged, OutputIndex::new(3));
+        assert_eq!(after_install.floor, Some(first.lqc.id::<Sha256>()));
+        app.drop_pending_front(pre_floor);
+
+        wait_stream_blocks(&context, &app, 5).await;
+        wait_stream_boundaries(&context, &app, 2).await;
+        app.ack_all();
+        wait_public_ack(&context, &node.mailbox, OutputIndex::new(5)).await;
+        assert_eq!(app.blocks(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(app.boundaries(), vec![(0, h0), (3, h1)]);
+        node.stop(&app).await;
     });
 }
 

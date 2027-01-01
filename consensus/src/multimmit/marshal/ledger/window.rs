@@ -22,29 +22,51 @@ enum Owed<D: Digest> {
 }
 
 pub(super) struct DeliveryWindow<D: Digest> {
-    delivered: Vec<BlockRef<D>>,
+    delivered: Ack<D>,
     acked: Ack<D>,
     pending: VecDeque<(Owed<D>, ExactWaiter)>,
+}
+
+fn apply_slot<D: Digest>(cut: &mut Ack<D>, slot: &Slot<D>) {
+    cut.emitted[slot.chain()] = slot.block.expect("a dispatched position must be resolved");
+
+    // A position of a newer history leaves that record's boundary unacknowledged.
+    if cut.history != slot.history {
+        cut.history = slot.history;
+        cut.closed = false;
+    }
+    if cut.ordered.as_slice() != &*slot.ordered {
+        cut.ordered = slot.ordered.to_vec();
+    }
+}
+
+fn apply_boundary<D: Digest>(cut: &mut Ack<D>, boundary: &Boundary<D>) {
+    cut.history = boundary.record;
+    if cut.ordered.as_slice() != &*boundary.tips {
+        cut.ordered = boundary.tips.to_vec();
+    }
+    cut.closed = true;
 }
 
 impl<D: Digest> DeliveryWindow<D> {
     pub(super) fn new(acked: Ack<D>) -> Self {
         Self {
-            delivered: acked.emitted.clone(),
+            delivered: acked.clone(),
             acked,
             pending: VecDeque::new(),
         }
     }
 
     pub(super) fn tips(&self) -> &[BlockRef<D>] {
-        &self.delivered
+        &self.delivered.emitted
     }
 
     pub(super) fn index(&self) -> u64 {
-        self.delivered
-            .iter()
-            .map(|block| block.height().get())
-            .sum()
+        self.delivered.index()
+    }
+
+    pub(super) const fn delivered(&self) -> &Ack<D> {
+        &self.delivered
     }
 
     pub(super) const fn acknowledged(&self) -> &Ack<D> {
@@ -56,11 +78,12 @@ impl<D: Digest> DeliveryWindow<D> {
     }
 
     pub(super) fn block(&mut self, slot: Slot<D>) -> Exact {
-        self.delivered[slot.chain()] = slot.block.expect("a dispatched position must be resolved");
+        apply_slot(&mut self.delivered, &slot);
         self.push(Owed::Slot(slot))
     }
 
     pub(super) fn boundary(&mut self, boundary: Boundary<D>) -> Exact {
+        apply_boundary(&mut self.delivered, &boundary);
         self.push(Owed::Boundary(boundary))
     }
 
@@ -83,27 +106,8 @@ impl<D: Digest> DeliveryWindow<D> {
             .pop_front()
             .expect("the oldest acknowledgement must still be queued");
         match owed {
-            Owed::Slot(slot) => {
-                self.acked.emitted[slot.chain()] = slot
-                    .block
-                    .expect("an acknowledged position must be resolved");
-
-                // A position of a newer history leaves that record's boundary unacknowledged.
-                if self.acked.history != slot.history {
-                    self.acked.history = slot.history;
-                    self.acked.closed = false;
-                }
-                if self.acked.ordered.as_slice() != &*slot.ordered {
-                    self.acked.ordered = slot.ordered.to_vec();
-                }
-            }
-            Owed::Boundary(boundary) => {
-                self.acked.history = boundary.record;
-                if self.acked.ordered.as_slice() != &*boundary.tips {
-                    self.acked.ordered = boundary.tips.to_vec();
-                }
-                self.acked.closed = true;
-            }
+            Owed::Slot(slot) => apply_slot(&mut self.acked, &slot),
+            Owed::Boundary(boundary) => apply_boundary(&mut self.acked, &boundary),
         }
         Ok(())
     }
@@ -112,6 +116,10 @@ impl<D: Digest> DeliveryWindow<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        multimmit::{order::Position, types::ChainId},
+        types::Height,
+    };
     use commonware_cryptography::{Hasher as _, Sha256};
     use commonware_runtime::{Runner as _, deterministic};
 
@@ -145,6 +153,63 @@ mod tests {
             window.acknowledge().await.unwrap();
             assert_eq!(window.acknowledged().history, boundary(b"second").record);
             assert_eq!(window.outstanding(), 0);
+        });
+    }
+
+    #[test]
+    fn delivered_cut_tracks_dispatched_blocks_and_boundaries_ahead_of_acks() {
+        deterministic::Runner::default().start(|_| async {
+            let base = Sha256::hash(&[b"base"]);
+            let next = Sha256::hash(&[b"next"]);
+            let genesis = BlockRef::new(ChainId::new(0), Height::zero(), Sha256::hash(&[b"g0"]));
+            let block1 = BlockRef::new(ChainId::new(0), Height::new(1), Sha256::hash(&[b"b1"]));
+            let mut window = DeliveryWindow::new(Ack {
+                history: base,
+                ordered: vec![genesis],
+                emitted: vec![genesis],
+                closed: true,
+            });
+
+            // A dispatched block completing a newer record leaves delivered.closed false while
+            // acknowledged stays at the base cut.
+            let slot_ack = window.block(Slot {
+                position: Position {
+                    index: 1,
+                    height: Height::new(1),
+                    tip: block1,
+                },
+                history: next,
+                ordered: vec![block1].into(),
+                block: Some(block1),
+            });
+            assert_eq!(window.delivered().index(), 1);
+            assert_eq!(window.delivered().history, next);
+            assert!(!window.delivered().closed);
+            assert_eq!(window.acknowledged().index(), 0);
+            assert_eq!(window.acknowledged().history, base);
+            assert!(window.acknowledged().closed);
+
+            // Dispatching the closing boundary sets delivered.closed true without changing
+            // acknowledged.
+            let boundary_ack = window.boundary(Boundary {
+                record: next,
+                tips: vec![block1].into(),
+                through: 1,
+            });
+            assert_eq!(window.delivered().index(), 1);
+            assert_eq!(window.delivered().history, next);
+            assert!(window.delivered().closed);
+            assert_eq!(window.acknowledged().index(), 0);
+
+            // Acknowledging each update advances acknowledged to match delivered.
+            slot_ack.acknowledge();
+            window.acknowledge().await.unwrap();
+            assert_eq!(window.acknowledged().index(), 1);
+            assert_eq!(window.acknowledged().history, next);
+            assert!(!window.acknowledged().closed);
+            boundary_ack.acknowledge();
+            window.acknowledge().await.unwrap();
+            assert_eq!(window.acknowledged(), window.delivered());
         });
     }
 }

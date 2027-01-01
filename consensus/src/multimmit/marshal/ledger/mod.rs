@@ -454,14 +454,26 @@ where
             .ok_or_else(|| failed(Cause::Safety("cumulative output index overflow")))
     }
 
+    /// Returns whether a floor install currently fences dispatch and acknowledgement draining.
+    pub(super) fn fenced(&self) -> bool {
+        self.install.as_ref().is_some_and(floor::Install::fenced)
+    }
+
     /// Runs until the public mailbox closes or a failure stops marshal.
     pub(crate) async fn run(mut self) -> Result<(), Error> {
         loop {
             let peers = self.take_peers(PEER_TURN)?;
             self.drive()?;
+            let fenced = self.fenced();
             let input = select! {
                 event = self.jobs.next_completed() => Input::Event(event),
-                result = self.delivery.acknowledge() => Input::Ack(result),
+                result = async {
+                    if fenced {
+                        std::future::pending().await
+                    } else {
+                        self.delivery.acknowledge().await
+                    }
+                } => Input::Ack(result),
                 message = self.mailbox.recv() => Input::Message(message),
                 _ = self.feed.signal.recv() => Input::Feed,
                 delivered = self.deliveries.recv() => Input::Delivered(delivered),
@@ -498,12 +510,14 @@ where
             self.on_event(event)?;
             taken += 1;
         }
-        for _ in 0..TURN {
-            let Some(result) = self.delivery.acknowledge().now_or_never() else {
-                break;
-            };
-            result?;
-            taken += 1;
+        if !self.fenced() {
+            for _ in 0..TURN {
+                let Some(result) = self.delivery.acknowledge().now_or_never() else {
+                    break;
+                };
+                result?;
+                taken += 1;
+            }
         }
         for _ in 0..TURN {
             match self.mailbox.try_recv() {
