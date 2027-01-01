@@ -36,6 +36,18 @@ const VIEW_SLOTS_PER_VIEW: u64 = 6;
 /// publications ordering has not yet retired.
 const LIVE_SLOTS_PER_PARTICIPANT: u64 = 48;
 
+/// Outstanding DA publications per pipeline-window slot of a chain: a block, a DA vote, and a DA
+/// certificate.
+pub(crate) const DA_PUBLICATIONS_PER_SLOT: usize = 3;
+
+/// Outstanding own-message publications per retained view: a leader block, a vote or no-vote, a
+/// nullify share, and an L-QC.
+pub(crate) const OWN_MESSAGES_PER_VIEW: usize = 4;
+
+/// Outstanding exit publications per retained view: the current exit plus late V-QCs of nullified
+/// views forwarded in descending order before a higher exit retires them.
+const EXIT_PUBLICATIONS_PER_VIEW: usize = 2;
+
 /// Verified messages of one signer the machine holds before they can act, because they wait on a
 /// dependency or belong to a future view. A signer beyond its share loses its own messages only.
 pub(crate) const EARLY_ARTIFACTS_PER_SIGNER: usize = 8;
@@ -145,6 +157,27 @@ fn live_work(codec: CodecConfig) -> u64 {
         .saturating_add((TIMEOUT_CHOICE_SLOTS + VIEW_PROOF_SLOTS) as u64)
 }
 
+/// Bounds the durable outbox: live work plus every bounded publication family across the
+/// retention window and every chain's pipeline window.
+///
+/// Deriving this from the same per-view and per-slot constants as obligation family bounds ensures
+/// withheld DA certificates or a long finality stall cannot exhaust the outbox and block signing
+/// in the current view.
+fn outbox_effects<D: Digest>(protocol: &Protocol<D>, tuning: ResolvedTuning) -> u64 {
+    let live = live_work(protocol.codec_config());
+    let retained_views = tuning.view_retention.get().saturating_add(2);
+    let view_duties =
+        retained_views.saturating_mul((OWN_MESSAGES_PER_VIEW + EXIT_PUBLICATIONS_PER_VIEW) as u64);
+    let da_duties = protocol
+        .chain_limits()
+        .iter()
+        .map(|limits| {
+            u64::from(limits.pipeline_window()).saturating_mul(DA_PUBLICATIONS_PER_SLOT as u64)
+        })
+        .fold(0, u64::saturating_add);
+    live.saturating_add(view_duties).saturating_add(da_duties)
+}
+
 /// The smallest artifact byte limit an unset limit resolves to.
 ///
 /// The artifact byte limit sizes the core's input lanes, the voter's validation bytes, and the
@@ -201,8 +234,9 @@ pub struct Tuning {
     /// stays silent in the views it skips.
     ///
     /// A restart may lower this. Recovery then retires what the smaller window no longer covers.
-    /// The artifact cache shrinks with the window, so the node does not open if the cache cannot
-    /// hold everything the larger window retained. The old value then still opens it.
+    /// Both the artifact cache and the durable outbox shrink with the window, so the node does not
+    /// open if either cannot hold everything the larger window retained. The old value then still
+    /// opens it.
     pub view_retention: ViewDelta,
     /// The largest canonical protocol artifact this deployment accepts.
     ///
@@ -684,7 +718,7 @@ impl<D: Digest> Profile<D> {
             future_distance,
             nonzero_usize(future),
             nonzero_usize(committee.saturating_mul(PROOF_REQUESTS_PER_PARTICIPANT)),
-            nonzero_usize(live),
+            nonzero_usize(outbox_effects(protocol, tuning)),
         )
     }
 
@@ -954,6 +988,17 @@ mod tests {
                         profile.resources().remote_artifact_capacity() >= windows,
                         "chain windows must fit the remote partition for participants=\
                          {participants} depth={pipeline_depth} retention={view_retention}"
+                    );
+                    let required_outbox = live_work(profile.codec())
+                        + (view_retention + 2)
+                            * (OWN_MESSAGES_PER_VIEW + EXIT_PUBLICATIONS_PER_VIEW) as u64
+                        + u64::from(participants)
+                            * u64::from(limits.pipeline_window())
+                            * DA_PUBLICATIONS_PER_SLOT as u64;
+                    assert!(
+                        profile.resources().max_outbox_effects() as u64 >= required_outbox,
+                        "derived outbox must hold live work plus all obligation families for \
+                         participants={participants} depth={pipeline_depth} retention={view_retention}"
                     );
                 }
             }

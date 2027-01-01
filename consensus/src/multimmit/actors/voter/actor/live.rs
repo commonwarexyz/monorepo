@@ -681,6 +681,7 @@ where
         if !self.finish_task(permit).at(root)? {
             return Ok(());
         }
+        self.schedule_pending_verifications()?;
         let _span = trace.span.enter();
         match outcome.at(root)? {
             CryptoOutcome::Signed {

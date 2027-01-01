@@ -10,20 +10,13 @@ use super::{
 use crate::{
     Viewable,
     multimmit::{
+        config::{DA_PUBLICATIONS_PER_SLOT, OWN_MESSAGES_PER_VIEW},
         scheme::Scheme,
         types::{Artifact, ChainId},
     },
     types::{Height, View},
 };
 use commonware_cryptography::Hasher;
-
-/// Outstanding DA publications per pipeline-window slot of a chain: a block, a DA vote, and a DA
-/// certificate.
-const DA_PUBLICATIONS_PER_SLOT: usize = 3;
-
-/// Outstanding own-message publications per retained view: a leader block, a vote or no-vote, a
-/// nullify share, and an L-QC.
-const OWN_MESSAGES_PER_VIEW: usize = 4;
 
 /// Outstanding discharges per bounded family, or the bound on them.
 pub(crate) struct ObligationCounts {

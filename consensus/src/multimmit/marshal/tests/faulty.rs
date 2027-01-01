@@ -647,6 +647,16 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_deviating_voter_stops_no_finality_or_delivery() {
+        let policy = Policy {
+            ballot: Ballot::Deviate,
+            resign: true,
+            ..VOTER
+        };
+        check(&[policy], None);
+    }
+
+    #[test]
     fn an_abstaining_validator_lets_a_stranded_node_return() {
         let policy = Policy {
             ballot: Ballot::Abstain,

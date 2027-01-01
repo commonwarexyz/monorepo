@@ -69,6 +69,9 @@ pub(crate) enum Ballot {
     Abstain,
     /// Votes for leader blocks that nobody proposed.
     Unknown,
+    /// Votes promptly for every proposal with a fabricated extension on the first chain that
+    /// permits extensions, attempting to spoil portable L-QC extension finality and settledness.
+    Deviate,
 }
 
 /// How a faulty validator answers resolver requests, on the consensus and the Marshal plane.
@@ -114,6 +117,7 @@ impl Policy {
             Ballot::Withheld,
             Ballot::Abstain,
             Ballot::Unknown,
+            Ballot::Deviate,
         ];
         let answers = [
             Answer::Nothing,
@@ -313,8 +317,10 @@ impl<S: Fixture> Faulty<S> {
             Artifact::LeaderBlock(block) => {
                 let view = block.view();
                 self.enter(view);
-                if matches!(self.policy.ballot, Ballot::Vote | Ballot::Withheld) {
-                    self.vote(block.block());
+                match self.policy.ballot {
+                    Ballot::Vote | Ballot::Withheld => self.vote(block.block()),
+                    Ballot::Deviate => self.vote_deviating(block.block()),
+                    Ballot::Silent | Ballot::Abstain | Ballot::Unknown => {}
                 }
                 self.seen(view).leader = Some(block.block().clone());
                 if self.policy.ballot == Ballot::Withheld {
@@ -400,7 +406,7 @@ impl<S: Fixture> Faulty<S> {
                     self.vote_unknown(View::new(view));
                 }
             }
-            Ballot::Silent | Ballot::Vote | Ballot::Withheld => {}
+            Ballot::Silent | Ballot::Vote | Ballot::Withheld | Ballot::Deviate => {}
         }
     }
 
@@ -416,6 +422,30 @@ impl<S: Fixture> Faulty<S> {
         let leader = DigestedLeader::new::<Sha256>(leader);
         let body = VoteBody::for_leader(leader, positions, extensions, codec)
             .expect("a complete vote must fit its proposal");
+        let vote = self.signer.sign_vote(body).expect("a member must sign");
+        self.cast(ViewMessage::Vote(vote));
+    }
+
+    /// Votes promptly for `leader` with a fabricated extension on chain 0 when extensions are
+    /// permitted, or at position zero otherwise, to deviate from every honest voter's body.
+    fn vote_deviating(&mut self, leader: &LeaderBlock<S, Sha256Digest>) {
+        let codec = self.signer.codec_config();
+        let mut positions: Vec<Position> = leader
+            .proposals()
+            .iter()
+            .map(|proposal| Position::new(proposal.len() as u32))
+            .collect();
+        let mut extensions = vec![Extension::empty(); codec.chains()];
+        if codec.extension_bound() > 0 && !extensions.is_empty() {
+            let fake = Sha256::hash(&[b"deviate", &leader.view().get().to_be_bytes()]);
+            extensions[0] = Extension::new(vec![fake], codec.extension_bound())
+                .expect("one payload fits a non-zero extension bound");
+        } else if let Some(first) = positions.first_mut() {
+            *first = Position::new(0);
+        }
+        let leader = DigestedLeader::new::<Sha256>(leader);
+        let body = VoteBody::for_leader(leader, positions, extensions, codec)
+            .expect("a deviating vote must fit its proposal");
         let vote = self.signer.sign_vote(body).expect("a member must sign");
         self.cast(ViewMessage::Vote(vote));
     }
