@@ -39,7 +39,7 @@ use super::{
     store::{
         Error as StoreError,
         blocks::{self, Block, Blocks, Stream},
-        log::{self, Access, Opened},
+        log::{self, Loaded, Opened},
         meta::{self, Meta},
         proofs::{self, CutEntry, Part, Proofs, Stored},
     },
@@ -70,8 +70,10 @@ use commonware_utils::{
 };
 use futures::FutureExt as _;
 use order::{Boundary, Order, Target};
+use requests::Owner;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
+    num::NonZeroU16,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -147,12 +149,6 @@ pub(super) enum PartKey<D: commonware_cryptography::Digest> {
     Cut(CertificateId<D>),
 }
 
-/// A value read from a log, with the segment opened for it, if any.
-pub(super) struct Read<E: Context, V: commonware_codec::CodecShared> {
-    value: V,
-    opened: Option<Opened<E, V>>,
-}
-
 /// Why a peer L-QC was verified.
 pub(super) enum Verify<D: commonware_cryptography::Digest> {
     /// A proof answering a `Proofs` request, with its leader's history record and the verdict
@@ -177,11 +173,11 @@ pub(super) type End<D> = (CertificateId<D>, D, Vec<Height>);
 
 type CertificateWaiters<S, D> = Waiters<CertificateId<D>, Option<Arc<Lqc<S, D>>>>;
 
-/// The range a broadcast lookup should fetch on a miss.
+/// The range a broadcast lookup should fetch on a miss, and for whom.
 #[derive(Clone, Copy)]
 pub(super) struct Probe {
     low: Height,
-    speculative: bool,
+    owner: Owner,
 }
 
 /// A completed job.
@@ -194,15 +190,18 @@ pub(super) enum Event<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     Body(
         BlockRef<H::Digest>,
         Stream,
-        Result<Read<E, Block<H, B>>, StoreError>,
+        Result<Loaded<E, Block<H, B>>, StoreError>,
     ),
     Part(
         PartKey<H::Digest>,
-        Result<Read<E, Part<S, H::Digest>>, StoreError>,
+        Result<Loaded<E, Part<S, H::Digest>>, StoreError>,
     ),
     Fact(CertificateId<H::Digest>, Option<Arc<SweepFact<H::Digest>>>),
     Verified(Verify<H::Digest>, Result<Proven<S, H::Digest>, Outcome>),
-    Buffered(BlockRef<H::Digest>, Option<Probe>, Option<Block<H, B>>),
+    /// A broadcast lookup for a wanted block finished.
+    Probed(BlockRef<H::Digest>, Option<Block<H, B>>),
+    /// A broadcast subscription for a subscribed block finished.
+    Buffered(BlockRef<H::Digest>, Option<Block<H, B>>),
     OpenedBlocks(Stream, Result<Opened<E, Block<H, B>>, StoreError>),
     OpenedProofs(Result<Opened<E, Part<S, H::Digest>>, StoreError>),
     Canceled,
@@ -314,12 +313,11 @@ where
     subscribers: Waiters<BlockRef<H::Digest>, Block<H, B>>,
     /// Lookups and fetches waiting for their blocks.
     waiting: Waiters<BlockRef<H::Digest>, Option<Block<H, B>>>,
-    /// Requests borrowing idle fetch capacity for the public mailbox.
-    public_fetches: BTreeSet<Key<H::Digest>>,
     /// Exact lookups being checked. A replacement caller joins the same verification.
     verifying_lqcs: HashSet<CertificateId<H::Digest>>,
-    /// Blocks looked up in the broadcast buffer.
-    buffering: HashSet<BlockRef<H::Digest>>,
+    /// Wanted blocks being looked up in the broadcast buffer, each with one block of fetch budget
+    /// set aside.
+    buffering: HashMap<BlockRef<H::Digest>, Probe>,
     /// Broadcast-buffer subscriptions. Dropping one cancels it, once its last subscriber leaves
     /// or the block is held.
     subscribing: HashMap<BlockRef<H::Digest>, custody::Subscription>,
@@ -330,11 +328,15 @@ where
     serving: usize,
     /// Peer requests waiting for their data to become readable.
     parked: Vec<Request<H::Digest>>,
+    /// Segments being opened for peer requests.
+    opening: usize,
     /// Requests to peers in flight or waiting for the fetch budget.
     asked: requests::Requests<H::Digest>,
     /// The newest placement run of each chain not yet fetched.
     hints: Vec<Option<(BlockRef<H::Digest>, Height)>>,
 
+    /// Records each walk request names.
+    max_walk: NonZeroU16,
     /// The record walk in progress.
     walk: Option<feed::Walk<H::Digest>>,
     /// History of the one quiet-period request. Kept until the verifier returns.
@@ -461,15 +463,16 @@ where
             custody: Waiters::new(limits.mailbox_size.get()),
             subscribers: Waiters::new(limits.mailbox_size.get()),
             waiting: Waiters::new(limits.mailbox_size.get()),
-            public_fetches: BTreeSet::new(),
             verifying_lqcs: HashSet::new(),
-            buffering: HashSet::new(),
+            buffering: HashMap::new(),
             subscribing: HashMap::new(),
             buffer_closed: false,
             serving: 0,
             parked: Vec::new(),
+            opening: 0,
             asked: requests::Requests::new(),
             hints: vec![None; codec.chains()],
+            max_walk: limits.max_walk::<H::Digest>(codec),
             walk: None,
             proof_after: None,
             verifying_proof: false,
@@ -591,10 +594,11 @@ where
 
     /// Advances every machine as far as its inputs allow.
     fn drive(&mut self) -> Result<(), Fatal> {
+        // An install goes first, so budget that one of its blocks returns pays for the next one.
+        self.drive_floors()?;
         self.drive_feed()?;
         self.drive_order()?;
         self.drive_dispatch()?;
-        self.drive_floors()?;
         self.drive_acquire();
         self.drive_walk();
         self.reassert();
@@ -787,9 +791,10 @@ where
             }
             Event::Body(reference, stream, read) => {
                 self.reading_bodies.remove(&reference);
-                let Read { value, opened } = read.map_err(Fatal::from)?;
+                let Loaded { value, opened } = read.map_err(Fatal::from)?;
                 if let Some(opened) = opened {
                     self.blocks.finish_open(stream, opened);
+                    self.retry_parked();
                 }
                 if value.reference() != reference {
                     return Err(Fatal::Safety("a stored block does not match its index"));
@@ -800,9 +805,10 @@ where
             }
             Event::Part(key, read) => {
                 self.reading.remove(&key);
-                let Read { value, opened } = read.map_err(Fatal::from)?;
+                let Loaded { value, opened } = read.map_err(Fatal::from)?;
                 if let Some(opened) = opened {
                     self.proofs.finish_open(opened);
+                    self.retry_parked();
                 }
                 self.on_part(key, value)?;
             }
@@ -821,13 +827,16 @@ where
                 }
             }
             Event::Verified(verify, verified) => self.on_verified(verify, verified),
-            Event::Buffered(reference, low, block) => self.on_buffered(reference, low, block),
+            Event::Probed(reference, block) => self.on_probed(reference, block),
+            Event::Buffered(reference, block) => self.on_buffered(reference, block),
             Event::OpenedBlocks(stream, opened) => {
+                self.opening -= 1;
                 self.blocks
                     .finish_open(stream, opened.map_err(Fatal::from)?);
                 self.retry_parked();
             }
             Event::OpenedProofs(opened) => {
+                self.opening -= 1;
                 self.proofs.finish_open(opened.map_err(Fatal::from)?);
                 self.retry_parked();
             }
@@ -841,6 +850,7 @@ where
                 result?;
                 self.serving -= 1;
                 self.metrics.served.inc();
+                self.retry_parked();
             }
             Event::Task(error) => return Err(error.into()),
         }
@@ -855,31 +865,12 @@ where
         let Some(held) = self.blocks.index().get(reference) else {
             return;
         };
-        let stream = held.stream;
-        let Some((access, (offset, size))) = self.blocks.access(reference) else {
+        let (stream, location) = (held.stream, held.location());
+        let Some(job) = self.blocks.start_read(stream, held.position) else {
             return;
         };
-        let job = match access {
-            Access::Ready(reader) => async move {
-                Ok(Read {
-                    value: reader.get(offset, size).await?,
-                    opened: None,
-                })
-            }
-            .boxed(),
-            Access::Open(open) => async move {
-                let opened = open.run().await?;
-                let value = opened.reader().get(offset, size).await?;
-                Ok(Read {
-                    value,
-                    opened: Some(opened),
-                })
-            }
-            .boxed(),
-            Access::Opening | Access::Uncut => return,
-        };
         self.reading_bodies.insert(reference);
-        self.spawn("read_body", job, move |read| {
+        self.spawn("read_body", job.run(location), move |read| {
             Event::Body(reference, stream, read)
         });
     }
@@ -889,28 +880,13 @@ where
         if self.reading.contains(&key) {
             return;
         }
-        let (offset, size) = stored.location;
-        let job = match self.proofs.access(stored) {
-            Access::Ready(reader) => async move {
-                Ok(Read {
-                    value: reader.get(offset, size).await?,
-                    opened: None,
-                })
-            }
-            .boxed(),
-            Access::Open(open) => async move {
-                let opened = open.run().await?;
-                let value = opened.reader().get(offset, size).await?;
-                Ok(Read {
-                    value,
-                    opened: Some(opened),
-                })
-            }
-            .boxed(),
-            Access::Opening | Access::Uncut => return,
+        let Some(job) = self.proofs.start_read(stored) else {
+            return;
         };
         self.reading.insert(key);
-        self.spawn("read_part", job, move |read| Event::Part(key, read));
+        self.spawn("read_part", job.run(stored.location), move |read| {
+            Event::Part(key, read)
+        });
     }
 
     /// Takes a read part into memory.
@@ -943,7 +919,10 @@ where
         Ok(())
     }
 
-    /// Takes a block into memory and wakes whatever waits for it.
+    /// Takes a block into memory and answers whoever waits for it.
+    ///
+    /// Pinned bodies can leave the cache no room for this one, so no answer may depend on finding
+    /// it there later. A subscription still waits for the cut that makes its block durable.
     fn on_block(&mut self, block: Block<H, B>) {
         let reference = block.reference();
         for key in self.asked.ranges(reference) {
@@ -951,6 +930,11 @@ where
         }
         for waiter in self.waiting.remove(&reference) {
             let _ = waiter.send(Ok(Some(Arc::clone(&block))));
+        }
+        if self.blocks.durable(reference) {
+            for subscriber in self.subscribers.remove(&reference) {
+                let _ = subscriber.send(Ok(Arc::clone(&block)));
+            }
         }
         self.hot.insert(block);
     }

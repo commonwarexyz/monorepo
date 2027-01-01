@@ -9,6 +9,7 @@
 use super::{
     Event, Fatal, Ledger, PartKey, Verify,
     order::{Feed, Target},
+    requests::Owner,
 };
 use crate::{
     Reporter, Viewable as _,
@@ -486,11 +487,11 @@ where
                 let (proof, fact) = match verified {
                     Ok(verified) => verified,
                     Err(outcome) => {
-                        // Reissue the fetch as a public fetch, so the lookup driver cancels it if
-                        // the last caller left during verification.
+                        // Reissue the fetch for its callers, so the lookup driver cancels it if
+                        // the last one left during verification.
                         let key = Key::Lqc { id };
-                        self.public_fetches.insert(key);
-                        self.asked.issue(key, 0, self.context.current());
+                        let now = self.context.current();
+                        self.asked.issue(key, 0, Owner::Caller, now);
                         self.refuse(outcome, verdict);
                         return;
                     }
@@ -516,11 +517,19 @@ where
         let _ = verdict.send(outcome);
     }
 
+    /// Returns the request for the missing record `before` and as many ancestors as one response
+    /// carries.
+    const fn walk_key(&self, before: H::Digest) -> Key<H::Digest> {
+        Key::Records {
+            before,
+            len: self.max_walk,
+        }
+    }
+
     fn cancel_walk(&mut self) {
         if let Some(walk) = self.walk.take() {
-            self.cancel_request(Key::Records {
-                before: walk.before,
-            });
+            let key = self.walk_key(walk.before);
+            self.cancel_request(key);
             self.metrics.history_wait_seconds.set(0);
         }
     }
@@ -587,7 +596,7 @@ where
             before,
             since: now,
         });
-        self.issue(Key::Records { before }, 0);
+        self.issue(self.walk_key(before), 0, Owner::Order);
     }
 
     /// Answers bootstrap requests for a durable closing L-QC, asking peers for the newest proof
@@ -599,7 +608,7 @@ where
         if self.closing_waiters.contains_key(&()) {
             let Some(id) = self.proofs.closing() else {
                 if !self.verifying_proof && !self.asked.in_flight(&key) {
-                    self.issue(key, 0);
+                    self.issue(key, 0, Owner::Order);
                 }
                 return;
             };
@@ -652,6 +661,7 @@ where
                     after: Some(history),
                 },
                 0,
+                Owner::Order,
             );
         }
     }

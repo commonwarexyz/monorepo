@@ -1,21 +1,49 @@
-//! In-flight requests and their reserved bytes. Demand stays with the order, floor, placement
-//! hint, or waiting caller until a turn has fetch budget to issue it.
+//! In-flight requests, who can still use each answer, and the fetch budget they reserve. Demand
+//! stays with its owner until a turn has fetch budget to issue it.
 
 use crate::multimmit::{marshal::wire::Key, types::BlockRef};
 use commonware_cryptography::Digest;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     time::SystemTime,
 };
 
+/// Who can use the answer to a request, weakest claim on the fetch budget first.
+///
+/// Peers never answer a request for blocks they pruned, so a request may hold its budget
+/// forever. A stronger owner takes that budget back, and the weaker one asks again once there is
+/// room. The order is the way forward for callers and hints, and a floor install is the way out
+/// for an order whose blocks are gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Owner {
+    /// A placement hint, fetched ahead of its proof.
+    Hint,
+    /// Callers of the public mailbox.
+    Caller,
+    /// Proven delivery.
+    Order,
+    /// The floor install in progress.
+    Install,
+}
+
+/// A request in flight.
+struct Flight {
+    /// Bytes of fetch budget it reserves.
+    reserve: u64,
+    owner: Owner,
+    /// When the resolver was last asked.
+    asked: SystemTime,
+}
+
 /// Every request marshal made to peers and not yet settled.
 pub(super) struct Requests<D: Digest> {
-    /// Requests in flight, with the bytes each reserves and when the resolver was last asked.
-    inflight: HashMap<Key<D>, (u64, SystemTime)>,
+    inflight: HashMap<Key<D>, Flight>,
     /// Bytes reserved by requests in flight.
     bytes: u64,
-    /// Heads of the block requests in flight, with how many requests name each.
-    heads: HashMap<BlockRef<D>, u32>,
+    /// Block requests in flight by the head they name.
+    heads: HashMap<BlockRef<D>, Vec<Key<D>>>,
+    /// Requests in flight by owner.
+    owned: BTreeSet<(Owner, Key<D>)>,
 }
 
 impl<D: Digest> Requests<D> {
@@ -24,6 +52,7 @@ impl<D: Digest> Requests<D> {
             inflight: HashMap::new(),
             bytes: 0,
             heads: HashMap::new(),
+            owned: BTreeSet::new(),
         }
     }
 
@@ -36,25 +65,18 @@ impl<D: Digest> Requests<D> {
         self.inflight.contains_key(key)
     }
 
-    /// Returns whether a block request with `head` is in flight.
-    pub(super) fn requests_head(&self, head: &BlockRef<D>) -> bool {
-        self.heads.contains_key(head)
+    /// Returns the block requests in flight with head `block`.
+    pub(super) fn ranges(&self, block: BlockRef<D>) -> Vec<Key<D>> {
+        self.heads.get(&block).cloned().unwrap_or_default()
     }
 
-    /// Returns the block requests in flight with head `block`, in key order. A head with no
-    /// request in flight returns without scanning.
-    pub(super) fn ranges(&self, block: BlockRef<D>) -> Vec<Key<D>> {
-        if !self.requests_head(&block) {
-            return Vec::new();
-        }
-        let mut keys = self
-            .inflight
-            .keys()
-            .filter(|key| matches!(key,Key::Blocks {head,..} if *head == block))
-            .copied()
-            .collect::<Vec<_>>();
-        keys.sort_unstable();
-        keys
+    /// Returns the requests `owner` holds, in key order.
+    pub(super) fn owned_by(&self, owner: Owner) -> impl Iterator<Item = Key<D>> {
+        self.owned
+            .iter()
+            .skip_while(move |(held, _)| *held < owner)
+            .take_while(move |(held, _)| *held == owner)
+            .map(|(_, key)| *key)
     }
 
     #[cfg(test)]
@@ -68,64 +90,101 @@ impl<D: Digest> Requests<D> {
         self.bytes
     }
 
-    fn name(&mut self, key: &Key<D>) {
+    /// Records `key` as in flight for `owner`, reserving `reserve` bytes, asked at `now`.
+    pub(super) fn issue(&mut self, key: Key<D>, reserve: u64, owner: Owner, now: SystemTime) {
         if let Key::Blocks { head, .. } = key {
-            *self.heads.entry(*head).or_default() += 1;
+            self.heads.entry(head).or_default().push(key);
         }
+        self.owned.insert((owner, key));
+        self.bytes += reserve;
+        let flight = Flight {
+            reserve,
+            owner,
+            asked: now,
+        };
+        self.inflight.insert(key, flight);
     }
 
-    fn unname(&mut self, key: &Key<D>) {
-        if let Key::Blocks { head, .. } = key
-            && let Some(count) = self.heads.get_mut(head)
-        {
-            *count -= 1;
-            if *count == 0 {
-                self.heads.remove(head);
+    /// Returns whether a block request with `head` is in flight, raising it to `owner` when its
+    /// own claim is weaker.
+    pub(super) fn claim(&mut self, head: &BlockRef<D>, owner: Owner) -> bool {
+        let Some(keys) = self.heads.get(head) else {
+            return false;
+        };
+        for key in keys {
+            let flight = self
+                .inflight
+                .get_mut(key)
+                .expect("a named request must be in flight");
+            if flight.owner < owner {
+                self.owned.remove(&(flight.owner, *key));
+                self.owned.insert((owner, *key));
+                flight.owner = owner;
             }
         }
+        true
     }
 
-    /// Records `key` as in flight, reserving `reserve` bytes, asked at `now`.
-    pub(super) fn issue(&mut self, key: Key<D>, reserve: u64, now: SystemTime) {
-        self.name(&key);
-        self.inflight.insert(key, (reserve, now));
-        self.bytes += reserve;
+    /// Returns the block requests to cancel, weakest claim first, for `owner` to gain `bytes` of
+    /// budget, or `None` when requests with a weaker claim do not hold that much.
+    pub(super) fn yielding(&self, owner: Owner, bytes: u64) -> Option<Vec<Key<D>>> {
+        let mut keys = Vec::new();
+        let mut freed = 0;
+        let mut weaker = self.owned.iter().take_while(|(held, _)| *held < owner);
+        while freed < bytes {
+            let (_, key) = weaker.next()?;
+            let reserve = self.inflight[key].reserve;
+            if reserve > 0 {
+                freed += reserve;
+                keys.push(*key);
+            }
+        }
+        Some(keys)
     }
 
     /// Settles `key` in flight, returning whether it was.
     pub(super) fn settle(&mut self, key: &Key<D>) -> bool {
-        let Some((reserve, _)) = self.inflight.remove(key) else {
+        let Some(flight) = self.inflight.remove(key) else {
             return false;
         };
-        self.bytes -= reserve;
-        self.unname(key);
+        self.bytes -= flight.reserve;
+        self.owned.remove(&(flight.owner, *key));
+        if let Key::Blocks { head, .. } = key
+            && let Some(keys) = self.heads.get_mut(head)
+        {
+            keys.retain(|held| held != key);
+            if keys.is_empty() {
+                self.heads.remove(head);
+            }
+        }
         true
     }
 
-    /// Retires the block requests whose heads `admits` rejects, returning the keys to cancel at
-    /// the resolver.
-    pub(super) fn prune_blocks(&mut self, admits: impl Fn(BlockRef<D>) -> bool) -> HashSet<Key<D>> {
-        let keep = |key: &Key<D>| !matches!(key, Key::Blocks { head, .. } if !admits(*head));
-        let mut canceled = HashSet::new();
-        self.inflight.retain(|key, (bytes, _)| {
-            if keep(key) {
-                return true;
-            }
-            self.bytes -= *bytes;
-            canceled.insert(*key);
-            false
-        });
-        self.heads.retain(|head, _| admits(*head));
-        canceled
+    /// Retires the block requests whose heads and owners `keep` rejects, returning the keys to
+    /// cancel at the resolver.
+    pub(super) fn retire_blocks(
+        &mut self,
+        keep: impl Fn(BlockRef<D>, Owner) -> bool,
+    ) -> HashSet<Key<D>> {
+        let retired = self
+            .owned
+            .iter()
+            .filter(|(owner, key)| matches!(key, Key::Blocks { head, .. } if !keep(*head, *owner)))
+            .map(|(_, key)| *key)
+            .collect::<HashSet<_>>();
+        for key in &retired {
+            self.settle(key);
+        }
+        retired
     }
 
     /// Returns the requests in flight since before `before`, in key order, marking them asked at
     /// `now`.
     pub(super) fn stale(&mut self, before: SystemTime, now: SystemTime) -> Vec<Key<D>> {
         let mut stale = Vec::new();
-        for (key, (_, asked)) in &mut self.inflight {
-            if *asked <= before {
-                *asked = now;
+        for (key, flight) in &mut self.inflight {
+            if flight.asked <= before {
+                flight.asked = now;
                 stale.push(*key);
             }
         }
@@ -166,19 +225,18 @@ mod tests {
         let Key::Blocks { head, .. } = short else {
             unreachable!()
         };
-        requests.issue(short, 10, at(0));
-        requests.issue(long, 40, at(0));
+        requests.issue(short, 10, Owner::Order, at(0));
+        requests.issue(long, 40, Owner::Order, at(0));
         assert_eq!(requests.bytes(), 50);
         assert_eq!(requests.ranges(head), [short, long]);
-        assert!(requests.requests_head(&head));
 
         // The head stays named until both requests naming it are gone.
         assert!(requests.settle(&short));
         assert!(!requests.settle(&short));
-        assert!(requests.requests_head(&head));
+        assert!(requests.claim(&head, Owner::Order));
         assert_eq!(requests.bytes(), 40);
         assert!(requests.settle(&long));
-        assert!(!requests.requests_head(&head));
+        assert!(!requests.claim(&head, Owner::Order));
         assert!(requests.idle() && requests.bytes() == 0);
     }
 
@@ -189,23 +247,59 @@ mod tests {
         let Key::Blocks { head, .. } = old else {
             unreachable!()
         };
-        requests.issue(old, 10, at(0));
-        requests.issue(blocks(3, 1), 10, at(1));
-        let canceled = requests.prune_blocks(|block| block.height() >= Height::new(3));
+        requests.issue(old, 10, Owner::Order, at(0));
+        requests.issue(blocks(3, 1), 10, Owner::Order, at(1));
+        let canceled = requests.retire_blocks(|block, _| block.height() >= Height::new(3));
         assert_eq!(canceled, HashSet::from([old]));
-        assert!(!requests.requests_head(&head));
+        assert!(!requests.claim(&head, Owner::Order));
         assert!(!requests.settle(&old));
         assert_eq!(requests.bytes(), 10);
         assert!(requests.in_flight(&blocks(3, 1)));
     }
 
     #[test]
+    fn budget_yields_from_the_weakest_claim_up() {
+        let mut requests = Requests::new();
+        let (order, caller, hint) = (blocks(1, 1), blocks(2, 1), blocks(3, 4));
+        requests.issue(order, 10, Owner::Order, at(0));
+        requests.issue(caller, 10, Owner::Caller, at(0));
+        requests.issue(hint, 40, Owner::Hint, at(0));
+        assert_eq!(requests.yielding(Owner::Order, 0), Some(vec![]));
+        assert_eq!(requests.yielding(Owner::Caller, 10), Some(vec![hint]));
+        assert_eq!(
+            requests.yielding(Owner::Order, 41),
+            Some(vec![hint, caller])
+        );
+
+        // Nothing yields to an equal claim, or when all weaker claims together hold too little.
+        assert_eq!(requests.yielding(Owner::Hint, 1), None);
+        assert_eq!(requests.yielding(Owner::Order, 51), None);
+        assert_eq!(
+            requests.yielding(Owner::Install, 60),
+            Some(vec![hint, caller, order])
+        );
+
+        // A stronger owner of the same block takes the request over, and a weaker one does not.
+        let Key::Blocks { head, .. } = caller else {
+            unreachable!()
+        };
+        assert!(requests.claim(&head, Owner::Install));
+        assert!(requests.claim(&head, Owner::Hint));
+        assert_eq!(
+            requests.owned_by(Owner::Install).collect::<Vec<_>>(),
+            [caller]
+        );
+        assert_eq!(requests.yielding(Owner::Install, 60), None);
+        assert_eq!(requests.bytes(), 60);
+    }
+
+    #[test]
     fn stale_requests_are_reasserted_once_per_period_in_key_order() {
         let mut requests = Requests::new();
         for head in [7, 3, 5] {
-            requests.issue(blocks(head, 1), 1, at(0));
+            requests.issue(blocks(head, 1), 1, Owner::Order, at(0));
         }
-        requests.issue(blocks(1, 1), 1, at(8));
+        requests.issue(blocks(1, 1), 1, Owner::Order, at(8));
         assert_eq!(
             requests.stale(at(5), at(10)),
             vec![blocks(3, 1), blocks(5, 1), blocks(7, 1)]

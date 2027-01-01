@@ -12,7 +12,7 @@
 //! floor's parts and the new progress record are written. Nothing older is deleted until that
 //! record is durable.
 
-use super::{Error, Fatal, Ledger, PartKey, order::Order};
+use super::{Error, Fatal, Ledger, PartKey, order::Order, requests::Owner};
 use crate::{
     Reporter, Viewable as _,
     multimmit::{
@@ -293,10 +293,11 @@ where
         install.proof = Some((proof, fact));
     }
 
-    /// Fails the install in progress, leaving state unchanged.
+    /// Fails the install in progress and withdraws its requests, leaving state unchanged.
     pub(super) fn reject(&mut self, reason: &'static str) {
         if let Some(install) = self.install.take() {
             let _ = install.reply.send(Err(Error::Rejected(reason)));
+            self.withdraw(|owner| owner == Owner::Install);
         }
     }
 
@@ -317,7 +318,7 @@ where
             return Ok(());
         };
         if install.reply.is_closed() && matches!(install.stage, Stage::Boundary(_)) {
-            self.install = None;
+            self.reject("the caller left");
             return Ok(());
         }
         match &install.stage {
@@ -360,7 +361,7 @@ where
                     }
                 }
                 for (block, low) in wants {
-                    self.want(block, low);
+                    self.want(block, low, Owner::Install);
                 }
                 if done && let Some(install) = &mut self.install {
                     install.stage = Stage::Fencing;
@@ -496,6 +497,10 @@ where
                 self.delivery = super::DeliveryWindow::new(durable.ack.clone());
                 self.cancel_history();
                 self.hints.iter_mut().for_each(|hint| *hint = None);
+
+                // What the old order asked for may never be answered. The new order asks again
+                // for what it still needs, and parked callers keep their own requests.
+                self.withdraw(|owner| owner != Owner::Caller);
                 self.metrics.floors.inc();
                 self.metrics.delivered.set(durable.ack.index() as i64);
                 let _ = install.reply.send(Ok(()));

@@ -13,11 +13,11 @@ use crate::{
     },
     types::{Height, View},
 };
-use commonware_codec::Encode;
+use commonware_codec::{Encode, EncodeSize as _};
 use commonware_cryptography::{Digestible as _, Sha256};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Metrics as _, Runner as _, Spawner as _, Supervisor as _};
-use commonware_utils::{NZU64, test_rng};
+use commonware_utils::{NZU64, NZUsize, test_rng};
 use std::{
     sync::{
         Arc,
@@ -462,6 +462,83 @@ fn a_floor_with_a_forged_boundary_is_rejected() {
             .install_floor(certified.floor(harness.script.tips[1].clone()))
             .await
             .unwrap();
+    });
+}
+
+/// Blocks the order wants from peers that pruned them never arrive, whatever the fetch budget.
+/// Installing the floor is the way past them.
+#[rstest::rstest]
+fn a_floor_install_takes_back_budget_from_unanswerable_requests(
+    #[values(1, 8)] budget: usize,
+    #[values(false, true)] supplied: bool,
+) {
+    runner(21).start(|context| async move {
+        let mut harness = Harness::with_payments(context.child("harness"), 21, 2).await;
+        for _ in 0..4 {
+            harness.script.certify([1, 8]);
+        }
+
+        // The only peer delivers four views and prunes to the end of the third.
+        harness.start(0).await;
+        let mut holder = harness.mailbox(0);
+        for view in 0..4 {
+            harness.script.stage(&holder, view).await;
+            harness.script.prove(&holder, view);
+        }
+        assert_eq!(wait_floor(&mut harness, &holder, 27).await, 27);
+        for tip in &harness.script.tips[4] {
+            let _ = holder.report(Activity::CertificateRecorded {
+                certified: *tip,
+                released: tip.height(),
+            });
+        }
+        harness
+            .wait_progress(0, |p| p.acknowledged.get() == 36)
+            .await;
+        holder.prune(OutputIndex::new(27)).await.unwrap();
+        let floor = holder.floor_at(OutputIndex::new(27)).await.unwrap();
+
+        // The follower's order fills the budget with requests the peer cannot answer.
+        let size = harness.script.views[3].blocks[1][7].encode_size();
+        harness.limits.max_block_bytes = NZUsize!(size);
+        harness.limits.max_fetch_bytes = NZUsize!(budget * size);
+        harness.start(1).await;
+        let follower = harness.mailbox(1);
+        for view in 0..3 {
+            harness.script.prove(&follower, view);
+        }
+        harness.settle(Duration::from_secs(1)).await;
+        assert!(harness.applications[1].delivered().is_empty());
+
+        // A floor off the authenticated path takes the budget, then gives it back.
+        let mut forged = harness.script.tips[3].clone();
+        forged[1] = BlockRef::new(forged[1].chain(), forged[1].height(), forged[0].digest());
+        let forged = harness.script.views[2].floor(forged);
+        assert!(matches!(
+            follower.install_floor(forged).await,
+            Err(Error::Rejected(_))
+        ));
+
+        // The genuine floor installs, with its boundary from the peer or the application, and
+        // delivery resumes above it.
+        if supplied {
+            let boundary = harness.script.views[2].blocks[1][7].clone();
+            follower.put_block(boundary).await.unwrap();
+        }
+        let fetches = metric_total(&context.encode(), "ledger_fetches_total");
+        follower.install_floor(floor.unwrap().1).await.unwrap();
+
+        // One boundary block follows the other. The order does not come between them.
+        if budget == 1 && !supplied {
+            let after = metric_total(&context.encode(), "ledger_fetches_total");
+            assert_eq!(after - fetches, 2);
+        }
+        harness.script.prove(&follower, 3);
+        let expected = harness.script.ordered();
+        assert_eq!(
+            stream(&harness.wait_delivered(1, 9).await),
+            numbered(28, &expected[27..])
+        );
     });
 }
 
