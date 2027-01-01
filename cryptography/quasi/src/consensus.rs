@@ -1447,10 +1447,28 @@ where
 ///
 /// Retains the upper chunk tree, signer metadata digests and transposed subtree roots. Each proof
 /// rebuilds its active chunk tree from them.
-#[derive(Clone, Debug)]
 pub struct EpochSuperTree<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> {
     core: AlignedSuperTreeCore<P, V::Hasher>,
     _phantom: PhantomData<E>,
+}
+
+impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> Clone for EpochSuperTree<P, V, E> {
+    fn clone(&self) -> Self {
+        Self {
+            core: self.core.clone(),
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> fmt::Debug
+    for EpochSuperTree<P, V, E>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EpochSuperTree")
+            .field("commitment", &self.core.commitment())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig> EpochSuperTree<P, V, E> {
