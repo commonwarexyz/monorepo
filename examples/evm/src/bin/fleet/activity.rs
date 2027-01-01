@@ -90,8 +90,7 @@ impl Activity {
             count,
             markets,
             window: window.min(count),
-            per_sender: per_sender
-                .unwrap_or_else(|| NZUsize!(MempoolConfig::default().max_txs_per_sender)),
+            per_sender: per_sender.unwrap_or(NZUsize!(16_384)),
             rows: Some(hex::encode(data)),
         }
     }
@@ -463,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn a_larger_window_preserves_sender_limits_and_room_for_registrations() {
+    fn a_larger_window_preserves_the_replay_limit_and_room_for_registrations() {
         // A short recording bounds demand even with an oversized window.
         let rows = [(0u32, 1i32), (1, 0)]
             .map(|(i, t)| [i.to_le_bytes(), t.to_le_bytes()].concat())
@@ -479,7 +478,7 @@ mod tests {
         let pool = trace.mempool(50);
         assert_eq!(pool.max_txs, trace.window + 50);
         assert_eq!(pool.max_bytes, 2 * default.max_bytes);
-        assert_eq!(pool.max_txs_per_sender, default.max_txs_per_sender);
+        assert_eq!(pool.max_txs_per_sender, 16_384);
     }
 
     #[test]

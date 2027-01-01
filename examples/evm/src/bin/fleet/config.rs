@@ -68,7 +68,7 @@ pub struct Generate {
     /// Maximum outstanding requests across all wallets during replay.
     #[arg(long, default_value_t = 65_536, requires = "activity")]
     window: usize,
-    /// Outstanding calls per replay wallet. Defaults to the mempool's sender limit.
+    /// Outstanding calls per replay wallet. Defaults to 16,384.
     #[arg(long, requires = "activity")]
     max_txs_per_sender: Option<NonZeroUsize>,
     /// Block gas budget. Defaults depend on the workload.

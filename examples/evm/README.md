@@ -376,13 +376,13 @@ rows at a time while space remains in `--window`.
 The default window is 65,536. Larger windows raise the fleet's pool
 capacity as needed, leaving room for validator registrations.
 
-Use `--max-txs-per-sender` with `--activity` to limit how many calls one
-wallet can submit before receiving receipts. The generator and validator
-use the same limit, which defaults to 4,096. Raising it lets a busy wallet
-submit more calls while it waits for finality. It also lets one wallet
-occupy more of the shared pool. Each batch still carries at most 4,096
-calls. The wallet waits for each admission reply before sending its next
-batch.
+During `--activity` replay, the generator and validators allow 16,384
+outstanding calls per wallet by default. A busy wallet can submit four
+full batches of 4,096 calls while it waits for the first receipt.
+It waits for each admission reply before sending the next batch.
+Use `--max-txs-per-sender` to change how much of the shared pool one
+replay wallet can occupy. In service mode, the pool allows 4,096 calls
+per `(sender, nonce_key)` pair.
 
 A receipt from any wallet frees a place for the next row, even if its
 sender still has payments in the pool. If the pool already retired the
