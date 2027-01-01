@@ -18,6 +18,7 @@ use std::{
     io, mem,
     ops::Range,
     ptr,
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering, fence},
@@ -142,10 +143,9 @@ pub(super) struct Registry {
     broadcasts: Mutex<Vec<Worker<JobRef>>>,
     start_handler: Option<Box<StartHandler>>,
 
-    // References keeping this registry running: one for the pool, plus one for each detached
-    // job from before it is queued until its closure completes. Blocking installs borrow the
-    // pool, and joins finish within their parent job, so neither needs a separate reference.
-    // The workers may stop when this count reaches zero.
+    // The pool and each detached job keep the workers running. A detached broadcast holds one
+    // reference until its shared callback drops. Installs borrow the pool and joins finish
+    // within their parent job. Workers may stop when this count reaches zero.
     terminate_count: AtomicUsize,
 }
 
@@ -224,8 +224,10 @@ impl Registry {
             start_handler: builder.take_start_handler(),
         });
 
-        // If we return early or panic, make sure to terminate existing threads.
-        let t1000 = Terminator(&registry);
+        // On failure the caller's worker drops first, clearing its thread-local registration.
+        // The terminator then stops any workers that already started.
+        let terminator = Terminator(&registry);
+        let mut caller = None;
 
         let deques = locals.into_iter().zip(wides).zip(broadcast_stealers);
         for (index, ((local, wide), stealer)) in deques.enumerate() {
@@ -249,14 +251,14 @@ impl Registry {
                         ErrorKind::CurrentThreadAlreadyInPool,
                     ));
                 }
-                // Rather than starting a new thread, we're just taking over the current thread
-                // *without* running the main loop, so we can still return from here.
-                // The WorkerThread is leaked, so the registry is never freed.
-                let worker_thread = Box::into_raw(Box::new(WorkerThread::from(thread)));
 
-                // SAFETY: the current thread belongs to no pool, and the leaked worker state
-                // stays valid for the rest of the thread's life.
-                unsafe { WorkerThread::set_current(worker_thread) };
+                // Register the caller without entering the worker loop. Moving the Rc
+                // preserves the pointer installed in thread-local storage.
+                let worker = caller.insert(Rc::new(WorkerThread::from(thread)));
+
+                // SAFETY: the caller belongs to no pool. Dropping the worker clears the
+                // registration on failure, and a successful build keeps the worker alive.
+                unsafe { WorkerThread::set_current(Rc::as_ptr(worker)) };
                 continue;
             }
 
@@ -268,8 +270,10 @@ impl Registry {
             }
         }
 
-        // Returning normally now, without termination.
-        mem::forget(t1000);
+        // Drop the naming callback before committing the caller to this pool.
+        drop(builder);
+        mem::forget(caller);
+        mem::forget(terminator);
 
         Ok(registry)
     }
@@ -634,11 +638,9 @@ pub(super) struct WorkerThread {
     registry: Arc<Registry>,
 }
 
-// This is a bit sketchy, but basically: the WorkerThread is
-// allocated on the stack of the worker on entry and stored into this
-// thread-local variable. So it will remain valid at least until the
-// worker is fully unwound. Using an unsafe pointer avoids the need
-// for a RefCell<T> etc.
+// Spawned workers live on the stack of `main_loop`. The caller of `use_current_thread`
+// has a heap allocation instead. In both cases `WorkerThread::drop` clears the pointer
+// before the storage can be freed.
 thread_local! {
     static WORKER_THREAD_STATE: Cell<*const WorkerThread> = const { Cell::new(ptr::null()) };
 }
@@ -687,16 +689,18 @@ impl Drop for RestoreTag<'_> {
 }
 
 impl WorkerThread {
-    /// Gets the `WorkerThread` index for the current thread; returns
-    /// NULL if this is not a worker thread. This pointer is valid
-    /// anywhere on the current thread.
+    /// Returns the calling thread's worker while registered, or null outside a pool.
     #[inline]
     pub(super) fn current() -> *const Self {
         WORKER_THREAD_STATE.get()
     }
 
-    /// Sets `self` as the worker-thread index for the current thread.
-    /// This is done during worker-thread startup.
+    /// Registers the calling thread as a worker.
+    ///
+    /// # Safety
+    ///
+    /// The worker must stay at this address until its destructor clears the registration
+    /// on this thread or the thread exits.
     unsafe fn set_current(thread: *const Self) {
         WORKER_THREAD_STATE.with(|t| {
             assert!(t.get().is_null());

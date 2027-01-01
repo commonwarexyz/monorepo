@@ -1351,13 +1351,13 @@ where
     //
     // If `is_less` panics at any point during the merge process, `s` will get dropped and copy the
     // remaining parts of `left` and `right` into `dest`.
+    let left_range = left.as_mut_ptr_range();
+    let right_range = right.as_mut_ptr_range();
     let mut s = State {
-        left_start: left.as_mut_ptr(),
-        // SAFETY: one past the end of a slice is in bounds of its allocation.
-        left_end: unsafe { left.as_mut_ptr().add(left_len) },
-        right_start: right.as_mut_ptr(),
-        // SAFETY: one past the end of a slice is in bounds of its allocation.
-        right_end: unsafe { right.as_mut_ptr().add(right_len) },
+        left_start: left_range.start,
+        left_end: left_range.end,
+        right_start: right_range.start,
+        right_end: right_range.end,
         dest,
     };
 
@@ -1378,16 +1378,21 @@ where
             }
         }
     } else {
-        // Function `split_for_merge` might panic. If that happens, `s` will get destructed and copy
-        // the whole `left` and `right` into `dest`.
-        let (left_mid, right_mid) = split_for_merge(left, right, is_less);
+        // A comparator can mutate an element through a shared reference and then panic.
+        // Derive those references from the cursors that must copy the updated elements.
+        // SAFETY: the cursors still cover both initialized inputs in full.
+        let (left_mid, right_mid) = unsafe {
+            split_for_merge(
+                slice::from_raw_parts(s.left_start, left_len),
+                slice::from_raw_parts(s.right_start, right_len),
+                is_less,
+            )
+        };
+
+        // Both split points are in bounds. Each recursive call now owns its panic cleanup.
+        mem::forget(s);
         let (left_l, left_r) = left.split_at_mut(left_mid);
         let (right_l, right_r) = right.split_at_mut(right_mid);
-
-        // Prevent the destructor of `s` from running. The scheduler will ensure that both calls to
-        // `par_merge` happen. If one of the two calls panics, they will ensure that elements still
-        // get copied into `dest_left` and `dest_right``.
-        mem::forget(s);
 
         // Wrap pointers in SendPtr so that they can be sent to another thread
         // See the documentation of SendPtr for a full explanation
@@ -1673,12 +1678,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{heapsort, par_mergesort, par_quicksort, split_for_merge};
+    use super::{heapsort, par_merge, par_mergesort, par_quicksort, split_for_merge};
     use crate::rayon::ThreadPoolBuilder;
     use commonware_utils::{NZUsize, sync::Mutex, test_rng};
     use rand::RngExt as _;
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         cmp::Reverse,
         panic::{self, AssertUnwindSafe},
         sync::{
@@ -1853,6 +1858,36 @@ mod tests {
             left.sort();
             right.sort();
             check(&left, &right);
+        }
+    }
+
+    /// The merge must preserve comparator writes when it copies the inputs during unwinding.
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn merge_preserves_writes_on_panic() {
+        // The first comparison runs in the merge loop or in the search for a split.
+        for half in [1, 2500] {
+            let mut left: Vec<_> = (0..half).map(Cell::new).collect();
+            let mut right: Vec<_> = (half..2 * half).map(Cell::new).collect();
+            let mut dest = vec![Cell::new(usize::MAX); 2 * half];
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: the disjoint destination has room for both inputs.
+                unsafe {
+                    par_merge(&mut left, &mut right, dest.as_mut_ptr(), &|_, value| {
+                        value.set(2 * half);
+                        panic!("comparison failed");
+                    });
+                }
+            }));
+
+            // No element moved before the panic, so the cleanup copies both runs in order.
+            assert!(result.is_err(), "the comparator must panic");
+            assert_eq!(&dest[..half], left);
+            assert_eq!(&dest[half..], right);
+            assert!(
+                dest.iter().any(|value| value.get() == 2 * half),
+                "the comparator's write must reach the destination"
+            );
         }
     }
 
