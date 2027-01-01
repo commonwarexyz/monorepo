@@ -48,9 +48,17 @@ impl RuntimeMetrics for Metrics {
 /// Sender that accepts messages without delivering them.
 ///
 /// Broadcasts use a static peer set.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct InertSender<N> {
     peers: Arc<[N]>,
+}
+
+impl<N> Default for InertSender<N> {
+    fn default() -> Self {
+        Self {
+            peers: Arc::from([]),
+        }
+    }
 }
 
 /// Checked sender returned by [`InertSender`].
@@ -60,9 +68,17 @@ pub struct InertCheckedSender<N> {
 }
 
 /// Receiver that never yields a message.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct InertReceiver<N> {
     _phantom: PhantomData<N>,
+}
+
+impl<N> Default for InertReceiver<N> {
+    fn default() -> Self {
+        Self {
+            _phantom: PhantomData,
+        }
+    }
 }
 
 impl<N: Array> LimitedSender for InertSender<N> {
