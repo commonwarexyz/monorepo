@@ -1,8 +1,10 @@
 //! Hashes secrets with every secret hasher, and runs every operation of a transcript.
 //!
-//! The buffers that a snapshot is computed in live on the stack, where these cases do not see them.
+//! The buffers that a snapshot is computed in live on the stack. Only the case for extendable
+//! output reads it.
 
 use crate::{
+    handshake::below,
     owners::{assert_clean, case},
     recorder::freed,
     residue::{Seed, bytes, nothing},
@@ -26,7 +28,7 @@ use commonware_cryptography_sha2 as sha2;
 use commonware_parallel::Strategy;
 use commonware_utils::{NZU64, TestRng};
 use rand_core::{CryptoRng, Rng as _};
-use std::{cell::Cell, hint::black_box};
+use std::{cell::Cell, collections::HashSet, hint::black_box};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Runs a check for every transcript hasher.
@@ -63,6 +65,26 @@ fn hasher<H: SecretHasher>(name: &'static str) {
 fn hashers_wipe_their_state() {
     hasher::<sha2::Sha256>("sha256");
     transcript_hashers!(hasher);
+}
+
+/// Extendable output does not go through buffers that nothing wipes. A backend with eight lanes has
+/// such buffers for eight blocks and more, and one of them holds the last block of the secret.
+#[test]
+fn extendable_output_leaves_no_copy_on_the_stack() {
+    let words =
+        |bytes: &[u8]| -> HashSet<[u8; 4]> { bytes.as_chunks().0.iter().copied().collect() };
+    let secret = bytes(Seed::new(0));
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&secret[..]);
+    for size in [32, 64, 500, 512, 1024, 4096] {
+        let mut output = vec![0; size];
+        let stack = below(1 << 15, || hasher.snapshot_xof(&mut output));
+        let held = words(&stack);
+        for (name, value) in [("secret", &secret[..]), ("output", &output)] {
+            let count = words(value).intersection(&held).count();
+            assert_eq!(count, 0, "{count} words of the {name} for {size} bytes");
+        }
+    }
 }
 
 /// Returns a transcript of the secret with an open packet.

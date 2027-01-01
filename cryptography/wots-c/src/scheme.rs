@@ -804,15 +804,20 @@ fn hash_pk_from_tips<V: Variant>(
         node.copy_from_slice(&job.val[..n]);
     }
     let parts: [&[u8]; 4] = [DOMAIN_PK, label, &counter.to_le_bytes(), &buffer[..l * n]];
-    let pk = match visibility {
-        Visibility::Public => V::Suite::hash_n(&parts, n),
-        Visibility::Secret => {
-            let mut digest = V::Digest::EMPTY;
-            V::Suite::hash_secret(&parts, &mut digest);
-            digest.into()
-        }
+    let decode = |digest: &[u8]| {
+        PublicKey::decode(Copying(&digest[..n]))
+            .expect("derived public key must match variant size")
     };
-    PublicKey::decode(Copying(&pk[..n])).expect("derived public key must match variant size")
+    match visibility {
+        Visibility::Public => decode(&V::Suite::hash_n(&parts, n)),
+        Visibility::Secret => {
+            // A short public key does not release the whole digest.
+            let mut digest = V::Digest::EMPTY;
+            let mut digest = WipeOnDrop::new(&mut digest);
+            V::Suite::hash_secret(&parts, &mut digest);
+            decode(&digest)
+        }
+    }
 }
 
 /// One-time WOTS+C public key (`N`-byte commitment to the `L` chain tips).
@@ -1406,18 +1411,22 @@ impl<V: Variant> PreparedKey<V> {
         msg_digest: &V::Digest,
     ) -> Signature<V> {
         let mut chains = Chains::ZERO;
-        Self::sign_stateless_with(seed, label, counter, msg_digest, &mut chains)
+        let mut salt_key = V::Digest::EMPTY;
+        Self::sign_stateless_with(seed, label, counter, msg_digest, &mut chains, &mut salt_key)
     }
 
-    /// Works like [Self::sign_stateless_digest] and wipes `chains` on return and unwind.
+    /// Works like [Self::sign_stateless_digest] and wipes `chains` and `salt_key` on return and
+    /// unwind.
     fn sign_stateless_with(
         seed: &[u8; SEED_LEN],
         label: Label,
         counter: u64,
         msg_digest: &V::Digest,
         chains: &mut Chains,
+        salt_key: &mut V::Digest,
     ) -> Signature<V> {
         let mut chains = WipeOnDrop::new(chains);
+        let mut salt_key = WipeOnDrop::new(salt_key);
         let Chains { nodes, jobs } = &mut *chains;
         let n = V::N;
         let l = V::L;
@@ -1425,8 +1434,6 @@ impl<V: Variant> PreparedKey<V> {
         // Use the same salt search as a prepared key.
         let mut sig_bytes = [0u8; (MAX_L + 1) * MAX_N];
         let signature = &mut sig_bytes[..V::Signature::SIZE];
-        let mut salt_key = V::Digest::EMPTY;
-        let mut salt_key = WipeOnDrop::new(&mut salt_key);
         derive_salt_key::<V>(seed, &label, counter, &mut salt_key);
         let digits = grind_salt::<V>(&salt_key, &label, counter, msg_digest, &mut signature[..n]);
 
@@ -2211,6 +2218,18 @@ mod tests {
         };
         assert_eq!(verify_batch(&[item]), [true]);
         assert_eq!(OPERATIONS.take(), [false; 2]);
+
+        // A chain with 16 nodes of 16 bytes fills two tables together. This hashes the tips of both
+        // keys and derives both salt keys.
+        let mut signer = ChainSigner::<WotsC<Recorded, W256>>::new(SEED, LABEL);
+        assert_eq!(OPERATIONS.take(), [true; 4]);
+        let mut verifier = ChainVerifier::new(LABEL, signer.public_key());
+
+        // The prefix of the salt.
+        let signature = signer.sign_deferred(NS, MSG).unwrap();
+        assert_eq!(OPERATIONS.take(), [true]);
+        assert!(verifier.verify(NS, MSG, &signature));
+        assert_eq!(OPERATIONS.take(), [false; 2]);
     }
 
     /// Every operation wipes its chains on return, and on unwind from a table that is too small.
@@ -2240,8 +2259,13 @@ mod tests {
         assert_wiped(&chains);
 
         let digest = hash_message_digest::<V::Hasher>(NS, MSG);
-        PreparedKey::<V>::sign_stateless_with(&SEED, LABEL, 1, &digest, &mut chains);
+        let mut salt_key = V::Digest::EMPTY;
+        derive_salt_key::<V>(&SEED, &LABEL, 1, &mut salt_key);
+        assert!(salt_key != V::Digest::EMPTY);
+        let keys = (&mut chains, &mut salt_key);
+        PreparedKey::<V>::sign_stateless_with(&SEED, LABEL, 1, &digest, keys.0, keys.1);
         assert_wiped(&chains);
+        assert!(salt_key == V::Digest::EMPTY);
 
         let table = &mut vec![0; V::W * (V::N / 4) * V::L][..];
         let filled = PreparedKey::<V>::fill_table(&SEED, LABEL, 1, table, &mut chains);

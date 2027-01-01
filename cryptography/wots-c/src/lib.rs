@@ -77,14 +77,20 @@
 //!
 //! # Zeroization
 //!
-//! A signer keeps its seed and salt keys in [commonware_cryptography::Secret] blocks and its chain
-//! tables in vectors. All of them are wiped on drop, and moving a signer copies pointers. A chained
-//! signer reuses the tables of its last keys and wipes them when it drops. Key generation and
-//! signing wipe the buffers that hold the seed, chain nodes or salt keys before they return.
-//! Verification handles only public nodes and wipes nothing.
+//! A signer keeps its seed and the salt key of each prepared key in a
+//! [commonware_cryptography::Secret] block, and its chain tables in vectors. All of them are wiped
+//! on drop, and moving a signer copies pointers. A chained signer reuses the tables of its last
+//! keys and wipes them when it drops. Key generation and signing wipe the buffers that hold the
+//! seed, chain nodes or salt keys from one step to the next. Verification handles only public nodes
+//! and wipes nothing.
 //!
-//! Not wiped are registers, copies that the compiler makes on the stack and vectors that live only
-//! inside a compression step.
+//! Not wiped are:
+//!
+//! - registers, and copies that the compiler makes on the stack
+//! - the input and the output of a single chain step
+//! - the chaining values of BLAKE3 when it hashes the chain tips of a [W256_256] key, which are
+//!   longer than one chunk
+//! - the caller's copy of a seed that it passes by value
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",

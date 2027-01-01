@@ -101,6 +101,8 @@ impl<K: Zeroize> Drop for Borrowed<'_, K> {
         if self.visibility == Visibility::Secret {
             self.kernel.zeroize();
         }
+        #[cfg(test)]
+        tests::record(self.visibility);
     }
 }
 
@@ -838,6 +840,8 @@ struct WordState<S: Simd, const GROUPS: usize> {
     groups: [WordGroup<S>; GROUPS],
     /// Words on their way between jobs, vectors and the table.
     nodes: [LaneWords; 8],
+    /// The nodes of a group in the byte order of the table.
+    row: [S::U32; 8],
 }
 
 impl<S: Simd, const GROUPS: usize> WordState<S, GROUPS> {
@@ -852,6 +856,7 @@ impl<S: Simd, const GROUPS: usize> WordState<S, GROUPS> {
                 remaining: zero,
             }; GROUPS],
             nodes: [[0; MAX_U32_LANES]; 8],
+            row: [zero; 8],
         }
     }
 }
@@ -859,10 +864,12 @@ impl<S: Simd, const GROUPS: usize> WordState<S, GROUPS> {
 impl<S: Simd, const GROUPS: usize> Zeroize for WordState<S, GROUPS> {
     #[inline(always)]
     fn zeroize(&mut self) {
+        let zero = self.simd.u32_splat(0);
         for group in &mut self.groups {
-            group.nodes = [self.simd.u32_splat(0); 8];
+            group.nodes = [zero; 8];
         }
         self.nodes = [[0; MAX_U32_LANES]; 8];
+        self.row = [zero; 8];
         optimization_barrier(self);
     }
 }
@@ -923,7 +930,9 @@ where
             hash,
             mut record,
         } = self;
-        let WordState { groups, nodes, .. } = state;
+        let WordState {
+            groups, nodes, row, ..
+        } = state;
 
         // Transpose keys and nodes so each lane can use a distinct tweak.
         let zero = simd.u32_splat(0);
@@ -955,15 +964,11 @@ where
             for (dst, row) in keys[g].iter_mut().zip(&key) {
                 *dst = simd.u32_load(row);
             }
-            let mut values = [zero; 8];
-            for (dst, row) in values.iter_mut().zip(&*nodes) {
+            for (dst, row) in groups[g].nodes.iter_mut().zip(&*nodes) {
                 *dst = simd.u32_load(row);
             }
-            groups[g] = WordGroup {
-                nodes: values,
-                position: simd.u32_load(&positions),
-                remaining: simd.u32_load(&remaining),
-            };
+            groups[g].position = simd.u32_load(&positions);
+            groups[g].remaining = simd.u32_load(&remaining);
         }
 
         // Bind the cached compression state to this batch's keys.
@@ -994,7 +999,6 @@ where
             |groups, step| {
                 for (g, group) in groups.iter().enumerate() {
                     if BIG_ENDIAN {
-                        let mut row = [zero; 8];
                         for (dst, &word) in row[..words].iter_mut().zip(&group.nodes[..words]) {
                             *dst = swap_bytes(simd, word);
                         }
@@ -1152,7 +1156,7 @@ const SHA256_X16_MIN_LIVE: usize = 8;
 /// Marginal-cost crossover for 4-lane vs 2-lane NEON SHA-256.
 const SHA256_NEON4_MIN_LIVE: usize = 3;
 
-/// Multi-lane SIMD kernel driven by [run_gear_lpt] in lockstep bursts.
+/// Multi-lane SIMD kernel driven by [Queue::run] in lockstep bursts.
 ///
 /// Every caller job must satisfy `start_pos + steps <= u32::MAX` (WOTS+C packs chain index < 32
 /// and position < 2048 into `start_pos`).
@@ -1213,10 +1217,33 @@ fn init_lpt_order(jobs: &[ChainJob], active: &mut [usize]) -> usize {
     n_active
 }
 
-/// Returns the number of jobs left for the next narrower gear, or zero on completion.
-/// A skipped gear leaves the queue unchanged. A handoff saves each unfinished job's
-/// node, next position and remaining steps, then puts its index at the front of
-/// `active` in order of decreasing work.
+/// The jobs of one schedule that still have steps, for gears that run one after another.
+struct Queue<'a> {
+    jobs: &'a mut [ChainJob],
+    /// Starts with the indices of the `n_active` jobs that are left, in order of decreasing work.
+    active: &'a mut [usize],
+    n_active: usize,
+    /// Applies to every job and every gear.
+    visibility: Visibility,
+}
+
+impl Queue<'_> {
+    /// Runs a gear until no job is left, or until the next narrower gear is better. A skipped gear
+    /// leaves the queue unchanged. A handoff saves each unfinished job's node, next position and
+    /// remaining steps, then puts its index at the front of `active` in order of decreasing work.
+    #[inline(always)]
+    fn run<K: GearKernel>(&mut self, kernel: &mut K, min_live: usize) {
+        let Self {
+            jobs,
+            active,
+            n_active,
+            visibility,
+        } = self;
+        *n_active = run_gear_lpt(*visibility, kernel, jobs, active, *n_active, min_live);
+    }
+}
+
+/// Implements [Queue::run] and returns the number of jobs that are left.
 #[inline(always)]
 fn run_gear_lpt<K: GearKernel>(
     visibility: Visibility,
@@ -1310,7 +1337,7 @@ fn run_gear_lpt<K: GearKernel>(
     remaining_out
 }
 
-/// Executes `run` on groups of jobs with an LPT index slice for each. Jobs with mixed step counts
+/// Executes `run` on groups of jobs with an LPT queue for each. Jobs with mixed step counts
 /// form one group so that short jobs can fill gaps left by long ones.
 ///
 /// The index slice lives on the stack for up to [STACK_SCHEDULE_JOBS] jobs. Groups of equal-length
@@ -1318,7 +1345,8 @@ fn run_gear_lpt<K: GearKernel>(
 #[inline(always)]
 fn with_lpt_schedule(
     jobs: &mut [ChainJob],
-    mut run: impl FnMut(&mut [ChainJob], &mut [usize], usize),
+    visibility: Visibility,
+    mut run: impl FnMut(&mut Queue<'_>),
 ) {
     let Some((first, rest)) = jobs.split_first() else {
         return;
@@ -1340,7 +1368,12 @@ fn with_lpt_schedule(
         };
         let n_active = init_lpt_order(jobs, active);
         if n_active > 0 {
-            run(jobs, active, n_active);
+            run(&mut Queue {
+                jobs,
+                active,
+                n_active,
+                visibility,
+            });
         }
     }
 }
@@ -1465,69 +1498,45 @@ impl<S: Simd, const WORDS: usize, const OUT: usize, const GROUPS: usize> Zeroize
 }
 
 /// Interleave two independent groups of 16-byte nodes, then finish the tail with one.
-struct Blake3GearOp<'a> {
-    jobs: &'a mut [ChainJob],
-    active: &'a mut [usize],
-    n_active: usize,
+struct Blake3GearOp<'a, 'b> {
+    queue: &'a mut Queue<'b>,
     n: usize,
-    visibility: Visibility,
 }
 
-impl Blake3GearOp<'_> {
-    /// Runs the wide gear for 16-byte nodes and returns the number of chains left.
+impl Blake3GearOp<'_, '_> {
+    /// Runs the wide gear for 16-byte nodes.
     #[inline(always)]
-    fn run_wide_16<S: Simd>(&mut self, simd: S) -> usize {
+    fn run_wide_16<S: Simd>(&mut self, simd: S) {
         let min_live = match S::U32_LANES {
             4 => BLAKE3_X8_MIN_LIVE,
             16 => BLAKE3_X32_MIN_LIVE,
-            _ => return self.n_active,
+            _ => return,
         };
         let mut wide = Blake3Gear::<S, 5, 4, 2>::new(simd);
-        run_gear_lpt(
-            self.visibility,
-            &mut wide,
-            self.jobs,
-            self.active,
-            self.n_active,
-            min_live,
-        )
+        self.queue.run(&mut wide, min_live);
     }
 }
 
-impl<S: Simd> Operation<S> for Blake3GearOp<'_> {
+impl<S: Simd> Operation<S> for Blake3GearOp<'_, '_> {
     type Output = ();
 
     #[inline(always)]
     fn portable(mut self, simd: S) {
         match self.n {
             16 => {
-                let n = self.run_wide_16(simd);
-                if n > 0 {
+                self.run_wide_16(simd);
+                if self.queue.n_active > 0 {
                     let mut narrow = Blake3Gear::<S, 5, 4, 1>::new(simd);
-                    run_gear_lpt(self.visibility, &mut narrow, self.jobs, self.active, n, 1);
+                    self.queue.run(&mut narrow, 1);
                 }
             }
             24 => {
                 let mut gear = Blake3Gear::<S, 7, 6, 1>::new(simd);
-                run_gear_lpt(
-                    self.visibility,
-                    &mut gear,
-                    self.jobs,
-                    self.active,
-                    self.n_active,
-                    1,
-                );
+                self.queue.run(&mut gear, 1);
             }
             32 => {
                 let mut gear = Blake3Gear::<S, 9, 8, 1>::new(simd);
-                run_gear_lpt(
-                    self.visibility,
-                    &mut gear,
-                    self.jobs,
-                    self.active,
-                    self.n_active,
-                    1,
-                );
+                self.queue.run(&mut gear, 1);
             }
             _ => unreachable!("unsupported WOTS+C node length"),
         }
@@ -1535,14 +1544,8 @@ impl<S: Simd> Operation<S> for Blake3GearOp<'_> {
 }
 
 pub(crate) fn blake3_run_chains(jobs: &mut [ChainJob], n: usize, visibility: Visibility) {
-    with_lpt_schedule(jobs, |jobs, active, n_active| {
-        dispatch(Blake3GearOp {
-            jobs,
-            active,
-            n_active,
-            n,
-            visibility,
-        });
+    with_lpt_schedule(jobs, visibility, |queue| {
+        dispatch(Blake3GearOp { queue, n })
     });
 }
 
@@ -1644,6 +1647,8 @@ struct Sha256Streams<'a, S: Simd, const L: usize, K, C> {
     cached: Option<([u8; 32], Sha256State<S>)>,
     mids: [Sha256State<S>; L],
     blocks: [[u32; 16]; L],
+    /// The blocks of one step.
+    input: [Sha256Block<S>; L],
     /// The words of a digest after the first four.
     rest: [u32; 4],
 }
@@ -1651,6 +1656,7 @@ struct Sha256Streams<'a, S: Simd, const L: usize, K, C> {
 impl<S: Simd, const L: usize, K, C> Zeroize for Sha256Streams<'_, S, L, K, C> {
     fn zeroize(&mut self) {
         self.blocks = [[0; 16]; L];
+        self.input = [[self.simd.u32x4_load(&[0; 4]); 4]; L];
         self.rest = [0; 4];
         optimization_barrier(self);
     }
@@ -1715,14 +1721,12 @@ where
     #[inline(always)]
     fn step(&mut self) {
         let simd = self.simd;
-        let zero = simd.u32x4_load(&[0; 4]);
-        let mut input = [[zero; 4]; L];
-        for (dst, block) in input.iter_mut().zip(&self.blocks) {
+        for (dst, block) in self.input.iter_mut().zip(&self.blocks) {
             for (q, word) in dst.iter_mut().enumerate() {
                 *word = simd.u32x4_load(&block[4 * q..]);
             }
         }
-        let out = (self.compress)(&self.mids, input);
+        let out = (self.compress)(&self.mids, self.input);
 
         // Retain the position and padding after the truncated digest.
         for (block, [abcd, efgh]) in self.blocks.iter_mut().zip(out) {
@@ -1771,14 +1775,16 @@ fn sha256_interleaved_chains<S: Simd, const L: usize>(
     let mut tail = [0; 16];
     tail[op.n / 4 + 1] = 0x8000_0000;
     tail[15] = ((64 + op.n + 4) * 8) as u32;
+    let zero = simd.u32x4_load(&[0; 4]);
     let mut kernel = Sha256Streams {
         simd,
         op,
         key_midstate,
         compress,
         cached: None,
-        mids: [[simd.u32x4_load(&[0; 4]); 2]; L],
+        mids: [[zero; 2]; L],
         blocks: [tail; L],
+        input: [[zero; 4]; L],
         rest: [0; 4],
     };
 
@@ -2219,12 +2225,23 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
     }
 }
 
+/// Returns an empty word, the first word of the padding, and the length of a key block and a step.
+///
+/// A step calls this itself. As captures they would reach the kernel of [word_chains] in memory,
+/// and the compiler could not fold the constant words of the message schedule.
+#[inline(always)]
+fn sha256_padding<S: Simd, const WORDS: usize>(simd: S) -> (S::U32, S::U32, S::U32) {
+    (
+        simd.u32_splat(0),
+        simd.u32_splat(0x8000_0000),
+        simd.u32_splat(((64 + WORDS * 4 + 4) * 8) as u32),
+    )
+}
+
 impl Sha256ChainsOp<'_> {
     #[inline(always)]
     fn run_x86_v4c<S: X86V4C, const WORDS: usize>(mut self, simd: S) {
         let zero = simd.u32_splat(0);
-        let pad = simd.u32_splat(0x8000_0000);
-        let bit_len = simd.u32_splat(((64 + WORDS * 4 + 4) * 8) as u32);
         let mut iv = [zero; 8];
         for (dst, &w) in iv.iter_mut().zip(&sha256::IV) {
             *dst = simd.u32_splat(w);
@@ -2249,7 +2266,8 @@ impl Sha256ChainsOp<'_> {
                 },
                 #[inline(always)]
                 |mids, groups| {
-                    let mut blocks = [[zero; 16]; 2];
+                    let (empty, pad, bit_len) = sha256_padding::<S, WORDS>(simd);
+                    let mut blocks = [[empty; 16]; 2];
                     for g in 0..2 {
                         blocks[g][..WORDS].copy_from_slice(&groups[g].nodes[..WORDS]);
                         blocks[g][WORDS] = swap_bytes_x86_v4c(simd, groups[g].position);
@@ -2277,7 +2295,8 @@ impl Sha256ChainsOp<'_> {
                 },
                 #[inline(always)]
                 |mid, [group]| {
-                    let mut block = [zero; 16];
+                    let (empty, pad, bit_len) = sha256_padding::<S, WORDS>(simd);
+                    let mut block = [empty; 16];
                     block[..WORDS].copy_from_slice(&group.nodes[..WORDS]);
                     block[WORDS] = swap_bytes_x86_v4c(simd, group.position);
                     block[WORDS + 1] = pad;
@@ -2298,8 +2317,6 @@ impl Sha256ChainsOp<'_> {
     ) {
         // The first block contains the key. The second ends in a position and SHA-256 padding.
         let zero = simd.u32_splat(0);
-        let pad = simd.u32_splat(0x8000_0000);
-        let bit_len = simd.u32_splat(((64 + WORDS * 4 + 4) * 8) as u32);
         let mut iv = [zero; 8];
         for (dst, &w) in iv.iter_mut().zip(&sha256::IV) {
             *dst = simd.u32_splat(w);
@@ -2317,7 +2334,8 @@ impl Sha256ChainsOp<'_> {
                 },
                 #[inline(always)]
                 |mid, [group]| {
-                    let mut block = [zero; 16];
+                    let (empty, pad, bit_len) = sha256_padding::<S, WORDS>(simd);
+                    let mut block = [empty; 16];
                     block[..WORDS].copy_from_slice(&group.nodes[..WORDS]);
                     block[WORDS] = swap_bytes(simd, group.position);
                     block[WORDS + 1] = pad;
@@ -2656,14 +2674,11 @@ impl<S: Simd, const L: usize, B, K, C> Zeroize for Sha256StreamGear<'_, S, L, B,
 
 #[inline(always)]
 fn run_sha256_neon_gear<S: Neon, const L: usize>(
-    visibility: Visibility,
+    queue: &mut Queue<'_>,
     simd: S,
     n: usize,
     mid_cache: &mut Sha256MidCache<Sha256State<S>>,
-    jobs: &mut [ChainJob],
-    active: &mut [usize],
-    n_active: usize,
-) -> usize {
+) {
     let min_live = if L == 4 { SHA256_NEON4_MIN_LIVE } else { L };
     let mut gear = Sha256StreamGear::<S, L, _, _, _>::new(
         simd,
@@ -2683,19 +2698,16 @@ fn run_sha256_neon_gear<S: Neon, const L: usize>(
         #[inline(always)]
         |mids, blocks| sha256::compress_neon(simd, mids, blocks),
     );
-    run_gear_lpt(visibility, &mut gear, jobs, active, n_active, min_live)
+    queue.run(&mut gear, min_live);
 }
 
 #[inline(always)]
 fn run_sha256_shani_gear<S: X86V4C, const L: usize>(
-    visibility: Visibility,
+    queue: &mut Queue<'_>,
     simd: S,
     n: usize,
     mid_cache: &mut Sha256MidCache<Sha256State<S>>,
-    jobs: &mut [ChainJob],
-    active: &mut [usize],
-    n_active: usize,
-) -> usize {
+) {
     let mut gear = Sha256StreamGear::<S, L, _, _, _>::new(
         simd,
         n,
@@ -2715,33 +2727,29 @@ fn run_sha256_shani_gear<S: X86V4C, const L: usize>(
         #[inline(always)]
         |mids, blocks| sha256::compress_sha_ni(simd, mids, blocks),
     );
-    run_gear_lpt(visibility, &mut gear, jobs, active, n_active, L)
+    queue.run(&mut gear, L);
 }
 
-/// Runs 32-lane and 16-lane AVX-512 (or portable word-parallel) SHA-256 and returns the jobs
-/// left for [Sha256NarrowGearOp].
-struct Sha256WideGearOp<'a> {
-    jobs: &'a mut [ChainJob],
-    active: &'a mut [usize],
-    n_active: usize,
+/// Runs 32-lane and 16-lane AVX-512 (or portable word-parallel) SHA-256 and leaves the rest to
+/// [Sha256NarrowGearOp].
+struct Sha256WideGearOp<'a, 'b> {
+    queue: &'a mut Queue<'b>,
     n: usize,
-    visibility: Visibility,
 }
 
-impl<S: Simd> Operation<S> for Sha256WideGearOp<'_> {
-    type Output = usize;
+impl<S: Simd> Operation<S> for Sha256WideGearOp<'_, '_> {
+    type Output = ();
 
     #[inline(always)]
-    fn neon(self, _simd: S) -> usize
+    fn neon(self, _simd: S)
     where
         S: Neon,
     {
         // Hardware SHA2 streams beat 4-lane word-parallel SHA-256 at every count.
-        self.n_active
     }
 
     #[inline(always)]
-    fn x86_v4c(self, simd: S) -> usize
+    fn x86_v4c(self, simd: S)
     where
         S: X86V4C,
     {
@@ -2750,162 +2758,6 @@ impl<S: Simd> Operation<S> for Sha256WideGearOp<'_> {
             24 => self.run_x86_v4c::<S, 6>(simd),
             32 => self.run_x86_v4c::<S, 8>(simd),
             _ => unreachable!("unsupported WOTS+C node length"),
-        }
-    }
-
-    #[inline(always)]
-    fn portable(self, simd: S) -> usize {
-        match self.n {
-            16 => self.run_portable::<S, 4>(simd),
-            24 => self.run_portable::<S, 6>(simd),
-            32 => self.run_portable::<S, 8>(simd),
-            _ => unreachable!("unsupported WOTS+C node length"),
-        }
-    }
-}
-
-impl Sha256WideGearOp<'_> {
-    #[inline(always)]
-    fn run_x86_v4c<S: X86V4C, const WORDS: usize>(self, simd: S) -> usize {
-        if self.n_active < SHA256_X16_MIN_LIVE {
-            return self.n_active;
-        }
-        let mut mid_cache = Sha256MidCache::new([0; 8]);
-        let n = if self.n_active >= SHA256_X32_MIN_LIVE {
-            let mut wide = Sha256WordGear::<S, WORDS, 2, _>::new(
-                simd,
-                &mut mid_cache,
-                #[inline(always)]
-                |mids, blocks| sha256::compress_many_x86_v4c_groups::<S, 2>(simd, mids, blocks),
-            );
-            run_gear_lpt(
-                self.visibility,
-                &mut wide,
-                self.jobs,
-                self.active,
-                self.n_active,
-                SHA256_X32_MIN_LIVE,
-            )
-        } else {
-            self.n_active
-        };
-        if n < SHA256_X16_MIN_LIVE {
-            return n;
-        }
-        let mut gear = Sha256WordGear::<S, WORDS, 1, _>::new(
-            simd,
-            &mut mid_cache,
-            #[inline(always)]
-            |mids, blocks| sha256::compress_many_x86_v4c_groups::<S, 1>(simd, mids, blocks),
-        );
-        run_gear_lpt(
-            self.visibility,
-            &mut gear,
-            self.jobs,
-            self.active,
-            n,
-            SHA256_X16_MIN_LIVE,
-        )
-    }
-
-    #[inline(always)]
-    fn run_portable<S: Simd, const WORDS: usize>(self, simd: S) -> usize {
-        let mut mid_cache = Sha256MidCache::new([0; 8]);
-        let mut gear = Sha256WordGear::<S, WORDS, 1, _>::new(
-            simd,
-            &mut mid_cache,
-            #[inline(always)]
-            |mids, blocks| [sha256::compress_many(simd, &mids[0], blocks[0])],
-        );
-        run_gear_lpt(
-            self.visibility,
-            &mut gear,
-            self.jobs,
-            self.active,
-            self.n_active,
-            1,
-        )
-    }
-}
-
-/// Finishes SHA-256 with up to two SHA-NI streams on x86-v4c or four SHA2 streams on NEON.
-struct Sha256NarrowGearOp<'a> {
-    jobs: &'a mut [ChainJob],
-    active: &'a mut [usize],
-    n_active: usize,
-    n: usize,
-    visibility: Visibility,
-}
-
-impl<S: Simd> Operation<S> for Sha256NarrowGearOp<'_> {
-    type Output = ();
-
-    #[inline(always)]
-    fn neon(self, simd: S)
-    where
-        S: Neon,
-    {
-        let zero = simd.u32x4_load(&[0; 4]);
-        let mut mid_cache = Sha256MidCache::new([zero; 2]);
-        let mut n = run_sha256_neon_gear::<S, 4>(
-            self.visibility,
-            simd,
-            self.n,
-            &mut mid_cache,
-            self.jobs,
-            self.active,
-            self.n_active,
-        );
-        if n > 0 {
-            n = run_sha256_neon_gear::<S, 2>(
-                self.visibility,
-                simd,
-                self.n,
-                &mut mid_cache,
-                self.jobs,
-                self.active,
-                n,
-            );
-        }
-        if n > 0 {
-            run_sha256_neon_gear::<S, 1>(
-                self.visibility,
-                simd,
-                self.n,
-                &mut mid_cache,
-                self.jobs,
-                self.active,
-                n,
-            );
-        }
-    }
-
-    #[inline(always)]
-    fn x86_v4c(self, simd: S)
-    where
-        S: X86V4C,
-    {
-        let zero = simd.u32x4_load(&[0; 4]);
-        let mut mid_cache = Sha256MidCache::new([zero; 2]);
-        let n = run_sha256_shani_gear::<S, 2>(
-            self.visibility,
-            simd,
-            self.n,
-            &mut mid_cache,
-            self.jobs,
-            self.active,
-            self.n_active,
-        );
-        if n > 0 {
-            run_sha256_shani_gear::<S, 1>(
-                self.visibility,
-                simd,
-                self.n,
-                &mut mid_cache,
-                self.jobs,
-                self.active,
-                n,
-            );
         }
     }
 
@@ -2920,7 +2772,34 @@ impl<S: Simd> Operation<S> for Sha256NarrowGearOp<'_> {
     }
 }
 
-impl Sha256NarrowGearOp<'_> {
+impl Sha256WideGearOp<'_, '_> {
+    #[inline(always)]
+    fn run_x86_v4c<S: X86V4C, const WORDS: usize>(self, simd: S) {
+        if self.queue.n_active < SHA256_X16_MIN_LIVE {
+            return;
+        }
+        let mut mid_cache = Sha256MidCache::new([0; 8]);
+        if self.queue.n_active >= SHA256_X32_MIN_LIVE {
+            let mut wide = Sha256WordGear::<S, WORDS, 2, _>::new(
+                simd,
+                &mut mid_cache,
+                #[inline(always)]
+                |mids, blocks| sha256::compress_many_x86_v4c_groups::<S, 2>(simd, mids, blocks),
+            );
+            self.queue.run(&mut wide, SHA256_X32_MIN_LIVE);
+        }
+        if self.queue.n_active < SHA256_X16_MIN_LIVE {
+            return;
+        }
+        let mut gear = Sha256WordGear::<S, WORDS, 1, _>::new(
+            simd,
+            &mut mid_cache,
+            #[inline(always)]
+            |mids, blocks| sha256::compress_many_x86_v4c_groups::<S, 1>(simd, mids, blocks),
+        );
+        self.queue.run(&mut gear, SHA256_X16_MIN_LIVE);
+    }
+
     #[inline(always)]
     fn run_portable<S: Simd, const WORDS: usize>(self, simd: S) {
         let mut mid_cache = Sha256MidCache::new([0; 8]);
@@ -2930,34 +2809,78 @@ impl Sha256NarrowGearOp<'_> {
             #[inline(always)]
             |mids, blocks| [sha256::compress_many(simd, &mids[0], blocks[0])],
         );
-        run_gear_lpt(
-            self.visibility,
-            &mut gear,
-            self.jobs,
-            self.active,
-            self.n_active,
-            1,
+        self.queue.run(&mut gear, 1);
+    }
+}
+
+/// Finishes SHA-256 with up to two SHA-NI streams on x86-v4c or four SHA2 streams on NEON.
+struct Sha256NarrowGearOp<'a, 'b> {
+    queue: &'a mut Queue<'b>,
+    n: usize,
+}
+
+impl<S: Simd> Operation<S> for Sha256NarrowGearOp<'_, '_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn neon(self, simd: S)
+    where
+        S: Neon,
+    {
+        let zero = simd.u32x4_load(&[0; 4]);
+        let mut mid_cache = Sha256MidCache::new([zero; 2]);
+        run_sha256_neon_gear::<S, 4>(self.queue, simd, self.n, &mut mid_cache);
+        if self.queue.n_active > 0 {
+            run_sha256_neon_gear::<S, 2>(self.queue, simd, self.n, &mut mid_cache);
+        }
+        if self.queue.n_active > 0 {
+            run_sha256_neon_gear::<S, 1>(self.queue, simd, self.n, &mut mid_cache);
+        }
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S)
+    where
+        S: X86V4C,
+    {
+        let zero = simd.u32x4_load(&[0; 4]);
+        let mut mid_cache = Sha256MidCache::new([zero; 2]);
+        run_sha256_shani_gear::<S, 2>(self.queue, simd, self.n, &mut mid_cache);
+        if self.queue.n_active > 0 {
+            run_sha256_shani_gear::<S, 1>(self.queue, simd, self.n, &mut mid_cache);
+        }
+    }
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        match self.n {
+            16 => self.run_portable::<S, 4>(simd),
+            24 => self.run_portable::<S, 6>(simd),
+            32 => self.run_portable::<S, 8>(simd),
+            _ => unreachable!("unsupported WOTS+C node length"),
+        }
+    }
+}
+
+impl Sha256NarrowGearOp<'_, '_> {
+    #[inline(always)]
+    fn run_portable<S: Simd, const WORDS: usize>(self, simd: S) {
+        let mut mid_cache = Sha256MidCache::new([0; 8]);
+        let mut gear = Sha256WordGear::<S, WORDS, 1, _>::new(
+            simd,
+            &mut mid_cache,
+            #[inline(always)]
+            |mids, blocks| [sha256::compress_many(simd, &mids[0], blocks[0])],
         );
+        self.queue.run(&mut gear, 1);
     }
 }
 
 pub(crate) fn sha256_run_chains(jobs: &mut [ChainJob], n: usize, visibility: Visibility) {
-    with_lpt_schedule(jobs, |jobs, active, n_active| {
-        let remaining = dispatch(Sha256WideGearOp {
-            jobs,
-            active,
-            n_active,
-            n,
-            visibility,
-        });
-        if remaining > 0 {
-            dispatch(Sha256NarrowGearOp {
-                jobs,
-                active,
-                n_active: remaining,
-                n,
-                visibility,
-            });
+    with_lpt_schedule(jobs, visibility, |queue| {
+        dispatch(Sha256WideGearOp { queue, n });
+        if queue.n_active > 0 {
+            dispatch(Sha256NarrowGearOp { queue, n });
         }
     });
 }
@@ -2978,12 +2901,11 @@ struct Sha3Block([Sha3Words; SHA3_RATE / 8]);
 
 impl Sha3Block {
     #[inline(always)]
-    fn vectors<S: Simd>(&self, simd: S) -> [S::U64; keccak::WORDS] {
-        let mut state = [simd.u64_splat(0); keccak::WORDS];
+    fn load<S: Simd>(&self, simd: S, state: &mut [S::U64; keccak::WORDS]) {
+        *state = [simd.u64_splat(0); keccak::WORDS];
         for (word, row) in state.iter_mut().zip(&self.0) {
             *word = simd.u64_load(row);
         }
-        state
     }
 
     #[inline(always)]
@@ -2993,31 +2915,38 @@ impl Sha3Block {
         }
     }
 
+    /// `state` holds the vectors while they are permuted. The caller wipes it if they are secret.
     #[inline(always)]
-    fn permute_portable<S: Simd>(&self, simd: S, digest: &mut [Sha3Words; 4]) {
-        let mut state = self.vectors(simd);
-        keccak::permute_many(simd, &mut state);
-        Self::digest(simd, &state, digest);
+    fn permute_portable<S: Simd>(
+        &self,
+        simd: S,
+        digest: &mut [Sha3Words; 4],
+        state: &mut [S::U64; keccak::WORDS],
+    ) {
+        self.load(simd, state);
+        keccak::permute_many(simd, state);
+        Self::digest(simd, state, digest);
     }
 
-    /// `extra` holds the state of the scalar lane. The caller wipes it.
+    /// Works like [Self::permute_portable]. `extra` holds the state of the scalar lane.
     #[inline(always)]
     fn permute_arm_v9<S: ArmV9>(
         &self,
         simd: S,
         digest: &mut [Sha3Words; 4],
+        state: &mut [S::U64; keccak::WORDS],
         extra: &mut [u64; keccak::WORDS],
     ) {
         // The third lane follows the two vector lanes in each row.
-        let mut state = self.vectors(simd);
+        self.load(simd, state);
         *extra = [0; keccak::WORDS];
         for (word, row) in extra.iter_mut().zip(&self.0) {
             *word = row[S::U64_LANES];
         }
-        keccak::permute_hybrid(simd, &mut state, extra);
+        keccak::permute_hybrid(simd, state, extra);
 
         // The scalar lane keeps its place after the vector lanes.
-        Self::digest(simd, &state, digest);
+        Self::digest(simd, state, digest);
         for (row, word) in digest.iter_mut().zip(extra) {
             row[S::U64_LANES] = *word;
         }
@@ -3054,6 +2983,7 @@ impl Sha3GrindOp<'_> {
             row.fill(word);
         }
         let mut digest = [[0; MAX_U64_LANES]; 4];
+        let mut state = [simd.u64_splat(0); keccak::WORDS];
         let low = base_words[ctr_word];
         let digest_words = op.n / 8;
 
@@ -3065,7 +2995,7 @@ impl Sha3GrindOp<'_> {
                 for (lane, slot) in block.0[ctr_word][..count].iter_mut().enumerate() {
                     *slot = low | (u64::from(first + lane as u32) << 32);
                 }
-                block.permute_portable(simd, &mut digest);
+                block.permute_portable(simd, &mut digest, &mut state);
 
                 // Split only the active Keccak words into consecutive low and high digit words.
                 let mut out = [simd.u32_splat(0); 8];
@@ -3292,26 +3222,33 @@ struct Sha3ChainsOp<'a> {
 }
 
 /// The buffers that a group of table chains goes through.
-struct Sha3State {
+struct Sha3State<S: Simd> {
+    simd: S,
     block: Sha3Block,
     digest: [Sha3Words; 4],
+    /// The vectors while they are permuted.
+    vectors: [S::U64; keccak::WORDS],
     /// The scalar lane on Armv9.
     extra: [u64; keccak::WORDS],
 }
 
-impl Sha3State {
-    const fn new() -> Self {
+impl<S: Simd> Sha3State<S> {
+    #[inline(always)]
+    fn new(simd: S) -> Self {
         Self {
+            simd,
             block: Sha3Block([[0; MAX_U64_LANES]; SHA3_RATE / 8]),
             digest: [[0; MAX_U64_LANES]; 4],
+            vectors: [simd.u64_splat(0); keccak::WORDS],
             extra: [0; keccak::WORDS],
         }
     }
 }
 
-impl Zeroize for Sha3State {
+impl<S: Simd> Zeroize for Sha3State<S> {
+    #[inline(always)]
     fn zeroize(&mut self) {
-        *self = Self::new();
+        *self = Self::new(self.simd);
         optimization_barrier(self);
     }
 }
@@ -3319,7 +3256,12 @@ impl Zeroize for Sha3State {
 impl Sha3ChainsOp<'_> {
     /// Wipes `state` on return and on unwind.
     #[inline(always)]
-    fn run(mut self, lanes: usize, state: &mut Sha3State, permute: impl Fn(&mut Sha3State)) {
+    fn run<S: Simd>(
+        mut self,
+        lanes: usize,
+        state: &mut Sha3State<S>,
+        permute: impl Fn(&mut Sha3State<S>),
+    ) {
         let mut state = WipeOnDrop::new(state);
         let words = self.n / 8;
         let pos = 4 + words;
@@ -3394,9 +3336,17 @@ impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
     fn portable(self, simd: S) {
         self.run(
             S::U64_LANES,
-            &mut Sha3State::new(),
+            &mut Sha3State::new(simd),
             #[inline(always)]
-            |state| state.block.permute_portable(simd, &mut state.digest),
+            |state| {
+                let Sha3State {
+                    block,
+                    digest,
+                    vectors,
+                    ..
+                } = state;
+                block.permute_portable(simd, digest, vectors);
+            },
         );
     }
 
@@ -3426,15 +3376,17 @@ impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
     {
         self.run(
             S::U64_LANES + 1,
-            &mut Sha3State::new(),
+            &mut Sha3State::new(simd),
             #[inline(always)]
             |state| {
                 let Sha3State {
                     block,
                     digest,
+                    vectors,
                     extra,
+                    ..
                 } = state;
-                block.permute_arm_v9(simd, digest, extra);
+                block.permute_arm_v9(simd, digest, vectors, extra);
             },
         );
     }
@@ -3660,15 +3612,12 @@ impl<S: ArmV9, const WORDS: usize> Zeroize for Sha3ArmV9Gear<S, WORDS> {
 }
 
 /// Refills SHA3-256 lanes as chains finish.
-struct Sha3GearOp<'a> {
-    jobs: &'a mut [ChainJob],
-    active: &'a mut [usize],
-    n_active: usize,
+struct Sha3GearOp<'a, 'b> {
+    queue: &'a mut Queue<'b>,
     n: usize,
-    visibility: Visibility,
 }
 
-impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
+impl<S: Simd> Operation<S> for Sha3GearOp<'_, '_> {
     type Output = ();
 
     #[inline(always)]
@@ -3676,36 +3625,15 @@ impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
         match self.n {
             16 => {
                 let mut gear = Sha3PortableGear::<S, 2>::new(simd);
-                run_gear_lpt(
-                    self.visibility,
-                    &mut gear,
-                    self.jobs,
-                    self.active,
-                    self.n_active,
-                    1,
-                );
+                self.queue.run(&mut gear, 1);
             }
             24 => {
                 let mut gear = Sha3PortableGear::<S, 3>::new(simd);
-                run_gear_lpt(
-                    self.visibility,
-                    &mut gear,
-                    self.jobs,
-                    self.active,
-                    self.n_active,
-                    1,
-                );
+                self.queue.run(&mut gear, 1);
             }
             32 => {
                 let mut gear = Sha3PortableGear::<S, 4>::new(simd);
-                run_gear_lpt(
-                    self.visibility,
-                    &mut gear,
-                    self.jobs,
-                    self.active,
-                    self.n_active,
-                    1,
-                );
+                self.queue.run(&mut gear, 1);
             }
             _ => unreachable!("unsupported WOTS+C node length"),
         }
@@ -3719,17 +3647,10 @@ impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
 
         // The scalar pass handles a lone chain or a short queue skipped by the two-lane pass.
         let mut gear = Sha3PortableGear::<S, 2>::new(simd);
-        let left = run_gear_lpt(
-            self.visibility,
-            &mut gear,
-            self.jobs,
-            self.active,
-            self.n_active,
-            2,
-        );
-        if left > 0 {
+        self.queue.run(&mut gear, 2);
+        if self.queue.n_active > 0 {
             let mut tail = Sha3PortableGear::<_, 2>::new(EmulatedScalar);
-            run_gear_lpt(self.visibility, &mut tail, self.jobs, self.active, left, 1);
+            self.queue.run(&mut tail, 1);
         }
     }
 
@@ -3741,36 +3662,15 @@ impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
         match self.n {
             16 => {
                 let mut gear = Sha3ArmV9Gear::<S, 2>::new(simd);
-                run_gear_lpt(
-                    self.visibility,
-                    &mut gear,
-                    self.jobs,
-                    self.active,
-                    self.n_active,
-                    1,
-                );
+                self.queue.run(&mut gear, 1);
             }
             24 => {
                 let mut gear = Sha3ArmV9Gear::<S, 3>::new(simd);
-                run_gear_lpt(
-                    self.visibility,
-                    &mut gear,
-                    self.jobs,
-                    self.active,
-                    self.n_active,
-                    1,
-                );
+                self.queue.run(&mut gear, 1);
             }
             32 => {
                 let mut gear = Sha3ArmV9Gear::<S, 4>::new(simd);
-                run_gear_lpt(
-                    self.visibility,
-                    &mut gear,
-                    self.jobs,
-                    self.active,
-                    self.n_active,
-                    1,
-                );
+                self.queue.run(&mut gear, 1);
             }
             _ => unreachable!("unsupported WOTS+C node length"),
         }
@@ -3778,15 +3678,7 @@ impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
 }
 
 pub(crate) fn sha3_run_chains(jobs: &mut [ChainJob], n: usize, visibility: Visibility) {
-    with_lpt_schedule(jobs, |jobs, active, n_active| {
-        dispatch(Sha3GearOp {
-            jobs,
-            active,
-            n_active,
-            n,
-            visibility,
-        });
-    });
+    with_lpt_schedule(jobs, visibility, |queue| dispatch(Sha3GearOp { queue, n }));
 }
 
 pub(crate) fn sha3_fill_table(jobs: &mut [ChainJob], n: usize, words: &mut [u32], stride: usize) {
@@ -4016,6 +3908,42 @@ mod tests {
         });
     }
 
+    std::thread_local! {
+        /// The flags of the gears that this thread ran.
+        static GEARS: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
+    }
+
+    pub(super) fn record(visibility: Visibility) {
+        let mut gears = GEARS.get();
+        gears[usize::from(visibility == Visibility::Secret)] = true;
+        GEARS.set(gears);
+    }
+
+    /// Returns whether `run` ran a gear with public nodes, and whether it ran one with secret
+    /// nodes.
+    pub(crate) fn gears(run: impl FnOnce()) -> [bool; 2] {
+        GEARS.set([false; 2]);
+        run();
+        GEARS.get()
+    }
+
+    /// Every gear of a batch gets the flag that the caller gives.
+    #[test]
+    fn gears_get_the_flag_of_the_batch() {
+        for run in [blake3_run_chains, sha256_run_chains, sha3_run_chains] {
+            for n in [16, 24, 32] {
+                for (visibility, expected) in [
+                    (Visibility::Public, [true, false]),
+                    (Visibility::Secret, [false, true]),
+                ] {
+                    // Chains of different lengths run on every width.
+                    let mut jobs = make_jobs(MAX_GEAR_LANES + 5, n, false);
+                    assert_eq!(gears(|| run(&mut jobs, n, visibility)), expected);
+                }
+            }
+        }
+    }
+
     /// Runs table chains to the end and until they fail.
     #[test]
     fn tables_wipe_their_working_values() {
@@ -4037,6 +3965,23 @@ mod tests {
             assert!(!holds(u32s(simd, &state.groups[0].nodes)));
             assert!(!holds(state.nodes.as_flattened()));
 
+            // SHA-256 also swaps the bytes of each word for the table.
+            let mut state = WordState::new(simd);
+            let mut steps_left = steps;
+            let failed = unwinds(|| {
+                word_chains::<_, 1, true, _>(
+                    &mut state,
+                    [&mut init.clone()],
+                    8,
+                    |_| (),
+                    |(), [group]| [group.nodes],
+                    |_, _, _, _, _| steps_left = steps_left.strict_sub(1),
+                );
+            });
+            assert_eq!(failed, fails);
+            assert!(!holds(u32s(simd, &state.groups[0].nodes)));
+            assert!(!holds(u32s(simd, &state.row)));
+
             // The narrow streams of SHA-256 process one job per lane.
             let mut streams = Sha256Streams {
                 simd,
@@ -4053,6 +3998,7 @@ mod tests {
                 cached: None,
                 mids: [[[0; 4]; 2]; 2],
                 blocks: [[0; 16]; 2],
+                input: [[[0; 4]; 4]; 2],
                 rest: [0; 4],
             };
             let kernel = &mut streams;
@@ -4062,10 +4008,11 @@ mod tests {
             };
             assert_eq!(unwinds(|| run_secret_chains(&mut kernel, 16)), fails);
             assert!(!holds(streams.blocks.as_flattened()));
+            assert!(!holds(streams.input.as_flattened().as_flattened()));
             assert!(!holds(streams.rest));
 
             // SHA3 uses the scalar lane only on Armv9.
-            let mut state = Sha3State::new();
+            let mut state = Sha3State::new(simd);
             let steps_left = Cell::new(steps);
             let failed = unwinds(|| {
                 let op = Sha3ChainsOp {
@@ -4075,13 +4022,21 @@ mod tests {
                 };
                 op.run(8, &mut state, |state| {
                     steps_left.set(steps_left.get().strict_sub(1));
-                    state.block.permute_portable(simd, &mut state.digest);
-                    state.extra.fill(1);
+                    let Sha3State {
+                        block,
+                        digest,
+                        vectors,
+                        extra,
+                        ..
+                    } = state;
+                    block.permute_portable(simd, digest, vectors);
+                    extra.fill(1);
                 });
             });
             assert_eq!(failed, fails);
             assert!(!holds(state.block.0.as_flattened()));
             assert!(!holds(state.digest.as_flattened()));
+            assert!(!holds(u64s(simd, &state.vectors)));
             assert!(!holds(state.extra));
         }
     }
@@ -4798,14 +4753,8 @@ mod tests {
             type Output = Vec<([u8; MAX_N], u32, u32)>;
             fn portable(self, simd: S) -> Self::Output {
                 let mut jobs = self.0.to_vec();
-                with_lpt_schedule(&mut jobs, |jobs, active, n_active| {
-                    simd.execute(Blake3GearOp {
-                        jobs,
-                        active,
-                        n_active,
-                        n: self.1,
-                        visibility: Visibility::Public,
-                    });
+                with_lpt_schedule(&mut jobs, Visibility::Public, |queue| {
+                    simd.execute(Blake3GearOp { queue, n: self.1 });
                 });
                 jobs.into_iter()
                     .map(|j| (j.val, j.start_pos, j.steps))
@@ -4818,22 +4767,10 @@ mod tests {
             type Output = Vec<([u8; MAX_N], u32, u32)>;
             fn portable(self, simd: S) -> Self::Output {
                 let mut jobs = self.0.to_vec();
-                with_lpt_schedule(&mut jobs, |jobs, active, n_active| {
-                    let rem = simd.execute(Sha256WideGearOp {
-                        jobs,
-                        active,
-                        n_active,
-                        n: self.1,
-                        visibility: Visibility::Public,
-                    });
-                    if rem > 0 {
-                        simd.execute(Sha256NarrowGearOp {
-                            jobs,
-                            active,
-                            n_active: rem,
-                            n: self.1,
-                            visibility: Visibility::Public,
-                        });
+                with_lpt_schedule(&mut jobs, Visibility::Public, |queue| {
+                    simd.execute(Sha256WideGearOp { queue, n: self.1 });
+                    if queue.n_active > 0 {
+                        simd.execute(Sha256NarrowGearOp { queue, n: self.1 });
                     }
                 });
                 jobs.into_iter()
@@ -4847,14 +4784,8 @@ mod tests {
             type Output = Vec<([u8; MAX_N], u32, u32)>;
             fn portable(self, simd: S) -> Self::Output {
                 let mut jobs = self.0.to_vec();
-                with_lpt_schedule(&mut jobs, |jobs, active, n_active| {
-                    simd.execute(Sha3GearOp {
-                        jobs,
-                        active,
-                        n_active,
-                        n: self.1,
-                        visibility: Visibility::Public,
-                    });
+                with_lpt_schedule(&mut jobs, Visibility::Public, |queue| {
+                    simd.execute(Sha3GearOp { queue, n: self.1 });
                 });
                 jobs.into_iter()
                     .map(|j| (j.val, j.start_pos, j.steps))
@@ -4950,14 +4881,15 @@ mod tests {
         let mut jobs = init.clone();
         let mut active = [0; 9];
         let n_active = init_lpt_order(&jobs, &mut active);
-        let remaining = Blake3GearOp {
+        let mut queue = Queue {
             jobs: &mut jobs,
             active: &mut active,
             n_active,
-            n: 16,
             visibility: Visibility::Public,
-        }
-        .run_wide_16(EmulatedNeon);
+        };
+        let queue = &mut queue;
+        Blake3GearOp { queue, n: 16 }.run_wide_16(EmulatedNeon);
+        let remaining = queue.n_active;
 
         assert_eq!(&active[..remaining], &[8, 0, 1]);
         for (i, left) in [(8, 68), (0, 58), (1, 30)] {
@@ -4974,9 +4906,10 @@ mod tests {
     fn schedule_groups() {
         let groups = |jobs: &mut [ChainJob]| {
             let mut sizes = Vec::new();
-            with_lpt_schedule(jobs, |jobs, active, n_active| {
-                assert_eq!((active.len(), n_active), (jobs.len(), jobs.len()));
-                sizes.push(jobs.len());
+            with_lpt_schedule(jobs, Visibility::Public, |queue| {
+                let count = queue.jobs.len();
+                assert_eq!((queue.active.len(), queue.n_active), (count, count));
+                sizes.push(count);
             });
             sizes
         };
@@ -5017,54 +4950,31 @@ mod tests {
         for neon in [false, true] {
             let jobs = &mut init.clone()[..];
             let active = &mut [0; 16];
-            let count = init_lpt_order(jobs, active);
-            let cache = &mut Sha256MidCache::new([[0; 4]; 2]);
-            let count = if neon {
-                run_sha256_neon_gear::<_, 4>(
-                    Visibility::Public,
-                    EmulatedNeon,
-                    16,
-                    cache,
-                    jobs,
-                    active,
-                    count,
-                )
-            } else {
-                EmulatedX86V4C.execute(Sha256WideGearOp {
-                    jobs,
-                    active,
-                    n_active: count,
-                    n: 16,
-                    visibility: Visibility::Public,
-                })
+            let n_active = init_lpt_order(jobs, active);
+            let queue = &mut Queue {
+                jobs,
+                active,
+                n_active,
+                visibility: Visibility::Public,
             };
-            assert_eq!(count, 2);
-            assert_eq!([active[0], active[1]].map(|i| jobs[i].steps), [58, 30]);
+            let cache = &mut Sha256MidCache::new([[0; 4]; 2]);
+            if neon {
+                run_sha256_neon_gear::<_, 4>(queue, EmulatedNeon, 16, cache);
+            } else {
+                EmulatedX86V4C.execute(Sha256WideGearOp { queue, n: 16 });
+            }
+            assert_eq!(queue.n_active, 2);
+            let left = [queue.active[0], queue.active[1]].map(|i| queue.jobs[i].steps);
+            assert_eq!(left, [58, 30]);
 
             // Two streams finish the shorter chain and leave the difference for one stream.
-            let count = if neon {
-                run_sha256_neon_gear::<_, 2>(
-                    Visibility::Public,
-                    EmulatedNeon,
-                    16,
-                    cache,
-                    jobs,
-                    active,
-                    count,
-                )
+            if neon {
+                run_sha256_neon_gear::<_, 2>(queue, EmulatedNeon, 16, cache);
             } else {
-                run_sha256_shani_gear::<_, 2>(
-                    Visibility::Public,
-                    EmulatedX86V4C,
-                    16,
-                    cache,
-                    jobs,
-                    active,
-                    count,
-                )
-            };
-            assert_eq!(count, 1);
-            assert_eq!(jobs[active[0]].steps, 28);
+                run_sha256_shani_gear::<_, 2>(queue, EmulatedX86V4C, 16, cache);
+            }
+            assert_eq!(queue.n_active, 1);
+            assert_eq!(queue.jobs[queue.active[0]].steps, 28);
         }
 
         // Run the complete dispatch paths and compare each final node and position.
@@ -5144,14 +5054,14 @@ mod tests {
             let mut jobs = init24.clone();
             let mut active = [0; 24];
             let count = init_lpt_order(&jobs, &mut active);
-            let rem = EmulatedX86V4C.execute(Sha256WideGearOp {
+            let queue = &mut Queue {
                 jobs: &mut jobs,
                 active: &mut active,
                 n_active: count,
-                n: 16,
                 visibility: Visibility::Public,
-            });
-            assert_eq!(rem, 2);
+            };
+            EmulatedX86V4C.execute(Sha256WideGearOp { queue, n: 16 });
+            assert_eq!(queue.n_active, 2);
             assert_eq!([jobs[active[0]].steps, jobs[active[1]].steps], [16, 16]);
         }
 

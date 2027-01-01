@@ -725,7 +725,11 @@ commonware_macros::stability_scope!(ALPHA {
         }
 
         /// Writes the first bytes of the extendable output to `output`, and clears every buffer
-        /// that they were computed in. The caller wipes the hasher itself.
+        /// outside the compression function that they were computed in. This holds for an output of
+        /// any length. The caller wipes the hasher itself.
+        ///
+        /// This computes one block at a time. [OutputReader::fill] can be faster for 8 or more
+        /// blocks, but its kernels for them keep the output in buffers that nothing wipes.
         ///
         /// # Panics
         ///
@@ -735,9 +739,11 @@ commonware_macros::stability_scope!(ALPHA {
             let mut reader = WipeOnDrop::new(&mut reader);
             self.finalize_xof_in(&mut reader);
 
-            // The reader writes whole blocks to their destination. The rest goes through one more.
-            let (blocks, rest) = output.split_at_mut(output.len() / BLOCK_LEN * BLOCK_LEN);
-            reader.fill(blocks);
+            // A whole block goes straight to its destination. The rest goes through one more.
+            let (blocks, rest) = output.as_chunks_mut::<BLOCK_LEN>();
+            for block in blocks {
+                reader.fill(block);
+            }
             if !rest.is_empty() {
                 let mut block = [0; BLOCK_LEN];
                 let mut block = WipeOnDrop::new(&mut block);
