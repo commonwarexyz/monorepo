@@ -2,15 +2,43 @@
 
 use super::multiply::{Multiply, Register};
 use crate::plan::{CHUNK_BYTES, Chunk};
-use commonware_simd::Simd;
+use commonware_simd::{Operation, Simd};
 use core::ops::Range;
+
+// A fixed chunk lets Wasm unroll four XORs. NEON has the same vector
+// width and uses the flat loop.
+struct UnrollXor;
+
+impl<S: Simd> Operation<S> for UnrollXor {
+    type Output = bool;
+
+    #[inline(always)]
+    fn portable(self, _: S) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn wasm(self, _: S) -> bool {
+        true
+    }
+}
 
 #[inline(always)]
 pub fn xor<S: Simd>(simd: S, dest: &mut [Chunk], src: &[Chunk]) {
+    if simd.execute(UnrollXor) {
+        for (x, y) in dest.iter_mut().zip(src) {
+            xor_bytes(simd, x, y);
+        }
+    } else {
+        xor_bytes(simd, dest.as_flattened_mut(), src.as_flattened());
+    }
+}
+
+#[inline(always)]
+fn xor_bytes<S: Simd>(simd: S, dest: &mut [u8], src: &[u8]) {
     for (x, y) in dest
-        .as_flattened_mut()
         .chunks_exact_mut(S::U8_LANES)
-        .zip(src.as_flattened().chunks_exact(S::U8_LANES))
+        .zip(src.chunks_exact(S::U8_LANES))
     {
         simd.u8_store(simd.u8_xor(simd.u8_load(x), simd.u8_load(y)), x);
     }

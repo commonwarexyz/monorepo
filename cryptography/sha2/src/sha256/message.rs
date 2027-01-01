@@ -1,7 +1,7 @@
 //! Keep chaining words in the selected instruction layout for the life of a message.
 
 use super::{IV, check_length, compress, stream::hash_general};
-use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
+use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch, emulated::EmulatedScalar};
 #[cfg(test)]
 use core::array;
 
@@ -291,6 +291,12 @@ impl<S: Simd> Operation<S> for Bytes<'_> {
     fn portable(self, simd: S) -> [u8; 32] {
         equal::<_, 1>(simd, [self.0])[0]
     }
+
+    // Avoid packing the chaining words into vectors between calls to compress_scalar.
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
+    }
 }
 
 struct Leaf<'a>(&'a [u8], &'a [u8; 32]);
@@ -326,6 +332,11 @@ impl<S: Simd> Operation<S> for Leaf<'_> {
         };
         let state = compress_blocks::<_, 1, false>(simd, &[init(simd, &IV)], [block]);
         digest(simd, state[0])
+    }
+
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
     }
 }
 
@@ -365,6 +376,11 @@ impl<S: Simd, M: AsRef<[u8]> + ?Sized> Operation<S> for Positioned<'_, M> {
 
         // Only the bytes after the first block remain. The suffix counts the position too.
         finish_inputs::<_, 1>(simd, mid, [&op[56..]], op.len() + 8)[0]
+    }
+
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
     }
 }
 
@@ -444,6 +460,11 @@ impl<S: Simd, const L: usize, const P: usize> Operation<S> for Nodes<'_, L, P> {
             compress_blocks::<_, L, true>(simd, &mid, [padding(simd, 64); L])
         };
         digests::<_, L>(simd, state)
+    }
+
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
     }
 }
 

@@ -2,7 +2,7 @@
 
 use crate::{
     ArmV9, Neon, Operation, Simd, X86V4C, dispatch,
-    emulated::{EmulatedArmV9, EmulatedNeon, EmulatedX86V4C},
+    emulated::{EmulatedArmV9, EmulatedNeon, EmulatedWasmSimd128, EmulatedX86V4C},
     native::fuzz as differential,
 };
 use arbitrary::{Arbitrary, Unstructured};
@@ -39,6 +39,17 @@ impl<S: Simd> Operation<S> for Instructions<'_, '_> {
     // Portable execution does not validate native instructions or consume their inputs.
     fn portable(self, _: S) -> Self::Output {
         Ok(())
+    }
+
+    fn wasm(self, simd: S) -> Self::Output {
+        match self.0 {
+            #[cfg(not(miri))]
+            Plan::Common => differential::common(simd, EmulatedWasmSimd128, self.1),
+            // WebAssembly SIMD128 uses only the common instructions.
+            #[cfg(not(miri))]
+            Plan::Profile => Ok(()),
+            plan => memory(plan, simd, EmulatedWasmSimd128, self.1),
+        }
     }
 
     fn neon(self, simd: S) -> Self::Output
@@ -192,6 +203,7 @@ enum Path {
     X86V4C,
     ArmV9,
     Neon,
+    Wasm,
 }
 
 /// The portable path with one u64 lane, selected when no native backend is available.
@@ -219,6 +231,11 @@ impl<S: Simd> Operation<S> for Child<'_> {
     fn portable(self, simd: S) -> Self::Output {
         simd.execute(Leaf(self.0));
         (Path::Portable, S::U64_LANES)
+    }
+
+    fn wasm(self, simd: S) -> Self::Output {
+        simd.execute(Leaf(self.0));
+        (Path::Wasm, S::U64_LANES)
     }
 
     fn neon(self, simd: S) -> Self::Output
@@ -262,6 +279,8 @@ fn execute_child<S: Simd, O: Operation<S>>(simd: S, child: O) -> O::Output {
     simd.execute(child)
 }
 
+// The x86-64 and AArch64 feature checks require a non-const function.
+#[allow(clippy::missing_const_for_fn)]
 fn expected_backend() -> (Path, usize) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if crate::native::NativeX86V4C::new().is_some() {
@@ -278,6 +297,9 @@ fn expected_backend() -> (Path, usize) {
     #[cfg(target_arch = "aarch64")]
     if crate::native::NativeNeon::new().is_some() {
         return (Path::Neon, 2);
+    }
+    if cfg!(all(target_arch = "wasm32", target_feature = "simd128")) {
+        return (Path::Wasm, 2);
     }
     SCALAR
 }
@@ -360,7 +382,12 @@ memory_test!(test_load, Load);
 memory_test!(test_store, Store);
 memory_test!(test_splat, Splat);
 memory_test!(test_add, Add);
-memory_test!(test_short_memory, ShortMemory);
+
+#[cfg_attr(not(panic = "unwind"), ignore)]
+#[test]
+fn test_short_memory() {
+    test_native(Plan::ShortMemory);
+}
 
 #[cfg(not(miri))]
 #[test]
@@ -390,6 +417,7 @@ fn test_selected_profile() {
             "x86_v4c" => (Path::X86V4C, 8),
             "neon" => (Path::Neon, 2),
             "arm_v9" => (Path::ArmV9, 2),
+            "wasm_simd128" => (Path::Wasm, 2),
             _ => panic!("unknown expected SIMD backend: {expected}"),
         };
         assert_eq!(selected, backend, "unexpected SIMD dispatch backend");

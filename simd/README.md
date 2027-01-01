@@ -65,6 +65,11 @@ alone selects the scalar backend. If the CPU also supports PCLMULQDQ, pass
 `-C target-feature=+avx2,+pclmulqdq` to select the 256-bit backend.
 Rust enables SSE4.2 with AVX2.
 
+On `wasm32`, `-C target-feature=+simd128` selects **WebAssembly SIMD128**
+with or without `std`. Engines without SIMD support cannot load modules
+that use SIMD instructions. Build a scalar module for them with
+`-C target-feature=-simd128`.
+
 ## Usage
 
 Algorithms are written against the `Simd` trait, which defines vector types and
@@ -231,12 +236,13 @@ x86v4c, NEON, and Armv9, `ClMul` works on 128-bit blocks. It multiplies one
 
 ### Operations
 
-An `Operation` can define equivalent algorithms for different backends.
-Implement `portable` using the common instructions, then optionally override
-`x86_v4c`, `neon`, or `arm_v9` to use that profile's extra instructions.
-`arm_v9` defaults to `neon`, and every other specialized path defaults to
-`portable`. Each path must produce the same result. Scalar emulation and
-x86-64-v3 always run `portable`.
+Implement `Operation::portable` using the common `Simd` instructions.
+The `x86_v4c`, `neon`, and `arm_v9` overrides expose extra instructions.
+Use `wasm` to specialize the algorithm for SIMD128 using only `Simd`.
+
+`arm_v9` defaults to `neon`. All other overrides default to `portable`.
+Scalar emulation and x86-64-v3 run `portable` directly. Each path must produce
+the same result.
 
 Our addition example needs only common instructions. A function returning
 `impl Operation<S>` can capture vector values such as `S::U64`:
@@ -258,14 +264,12 @@ fn kernel<S: Simd>(simd: S, a: S::U64, b: S::U64) -> S::U64 {
 The operation returned by `add::<S>` above remains tied to `S`, even when
 different backends share a register representation.
 
-At the outer boundary, `dispatch` selects a native backend supported by the
-host, falling back to scalar emulation. On x86-64 it tries x86v4c and then
-x86-64-v3. On AArch64 it tries Armv9 and then NEON.
-The default `std` feature enables runtime CPU feature detection. Without `std`,
-native backends require their features to be enabled at compile time.
-Targets whose architecture is supported but which lack a required baseline
-feature, such as AArch64 without NEON, build without the native backends and
-always dispatch to scalar emulation.
+`dispatch` selects a backend for the outermost operation. On x86-64 with
+SSE2 it tries x86v4c, then x86-64-v3. On AArch64 with NEON it tries Armv9,
+then NEON. If no native backend is available, it falls back to scalar emulation.
+
+With `std` (the default), x86-64 and AArch64 detect CPU features at runtime.
+All other builds use the target features enabled at compile time.
 
 Dispatch requires one operation that implements every candidate backend with a
 common output type. Use a struct for this adapter, and return ordinary Rust
@@ -309,19 +313,16 @@ fn add_scalar<S: Simd>(simd: S, a: u64, b: u64) -> u64 {
 }
 ```
 
-Such a closure implements `Operation` for that particular backend; use the
-struct adapter above when runtime dispatch requires several backend
-implementations.
-Closures that only implement `FnOnce` are not supported.
+Such a closure implements `Operation` for one backend. Use the struct adapter
+above when `dispatch` requires several backend implementations. Closures that
+only implement `FnOnce` are not supported.
 
 ### Composing Specialized Operations
 
-When most of an algorithm uses common `Simd` instructions and only a small step
-differs by profile, avoid defining a bespoke `Kernel` or `Backend` trait.
-Instead, isolate each profile-specific step in a child `Operation<S>` and call
-it through `simd.execute`. Because `Operation::portable` keeps the concrete
-token `S`, the outer operation implements only `portable` while child
-operations still take `x86_v4c`, `neon`, or `arm_v9`:
+When only one step differs by backend, put it in a child `Operation<S>` and
+call it through `simd.execute`. The parent's `portable` method keeps the
+concrete token `S`, so the child can use its own override without a separate
+`Kernel` or `Backend` trait.
 
 ```rust
 use commonware_simd::{Operation, Simd, X86V4C, dispatch};
@@ -367,18 +368,12 @@ assert_eq!(dispatch(Combine(1, 2, 4)), 7);
 
 Two cases sit outside plain stateless child operations:
 
-- **Profile-dependent `const` widths**: `simd.execute` returns a value, not a
-  `const usize`, so it cannot size a stack array such as `[State<S>; L]`. When
-  only a compile-time width differs across profiles (for example, interleaved
-  stream count `L` or extra scalar lanes on Armv9), override `x86_v4c`, `neon`,
-  or `arm_v9` on the outer `Operation` only to forward that `const` into one
-  shared `fn run<S: Simd, const L: usize>(...)`. If the width is only a loop
-  bound inside a fixed buffer, a child `Operation` returning `usize`
-  constant-folds away and needs no outer override. Because that width helper
-  returns a backend-specific count, test the enclosing operation with
-  `check_consistent` rather than the helper; the enclosing operation must
-  produce the same result at every width.
-- **Profile-specific live register state**: If profiles keep different lane
+- **Compile-time widths.** A child operation can return a loop bound that
+  the compiler can fold into a constant. It cannot supply the array length
+  in `[State<S>; L]`. Pass `L` as a `const` argument from the backend override
+  to a shared implementation. Use `check_consistent` on the enclosing
+  operation because its result must agree across widths.
+- **Profile-specific live register state.** If profiles keep different lane
   orders in the same `Simd` register type (such as SHA-NI's permuted chaining
   words in `[S::U32x4; 2]`), wrap that type in a private newtype and convert at
   the boundary with `Enter` and `Leave` child operations. If the live register

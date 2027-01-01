@@ -43,6 +43,8 @@ impl<S: Simd> Operation<S> for Check<'_> {
 /// A backend can decode its own parity even if it disagrees with other encoders.
 /// Compare the parity bytes as well as the recovered shards across backends.
 #[rstest]
+// Single parity spans a full chunk and a partial chunk.
+#[case::xor(9, 1, 66)]
 // Multiple high-rate original blocks feed one parity block.
 #[case::high(11, 3, 62)]
 // The final recovery block contains only two live positions.

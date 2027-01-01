@@ -42,7 +42,7 @@ Document public APIs clearly. Use `//!` for module docs, `///` for items, and in
 
 ## Tests and validation
 
-Tests run only on 64-bit targets. Assume a 64-bit `usize` in tests and omit pointer-width guards. Keep the width checks production code needs on supported targets.
+Tests run on 64-bit targets except for the focused `commonware-simd` checks under Wasmtime. Elsewhere, assume a 64-bit `usize` in tests and omit pointer-width guards. Keep the width checks production code needs on supported targets.
 
 ### Toolchain policy
 

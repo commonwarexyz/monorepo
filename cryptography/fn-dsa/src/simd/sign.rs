@@ -29,7 +29,7 @@ use crate::fn_dsa::{
 };
 #[cfg(not(feature = "std"))]
 use alloc::vec;
-use commonware_simd::{Operation, Simd, dispatch};
+use commonware_simd::{Operation, Simd, dispatch, emulated::EmulatedScalar};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Rounded binary64 representation of `1 / 12289`.
@@ -642,6 +642,12 @@ impl<S: Simd, P: PRNG> Operation<S> for SignOp<'_, P> {
             self.s2,
             self.scratch,
         )
+    }
+
+    // Scalar reconstruction avoids splitting even and odd products across Wasm vectors.
+    #[inline(always)]
+    fn wasm(self, _: S) -> Self::Output {
+        EmulatedScalar.execute(self)
     }
 }
 

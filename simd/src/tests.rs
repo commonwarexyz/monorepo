@@ -2,9 +2,13 @@
 
 use crate::{
     ArmV9, Neon, Operation, Simd, X86V4C, check_consistent, dispatch,
-    emulated::{EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C},
+    emulated::{
+        EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedWasmSimd128, EmulatedX86V3,
+        EmulatedX86V4C,
+    },
     test_dispatch,
 };
+use core::cell::Cell;
 use std::{vec, vec::Vec};
 
 #[derive(Debug, PartialEq)]
@@ -13,6 +17,7 @@ enum Path {
     X86V4C,
     ArmV9,
     Neon,
+    Wasm,
 }
 
 fn leaf<S: Simd>(
@@ -26,6 +31,11 @@ fn leaf<S: Simd>(
 
         fn portable(self, simd: S) -> S::U32 {
             *self.1 = Some((Path::Portable, S::U32_LANES));
+            simd.u32_rotate_right::<7>(simd.u32_xor(self.0, simd.u32_splat(0xa5a5_a5a5)))
+        }
+
+        fn wasm(self, simd: S) -> S::U32 {
+            *self.1 = Some((Path::Wasm, S::U32_LANES));
             simd.u32_rotate_right::<7>(simd.u32_xor(self.0, simd.u32_splat(0xa5a5_a5a5)))
         }
 
@@ -88,6 +98,7 @@ fn typed_register_composition() {
     check(EmulatedX86V4C, Path::X86V4C);
     check(EmulatedArmV9, Path::ArmV9);
     check(EmulatedNeon, Path::Neon);
+    check(EmulatedWasmSimd128, Path::Wasm);
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -107,26 +118,35 @@ fn typed_register_composition() {
             check(simd, Path::Neon);
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    check(crate::native::NativeWasmSimd128::new(), Path::Wasm);
 }
 
 #[test]
 fn normalize_at_outer_boundary() {
     // Runtime dispatch and consistency checks require a universal operation with scalar output.
-    struct Root(u32);
-    impl<S: Simd> Operation<S> for Root {
+    struct Root<'a>(u32, &'a Cell<bool>);
+    impl<S: Simd> Operation<S> for Root<'_> {
         type Output = u32;
 
         fn portable(self, simd: S) -> u32 {
-            let value = compose(simd, self.0, &mut None);
+            let mut path = None;
+            let value = compose(simd, self.0, &mut path);
+            if path == Some((Path::Wasm, 4)) {
+                self.1.set(true);
+            }
             let mut output = [0; 16];
             simd.u32_store(value, &mut output);
             output[0]
         }
     }
 
+    // The portable parent must preserve the Wasm token for the child on every host.
     for input in [0, 1, u32::MAX, 0xdead_beef] {
-        assert_eq!(check_consistent(|| Root(input)), expected(input));
-        assert_eq!(dispatch(Root(input)), expected(input));
+        let wasm = Cell::new(false);
+        assert_eq!(check_consistent(|| Root(input, &wasm)), expected(input));
+        assert!(wasm.get());
+        assert_eq!(dispatch(Root(input, &wasm)), expected(input));
     }
 }
 
@@ -167,6 +187,7 @@ fn kernel_closure_owns_input_and_borrows_mutably() {
     check(EmulatedX86V4C, Path::X86V4C);
     check(EmulatedArmV9, Path::ArmV9);
     check(EmulatedNeon, Path::Neon);
+    check(EmulatedWasmSimd128, Path::Wasm);
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -186,6 +207,8 @@ fn kernel_closure_owns_input_and_borrows_mutably() {
             check(simd, Path::Neon);
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    check(crate::native::NativeWasmSimd128::new(), Path::Wasm);
 }
 
 /// Rotates every aligned four-byte group left by one byte. Full vectors rotate each
@@ -232,6 +255,7 @@ fn cast_bytes_to_words_and_back() {
     check(EmulatedX86V4C);
     check(EmulatedArmV9);
     check(EmulatedNeon);
+    check(EmulatedWasmSimd128);
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -251,6 +275,8 @@ fn cast_bytes_to_words_and_back() {
             check(simd);
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    check(crate::native::NativeWasmSimd128::new());
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";

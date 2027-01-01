@@ -1,4 +1,4 @@
-//! Native execution tokens obtained after checking their CPU feature requirements.
+//! Native execution tokens for features detected at runtime or enabled at compile time.
 //!
 //! On x86-64 with SSE2 enabled, `NativeX86V4C` implements the x86v4c profile.
 //! `NativeX86V3` implements only the common instructions with AVX2 and executes the
@@ -7,10 +7,14 @@
 //! The AArch64 backends exist only when NEON is enabled at compile time. Targets without
 //! it cannot enable NEON per function or name vector registers, so they fall back to the
 //! portable scalar backend instead of failing to build.
+//!
+//! On `wasm32` with `simd128` enabled, `NativeWasmSimd128` runs [`crate::Operation::wasm`]
+//! using the common instructions on 128-bit `v128` vectors.
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 mod partial;
 
@@ -77,6 +81,11 @@ pub use x86_v3::NativeX86V3;
 mod arm_v9;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub use arm_v9::NativeArmV9;
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_simd128;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub use wasm_simd128::NativeWasmSimd128;
 
 #[cfg(any(test, feature = "fuzz"))]
 commonware_macros::stability_mod!(ALPHA, pub(crate) mod fuzz);

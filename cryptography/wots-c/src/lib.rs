@@ -22,8 +22,7 @@
 //!
 //! Use each `(seed, label, counter)` with one variant and sign at most once.
 //!
-//! `commonware-simd` selects AVX-512, AVX2, Armv9, NEON or scalar code for chain evaluation, salt
-//! search and batch verification.
+//! `commonware-simd` selects the backend for chain evaluation, salt search and batch verification.
 //!
 //! - [PreparedKey] stores the chain tables for one [PublicKey] and [Signature].
 //! - [ChainSigner] and [ChainVerifier] advance one key per [ChainedSignature].
