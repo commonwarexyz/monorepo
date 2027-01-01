@@ -242,8 +242,8 @@ where
     durability_wanted: bool,
     /// Stored parts being read.
     reading: HashSet<PartKey<H::Digest>>,
-    /// Stored bodies being read, by digest.
-    reading_bodies: HashSet<H::Digest>,
+    /// Stored bodies being read.
+    reading_bodies: HashSet<BlockRef<H::Digest>>,
     /// Bodies held in memory.
     hot: hot::Hot<H, B>,
 
@@ -742,7 +742,7 @@ where
                 self.on_meta_durable(writer)?;
             }
             Event::Body(reference, stream, read) => {
-                self.reading_bodies.remove(&reference.digest());
+                self.reading_bodies.remove(&reference);
                 let Read { value, opened } = read.map_err(storage)?;
                 if let Some(opened) = opened {
                     self.blocks.finish_open(stream, opened);
@@ -808,7 +808,7 @@ where
 
     /// Reads the body of a held block, unless it is being read.
     fn read_body(&mut self, reference: BlockRef<H::Digest>) {
-        if self.reading_bodies.contains(&reference.digest()) {
+        if self.reading_bodies.contains(&reference) {
             return;
         }
         let Some(held) = self.blocks.index().get(reference) else {
@@ -837,7 +837,7 @@ where
             .boxed(),
             Access::Opening | Access::Uncut => return,
         };
-        self.reading_bodies.insert(reference.digest());
+        self.reading_bodies.insert(reference);
         self.spawn("read_body", job, move |read| {
             Event::Body(reference, stream, read)
         });

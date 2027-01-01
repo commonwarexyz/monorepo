@@ -324,7 +324,7 @@ where
             .copied()
             .filter(|block| {
                 if self.blocks.index().get(*block).is_some() {
-                    !self.reading_bodies.contains(&block.digest())
+                    !self.reading_bodies.contains(block)
                 } else {
                     available && !self.asked.requests_head(block) && !self.buffering.contains(block)
                 }
@@ -468,14 +468,18 @@ where
     /// With a `probe`, a found block is queued for the order, and a miss fetches the block and
     /// its ancestors from peers. Without one, a found block answers a subscription and is staged
     /// once staging has room for it.
+    ///
+    /// The buffer keeps the first copy of a digest, whatever epoch and chain it is labelled with,
+    /// so every copy is relabelled here before anything reads it.
     pub(super) fn on_buffered(
         &mut self,
         block: BlockRef<H::Digest>,
         probe: Option<Probe>,
         found: Option<Arc<TransactionBlock<H, B>>>,
     ) {
+        let epoch = self.blocks.index().epoch();
         if let Some(probe) = probe {
-            let found = found.filter(|body| body.reference() == block);
+            let found = found.and_then(|body| body.labelled(epoch, block));
             self.buffering.remove(&block);
             if self.blocks.index().admits(block) && !self.blocks.known(block) {
                 if let Some(body) =
@@ -496,14 +500,14 @@ where
             // The buffer evicted the body while staging was full. The next drive listens again.
             return;
         };
-        if body.reference() != block {
+        let Some(body) = body.labelled(epoch, block) else {
             for reply in self.subscribers.remove(&block) {
                 let _ = reply.send(Err(Error::Rejected(
                     "the broadcast block does not match the requested reference",
                 )));
             }
             return;
-        }
+        };
         let size = body.encode_size();
         if size > self.limits.max_block_bytes.get() {
             for reply in self.subscribers.remove(&block) {

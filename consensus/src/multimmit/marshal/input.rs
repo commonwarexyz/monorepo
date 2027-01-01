@@ -14,7 +14,7 @@ use crate::{
             Placement, TipRecord,
         },
     },
-    types::Height,
+    types::{Epoch, Height},
 };
 use bytes::Bytes;
 use commonware_actor::Feedback;
@@ -308,6 +308,7 @@ pub(crate) struct Request<D: Digest> {
 pub struct Bridge<H: Hasher, S: Scheme, B: Body<H>> {
     deliveries: mpsc::Sender<Delivered<H, S, B>>,
     requests: mpsc::Sender<Request<H::Digest>>,
+    epoch: Epoch,
     codec: CodecConfig,
     body: B::Cfg,
     max_block_bytes: usize,
@@ -319,6 +320,7 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Clone for Bridge<H, S, B> {
         Self {
             deliveries: self.deliveries.clone(),
             requests: self.requests.clone(),
+            epoch: self.epoch,
             codec: self.codec,
             body: self.body.clone(),
             max_block_bytes: self.max_block_bytes,
@@ -331,6 +333,7 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Bridge<H, S, B> {
     pub(crate) const fn new(
         deliveries: mpsc::Sender<Delivered<H, S, B>>,
         requests: mpsc::Sender<Request<H::Digest>>,
+        epoch: Epoch,
         codec: CodecConfig,
         body: B::Cfg,
         limits: &super::Limits,
@@ -338,6 +341,7 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Bridge<H, S, B> {
         Self {
             deliveries,
             requests,
+            epoch,
             codec,
             body,
             max_block_bytes: limits.max_block_bytes.get(),
@@ -358,7 +362,7 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Bridge<H, S, B> {
                 if value.len() > self.max_response_bytes {
                     return Err(verdict);
                 }
-                match wire::decode_blocks::<H, B>(value, head, len, &self.body) {
+                match wire::decode_blocks::<H, B>(value, self.epoch, head, len, &self.body) {
                     Some(blocks)
                         if blocks
                             .iter()

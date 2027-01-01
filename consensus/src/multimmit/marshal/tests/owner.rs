@@ -2,7 +2,7 @@
 
 use super::harness::*;
 use crate::{
-    Reporter as _,
+    Epochable as _, Reporter as _,
     multimmit::{
         actors::util::Completion,
         marshal::{
@@ -356,6 +356,7 @@ fn bridge_checks_the_whole_response_and_each_block() {
             let mut bridge = Bridge::<Sha256, S, TestBody>::new(
                 sender,
                 mpsc::channel(1).0,
+                script.committee.config.epoch(),
                 script.codec(),
                 (),
                 &limits,
