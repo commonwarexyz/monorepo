@@ -686,7 +686,6 @@ macro_rules! impl_certificate_bls12381_multisig {
             fn is_batchable() -> bool {
                 $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::is_batchable()
             }
-
         }
 
         impl<
