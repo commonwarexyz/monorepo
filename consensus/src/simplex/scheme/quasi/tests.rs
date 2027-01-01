@@ -1704,7 +1704,7 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
             let last = wire.len() - 1;
             wire[last] ^= 0x01;
             sigs[0] = DecodeExt::decode(wire.freeze()).unwrap();
-            let bad_n = wots_consensus::Certificate::new(n_cert.signers().clone(), sigs).unwrap();
+            let bad_n = wots_consensus::Certificate::new(n_cert.signers().clone(), sigs);
             Certificate::HybridNotarize(bad_n, f_cert)
         }
         other => panic!("certificate must be HybridNotarize, got {other:?}"),
@@ -1717,7 +1717,7 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
             let last = wire.len() - 1;
             wire[last] ^= 0x01;
             sigs[0] = DecodeExt::decode(wire.freeze()).unwrap();
-            let bad_q = quasi_consensus::Certificate::new(q_cert.signers().clone(), sigs).unwrap();
+            let bad_q = quasi_consensus::Certificate::new(q_cert.signers().clone(), sigs);
             Certificate::Decision(bad_q)
         }
         other => panic!("certificate must be Decision, got {other:?}"),
@@ -1886,7 +1886,7 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
     let all_signers = Signers::new(4, (0..4).map(Participant::new)).unwrap();
     let max_hybrid: <Scheme<ed25519::PublicKey, TestWots, ed25519::PrivateKey> as Verifier>::Certificate =
         Certificate::HybridNotarize(
-            wots_consensus::Certificate::new(all_signers.clone(), all_n).unwrap(),
+            wots_consensus::Certificate::new(all_signers.clone(), all_n),
             individual::Certificate::new(all_signers, all_fb),
         );
     let max_wire = max_hybrid.encode();
@@ -2205,6 +2205,147 @@ fn large_committees_end_to_end_and_exact_sizes() {
             TreeLayout<8192, 0>,
         >::validate(NZU32!(62))
         .is_ok()
+    );
+}
+
+/// Checks that [Prover::new] builds a prover from public registrations alone, that
+/// [LightVerifier] and [Scheme] expose matching metadata and checkpoints, and that
+/// [Certificate] accessors and batched light verification work across all signing paths.
+#[rstest]
+// WOTS+C Notarize over a 4-validator N3f1 committee.
+#[case::wots(PhantomData::<TestWots>, 4)]
+// Salted Sugar-QUASI Notarize over a 6-validator g = 3 committee.
+#[case::sugar(PhantomData::<TestSugar>, 6)]
+fn standalone_prover_and_light_helpers<S: Suite>(#[case] _suite: PhantomData<S>, #[case] n: u32) {
+    // Generate sorted committee keys and full registrations for every role.
+    let mut rng = TestRng::new(900 + u64::from(n));
+    let committee = Committee::<S, ed25519::PrivateKey>::new(&mut rng, n, n, n);
+
+    // Construct a prover from public registrations alone, without naming a signing key type.
+    let prover = Prover::<ed25519::PublicKey, S, ed25519::PublicKey>::new(
+        committee.registrations.clone(),
+        &Sequential,
+    )
+    .expect("public registrations must build a prover");
+    let cloned = prover.clone();
+    assert_eq!(prover.checkpoint(), cloned.checkpoint());
+    assert_eq!(
+        prover.checkpoint().roster,
+        roster_commitment::<S>(prover.roster())
+    );
+
+    // Open a full verifier and check that its epoch and checkpoint match the standalone prover.
+    let verifier = Scheme::<ed25519::PublicKey, S, ed25519::PrivateKey>::verifier(
+        NS,
+        EPOCH,
+        committee.registrations.clone(),
+    )
+    .expect("verifier must open");
+    assert_eq!(verifier.epoch(), EPOCH);
+    assert_eq!(
+        verifier.prover(&Sequential).unwrap().checkpoint(),
+        prover.checkpoint()
+    );
+
+    // Open the light verifier from the checkpoint and check its stored metadata.
+    let light = LightVerifier::<ed25519::PublicKey, S, ed25519::PublicKey>::new(
+        NS,
+        EPOCH,
+        prover.checkpoint(),
+    )
+    .expect("light verifier must open");
+    assert_eq!(light.epoch(), EPOCH);
+    assert_eq!(light.checkpoint(), prover.checkpoint());
+
+    // Open per-validator signers to produce a quorum on each signing path.
+    let signers: Vec<_> = committee
+        .keys
+        .into_iter()
+        .map(|keys| {
+            Scheme::<ed25519::PublicKey, S, ed25519::PrivateKey>::signer(
+                NS,
+                EPOCH,
+                committee.registrations.clone(),
+                keys,
+            )
+            .expect("signer must open")
+        })
+        .collect();
+    let quorum: usize = Widen::widen(N3f1::quorum(NonZeroU32::new(n).unwrap()));
+
+    // Assemble and prove a pure one-time Notarize certificate at view 1.
+    let p1 = proposal(1);
+    let notarize_sub = Subject::Notarize { proposal: &p1 };
+    let n_votes: Vec<_> = signers[..quorum]
+        .iter()
+        .map(|s| s.sign_after(notarize_sub, 0).unwrap())
+        .collect();
+    let n_cert: FullCertificate<S, ed25519::PublicKey> = verifier
+        .assemble(non_empty![@n_votes.into_iter()], &Sequential)
+        .unwrap();
+    assert!(
+        n_cert.notarize().is_some() && n_cert.decision().is_none() && n_cert.fallback().is_none()
+    );
+    let n_light = prover.prove(n_cert).unwrap();
+    assert!(
+        n_light.notarize().is_some()
+            && n_light.decision().is_none()
+            && n_light.fallback().is_none()
+    );
+
+    // Assemble and prove a pure Deterministic QUASI decision certificate at view 1.
+    let decision_sub = timeout(1);
+    let d_votes: Vec<_> = signers[..quorum]
+        .iter()
+        .map(|s| s.sign_after(decision_sub, 0).unwrap())
+        .collect();
+    let d_cert: FullCertificate<S, ed25519::PublicKey> = verifier
+        .assemble(non_empty![@d_votes.into_iter()], &Sequential)
+        .unwrap();
+    assert!(
+        d_cert.notarize().is_none() && d_cert.decision().is_some() && d_cert.fallback().is_none()
+    );
+    let d_light = prover.prove(d_cert).unwrap();
+    assert!(
+        d_light.notarize().is_none()
+            && d_light.decision().is_some()
+            && d_light.fallback().is_none()
+    );
+
+    // Assemble and prove a stateless fallback certificate past the one-time window at view 10.
+    let fb_sub = timeout(10);
+    let fb_votes: Vec<_> = signers[..quorum]
+        .iter()
+        .map(|s| s.sign_after(fb_sub, 0).unwrap())
+        .collect();
+    let fb_cert: FullCertificate<S, ed25519::PublicKey> = verifier
+        .assemble(non_empty![@fb_votes.into_iter()], &Sequential)
+        .unwrap();
+    assert!(
+        fb_cert.notarize().is_none()
+            && fb_cert.decision().is_none()
+            && fb_cert.fallback().is_some()
+    );
+    let fb_light = prover.prove(fb_cert).unwrap();
+    assert!(
+        fb_light.notarize().is_none()
+            && fb_light.decision().is_none()
+            && fb_light.fallback().is_some()
+    );
+
+    // Batch-verify all three valid certificates alongside a mismatched subject.
+    assert_eq!(
+        light.verify_certificates(
+            &mut rng,
+            &[
+                (notarize_sub, &n_light),
+                (decision_sub, &d_light),
+                (fb_sub, &fb_light),
+                (timeout(2), &d_light),
+            ],
+            &Sequential,
+        ),
+        [true, true, true, false]
     );
 }
 

@@ -14,8 +14,9 @@
 //!   fallback algorithms before calling [LightVerifier::new].
 
 use super::{
-    Certificate, EngineOf, Error, Namespaces, OneTime, ROSTER_DOMAIN, Route, Scheme, Suite, cert,
-    fallback, namespaces, private::Engine,
+    Certificate, EngineOf, Error, Namespaces, OneTime, ROSTER_DOMAIN, Registration, Route, Scheme,
+    SplitRegistrations, Suite, cert, fallback, namespaces, private::Engine, roster_commitment,
+    split_registrations,
 };
 use crate::{
     simplex::{scheme::Namespace, types::Subject},
@@ -29,12 +30,15 @@ use commonware_cryptography::{
 };
 use commonware_cryptography_quasi::consensus::{self as quasi_consensus, EpochConfig as _};
 use commonware_parallel::Strategy;
-use commonware_utils::{N3f1, Widen, max, ordered::BiMap};
+use commonware_utils::{
+    N3f1, Widen, max,
+    ordered::{BiMap, Map},
+};
 use rand_core::CryptoRng;
 use std::{marker::PhantomData, num::NonZeroU32};
 
 /// Full certificate type consumed by [Prover::prove].
-type FullCertificate<S, F> = Certificate<
+pub type FullCertificate<S, F> = Certificate<
     <S as Suite>::NotarizeCertificate,
     quasi_consensus::Certificate<<S as Suite>::Decision, <S as Suite>::DecisionLayout>,
     individual::Certificate<<F as CryptoVerifier>::Signature>,
@@ -92,6 +96,7 @@ pub type LightCertificate<P, S, F> = Certificate<
 >;
 
 /// Attaches light-client proofs to the full certificates of one epoch.
+#[derive(Clone, Debug)]
 pub struct Prover<P: PublicKey, S: Suite, F: PublicKey> {
     notarize: <EngineOf<S> as Engine<S>>::SuperTree<P>,
     decision: quasi_consensus::EpochSuperTree<P, S::Decision, S::DecisionLayout>,
@@ -110,6 +115,35 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
 }
 
 impl<P: PublicKey, S: Suite, F: PublicKey> Prover<P, S, F> {
+    /// Builds a prover directly from public epoch registrations without requiring a signing key.
+    ///
+    /// Returns the same committee and duplicate-registration errors as [Scheme::verifier].
+    pub fn new(
+        participants: Map<P, Registration<S, F>>,
+        strategy: &impl Strategy,
+    ) -> Result<Self, Error> {
+        let SplitRegistrations {
+            notarize_roots,
+            decision_roots,
+            fallback_keys,
+            ..
+        } = split_registrations::<P, S, F>(participants)?;
+        let notarize = EngineOf::<S>::build_super_tree(&notarize_roots, strategy)
+            .ok_or(Error::DuplicateRegistration)?;
+        let decision = quasi_consensus::EpochSuperTree::build(&decision_roots, strategy)
+            .ok_or(Error::DuplicateRegistration)?;
+        Ok(Self {
+            notarize,
+            decision,
+            roster: fallback_keys,
+        })
+    }
+
+    /// Returns the ordered `(identity, fallback key)` roster.
+    pub const fn roster(&self) -> &BiMap<P, F> {
+        &self.roster
+    }
+
     /// Returns the 100-byte epoch-boundary [Checkpoint] for light clients.
     ///
     /// Authenticate the checkpoint together with the epoch, application
@@ -125,7 +159,7 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Prover<P, S, F> {
             participants: notarize.participants,
             notarize: notarize.root,
             decision: decision.root,
-            roster: fallback::roster_commitment::<S::Hasher>(ROSTER_DOMAIN, &self.roster),
+            roster: roster_commitment::<S>(&self.roster),
         }
     }
 
@@ -148,7 +182,7 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Prover<P, S, F> {
             Some(cert) => Some(fallback::Proof::new(self.roster.clone(), cert)?),
             None => None,
         };
-        Certificate::from_parts(one_time, fallback)
+        Some(Certificate::from_parts(one_time, fallback))
     }
 }
 
@@ -156,9 +190,9 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Prover<P, S, F> {
 #[derive(Clone, Debug)]
 pub struct LightVerifier<P: PublicKey, S: Suite, F: PublicKey> {
     epoch: Epoch,
+    checkpoint: Checkpoint<S::Digest>,
     notarize: <EngineOf<S> as Engine<S>>::LightVerifier<P>,
     decision: cert::LightVerifier<P, S::Decision, S::DecisionLayout>,
-    roster_digest: S::Digest,
     fallback_ns: Namespace,
     _key: PhantomData<F>,
 }
@@ -173,6 +207,12 @@ impl<P: PublicKey, S: Suite, F: PublicKey> LightVerifier<P, S, F> {
         epoch: Epoch,
         checkpoint: Checkpoint<S::Digest>,
     ) -> Result<Self, Error> {
+        const {
+            assert!(
+                S::DecisionLayout::SLOTS >= 2,
+                "decision layout requires at least two slots"
+            );
+        }
         let n = checkpoint.participants.get();
         let Namespaces {
             notarize: notarize_ns,
@@ -203,12 +243,22 @@ impl<P: PublicKey, S: Suite, F: PublicKey> LightVerifier<P, S, F> {
         })?;
         Ok(Self {
             epoch,
+            checkpoint,
             notarize,
             decision,
-            roster_digest: checkpoint.roster,
             fallback_ns: Namespace::new(fallback_ns.as_ref()),
             _key: PhantomData,
         })
+    }
+
+    /// Returns the epoch authenticated by this verifier.
+    pub const fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    /// Returns the trusted epoch-boundary [Checkpoint].
+    pub const fn checkpoint(&self) -> Checkpoint<S::Digest> {
+        self.checkpoint
     }
 }
 
@@ -239,7 +289,7 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Verifier for LightVerifier<P, S, F> {
         certificates: &[(Subject<'a, D>, &'a Self::Certificate)],
         strategy: &impl Strategy,
     ) -> Vec<bool> {
-        let participants = self.decision.commitment().participants;
+        let participants = self.checkpoint.participants;
         let mut valid = vec![false; certificates.len()];
         let mut notarize_indices = Vec::new();
         let mut notarize_batch = Vec::new();
@@ -264,7 +314,7 @@ impl<P: PublicKey, S: Suite, F: PublicKey> Verifier for LightVerifier<P, S, F> {
             if let Some(proof) = fb
                 && !proof.verify::<S::Hasher, _>(
                     ROSTER_DOMAIN,
-                    &self.roster_digest,
+                    &self.checkpoint.roster,
                     &self.fallback_ns,
                     *subject,
                 )

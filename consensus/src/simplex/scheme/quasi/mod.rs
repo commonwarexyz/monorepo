@@ -131,9 +131,12 @@ use commonware_cryptography_wots_c::{
     Variant as WotsVariant, consensus as wots_consensus, impl_certificate_wots_c,
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{Participant, Widen, ordered::Map};
+use commonware_utils::{
+    Participant, Widen,
+    ordered::{BiMap, Map},
+};
 use core::{fmt::Debug, hash::Hash, marker::PhantomData, num::NonZeroU32};
-pub use light::{Checkpoint, LightCertificate, LightVerifier, Prover};
+pub use light::{Checkpoint, FullCertificate, LightCertificate, LightVerifier, Prover};
 #[cfg(feature = "mocks")]
 pub use mocks::fixture;
 use private::Engine as _;
@@ -157,7 +160,13 @@ const DECISION_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_QUASI_DECISION";
 /// Derives the namespace for votes signed by stateless fallback keys.
 const FALLBACK_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_QUASI_FALLBACK";
 
+/// Commits to the ordered `(identity, fallback key)` pairs for a Simplex QUASI epoch.
+pub fn roster_commitment<S: Suite>(roster: &BiMap<impl PublicKey, impl PublicKey>) -> S::Digest {
+    fallback::roster_commitment::<S::Hasher>(ROSTER_DOMAIN, roster)
+}
+
 /// Simplex certificate verifier bindings for Deterministic QUASI and Salted Sugar-QUASI.
+#[allow(dead_code)]
 mod cert {
     use super::{Namespace, Part, Subject, impl_certificate_quasi};
 
@@ -165,6 +174,7 @@ mod cert {
 }
 
 /// Simplex certificate verifier bindings for WOTS+C.
+#[allow(dead_code)]
 mod wots {
     use super::{Namespace, Part, Subject, impl_certificate_wots_c};
 
@@ -246,7 +256,7 @@ mod private {
         type Verifier<P: PublicKey>: Clone + Send + Sync;
 
         /// Aligned chunk-major epoch super-tree for light proofs.
-        type SuperTree<P: PublicKey>: Send + Sync;
+        type SuperTree<P: PublicKey>: Clone + Debug + Send + Sync;
 
         /// Light-client verifier for aligned `Notarize` certificates.
         type LightVerifier<P: PublicKey>: Clone + Debug + Send + Sync;
@@ -315,7 +325,13 @@ mod private {
         /// Returns the maximum encoded size of a full `Notarize` certificate.
         fn max_certificate_size<P: PublicKey>(participants: u32) -> usize;
 
-        /// Builds the aligned epoch super-tree over registered roots.
+        /// Builds the aligned epoch super-tree directly from registered roots.
+        fn build_super_tree<P: PublicKey>(
+            roots: &Map<P, Option<S::NotarizeRoots>>,
+            strategy: &impl Strategy,
+        ) -> Option<Self::SuperTree<P>>;
+
+        /// Builds the aligned epoch super-tree over a verifier's registered roots.
         fn super_tree<P: PublicKey>(
             verifier: &Self::Verifier<P>,
             strategy: &impl Strategy,
@@ -435,6 +451,12 @@ pub trait Suite:
 
     /// Checks that this suite is sound for a committee of `participants`.
     fn validate(participants: NonZeroU32) -> Result<(), Error> {
+        const {
+            assert!(
+                Self::DecisionLayout::SLOTS >= 2,
+                "decision layout requires at least two slots"
+            );
+        }
         if !EngineOf::<Self>::supports_committee(participants) {
             return Err(Error::UnsupportedNotarizeCommittee {
                 participants: participants.get(),
@@ -471,7 +493,6 @@ macro_rules! impl_engine {
             votes: Vec<Self::NotarizeVote>,
         ) -> Self::NotarizeCertificate {
             <Self::NotarizeCertificate>::new(signers, votes)
-                .expect("signers must be non-empty and match the signatures")
         }
 
         fn has_roots<P: PublicKey>(verifier: &Self::Verifier<P>, signer: Participant) -> bool {
@@ -649,6 +670,13 @@ where
         wots::Scheme::verifier(ns, roots)
     }
 
+    fn build_super_tree<P: PublicKey>(
+        roots: &Map<P, Option<Self::NotarizeRoots>>,
+        strategy: &impl Strategy,
+    ) -> Option<Self::SuperTree<P>> {
+        wots_consensus::aligned::EpochSuperTree::build(roots, strategy)
+    }
+
     fn super_tree<P: PublicKey>(
         verifier: &Self::Verifier<P>,
         strategy: &impl Strategy,
@@ -733,6 +761,13 @@ where
         cert::QuorumVerifier::new(ns, roots)
     }
 
+    fn build_super_tree<P: PublicKey>(
+        roots: &Map<P, Option<Self::NotarizeRoots>>,
+        strategy: &impl Strategy,
+    ) -> Option<Self::SuperTree<P>> {
+        quasi_consensus::EpochSuperTree::build(roots, strategy)
+    }
+
     fn super_tree<P: PublicKey>(
         verifier: &Self::Verifier<P>,
         strategy: &impl Strategy,
@@ -761,6 +796,55 @@ pub struct Registration<S: Suite, F: PublicKey> {
     pub decision: Option<quasi_consensus::EpochRoots<S::Decision, S::DecisionLayout>>,
     /// Mandatory stateless fallback public key.
     pub fallback: F,
+}
+
+/// Per-role root maps and fallback roster split from validated epoch registrations.
+pub(super) struct SplitRegistrations<P: PublicKey, S: Suite, F: PublicKey> {
+    pub committee_size: NonZeroU32,
+    pub registered_notarize: usize,
+    pub registered_decision: usize,
+    pub notarize_roots: Map<P, Option<S::NotarizeRoots>>,
+    pub decision_roots: Map<P, Option<quasi_consensus::EpochRoots<S::Decision, S::DecisionLayout>>>,
+    pub fallback_keys: BiMap<P, F>,
+}
+
+/// Validates committee soundness and splits registrations into per-role maps without re-sorting.
+pub(super) fn split_registrations<P: PublicKey, S: Suite, F: PublicKey>(
+    participants: Map<P, Registration<S, F>>,
+) -> Result<SplitRegistrations<P, S, F>, Error> {
+    // Validate the committee size and suite soundness before splitting registrations.
+    let n_u32 = u32::try_from(participants.len()).map_err(|_| Error::InvalidCommitteeSize)?;
+    let committee_size = NonZeroU32::new(n_u32).ok_or(Error::InvalidCommitteeSize)?;
+    S::validate(committee_size)?;
+
+    // Split the ordered registrations into per-role maps without re-sorting keys.
+    let keys = participants.keys().clone();
+    let mut registered_notarize = 0usize;
+    let mut registered_decision = 0usize;
+    let mut notarize_vals = Vec::with_capacity(keys.len());
+    let mut decision_vals = Vec::with_capacity(keys.len());
+    let mut fallback_vals = Vec::with_capacity(keys.len());
+    for (_, reg) in participants {
+        registered_notarize += usize::from(reg.notarize.is_some());
+        registered_decision += usize::from(reg.decision.is_some());
+        notarize_vals.push(reg.notarize);
+        decision_vals.push(reg.decision);
+        fallback_vals.push(reg.fallback);
+    }
+    let notarize_roots =
+        Map::from_parts(keys.clone(), notarize_vals).expect("values must match key count");
+    let decision_roots =
+        Map::from_parts(keys.clone(), decision_vals).expect("values must match key count");
+    let fallback_map = Map::from_parts(keys, fallback_vals).expect("values must match key count");
+    let fallback_keys = BiMap::try_from(fallback_map).map_err(|_| Error::DuplicateRegistration)?;
+    Ok(SplitRegistrations {
+        committee_size,
+        registered_notarize,
+        registered_decision,
+        notarize_roots,
+        decision_roots,
+        fallback_keys,
+    })
 }
 
 /// One validator's local signing keys for an epoch of suite `S`.

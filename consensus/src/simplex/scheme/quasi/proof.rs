@@ -139,6 +139,30 @@ pub enum Certificate<N, D, F> {
 pub(super) type CertificateParts<N, D, F> = (Option<OneTime<N, D>>, Option<F>);
 
 impl<N, D, F> Certificate<N, D, F> {
+    /// Returns the one-time `Notarize` part if present.
+    pub const fn notarize(&self) -> Option<&N> {
+        match self {
+            Self::Notarize(n) | Self::HybridNotarize(n, _) => Some(n),
+            Self::Decision(_) | Self::Fallback(_) | Self::HybridDecision(_, _) => None,
+        }
+    }
+
+    /// Returns the one-time Deterministic QUASI decision part if present.
+    pub const fn decision(&self) -> Option<&D> {
+        match self {
+            Self::Decision(d) | Self::HybridDecision(d, _) => Some(d),
+            Self::Notarize(_) | Self::Fallback(_) | Self::HybridNotarize(_, _) => None,
+        }
+    }
+
+    /// Returns the stateless fallback part if present.
+    pub const fn fallback(&self) -> Option<&F> {
+        match self {
+            Self::Fallback(f) | Self::HybridNotarize(_, f) | Self::HybridDecision(_, f) => Some(f),
+            Self::Notarize(_) | Self::Decision(_) => None,
+        }
+    }
+
     /// Splits this certificate into its optional one-time and fallback parts.
     pub(super) const fn parts(&self) -> CertificateParts<&N, &D, &F> {
         match self {
@@ -161,16 +185,19 @@ impl<N, D, F> Certificate<N, D, F> {
         }
     }
 
-    /// Combines optional one-time and fallback parts into a certificate,
-    /// returning `None` if both parts are absent.
-    pub(super) fn from_parts(one_time: Option<OneTime<N, D>>, fallback: Option<F>) -> Option<Self> {
+    /// Combines optional one-time and fallback parts into a certificate.
+    ///
+    /// # Panics
+    ///
+    /// Panics if both parts are `None`.
+    pub(super) fn from_parts(one_time: Option<OneTime<N, D>>, fallback: Option<F>) -> Self {
         match (one_time, fallback) {
-            (Some(OneTime::Notarize(n)), None) => Some(Self::Notarize(n)),
-            (Some(OneTime::Decision(d)), None) => Some(Self::Decision(d)),
-            (None, Some(f)) => Some(Self::Fallback(f)),
-            (Some(OneTime::Notarize(n)), Some(f)) => Some(Self::HybridNotarize(n, f)),
-            (Some(OneTime::Decision(d)), Some(f)) => Some(Self::HybridDecision(d, f)),
-            (None, None) => None,
+            (Some(OneTime::Notarize(n)), None) => Self::Notarize(n),
+            (Some(OneTime::Decision(d)), None) => Self::Decision(d),
+            (None, Some(f)) => Self::Fallback(f),
+            (Some(OneTime::Notarize(n)), Some(f)) => Self::HybridNotarize(n, f),
+            (Some(OneTime::Decision(d)), Some(f)) => Self::HybridDecision(d, f),
+            (None, None) => panic!("certificate must have at least one part"),
         }
     }
 }

@@ -1,8 +1,9 @@
 //! Signing, verification, quorum assembly, certificate shrinking, and replay.
 
 use super::{
-    Certificate, EngineOf, Error, Fallback, Keys, Namespaces, OneTime, Proof, ROSTER_DOMAIN,
-    Registration, Route, Suite, cert, fallback, namespaces, private::Engine,
+    Certificate, EngineOf, Error, Fallback, Keys, Namespaces, OneTime, Proof, Registration, Route,
+    SplitRegistrations, Suite, cert, fallback, namespaces, private::Engine, roster_commitment,
+    split_registrations,
 };
 use crate::{
     simplex::{scheme::Namespace, types::Subject},
@@ -22,7 +23,7 @@ use commonware_utils::{
     Faults, N3f1, Participant, Widen,
     iter::NonEmpty,
     max,
-    ordered::{BiMap, Map, Set},
+    ordered::{Map, Set},
     sync::Mutex,
 };
 use rand_core::CryptoRng;
@@ -111,6 +112,11 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
         Self::new(base, epoch, participants, None)
     }
 
+    /// Returns the epoch authenticated by this scheme.
+    pub const fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
     /// Opens a verifier or participant signer from epoch registrations.
     fn new(
         base: &[u8],
@@ -118,35 +124,17 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
         participants: Map<P, Registration<S, K::PublicKey>>,
         local: Option<Keys<S, K>>,
     ) -> Result<Self, Error> {
-        let n_u32 = u32::try_from(participants.len()).map_err(|_| Error::InvalidCommitteeSize)?;
-        let committee_size = NonZeroU32::new(n_u32).ok_or(Error::InvalidCommitteeSize)?;
-        S::validate(committee_size)?;
-
-        // Split the ordered registrations into per-role maps without re-sorting keys.
-        let keys = participants.keys().clone();
-        let mut registered_notarize = 0usize;
-        let mut registered_decision = 0usize;
-        let mut notarize_vals = Vec::with_capacity(keys.len());
-        let mut decision_vals = Vec::with_capacity(keys.len());
-        let mut fallback_vals = Vec::with_capacity(keys.len());
-        for (_, reg) in participants {
-            registered_notarize += usize::from(reg.notarize.is_some());
-            registered_decision += usize::from(reg.decision.is_some());
-            notarize_vals.push(reg.notarize);
-            decision_vals.push(reg.decision);
-            fallback_vals.push(reg.fallback);
-        }
-        let notarize_roots =
-            Map::from_parts(keys.clone(), notarize_vals).expect("values must match key count");
-        let decision_roots =
-            Map::from_parts(keys.clone(), decision_vals).expect("values must match key count");
-        let fallback_map =
-            Map::from_parts(keys, fallback_vals).expect("values must match key count");
-        let fallback_keys =
-            BiMap::try_from(fallback_map).map_err(|_| Error::DuplicateRegistration)?;
+        let SplitRegistrations {
+            committee_size,
+            registered_notarize,
+            registered_decision,
+            notarize_roots,
+            decision_roots,
+            fallback_keys,
+        } = split_registrations::<P, S, K::PublicKey>(participants)?;
 
         // Bind each role to the epoch, suite parameters, and fallback roster.
-        let digest = fallback::roster_commitment::<S::Hasher>(ROSTER_DOMAIN, &fallback_keys);
+        let digest = roster_commitment::<S>(&fallback_keys);
         let Namespaces {
             notarize: notarize_ns,
             decision: decision_ns,
@@ -284,9 +272,9 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
             Some(OneTime::Decision(votes)) if !votes.is_empty() => {
                 let signers = Signers::new(n, votes.iter().map(|(s, _)| *s))?;
                 let sigs = votes.into_iter().map(|(_, v)| v).collect();
-                let cert = quasi_consensus::Certificate::new(signers, sigs)
-                    .expect("signers must be non-empty and match the signatures");
-                Some(OneTime::Decision(cert))
+                Some(OneTime::Decision(quasi_consensus::Certificate::new(
+                    signers, sigs,
+                )))
             }
             _ => None,
         };
@@ -298,8 +286,7 @@ impl<P: PublicKey, S: Suite, K: Signer> Scheme<P, S, K> {
             })
             .transpose()?;
 
-        Ok(Certificate::from_parts(one_time_cert, fallback_cert)
-            .expect("quorum certificate must have at least one part"))
+        Ok(Certificate::from_parts(one_time_cert, fallback_cert))
     }
 }
 
