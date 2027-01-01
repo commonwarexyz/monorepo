@@ -23,6 +23,19 @@
 //! uses deterministic pure SLH-DSA with `opt_rand = PK.seed` and an empty context over
 //! [commonware_utils::union_unique] of the namespace and message.
 //!
+//! # Zeroization
+//!
+//! A [PrivateKey] zeroizes its seeds when the last clone drops. Key generation and signing zeroize
+//! the buffers that hold seeds, secret values of the trees, the chains that start from them, and the
+//! state of the hashes that read a seed or the message, on every way out. Signing makes no copy of
+//! the message, which can be secret, for example the summary of a transcript.
+//!
+//! A hash kernel does not zeroize its registers, or its working memory on the stack, which can hold
+//! its last inputs. The state that a Keccak permutation leaves determines its input. Nor are copies
+//! zeroized that the compiler makes on the stack.
+//!
+//! Verification treats all of its inputs as public, also the message, and zeroizes nothing.
+//!
 //! # Example
 //! ```rust
 //! # #[cfg(not(any(

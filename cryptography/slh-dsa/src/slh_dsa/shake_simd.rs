@@ -13,15 +13,42 @@
 //! byte order. Only those bits of the address change between steps.
 
 use super::{
-    Adrs, clear_rows,
+    Adrs,
     lanes::{self, Msgs},
 };
 use commonware_cryptography::hash::LaneKernel;
 use commonware_cryptography_keccak::{self as keccak, WORDS};
 use commonware_simd::{ArmV9, Operation, Simd, dispatch};
+use zeroize::{Zeroize, optimization_barrier};
 
 /// Largest vector group of 64-bit Keccak lanes.
 const MAX_U64_LANES: usize = 8;
+
+/// The messages of a batch, which its outputs replace. A signer wipes them.
+// A cache line has 64 bytes. Without the alignment, loads and stores of whole vectors cross lines.
+#[repr(align(64))]
+pub struct Lanes([[u64; MAX_U64_LANES]; 8]);
+
+impl Lanes {
+    pub(super) const BLANK: Self = Self([[0; MAX_U64_LANES]; 8]);
+
+    /// Returns whether all buffers hold only zeros.
+    #[cfg(test)]
+    pub(super) fn is_blank(&self) -> bool {
+        self.0 == Self::BLANK.0
+    }
+}
+
+impl Zeroize for Lanes {
+    fn zeroize(&mut self) {
+        *self = Self::BLANK;
+        optimization_barrier(self);
+    }
+}
+
+/// The addresses of a batch, aligned like [Lanes].
+#[repr(align(64))]
+struct AdrsWords([[u64; MAX_U64_LANES]; 4]);
 
 /// One job uses `MW` message words and returns `NW = n / 8` words. Scalar jobs follow the vector
 /// lanes.
@@ -33,8 +60,8 @@ struct ShakeLanes<'a, S: Simd, F, const NW: usize, const MW: usize, const SCALAR
     adrs: &'a [Adrs],
     steps: &'a [u8],
     msgs: Msgs<'a>,
-    adrs_words: [[u64; MAX_U64_LANES]; 4],
-    msg_words: [[u64; MAX_U64_LANES]; MW],
+    adrs_words: AdrsWords,
+    msg_words: &'a mut [[u64; MAX_U64_LANES]; MW],
     hash: [u32; MAX_U64_LANES],
 }
 
@@ -52,7 +79,7 @@ where
     fn load(&mut self, lane: usize, job: usize) -> u32 {
         let bytes = self.adrs[job].as_bytes();
         for (w, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
-            self.adrs_words[w][lane] = u64::from_le_bytes(*chunk);
+            self.adrs_words.0[w][lane] = u64::from_le_bytes(*chunk);
         }
         self.hash[lane] = u32::from_be_bytes(bytes[28..32].try_into().unwrap());
         let chunks = self
@@ -82,7 +109,7 @@ where
     #[inline(always)]
     fn advance(&mut self, lane: usize, _: usize) {
         self.hash[lane] = self.hash[lane].wrapping_add(1);
-        self.adrs_words[3][lane] = (self.adrs_words[3][lane] & 0xFFFF_FFFF)
+        self.adrs_words.0[3][lane] = (self.adrs_words.0[3][lane] & 0xFFFF_FFFF)
             | (u64::from(self.hash[lane].swap_bytes()) << 32);
     }
 
@@ -92,10 +119,10 @@ where
         let simd = self.simd;
         let mut a = [simd.u64_splat(0); WORDS];
         a[..NW].copy_from_slice(&self.pk_seed);
-        for (dst, words) in a[NW..NW + 4].iter_mut().zip(&self.adrs_words) {
+        for (dst, words) in a[NW..NW + 4].iter_mut().zip(&self.adrs_words.0) {
             *dst = simd.u64_load(words);
         }
-        for (dst, words) in a[NW + 4..NW + 4 + MW].iter_mut().zip(&self.msg_words) {
+        for (dst, words) in a[NW + 4..NW + 4 + MW].iter_mut().zip(self.msg_words.iter()) {
             *dst = simd.u64_load(words);
         }
         a[NW + 4 + MW] = simd.u64_splat(0x1f);
@@ -106,10 +133,10 @@ where
         let mut scalar = [[0u64; WORDS]; SCALAR_LANES];
         for (k, s) in scalar.iter_mut().enumerate() {
             s[..NW].copy_from_slice(&self.pk_words);
-            for (dst, words) in s[NW..NW + 4].iter_mut().zip(&self.adrs_words) {
+            for (dst, words) in s[NW..NW + 4].iter_mut().zip(&self.adrs_words.0) {
                 *dst = words[first + k];
             }
-            for (dst, words) in s[NW + 4..NW + 4 + MW].iter_mut().zip(&self.msg_words) {
+            for (dst, words) in s[NW + 4..NW + 4 + MW].iter_mut().zip(self.msg_words.iter()) {
                 *dst = words[first + k];
             }
             s[NW + 4 + MW] = 0x1f;
@@ -132,6 +159,7 @@ struct ShakeJobs<'a> {
     adrs: &'a [Adrs],
     steps: &'a [u8],
     msgs: Msgs<'a>,
+    lanes: &'a mut Lanes,
 }
 
 impl ShakeJobs<'_> {
@@ -185,12 +213,11 @@ impl ShakeJobs<'_> {
             adrs: self.adrs,
             steps: self.steps,
             msgs: self.msgs,
-            adrs_words: [[0; MAX_U64_LANES]; 4],
-            msg_words: [[0; MAX_U64_LANES]; MW],
+            adrs_words: AdrsWords([[0; MAX_U64_LANES]; 4]),
+            msg_words: self.lanes.0.first_chunk_mut().unwrap(),
             hash: [0; MAX_U64_LANES],
         };
         lanes::run(&mut kernel, self.steps);
-        clear_rows(&mut kernel.msg_words);
     }
 }
 
@@ -220,9 +247,16 @@ impl<S: Simd> Operation<S> for ShakeJobs<'_> {
 }
 
 /// Runs `steps[j]` SHAKE256 tweakable-hash calls `SHAKE256(PK.seed || ADRS || M)[..n]` for every
-/// job `j` (at most [lanes::MAX_JOBS]), with `n = pk_seed.len()`.
+/// job `j` (at most [lanes::MAX_JOBS]), with `n = pk_seed.len()`. The last messages and outputs stay
+/// in `lanes`.
 #[inline]
-pub(super) fn hash_jobs(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], msgs: Msgs<'_>) {
+pub(super) fn hash_jobs(
+    pk_seed: &[u8],
+    adrs: &[Adrs],
+    steps: &[u8],
+    msgs: Msgs<'_>,
+    lanes: &mut Lanes,
+) {
     msgs.check(adrs, steps);
     if msgs.len() == 0 {
         return;
@@ -232,6 +266,7 @@ pub(super) fn hash_jobs(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], msgs: Msgs<
         adrs,
         steps,
         msgs,
+        lanes,
     });
 }
 
@@ -265,11 +300,13 @@ mod tests {
             } else {
                 Msgs::Chain(&mut out)
             };
+            let mut lanes = Lanes::BLANK;
             simd.execute(ShakeJobs {
                 pk_seed: &self.pk_seed,
                 adrs: &self.adrs,
                 steps: &self.steps,
                 msgs,
+                lanes: &mut lanes,
             });
             out
         }
@@ -318,6 +355,7 @@ mod tests {
 
         // The dispatched API must preserve the job order for both input layouts.
         let mut api = job.vals.clone();
+        let mut lanes = Lanes::BLANK;
         if job.pairs {
             let mut out = vec![[0u8; MAX_N]; job.adrs.len()];
             hash_jobs(
@@ -328,10 +366,17 @@ mod tests {
                     input: &api,
                     out: &mut out,
                 },
+                &mut lanes,
             );
             api = out;
         } else {
-            hash_jobs(&job.pk_seed, &job.adrs, &job.steps, Msgs::Chain(&mut api));
+            hash_jobs(
+                &job.pk_seed,
+                &job.adrs,
+                &job.steps,
+                Msgs::Chain(&mut api),
+                &mut lanes,
+            );
         }
         for j in 0..job.adrs.len() {
             assert_eq!(

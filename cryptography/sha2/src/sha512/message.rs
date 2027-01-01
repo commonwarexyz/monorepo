@@ -1,9 +1,10 @@
 //! Incremental SHA-512 and single-message hashing.
 
 use super::{IV, arm, batch, compress::scalar, x86};
+use commonware_cryptography::secret::WipeOnDrop;
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
 use core::{fmt, slice};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, optimization_barrier};
 
 /// Incremental SHA-512. The byte count includes the buffered partial block.
 #[derive(Clone, Zeroize)]
@@ -22,6 +23,29 @@ impl Default for Hasher {
 impl fmt::Debug for Hasher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Hasher").finish_non_exhaustive()
+    }
+}
+
+/// The chaining state and the padded end of a message, in the buffers that produce its digest.
+struct Scratch {
+    state: [u64; 8],
+    /// The bytes after the message are zero.
+    tail: [[u8; 128]; 2],
+}
+
+impl Scratch {
+    const fn new() -> Self {
+        Self {
+            state: [0; 8],
+            tail: [[0; 128]; 2],
+        }
+    }
+}
+
+impl Zeroize for Scratch {
+    fn zeroize(&mut self) {
+        *self = Self::new();
+        optimization_barrier(self);
     }
 }
 
@@ -80,6 +104,25 @@ impl Hasher {
             &self.block[..self.bytes as usize % 128],
             self.bytes,
         )
+    }
+
+    /// Returns the digest like [Self::finalize] and clears the buffers that it was computed in.
+    pub(crate) fn snapshot(&self) -> [u8; 64] {
+        self.snapshot_in(&mut Scratch::new())
+    }
+
+    /// Computes a [Self::snapshot] in a blank `scratch`, and wipes it on return and unwind.
+    fn snapshot_in(&self, scratch: &mut Scratch) -> [u8; 64] {
+        let mut scratch = WipeOnDrop::new(scratch);
+        let Scratch { state, tail } = &mut *scratch;
+        *state = self.state;
+        let used = self.bytes as usize % 128;
+        tail[0][..used].copy_from_slice(&self.block[..used]);
+        tail[0][used] = 0x80;
+        let last = usize::from(used >= 112);
+        tail[last][112..].copy_from_slice(&(self.bytes << 3).to_be_bytes());
+        dispatch(Blocks(state, &tail[..=last]));
+        digest(*state)
     }
 
     /// Hashes the current message followed by each suffix, preserving order.
@@ -263,5 +306,23 @@ mod tests {
             .is_err()
         );
         assert_eq!(h.finalize(), expected);
+    }
+}
+
+#[cfg(test)]
+mod snapshots {
+    use super::*;
+
+    #[test]
+    fn snapshot_matches_and_wipes_its_scratch() {
+        // Cover an empty tail and both sides of the length field.
+        for len in [0, 100, 111, 112, 127, 128, 300] {
+            let mut hasher = Hasher::new();
+            hasher.update(&vec![7; len]);
+            let mut scratch = Scratch::new();
+            assert_eq!(hasher.snapshot_in(&mut scratch), hasher.finalize());
+            assert_eq!(scratch.state, [0; 8]);
+            assert_eq!(scratch.tail, [[0; 128]; 2]);
+        }
     }
 }

@@ -142,6 +142,18 @@ impl SecretHasher for Sha256 {
     }
 }
 
+impl Zeroize for Sha512 {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl SecretHasher for Sha512 {
+    fn snapshot(&self) -> Self::Digest {
+        commonware_cryptography::sha512::Digest(self.0.snapshot())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +202,7 @@ mod tests {
     #[test]
     fn sha512_matches_reference() {
         test::same_digest::<Sha512, commonware_cryptography::Sha512>();
+        test::secret_hasher::<Sha512>();
         assert_eq!(
             Sha512::strided_pair_layout(136),
             dispatch(Layout::Sha512(136))
