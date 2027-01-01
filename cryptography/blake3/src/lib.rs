@@ -1201,7 +1201,7 @@ commonware_macros::stability_scope!(ALPHA {
         #[test]
         fn snapshot_matches_finalize_and_zeroize_clears_every_field() {
             // Cover an empty input, a partial block, pending subtrees with an open chunk after them,
-            // and inputs that end with a complete subtree.
+            // and inputs that end with a complete subtree, with and without older subtrees below.
             for len in [
                 0,
                 1,
@@ -1214,9 +1214,11 @@ commonware_macros::stability_scope!(ALPHA {
                 7 * CHUNK_LEN + 9,
                 8 * CHUNK_LEN,
                 11 * CHUNK_LEN,
+                14 * CHUNK_LEN,
             ] {
-                // Chunks that arrive one at a time leave merged children above the live stack.
-                for step in [usize::MAX, CHUNK_LEN] {
+                // Chunks that arrive one at a time leave merged children above the live stack. Two
+                // at a time end eight chunks on three subtrees.
+                for step in [usize::MAX, CHUNK_LEN, 2 * CHUNK_LEN] {
                     let mut state = Hasher::new_keyed(&[0x42; 32]);
                     for part in pattern(len).chunks(step) {
                         state.update(part);

@@ -65,8 +65,9 @@ const DIGEST_LENGTH: usize = blake3::OUT_LEN;
 /// BLAKE3 hasher.
 ///
 /// The `blake3` crate computes the digests and does not wipe the buffers that it uses for them.
-/// `commonware_cryptography_blake3::Blake3` returns the same digests and wipes the
-/// buffers of its secret operations.
+/// `commonware_cryptography_blake3::Blake3` returns the same digests. Its `hash_secret` wipes its
+/// working state and its `snapshot` wipes its scratch. Its `update` is shared with public hashing
+/// and can leave chaining values and a raw block of an input of more than one chunk in its locals.
 #[derive(Clone, Debug, Default, Zeroize)]
 pub struct Blake3 {
     hasher: CoreBlake3,
