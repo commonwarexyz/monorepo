@@ -55,7 +55,10 @@ the fee policy, extension, state price and access requirement. The
 [extension tests](../tests/extension.rs) show a custom transaction and
 precompile alongside native wallets.
 
-The validator manager at `0x0200` registers names and peer credentials.
+The validator manager at `0x0200` registers names, peer credentials and
+[proposer eligibility](../README.md#validator-names-roles-and-keys).
+Validators vote. Only eligible proposers may register a transaction relay.
+Secondary peers can connect over P2P without a voting seat.
 Stateless schemes such as Falcon-512 use `AdminValidatorPolicy::new`
 directly. They require no per-epoch registration.
 

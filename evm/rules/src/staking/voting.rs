@@ -10,8 +10,8 @@
 //! ```
 
 use super::{
-    CURRENT_IDS_BASE, IValidatorManager, MAX_KEY_BYTES, MAX_VALIDATORS, PEER_HISTORY, PolicyError,
-    SLOT_COUNT, StateSnapshot, VALIDATOR_PRECOMPILE_ADDRESS, decode_key_words, encode_key_words,
+    IValidatorManager, MAX_KEY_BYTES, MAX_ROSTER_SIZE, PEER_HISTORY, PolicyError, StateSnapshot,
+    VALIDATOR_PRECOMPILE_ADDRESS, VALIDATORS, decode_key_words, encode_key_words,
     key_id_lookup_slot, member_id_slot, signals,
 };
 use crate::{AaAuthMode, CwEvmTypes, TxAaNative, evm::TX_GAS_CAP};
@@ -115,8 +115,8 @@ fn access_list(index: u16, name: &[u8], epoch: u64, width: usize) -> AccessList 
     let words = width.div_ceil(32);
     registry_access(
         [
-            SLOT_COUNT,
-            member_id_slot(CURRENT_IDS_BASE, usize::from(index)),
+            VALIDATORS.count,
+            member_id_slot(VALIDATORS.ids, usize::from(index)),
             key_id_lookup_slot(name),
         ]
         .into_iter()
@@ -225,7 +225,7 @@ fn validate_roots(tx: &TxAaNative) -> Result<(), String> {
         .checked_sub(RECORD_PREFIX)
         .filter(|w| (1..=MAX_KEY_BYTES).contains(w))
         .ok_or("invalid voting key width")?;
-    if usize::from(call.index) >= MAX_VALIDATORS
+    if usize::from(call.index) >= MAX_ROSTER_SIZE
         || sender(&name) != tx.sender
         || call.abi_encode() != tx.data.as_ref()
         || tx.access_list != access_list(call.index, &call.name, tx.nonce, width)

@@ -20,8 +20,9 @@ use commonware_evm::{
     consensus::{Committee, wots},
     lookup_peers, max_p2p_message_size,
     rules::{
-        AdminValidatorPolicy, CwEvmTypes, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, PolicyError,
-        StakingPolicy, StateSnapshot, StaticCommitteePolicy, ValidatorPeer, staking::voting,
+        AdminValidatorPolicy, CwEvmTypes, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, EpochPeers,
+        PolicyError, StakingPolicy, StateSnapshot, StaticCommitteePolicy, ValidatorPeer,
+        staking::voting,
     },
     types::{P2P_NAMESPACE, VotingCommitment},
 };
@@ -242,7 +243,8 @@ where
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(pk),
                 on_peers: Some(Box::new(move |epoch, members| {
-                    assert_eq!(&names, members.keys());
+                    assert_eq!(&names, members.validators.keys());
+                    assert!(members.secondaries.is_empty());
                     assert_eq!(observer.fetch_add(1, Ordering::SeqCst), epoch.get());
                     Ok(())
                 })),
@@ -559,36 +561,46 @@ fn coded_wots_votes_renew_behind_stable_names() {
 
 #[test]
 fn lookup_refreshes_retained_addresses_and_retires_the_old_handshake_key() {
+    lookup_key_rotation(false);
+}
+
+#[test]
+fn secondary_authenticates_and_loses_access_when_its_key_expires() {
+    lookup_key_rotation(true);
+}
+
+fn lookup_key_rotation(secondary: bool) {
     deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
         // Names, SLH-DSA handshake keys and listening sockets are independent.
         let names = [11, 12].map(|seed| ed25519::PrivateKey::from_seed(seed).public_key());
         let signers = [31, 32].map(|seed| wots::IdentityKey::decode(Copying(&[seed; 48])).unwrap());
         let sockets = [5011, 5012].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
-        let peers = Map::try_from([0, 1].map(|i| {
-            (
-                names[i].clone(),
-                ValidatorPeer::symmetric(signers[i].public_key(), sockets[i]),
-            )
-        }))
-        .unwrap();
-        let stale = peers.map_values(|_, peer| {
-            let mut peer = peer.clone();
-            peer.ingress.set_port(peer.ingress.port() + 100);
-            peer
-        });
+        let make_peers = |key, offset| {
+            let mut first = ValidatorPeer::symmetric(signers[0].public_key(), sockets[0]);
+            let mut second = ValidatorPeer::symmetric(key, sockets[1]);
+            first.ingress.set_port(sockets[0].port() + offset);
+            second.ingress.set_port(sockets[1].port() + offset);
+            second.proposer = !secondary;
+            let a = (names[0].clone(), first);
+            let b = (names[1].clone(), second);
+            if secondary {
+                EpochPeers {
+                    validators: Map::try_from([a]).unwrap(),
+                    secondaries: Map::try_from([b]).unwrap(),
+                }
+            } else {
+                EpochPeers::new(Map::try_from([a, b]).unwrap())
+            }
+        };
 
-        // Only epoch four still names the lagging validator's handshake key.
+        // Only epoch four still names the lagging peer's handshake key.
         let replacement = wots::IdentityKey::decode(Copying(&[33; 48]))
             .unwrap()
             .public_key();
-        let rotate = |name: &ed25519::PublicKey, peer: &ValidatorPeer<wots::Identity>| {
-            let mut peer = peer.clone();
-            if *name == names[1] {
-                peer.network_key = replacement.clone();
-            }
-            peer
-        };
-        let rotated = stale.map_values(rotate);
+        let peers = make_peers(signers[1].public_key(), 0);
+        let stale = make_peers(signers[1].public_key(), 100);
+        let rotated = make_peers(replacement.clone(), 100);
+        let latest = make_peers(replacement, 0);
         let epoch = Epoch::new(4);
         let mut nodes = signers.into_iter().enumerate().map(|(i, key)| {
             let bound = Duration::from_secs(30);
@@ -639,10 +651,12 @@ fn lookup_refreshes_retained_addresses_and_retires_the_old_handshake_key() {
 
         // Keep the names and corrected addresses. Losing the last set with
         // the old key must close the connection authenticated under it.
-        first(Epoch::new(8), &peers.map_values(rotate)).unwrap();
+        first(Epoch::new(8), &latest).unwrap();
         assert!(manager.peer_set(4).await.is_none());
         for e in 5..=8 {
-            assert_eq!(&manager.peer_set(e).await.unwrap().primary, peers.keys());
+            let tracked = manager.peer_set(e).await.unwrap();
+            assert_eq!(&tracked.primary, peers.validators.keys());
+            assert_eq!(&tracked.secondary, peers.secondaries.keys());
         }
         context.sleep(Duration::from_secs(2)).await;
         assert!(sender.send(Recipients::All, b"expired", false).is_empty());

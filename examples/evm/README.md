@@ -1,6 +1,8 @@
 # Commonware EVM example
 
 Run one local validator and send two 17 wei payments to the same address.
+Enable Exoware to run a registered secondary alongside it and publish
+the payments from that node.
 The first payment opens a WOTS+C account. The second uses the next one-time
 spending key. The example signs both in advance and submits them in order
 without waiting for finality between them. It checks the signed bytes,
@@ -50,23 +52,33 @@ cargo run -p exoware-simulator -- server run --port 8080
 ```
 
 In another terminal, run the example from the Commonware workspace.
+The command starts two nodes in one process. Each has its own authenticated
+P2P listener, handshake key and database. The genesis registry gives the
+secondary network access only. It dials the proposer and independently
+verifies and applies finalized blocks. Its listener defaults to
+`127.0.0.1:8229`. Use `--secondary-port` to change it.
 
 ```bash
 cargo run -p commonware-evm-example --features exoware -- --store-url http://127.0.0.1:8080
 ```
 
 ```text
-wallet --> eth_sendRawTransaction --> local validator pool
-                                                |
-                                           Simplex finality
-                                                |
-           eth_getTransactionReceipt <-- Exoware Store
+wallet --> eth_sendRawTransaction --> proposer
+                                        |
+                                  blocks and proofs
+                                        v
+                               registered secondary
+                                        |
+                                  finalized output
+                                        v
+wallet <-- eth_getTransactionReceipt -- Store
 ```
 
 The [adapter](src/bin/node/exoware.rs) uses an in-process Exoware RPC
-server. Its submission hook forwards each request once to the only
-validator. The example opens no public RPC port. Its codec indexes native
-`0x7a` transactions and receipts for the configured chain. It uses the
+server. Its submission hook forwards each request once to the proposer.
+Only the secondary feeds the Store writer. The example opens no public
+RPC port. Its codec indexes native `0x7a` transactions and receipts for
+the configured chain. It uses the
 server only for submission and indexed reads. A server exposing simulation
 or replay must also install the chain's execution rules and precompiles.
 
@@ -77,9 +89,9 @@ and head marker, even when there are no user transactions. A gap or a
 wrong parent stops publication.
 
 ```text
-validator applies 40, 41, 42 --> admission can read 42
-                |
-                +--> Store [rows 40..42 | heads 40..42] --> notify RPC in order
+secondary applies 40, 41, 42
+           |
+           +--> Store [rows 40..42 | heads 40..42] --> notify RPC in order
 ```
 
 If the range exceeds the Store request limits, the writer commits the data
@@ -87,8 +99,8 @@ in chunks before publishing all the head markers together.
 
 The example reports times in microseconds. Fields ending in `_after_us`
 start when the wallet submits the signed bytes. They mark acknowledgement,
-local application of the finalized block, Store publication and the first
-successful receipt read. `commit_us` measures the Store write itself.
+application of the finalized block by the secondary, Store publication and
+the first successful receipt read. `commit_us` measures the Store write itself.
 The example then verifies the block and balance through a fresh Store reader.
 
 The example exercises submission and indexed reads. Simulating or
@@ -176,8 +188,14 @@ relays:
   - null
 ```
 
-The stable leader starts in seat 1. A relay may use an IP address or a
-DNS name. Registering one at `0x0200` publishes the address. The operator
+All seats start eligible to propose. The stable leader starts in seat 1.
+Only proposers can have a registered relay. A null entry leaves an eligible
+seat without a public route. The admin can call `setProposer(name, false)`
+at `0x0200` to make a seat vote-only from the next epoch.
+A separate `addSecondary(name, networkKey, endpoint)` call registers a
+P2P peer without allocating a seat or a transaction relay. The benchmark
+generator needs neither registration nor a voting key.
+A relay may use an IP address or a DNS name. The operator
 must run the HTTPS relay and restrict its upstream to the local validator.
 
 ```text
@@ -270,9 +288,10 @@ declares four storage keys. Every replica checks the emitted orders against
 the sequence counters in the applied diff. Count one transaction per order,
 including orders that rest. The `fills` field counts orders with a nonzero fill.
 
-The defaults target about 8 MB per block after the wallets open. Use
-`--block-gas-limit` to adjust the budget. The `applied` event reports
-raw transaction bytes in `bytes` and the full consensus block size before
+Use `--block-gas-limit` to adjust the block budget. When transactions
+use less gas than they reserve, the leader can add more batches to the
+same block. The `applied` event reports charged gas in `gas`, raw
+transaction bytes in `bytes` and the full consensus block size before
 erasure coding in `encoded`.
 
 The node and fleet generator both accept `--state-gas-per-byte`. The
@@ -286,6 +305,11 @@ through `NodeHandle::submit_batch`.
 Each batch reads balances, nonces and keys from one executed parent.
 The generator tracks the outstanding bytes per wallet. It can process
 applied receipts while the validator checks the next batch.
+
+Fleet benchmarks fix the base fee at 1 gwei per gas so sustained load
+cannot price out the presigned transactions. Each workload transaction
+pays the base fee plus its tip on the gas charged. The client-driven
+`--serve` mode and the local node use the default EIP-1559 adjustment.
 
 ```text
 generator                               validator

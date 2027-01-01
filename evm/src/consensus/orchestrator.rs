@@ -55,7 +55,7 @@ use commonware_cryptography::{
     keccak256,
 };
 use commonware_cryptography_keccak::Keccak256;
-use commonware_evm_rules::{PolicyError, StakingPolicy, eip1559_next_base_fee};
+use commonware_evm_rules::{PolicyError, StakingPolicy};
 use commonware_glue::stateful::{
     Application as _, Config as StatefulConfig, Mailbox as StatefulMailbox, PruneConfig,
     Stateful as StatefulActor, SyncPlan,
@@ -65,7 +65,10 @@ use commonware_glue::stateful::{
 use commonware_macros::select;
 use commonware_p2p::{
     Blocker, Channel, Provider, Receiver, Sender,
-    utils::mux::{Muxer, prefixed},
+    utils::{
+        StaticProvider,
+        mux::{Muxer, prefixed},
+    },
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, Supervisor, buffer::paged::CacheRef};
@@ -73,7 +76,11 @@ use commonware_storage::{
     Context as StorageContext, archive::prunable, mmr, qmdb::current, translator::TwoCap,
 };
 use commonware_utils::{
-    NZDuration, NZU32, NZU64, NZUsize, channel::mpsc, sync::Mutex, vec::NonEmptyVec,
+    Array, NZDuration, NZU32, NZU64, NZUsize,
+    channel::mpsc,
+    ordered::{Map, Set},
+    sync::Mutex,
+    vec::NonEmptyVec,
 };
 use rand_core::CryptoRng;
 use std::{
@@ -158,6 +165,25 @@ impl<S, R, P: Provider, B, Peer> ValidatorNetwork<S, R, P, B, Peer> {
 pub(super) struct Schedule<T> {
     rounds: T,
     rotate_epoch: bool,
+    pub(super) proposers: Vec<Participant>,
+}
+
+// Round robin chooses among proposers. Votes, shards and routes all use
+// positions in the full committee, even when a proposer has no relay.
+//
+//   voting seats       0   1   2   3
+//   proposer seats         0       1
+//   proposers[1] ----------------> 3
+pub(super) fn proposers<N: Array, P: StakingPolicy<N>>(
+    peers: &Map<N, P::Peer>,
+) -> Vec<Participant> {
+    peers
+        .values()
+        .iter()
+        .enumerate()
+        .filter(|(_, peer)| P::is_proposer(peer))
+        .map(|(i, _)| Participant::from_usize(i))
+        .collect()
 }
 
 impl OrchestratorConfig {
@@ -169,7 +195,21 @@ impl OrchestratorConfig {
         )
     }
 
-    pub(super) fn schedule(&self, fork: &Fork) -> Schedule<RoundRobin<Keccak256>> {
+    pub(super) fn schedule<S: Roster, P: StakingPolicy<S::Name>>(
+        &self,
+        fork: &Fork,
+        peers: &Map<S::Name, P::Peer>,
+        scheme: &S,
+    ) -> Result<Schedule<RoundRobin<Keccak256>>, EvmError> {
+        if scheme.participants() != peers.keys() {
+            return Err(EvmError::Config("voting roster mismatch".into()));
+        }
+        let proposers = proposers::<_, P>(peers);
+        if proposers.is_empty() {
+            return Err(EvmError::Config("no eligible proposers".into()));
+        }
+
+        // Keep term length and epoch rotation independent of the roster.
         let mut rounds = RoundRobin::<Keccak256>::default();
         if fork.term_length > 1 {
             rounds = rounds.with_term(
@@ -178,20 +218,27 @@ impl OrchestratorConfig {
                 ViewDelta::new(self.optimistic_views),
             );
         }
-        Schedule {
+        Ok(Schedule {
             rounds,
             rotate_epoch: fork.rotate_epoch_leader,
-        }
+            proposers,
+        })
     }
 }
 
 impl<S: Roster> elector::Config<S> for Schedule<RoundRobin<Keccak256>> {
     type Elector = Schedule<RoundRobinElector<S>>;
 
-    fn build(self, participants: &commonware_utils::ordered::Set<S::Name>) -> Self::Elector {
+    fn build(self, participants: &Set<S::Name>) -> Self::Elector {
+        let eligible = Set::from_iter_dedup(
+            self.proposers
+                .iter()
+                .map(|&i| participants[usize::from(i)].clone()),
+        );
         Schedule {
-            rounds: self.rounds.build(participants),
+            rounds: self.rounds.build(&eligible),
             rotate_epoch: self.rotate_epoch,
+            proposers: self.proposers,
         }
     }
 }
@@ -209,7 +256,7 @@ impl<S: Roster> Elector<S> for Schedule<RoundRobinElector<S>> {
         } else {
             Round::new(Epoch::zero(), round.view())
         };
-        self.rounds.elect(round, ())
+        self.proposers[usize::from(self.rounds.elect(round, ()))]
     }
 }
 
@@ -483,8 +530,8 @@ where
 {
     // Genesis and each epoch floor use exactly the commitment that Simplex signs.
     let block = Digested::compute(built.application.genesis().await, &strategy).await;
-    let count =
-        u16::try_from(built.application.genesis.validators.len()).expect("validated committee");
+    let count = u16::try_from(built.application.genesis.peers.validators.len())
+        .expect("validated committee");
     let genesis =
         Arc::new(CodedBlock::encode(block, coding_config_for_participants(count), &strategy).await);
 
@@ -603,6 +650,7 @@ where
     let genesis_state = application.genesis.clone();
     let (updates, mut next_update) = mpsc::channel::<ValidatorUpdate<SB::Name, Staking::Peer>>(1);
     application.set_validator_updates(updates);
+    application.leader_timeout = orchestrator.leader_timeout;
     let mut on_peers = network.on_peers;
 
     let genesis_commitment = V::commitment(&genesis);
@@ -751,7 +799,15 @@ where
     )
     .await;
 
-    // 3-QMDB snapshot publisher + 3 state-sync resolver actors.
+    // Only startup fetches QMDB operations. Use the probe's voting roster
+    // until handoff. Secondary peers can request state without serving it.
+    let sources = StaticProvider::new(
+        minimum_epoch.get(),
+        anchor
+            .as_ref()
+            .map(|checkpoint| checkpoint.current.validators.keys().clone())
+            .unwrap_or_default(),
+    );
     let (snapshot_publisher, snapshot_subscriber) =
         Publisher::<SnapshotsOf<EvmDatabases<E, S>, E>>::new(&context.child("qmdb_pub"));
     let (acc_sub, stor_sub, code_sub) = snapshot_subscriber.members();
@@ -759,7 +815,7 @@ where
     let (acc_resolver_actor, acc_sync_resolver) = qmdb_resolver::Actor::new(
         context.child("qmdb_resolver_accounts"),
         qmdb_resolver::Config {
-            peer_provider: network.peer_provider.clone(),
+            peer_provider: sources.clone(),
             blocker: network.blocker.clone(),
             operation_codec_config: (),
             mailbox_size,
@@ -777,7 +833,7 @@ where
     let (stor_resolver_actor, stor_sync_resolver) = qmdb_resolver::Actor::new(
         context.child("qmdb_resolver_storage"),
         qmdb_resolver::Config {
-            peer_provider: network.peer_provider.clone(),
+            peer_provider: sources.clone(),
             blocker: network.blocker.clone(),
             operation_codec_config: (),
             mailbox_size,
@@ -795,7 +851,7 @@ where
     let (code_resolver_actor, code_sync_resolver) = qmdb_resolver::Actor::new(
         context.child("qmdb_resolver_code"),
         qmdb_resolver::Config {
-            peer_provider: network.peer_provider,
+            peer_provider: sources,
             blocker: network.blocker.clone(),
             operation_codec_config: ((), ()),
             mailbox_size,
@@ -874,7 +930,7 @@ where
                         let epoch = update.peers.epoch;
                         if provider.verifier(epoch).is_none() {
                             let keys = Committee::from_peers::<Staking>(
-                                chain_id, epoch, &update.peers.validators,
+                                chain_id, epoch, &update.peers.current.validators,
                             );
                             let scheme = scheme_builder.verifier(&keys)
                                 .expect("invalid voting keys during sync handoff");
@@ -895,7 +951,7 @@ where
             let (recovered, revision) = if height == Height::zero() {
                 (Bootstrap {
                     epoch: current_epoch,
-                    validators: genesis_state.validators.clone(),
+                    current: genesis_state.peers.clone(),
                     previous: Vec::new(),
                 }, epocher.genesis().id())
             } else {
@@ -932,7 +988,7 @@ where
                         return;
                     }
                     let header = &block.inner().header;
-                    let base_fee = eip1559_next_base_fee(header, fork.min_base_fee);
+                    let base_fee = fork.base_fee.next(header);
                     admission_pool.set_base_fee(base_fee);
                     *guard = Some(Applied {
                         height: height.get(),
@@ -964,7 +1020,7 @@ where
                 tracing::error!(%current_epoch, %error, "failed to install validator peers");
                 return;
             }
-            assert!(F::supports(recovered.validators.len()), "invalid recovered committee size");
+            assert!(F::supports(recovered.current.validators.len()), "invalid recovered committee size");
             let mut routing = Routes {
                 chain_id,
                 genesis: genesis_hash,
@@ -974,17 +1030,18 @@ where
                 leader: 0,
                 validators: Vec::new(),
             };
-            routing.install::<_, Staking>(height, &recovered.validators);
+            routing.install::<_, Staking>(height, &recovered.current.validators);
             for (epoch, peers) in recovered.sets().filter(|(epoch, _)| *epoch < current_epoch) {
-                let keys = Committee::from_peers::<Staking>(chain_id, epoch, peers);
+                let keys = Committee::from_peers::<Staking>(chain_id, epoch, &peers.validators);
                 let scheme = scheme_builder.verifier(&keys).expect("invalid recovered voting keys");
                 provider.register(epoch, scheme);
             }
             let current_keys = Committee::from_peers::<Staking>(
-                chain_id, current_epoch, &recovered.validators,
+                chain_id, current_epoch, &recovered.current.validators,
             );
             let mut current_scheme = scheme_builder.build(&current_keys)
                 .expect("invalid voting keys for the recovered committee");
+            let mut current_peers = recovered.current.validators;
             provider.activate(current_epoch, current_scheme.clone());
             *readers_slot_driver.lock() = Some(readers);
 
@@ -1034,7 +1091,13 @@ where
 
                 // Publish a roster and its first leader together. Use the same
                 // schedule and ordered names as the engine, including on restart.
-                let schedule = orchestrator.schedule(&fork);
+                let schedule = match orchestrator.schedule::<_, Staking>(&fork, &current_peers, &current_scheme) {
+                    Ok(schedule) => schedule,
+                    Err(error) => {
+                        tracing::error!(%current_epoch, %error, "invalid proposer schedule");
+                        return;
+                    }
+                };
                 let elector = elector::Config::<SB::Scheme>::build(schedule.clone(), current_scheme.participants());
                 let initial = match &current_floor {
                     Floor::Genesis(_) => View::new(1),
@@ -1108,7 +1171,7 @@ where
                                     break update;
                                 }
                                 routes.lock().as_mut().expect("active routes").install::<_, Staking>(
-                                    update.height, &update.peers.validators,
+                                    update.height, &update.peers.current.validators,
                                 );
                             }
                             let _ = update.ack.send(());
@@ -1136,14 +1199,14 @@ where
                         return;
                     }
                 };
-                if !F::supports(transition.peers.validators.len()) {
+                if !F::supports(transition.peers.current.validators.len()) {
                     tracing::error!(%next_epoch, "unsupported committee size for block delivery");
                     return;
                 }
                 routing = routes.lock().take().expect("active routes");
-                routing.install::<_, Staking>(transition.height, &transition.peers.validators);
+                routing.install::<_, Staking>(transition.height, &transition.peers.current.validators);
                 let keys = Committee::from_peers::<Staking>(
-                    chain_id, next_epoch, &transition.peers.validators,
+                    chain_id, next_epoch, &transition.peers.current.validators,
                 );
                 let next_scheme = match scheme_builder.build(&keys) {
                     Ok(scheme) => scheme,
@@ -1157,6 +1220,7 @@ where
 
                 current_epoch = next_epoch;
                 current_scheme = next_scheme;
+                current_peers = transition.peers.current.validators;
                 current_floor = Floor::Genesis(V::commitment(&boundary));
             }
         });

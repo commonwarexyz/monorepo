@@ -250,8 +250,8 @@ mod tests {
         DEFAULT_CHAIN_ID, EIP2935_HISTORY_BYTECODE, KeyType, TxAaNative, TxAuthRole,
         aa::{self, AccountMeta, KeySlotMeta},
         staking::{
-            AdminValidatorPolicy, IValidatorManager as Manager, StakingPolicy as _, Submission,
-            ValidatorPeer,
+            AdminValidatorPolicy, EpochPeers, IValidatorManager as Manager, StakingPolicy as _,
+            Submission, ValidatorPeer,
         },
     };
     use alloy_consensus::{TxEip1559, TxEip4844, TxEip7702, transaction::Recovered};
@@ -608,11 +608,13 @@ mod tests {
             assert_eq!(relay(&call(admin, query(&v1)).output), (host.into(), port));
         }
 
-        // Changing only the caller must change the result.
+        // Both the admin's authority and the new member's role matter.
         let mut second = ValidatorPeer::symmetric(v2.clone(), ([127, 0, 0, 1], 3101).into());
         second.submission = Some(Submission::new("relay.example", 8443).unwrap());
-        let register = second.registration(&v2);
+        let register = second.validator_registration(&v2);
         assert!(!call(Address::ZERO, register.abi_encode()).is_success());
+        second.proposer = false;
+        assert!(!call(admin, second.validator_registration(&v2).abi_encode()).is_success());
         assert!(call(admin, register.abi_encode()).is_success());
         assert_eq!(
             relay(&call(admin, query(&v2)).output),
@@ -625,10 +627,38 @@ mod tests {
             U256::from(2)
         );
 
+        // Demotion removes the pending relay. Changing role requires the admin,
+        // and neither promotion nor an idempotent edit can restore an old relay.
+        let role = |name: &ed25519::PublicKey, proposer| {
+            Manager::setProposerCall {
+                name: Bytes::copy_from_slice(name.as_ref()),
+                proposer,
+            }
+            .abi_encode()
+        };
+        let eligible = Manager::isProposerCall {
+            name: Bytes::copy_from_slice(v1.as_ref()),
+        };
+        let is_proposer =
+            |result: &Bytes| Manager::isProposerCall::abi_decode_returns(result).unwrap();
+        assert!(call(admin, set("relay.example", 443)).is_success());
+        assert!(!call(Address::ZERO, role(&v1, false)).is_success());
+        assert!(call(admin, role(&v1, true)).is_success());
+        assert_eq!(relay(&call(admin, query(&v1)).output).1, 443);
+        assert!(call(admin, role(&v1, false)).is_success());
+        assert!(!is_proposer(&call(admin, eligible.abi_encode()).output));
+        assert!(!call(admin, set("relay.example", 443)).is_success());
+        assert_eq!(relay(&call(admin, query(&v1)).output), (String::new(), 0));
+        assert!(!call(admin, role(&v2, false)).is_success());
+        assert!(call(admin, role(&v1, true)).is_success());
+        assert!(is_proposer(&call(admin, eligible.abi_encode()).output));
+        assert_eq!(relay(&call(admin, query(&v1)).output), (String::new(), 0));
+        assert!(call(admin, set("relay.example", 443)).is_success());
+
         // Invalid credentials and port zero leave the registered peer intact.
         let name = Bytes::copy_from_slice(v2.as_ref());
-        let query = Manager::getPeerCall { name: name.clone() }.abi_encode();
-        let before = call(admin, query.clone()).output;
+        let get_peer = Manager::getPeerCall { name: name.clone() }.abi_encode();
+        let before = call(admin, get_peer.clone()).output;
         for key in [Bytes::new(), Bytes::copy_from_slice(v1.as_ref())] {
             let rotate = Manager::setNetworkKeyCall {
                 name: name.clone(),
@@ -642,7 +672,7 @@ mod tests {
         };
         address.endpoint.port = 0;
         assert!(!call(admin, address.abi_encode()).is_success());
-        assert_eq!(call(admin, query.clone()).output, before);
+        assert_eq!(call(admin, get_peer.clone()).output, before);
 
         // A duplicate in the last record reverts the first record's address edit.
         let mut first = second.endpoint();
@@ -651,12 +681,25 @@ mod tests {
             names: [v2.as_ref(), v1.as_ref()].concat().into(),
             networkKeys: [v2.as_ref(), v2.as_ref()].concat().into(),
             endpoints: vec![first, peer.endpoint()],
+            proposers: vec![true, true],
         };
         assert!(!call(admin, replace.abi_encode()).is_success());
-        assert_eq!(call(admin, query.clone()).output, before);
+        assert_eq!(call(admin, get_peer.clone()).output, before);
         replace.networkKeys = replace.names.clone();
+        replace.proposers.pop();
+        assert!(!call(admin, replace.abi_encode()).is_success());
+        replace.proposers.push(false);
         assert!(call(admin, replace.abi_encode()).is_success());
-        let result = call(admin, query);
+        assert_eq!(relay(&call(admin, query(&v2)).output).1, 8443);
+        assert_eq!(relay(&call(admin, query(&v1)).output).1, 0);
+        assert!(!call(admin, set("relay.example", 443)).is_success());
+        replace.proposers[0] = false;
+        assert!(!call(admin, replace.abi_encode()).is_success());
+        assert_eq!(relay(&call(admin, query(&v2)).output).1, 8443);
+        replace.proposers[1] = true;
+        assert!(call(admin, replace.abi_encode()).is_success());
+        assert_eq!(relay(&call(admin, query(&v1)).output).1, 0);
+        let result = call(admin, get_peer);
         let stored = Manager::getPeerCall::abi_decode_returns(&result.output).unwrap();
         assert_eq!(stored.endpoint.port, 9000);
         assert_eq!(stored.networkKey.as_ref(), v2.as_ref());
@@ -668,8 +711,148 @@ mod tests {
             }
             .abi_encode()
         };
+        assert!(!call(admin, remove(&v1)).is_success());
         assert!(call(admin, remove(&v2)).is_success());
         assert!(!call(admin, remove(&v1)).is_success());
+
+        // A returning voter cannot inherit the same name's old public relay.
+        second.submission = None;
+        assert!(call(admin, second.validator_registration(&v2).abi_encode()).is_success());
+        assert_eq!(relay(&call(admin, query(&v2)).output).1, 0);
+        assert!(call(admin, role(&v2, true)).is_success());
+        assert_eq!(relay(&call(admin, query(&v2)).output).1, 0);
+
+        // Adding a fourth voter raises the fault budget from zero to one.
+        // Removing a proposer from five voters must still leave two.
+        assert!(call(admin, role(&v2, false)).is_success());
+        let [v3, v4, v5] = [3, 4, 5].map(|seed| ed25519::PrivateKey::from_seed(seed).public_key());
+        let add = |name: &ed25519::PublicKey, proposer| {
+            let mut peer = ValidatorPeer::symmetric(name.clone(), ([127, 0, 0, 1], 3120).into());
+            peer.proposer = proposer;
+            peer.validator_registration(name).abi_encode()
+        };
+        assert!(call(admin, add(&v3, false)).is_success());
+        assert!(!call(admin, add(&v4, false)).is_success());
+        assert!(call(admin, add(&v4, true)).is_success());
+        assert!(!call(admin, role(&v4, false)).is_success());
+        assert!(call(admin, add(&v5, false)).is_success());
+        assert!(!call(admin, remove(&v4)).is_success());
+        assert!(call(admin, role(&v3, true)).is_success());
+        assert!(call(admin, remove(&v4)).is_success());
+    }
+
+    #[test]
+    fn proposer_roles_bind_bootstrap_and_cover_the_fault_budget() {
+        // With four voters, a single eligible leader could be the one faulty node.
+        let mut peers = Map::try_from(
+            (0..4)
+                .map(|i| {
+                    let name = ed25519::PrivateKey::from_seed(i).public_key();
+                    let mut peer = ValidatorPeer::symmetric(
+                        name.clone(),
+                        ([127, 0, 0, 1], 3100 + i as u16).into(),
+                    );
+                    peer.proposer = i == 0;
+                    (name, peer)
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let policy = |peers| AdminValidatorPolicy::new(Address::ZERO, peers);
+        assert!(policy(peers.clone()).genesis_storage().is_err());
+        let name = ed25519::PrivateKey::from_seed(1).public_key();
+        peers.get_value_mut(&name).unwrap().proposer = true;
+        let registry = policy(peers.clone());
+        registry.genesis_storage().unwrap();
+
+        // Both rosters are individually valid, but the roles disagree.
+        let voter = ed25519::PrivateKey::from_seed(2).public_key();
+        let mut other = peers.clone();
+        other.get_value_mut(&voter).unwrap().proposer = true;
+        let other = EpochPeers::new(other);
+        registry.validate_bootstrap(&other, None).unwrap();
+        assert!(
+            registry
+                .validate_bootstrap(&other, Some(&EpochPeers::new(peers.clone())))
+                .is_err()
+        );
+
+        // A public relay is invalid on a vote-only seat, including at genesis.
+        peers.get_value_mut(&voter).unwrap().submission =
+            Some(Submission::new("relay.example", 443).unwrap());
+        assert!(
+            registry
+                .validate_bootstrap(&EpochPeers::new(peers.clone()), None)
+                .is_err()
+        );
+        assert!(policy(peers).genesis_storage().is_err());
+    }
+
+    #[test]
+    fn secondary_credentials_are_disjoint_and_bound_to_the_checkpoint() {
+        let public = |seed| ed25519::PrivateKey::from_seed(seed).public_key();
+        let voter = public(1);
+        let observer = public(2);
+        let network_key = public(3);
+        let socket = ([127, 0, 0, 1], 4000).into();
+        let validator = ValidatorPeer::symmetric(voter.clone(), socket);
+        let validators = Map::try_from([(voter.clone(), validator)]).unwrap();
+        let policy = AdminValidatorPolicy::new(Address::ZERO, validators.clone());
+        let secondary = ValidatorPeer::secondary(network_key.clone(), socket);
+        let members = |name, peer| Map::try_from([(name, peer)]).unwrap();
+        let roster = |peer| EpochPeers {
+            validators: validators.clone(),
+            secondaries: members(observer.clone(), peer),
+        };
+        let active = roster(secondary.clone());
+        policy.validate_bootstrap(&active, None).unwrap();
+
+        // A checkpoint may have an older address, but it must have the right role and key.
+        let mut stale = secondary.clone();
+        stale.ingress.set_port(4100);
+        policy
+            .validate_bootstrap(&roster(stale.clone()), Some(&active))
+            .unwrap();
+        stale.network_key = public(4);
+        assert!(
+            policy
+                .validate_bootstrap(&roster(stale), Some(&active))
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_bootstrap(&EpochPeers::new(validators.clone()), Some(&active))
+                .is_err()
+        );
+        assert!(
+            policy
+                .clone()
+                .with_secondaries(members(voter.clone(), secondary.clone()))
+                .genesis_storage()
+                .is_err()
+        );
+
+        // Genesis and a trusted join reject the same malformed credentials.
+        let mut roots = secondary.clone();
+        roots.voting_roots = Some(Bytes::from_static(b"roots"));
+        let mut relay = secondary;
+        relay.submission = Some(Submission::new("tx.example", 443).unwrap());
+        for peer in [
+            ValidatorPeer::symmetric(network_key, socket),
+            ValidatorPeer::secondary(voter, socket),
+            roots,
+            relay,
+        ] {
+            let invalid = roster(peer);
+            assert!(policy.validate_bootstrap(&invalid, None).is_err());
+            assert!(
+                policy
+                    .clone()
+                    .with_secondaries(invalid.secondaries)
+                    .genesis_storage()
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -681,9 +864,9 @@ mod tests {
         assert!(policy.genesis_storage().is_err());
 
         // A stale address can be refreshed, but the same epoch cannot change keys.
-        let map = |record| Map::try_from([(names[0].clone(), record)]).unwrap();
+        let map = |record| EpochPeers::new(Map::try_from([(names[0].clone(), record)]).unwrap());
         let active = map(peer.clone());
-        let policy = AdminValidatorPolicy::new(Address::ZERO, active.clone());
+        let policy = AdminValidatorPolicy::new(Address::ZERO, active.validators.clone());
         let mut stale = peer;
         stale.ingress.set_port(4200);
         assert!(

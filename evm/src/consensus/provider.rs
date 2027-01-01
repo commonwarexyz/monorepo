@@ -102,7 +102,7 @@ impl<B> FinalizedHeightTracker<B> {
             view: Arc::new(AsyncRwLock::new(Some(Applied {
                 height: 0,
                 next_fork: genesis_fork.id(),
-                base_fee: genesis_fork.min_base_fee,
+                base_fee: genesis_fork.base_fee.initial(),
                 digest: None,
                 timestamp,
                 genesis: Some(Arc::new(genesis)),

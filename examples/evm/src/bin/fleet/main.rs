@@ -18,13 +18,15 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography_wots_c::consensus::EpochConfig;
 use commonware_deployer::aws::Hosts;
 use commonware_evm::{
-    ChannelSink, EvmConfig, EvmNode, Fork, Forks, GenesisAccount, NetworkLimits,
+    BaseFee, ChannelSink, EvmConfig, EvmNode, Fork, Forks, GenesisAccount, NetworkLimits,
     OrchestratorConfig, OutboxEvent, ValidatorNetwork, WotsCPreset, channels,
     consensus::wots::{self, Identity, IdentityKey},
     lookup_peers,
     rules::{
-        AaAuthMode, AdminValidatorPolicy, PEER_HISTORY, VALIDATOR_PRECOMPILE_ADDRESS,
-        ValidatorPeer, aa::wots::Witness, staking::voting,
+        AaAuthMode, AdminValidatorPolicy, DEFAULT_BASE_FEE, EpochPeers, PEER_HISTORY,
+        VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
+        aa::wots::Witness,
+        staking::{PEER_SET_LIMIT, voting},
     },
     types::P2P_NAMESPACE,
 };
@@ -175,6 +177,8 @@ async fn run<E: EpochConfig>(ctx: runtime::Context, settings: Settings, hosts: H
             return futures::future::pending().await;
         }
     };
+
+    // Every benchmark validator uses the same price for the presigned workload.
     let index = names.position(&name).expect("validator name");
     let preset = WotsCPreset::<E>::new(signer.clone(), Some(settings.votes()));
     let fork = Fork {
@@ -182,6 +186,11 @@ async fn run<E: EpochConfig>(ctx: runtime::Context, settings: Settings, hosts: H
         rotate_epoch_leader: false,
         blocks_per_epoch: settings.blocks_per_epoch,
         block_gas_limit: settings.block_gas_limit,
+        base_fee: if settings.service.is_some() {
+            BaseFee::default()
+        } else {
+            BaseFee::Fixed(DEFAULT_BASE_FEE)
+        },
         state_gas_per_byte: settings.state_gas_per_byte,
         require_access_lists: settings.require_access_lists,
         ..Default::default()
@@ -309,15 +318,20 @@ async fn run<E: EpochConfig>(ctx: runtime::Context, settings: Settings, hosts: H
             (id, peer)
         })
         .collect::<Vec<_>>();
-    let peers = Map::try_from(addresses).unwrap();
+    let peers = EpochPeers::new(Map::try_from(addresses).unwrap());
     let limit = authenticated::peer_set_limit(names.iter(), &name);
+    let peer_limit = if settings.service.is_some() {
+        NZUsize!(PEER_SET_LIMIT)
+    } else {
+        limit
+    };
     let sizes = NetworkLimits::for_fixed_committee::<WotsCPreset<E>>(names.len() as u32, limits)
         .expect("valid network budget");
     let mut config = lookup::Config::recommended(
         transport,
         P2P_NAMESPACE,
         (Ipv4Addr::UNSPECIFIED, PORT).into(),
-        limit,
+        peer_limit,
         sizes.max_message_size(),
         NZUsize!(1024),
     );
@@ -331,7 +345,7 @@ async fn run<E: EpochConfig>(ctx: runtime::Context, settings: Settings, hosts: H
         .service
         .as_ref()
         .map_or(alloy_primitives::Address::ZERO, |cfg| cfg.admin);
-    let staking = AdminValidatorPolicy::new(admin, peers).with_wots::<E>();
+    let staking = AdminValidatorPolicy::new(admin, peers.validators).with_wots::<E>();
     let quota = Quota::per_second(NZU32!(100_000)).allow_burst(NZU32!(128));
     let channels = ValidatorNetwork::register(
         |id| {
@@ -447,6 +461,7 @@ async fn run<E: EpochConfig>(ctx: runtime::Context, settings: Settings, hosts: H
         let time_us = now_us();
         height += 1;
         assert_eq!(block.number(), height);
+        assert_eq!(block.header.base_fee_per_gas, Some(DEFAULT_BASE_FEE));
         assert!(previous.is_none_or(|hash| block.header.parent_hash == hash));
         assert!(block.header.block_access_list_hash.is_none());
         previous = Some(block.hash);

@@ -1,4 +1,4 @@
-//! A disposable chain with one WOTS+C validator and a fresh WOTS+C wallet.
+//! A disposable WOTS+C chain. A registered secondary publishes to Exoware.
 
 #[cfg(feature = "exoware")]
 mod exoware;
@@ -11,22 +11,25 @@ use commonware_codec::Encode as _;
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::{Secret, Signer as _};
 use commonware_evm::{
-    ChannelSink, EvmConfig, EvmNode, FinalizedBlock, Fork, Forks, GenesisAccount, NetworkLimits,
-    OrchestratorConfig, OutboxEvent, ValidatorNetwork, WotsCPreset,
+    ChannelSink, EvmConfig, EvmNode, FinalizedBlock, FinalizedBlockSink, Fork, Forks,
+    GenesisAccount, NetworkLimits, NodeHandle, OrchestratorConfig, OutboxEvent, SchemeBuilder,
+    ValidatorNetwork, WotsCPreset,
     consensus::{start_validator, wots},
     lookup_peers,
     rules::{
         AaAuthMode, AdminValidatorPolicy, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, PEER_HISTORY,
-        TxAaNative, ValidatorPeer, aa::wots::wallet::Wallet,
+        StakingPolicy as _, TxAaNative, ValidatorPeer, aa::wots::wallet::Wallet,
+        staking::PEER_SET_LIMIT,
     },
+    state::GenesisSnapshot,
     types::P2P_NAMESPACE,
 };
-use commonware_glue::stateful::Application as _;
 use commonware_macros::select;
-use commonware_p2p::authenticated::lookup;
+use commonware_p2p::{CheckedSender as _, LimitedSender as _, Recipients, authenticated::lookup};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock as _, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, tokio as runtime,
+    Clock as _, Handle, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef,
+    tokio as runtime,
 };
 use commonware_utils::{NZU16, NZU32, NZUsize, channel::mpsc, ordered::Map};
 use std::{
@@ -35,6 +38,11 @@ use std::{
     num::NonZeroU16,
     sync::Arc,
     time::Duration,
+};
+#[cfg(feature = "exoware")]
+use {
+    alloy_consensus::Header, commonware_evm::NoopSink, commonware_glue::stateful::Application as _,
+    std::collections::BTreeMap,
 };
 
 #[global_allocator]
@@ -60,14 +68,34 @@ struct Args {
     /// Loopback port for authenticated validator traffic.
     #[arg(long, default_value_t = NZU16!(8228))]
     port: NonZeroU16,
+    /// Loopback port for the secondary that publishes to Exoware.
+    #[cfg(feature = "exoware")]
+    #[arg(long, default_value_t = NZU16!(8229))]
+    secondary_port: NonZeroU16,
     /// Exoware Store or simulator endpoint.
     #[cfg(feature = "exoware")]
     #[arg(long, default_value = "http://127.0.0.1:8080")]
     store_url: String,
 }
 
+type Preset = WotsCPreset<wots::ShortTree>;
+type Policy = AdminValidatorPolicy<wots::Identity>;
+
+struct Replica {
+    node: NodeHandle<runtime::Context, Sequential>,
+    engine: Handle<()>,
+    #[cfg(feature = "exoware")]
+    publication: Option<SecondaryGenesis>,
+}
+
 #[cfg(feature = "exoware")]
-struct Local(commonware_evm::NodeHandle<runtime::Context, Sequential>);
+struct SecondaryGenesis {
+    header: Header,
+    alloc: BTreeMap<Address, GenesisAccount>,
+}
+
+#[cfg(feature = "exoware")]
+struct Local(NodeHandle<runtime::Context, Sequential>);
 
 // Take a ready prefix without waiting for a batch to fill. The first event
 // after a gap cannot supply the missing state changes.
@@ -98,10 +126,134 @@ async fn next_blocks(
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    #[cfg(feature = "exoware")]
+    ensure!(
+        args.port != args.secondary_port,
+        "validator and secondary ports must differ"
+    );
     tracing_subscriber::fmt::init();
     let directory = tempfile::tempdir()?;
     let config = runtime::Config::new().with_storage_directory(directory.path().to_owned());
     runtime::Runner::new(config).start(|context| run(context, args))
+}
+
+// Each replica has its own authenticated network, state and consensus journal.
+async fn start(
+    context: runtime::Context,
+    config: &EvmConfig,
+    policy: Policy,
+    preset: Preset,
+    key: wots::IdentityKey,
+    sink: impl FinalizedBlockSink,
+) -> Result<Replica> {
+    // Resolve the local socket and both peer sets from the actual genesis allocation.
+    let cache = CacheRef::new(NZU16!(4096), NZUsize!(1024));
+    let built = EvmNode::builder(config.clone(), preset.clone(), policy.clone(), Sequential)
+        .with_sink(sink)
+        .build_components(&context, cache.clone())
+        .await?;
+    let peers = policy
+        .peers(0, &GenesisSnapshot(built.application.genesis_alloc()))
+        .await?;
+    let name = preset.name();
+    let voter = peers.validators.get_value(&name);
+    let local = voter
+        .or_else(|| peers.secondaries.get_value(&name))
+        .context("unregistered local peer")?;
+    ensure!(local.network_key == key.public_key(), "wrong handshake key");
+
+    // Only a registered secondary supplies the Store's initial state.
+    #[cfg(feature = "exoware")]
+    let publication = if voter.is_none() {
+        Some(SecondaryGenesis {
+            header: built.application.clone().genesis().await.header,
+            alloc: built.application.genesis_alloc().clone(),
+        })
+    } else {
+        None
+    };
+
+    // Install the named handshake keys before the first proposal.
+    let (transport, entry) = wots::transport(
+        name,
+        key,
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+        Sequential,
+    );
+    let sizes = NetworkLimits::new::<Preset>(peers.validators.len() as u32, built.limits)?;
+    let mut p2p = lookup::Config::local(
+        transport,
+        P2P_NAMESPACE,
+        local.ingress,
+        NZUsize!(PEER_SET_LIMIT),
+        sizes.max_message_size(),
+        NZUsize!(1024),
+    );
+    p2p.tracked_peer_sets = NZUsize!(PEER_HISTORY);
+    let (mut network, oracle) = lookup::Network::new(context.child("peers"), p2p);
+    let mut track = lookup_peers(oracle.clone(), entry);
+    track(Epoch::zero(), &peers)?;
+    let quota = Quota::per_second(NZU32!(100_000)).allow_burst(NZU32!(128));
+    let mut channels = ValidatorNetwork::register(
+        |id| {
+            let max_size = sizes.channel(id);
+            let capacity = std::num::NonZeroUsize::new((64 << 20) / max_size as usize)
+                .unwrap_or(std::num::NonZeroUsize::MIN);
+            network.register_bounded(id, quota, max_size, capacity)
+        },
+        oracle.clone(),
+        oracle,
+        Some(track),
+    );
+    let mut network = network.start();
+
+    // The demo publishes from height one. Connect the secondary before
+    // the single voter can finalize even an empty block.
+    if voter.is_some()
+        && let Some(publisher) = peers.secondaries.get(0)
+    {
+        let deadline = context.current() + Duration::from_secs(30);
+        while !channels
+            .broadcast
+            .0
+            .check(Recipients::All)
+            .is_ok_and(|peers| peers.recipients().contains(publisher))
+        {
+            select! {
+                _ = &mut network => bail!("peer network stopped during startup"),
+                _ = context.sleep_until(deadline) => bail!("secondary connection timed out"),
+                _ = context.sleep(Duration::from_millis(10)) => {},
+            }
+        }
+    }
+
+    // Wait until this replica has installed its initial voting roster.
+    let (node, mut engine) = Box::pin(start_validator(
+        context.child("engine"),
+        config,
+        &preset,
+        built,
+        cache,
+        channels,
+        OrchestratorConfig::default(),
+        Sequential,
+    ))
+    .await?;
+    let startup = context.current() + Duration::from_secs(30);
+    while node.routes().is_none() {
+        select! {
+            _ = &mut engine => bail!("replica stopped during startup"),
+            _ = context.sleep_until(startup) => bail!("replica startup timed out"),
+            _ = context.sleep(Duration::from_millis(1)) => {},
+        }
+    }
+    Ok(Replica {
+        node,
+        engine,
+        #[cfg(feature = "exoware")]
+        publication,
+    })
 }
 
 async fn run(context: runtime::Context, args: Args) -> Result<()> {
@@ -152,81 +304,82 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
     peer.voting_roots = Some(Bytes::copy_from_slice(&roots.encode()));
     let peers = Map::try_from([(name.clone(), peer)]).expect("one validator");
     let policy = AdminValidatorPolicy::new(wallet.address(), peers).with_wots::<wots::ShortTree>();
-    let cache = CacheRef::new(NZU16!(4096), NZUsize!(1024));
-    let (sink, mut finalized) = ChannelSink::new();
-    let mut built = EvmNode::builder(config.clone(), preset.clone(), policy, Sequential)
-        .with_sink(sink)
-        .build_components(&context, cache.clone())
-        .await?;
 
-    // Use the application's full genesis, including the registry and system contracts.
-    let genesis = built.application.genesis().await;
+    // With Exoware, only the secondary has a publication channel. It owns
+    // a handshake key and verifies consensus without a voting key.
     #[cfg(feature = "exoware")]
-    let alloc = built.application.genesis_alloc().clone();
+    let (policy, secondary, mut finalized) = {
+        let handshake = wots::IdentityKey::from_seed(args.seed.wrapping_add(1));
+        let name = wots::IdentityKey::from_seed(args.seed.wrapping_add(2)).public_key();
+        let listen = (Ipv4Addr::LOCALHOST, args.secondary_port.get()).into();
+        let peer = ValidatorPeer::secondary(handshake.public_key(), listen);
+        let policy =
+            policy.with_secondaries(Map::try_from([(name.clone(), peer)]).expect("one secondary"));
+        let secondary_config = EvmConfig {
+            partition_prefix: "secondary".into(),
+            ..config.clone()
+        };
+        let (sink, finalized) = ChannelSink::new();
+        let replica = Box::pin(start(
+            context.child("secondary"),
+            &secondary_config,
+            policy.clone(),
+            Preset::observer(name.clone()),
+            handshake,
+            sink,
+        ))
+        .await?;
+        println!("Exoware secondary {name}  listening on {listen}");
+        (policy, replica, finalized)
+    };
 
-    // Use authenticated lookup even on loopback. This committee has no remote peers.
-    let (transport, entry) = wots::transport(
-        name,
-        key,
-        Duration::from_secs(30),
-        Duration::from_secs(60),
-        Sequential,
-    );
-    let sizes = NetworkLimits::new::<WotsCPreset<wots::ShortTree>>(1, built.limits)?;
-    let mut p2p = lookup::Config::local(
-        transport,
-        P2P_NAMESPACE,
-        listen,
-        NZUsize!(1),
-        sizes.max_message_size(),
-        NZUsize!(1024),
-    );
-    p2p.tracked_peer_sets = NZUsize!(PEER_HISTORY);
-    let (mut network, oracle) = lookup::Network::new(context.child("peers"), p2p);
-    let quota = Quota::per_second(NZU32!(100_000)).allow_burst(NZU32!(128));
-    let channels = ValidatorNetwork::register(
-        |id| {
-            let max_size = sizes.channel(id);
-            let capacity = std::num::NonZeroUsize::new((64 << 20) / max_size as usize)
-                .unwrap_or(std::num::NonZeroUsize::MIN);
-            network.register_bounded(id, quota, max_size, capacity)
-        },
-        oracle.clone(),
-        oracle.clone(),
-        Some(lookup_peers(oracle, entry)),
-    );
-    let _peers = network.start();
-    let (node, mut engine) = Box::pin(start_validator(
+    // Without a Store the demo checks payments on the sole validator.
+    #[cfg(not(feature = "exoware"))]
+    let (sink, mut finalized) = ChannelSink::new();
+    #[cfg(feature = "exoware")]
+    let sink = NoopSink;
+    let validator = Box::pin(start(
         context.child("validator"),
         &config,
-        &preset,
-        built,
-        cache,
-        channels,
-        OrchestratorConfig::default(),
-        Sequential,
+        policy,
+        preset,
+        key,
+        sink,
     ))
     .await?;
+    let mut head = (0, validator.node.state().genesis_hash());
 
-    // The driver opens the databases asynchronously. Wait for its initial roster
-    // before timing either request.
-    let startup = context.current() + Duration::from_secs(30);
-    while node.routes().is_none() {
-        select! {
-            _ = &mut engine => bail!("validator stopped during startup"),
-            _ = context.sleep_until(startup) => bail!("validator startup timed out"),
-            _ = context.sleep(Duration::from_millis(1)) => {},
-        }
-    }
     #[cfg(feature = "exoware")]
-    let history = exoware::History::open(
-        &args.store_url,
-        args.chain_id,
-        &genesis.header,
-        &alloc,
-        Local(node),
-    )
-    .await?;
+    let history = {
+        let genesis = secondary
+            .publication
+            .context("publisher must be a registered secondary")?;
+        ensure!(
+            genesis.header.hash_slow() == head.1,
+            "replicas disagree on genesis"
+        );
+        exoware::History::open(
+            &args.store_url,
+            args.chain_id,
+            genesis,
+            Local(validator.node),
+        )
+        .await?
+    };
+    let mut stopped = Box::pin(async move {
+        #[cfg(feature = "exoware")]
+        {
+            select! {
+                _ = validator.engine => "validator",
+                _ = secondary.engine => "secondary",
+            }
+        }
+        #[cfg(not(feature = "exoware"))]
+        {
+            let _ = validator.engine.await;
+            "validator"
+        }
+    });
 
     // Submit the successor as soon as the validator accepts the opening.
     // Both payments can land in one block.
@@ -236,19 +389,18 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
         #[cfg(feature = "exoware")]
         let hash = history.submit(&raw).await?;
         #[cfg(not(feature = "exoware"))]
-        let hash = node.submit_raw_tx(raw.clone()).await?;
+        let hash = validator.node.submit_raw_tx(raw.clone()).await?;
         let ack = context.current().duration_since(sent)?;
         ensure!(hash == keccak256(&raw), "wrong transaction acknowledgement");
         pending.push_back((raw, hash, sent, ack));
     }
 
     // Publish every height in order, including empty blocks with system writes.
-    let mut head = (0, genesis.eth_hash());
     let mut credited = U256::ZERO;
     while let Some(&(_, hash, sent, _)) = pending.front() {
         let deadline = sent + Duration::from_secs(30);
         let blocks = select! {
-            _ = &mut engine => bail!("validator stopped before finalization"),
+            role = &mut stopped => bail!("{role} stopped before finalization"),
             _ = context.sleep_until(deadline) => bail!("timed out waiting for {hash}"),
             blocks = next_blocks(&mut finalized, &mut head) => blocks?,
         };

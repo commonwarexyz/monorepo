@@ -7,18 +7,18 @@
 //! tries      transactions --------------------->| receipts
 //! ```
 //!
-//! The second batch reads the same parent plus all earlier writes.
-//! Both batches share one table for checking access order.
+//! Each batch reads the same parent plus all earlier writes. Staging
+//! boundaries and proposal refills share one table for checking access order.
 
 use super::{
-    BlockExecution, InputTx, Settled, execute_ordered, finish_groups, independent::Execution,
+    BlockExecution, InputTx, Refill, execute_ordered, finish_groups,
+    independent::{Execution, Parent},
     settle,
 };
 use crate::{
     parallel::trie,
-    state::{EvmUnmerkleized, PreloadedDb, StagedState, preload::Preload},
+    state::{EvmUnmerkleized, Image, PreloadedDb, StagedState, StateMisses, preload::Preload},
 };
-use alloy_consensus::Transaction as _;
 use alloy_primitives::B256;
 use commonware_evm_rules::{CwEvmTypes, FeePolicy, StakingPolicy, aa::verification::Verification};
 use commonware_glue::stateful::ExecutionError;
@@ -52,15 +52,100 @@ fn reads(mut keys: Preload, txs: &[InputTx], strategy: &impl Strategy) -> Preloa
     keys
 }
 
+// A preview and a staged execution resolve misses against the same fork.
+// Only the staged path owns journal positions for the final commit.
+struct Warm<'a, E: Context + Spawner, S: Strategy> {
+    image: &'a mut Image,
+    batches: &'a EvmUnmerkleized<E, S>,
+}
+
+impl<E: Context + Spawner, S: Strategy> Parent for Warm<'_, E, S> {
+    fn snapshot(&self) -> &PreloadedDb {
+        &self.image.db
+    }
+
+    async fn expand(self, misses: StateMisses) -> Result<Self, ExecutionError> {
+        self.image.load::<E, S>(self.batches, misses).await?;
+        Ok(self)
+    }
+}
+
+impl<E: Context + Spawner, S: Strategy> Parent for StagedState<E, S> {
+    fn snapshot(&self) -> &PreloadedDb {
+        self.snapshot()
+    }
+
+    async fn expand(self, misses: StateMisses) -> Result<Self, ExecutionError> {
+        self.expand(misses).await
+    }
+}
+
+impl Execution {
+    // An incomplete gas reservation must settle before the next one starts.
+    // A conflict returns the expanded parent for an ordered replay.
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve<P: Array, D: Parent>(
+        mut self,
+        mut parent: D,
+        mut misses: StateMisses,
+        txs: &mut Vec<InputTx>,
+        chain_id: u64,
+        block: BlockEnv<CwEvmTypes>,
+        staking: &impl StakingPolicy<P>,
+        strategy: &impl Strategy,
+        signatures: &impl Strategy,
+        expired: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<(D, Option<Self>), ExecutionError> {
+        let precompiles = staking.precompiles();
+        while self.pending() {
+            let end;
+            (parent, end) = self
+                .resume(
+                    parent,
+                    txs,
+                    chain_id,
+                    block,
+                    &precompiles,
+                    strategy,
+                    expired,
+                    misses,
+                )
+                .await?;
+            let Some(end) = end else {
+                return Ok((parent, None));
+            };
+            if end == txs.len() {
+                break;
+            }
+            let Some(next) = self.run(
+                chain_id,
+                block,
+                strategy,
+                signatures,
+                parent.snapshot(),
+                &precompiles,
+                txs,
+                end..txs.len(),
+            ) else {
+                return Ok((parent, None));
+            };
+            self = next;
+            misses = parent.snapshot().take_misses();
+        }
+        Ok((parent, Some(self)))
+    }
+}
+
 /// The user part of a block can run before its parent's Ethereum hash
 /// exists. A read of BLOCKHASH or the history contract rejects this pass.
 pub(crate) struct Prepared {
-    settled: Settled,
+    execution: Execution,
+    misses: StateMisses,
     root: B256,
 }
 
 impl Prepared {
-    /// An incomplete pass can supply keys for staging, never values or receipts.
+    /// Retain completed calls and the first missing reads until the parent is available.
     pub(crate) fn run<P: Array>(
         chain_id: u64,
         staking: &impl StakingPolicy<P>,
@@ -70,8 +155,6 @@ impl Prepared {
         block: BlockEnv<CwEvmTypes>,
         txs: &[InputTx],
     ) -> Result<Self, Preload> {
-        // An oversized gas reservation needs ordered execution.
-        reserved(block, txs).ok_or_else(Preload::default)?;
         let (execution, root) = strategy.join(
             || {
                 Execution::new(txs.len()).run(
@@ -88,62 +171,126 @@ impl Prepared {
             || trie::root(txs, |input| input.raw.as_ref(), strategy),
         );
 
-        // Staging starts from a fresh snapshot of the same parent. A
-        // different value can send execution down a different path.
-        //
-        //   decoded    read x    miss y
-        //   staged     load x, y -----> recheck all reads and writes
-        if !parent.take_misses().is_empty() {
-            return Err(execution.map_or_else(Preload::default, Execution::into_reads));
-        }
+        // A wholly cold preview only contributes keys. Stage these together
+        // with the declared reads before starting the interpreter again.
+        let misses = parent.take_misses();
         let execution = execution.ok_or_else(Preload::default)?;
+        if execution.pending() && execution.gas_used() == 0 {
+            let mut keys = execution.into_reads();
+            keys.accounts.extend(misses.accounts);
+            keys.storage.extend(misses.storage);
+            return Err(keys);
+        }
         Ok(Self {
-            settled: settle(execution, block.gas_limit.to(), strategy)
-                .map_err(|_| Preload::default())?,
+            execution,
+            misses,
             root,
         })
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish<P: Array>(
-        mut self,
-        proposing: bool,
+    pub(crate) async fn finish<P: Array, E: Context + Spawner, S: Strategy>(
+        self,
+        mut refill: Option<&mut Refill<'_>>,
         chain_id: u64,
         staking: &impl StakingPolicy<P>,
         fee_policy: FeePolicy,
         strategy: &impl Strategy,
-        parent: Arc<PreloadedDb>,
+        signatures: &impl Strategy,
+        image: &mut Image,
+        batches: &EvmUnmerkleized<E, S>,
         block: BlockEnv<CwEvmTypes>,
         parent_eth_hash: B256,
         txs: &mut Vec<InputTx>,
     ) -> Result<(BlockExecution, B256, Verification), ExecutionError> {
+        // Resume only the calls missing from the preview. A new selection
+        // can use the gas released by a completed reservation.
+        let prefix = txs.len();
+        let mut execution = self.execution;
+        let mut misses = self.misses;
+        let invalid = || ExecutionError::Invalid("conflicting proposal execution".into());
+        loop {
+            if execution.pending() {
+                execution.declared(txs, &image.db, &mut misses);
+                let (_, result) = execution
+                    .resolve(
+                        Warm::<E, S> { image, batches },
+                        misses,
+                        txs,
+                        chain_id,
+                        block,
+                        staking,
+                        strategy,
+                        signatures,
+                        refill.as_deref().map(|p| p.expired),
+                    )
+                    .await?;
+                execution = result.ok_or_else(invalid)?;
+            }
+            let Some(range) = extend(&mut refill, txs, execution.gas_used()) else {
+                break;
+            };
+            execution = execution
+                .run(
+                    chain_id,
+                    block,
+                    strategy,
+                    signatures,
+                    &image.db,
+                    &staking.precompiles(),
+                    txs,
+                    range,
+                )
+                .ok_or_else(invalid)?;
+            misses = image.db.take_misses();
+        }
+
+        // The transaction trie covers exactly the final sequence.
+        let original = !execution.reordered && txs.len() == prefix;
+        let (settled, root) = strategy.join(
+            || settle(execution, block.gas_limit.to(), strategy),
+            || {
+                if original {
+                    self.root
+                } else {
+                    trie::root(txs, |input| input.raw.as_ref(), strategy)
+                }
+            },
+        );
+        let mut settled = settled?;
+
         // Only a complete, conflict-free pass can supply deferred checks.
         // The cold and ordered paths authenticate their own execution.
-        let checks = if proposing {
+        let checks = if refill.is_some() {
             Verification::default()
         } else {
-            std::mem::take(&mut self.settled.checks)
+            std::mem::take(&mut settled.checks)
         };
+        let parent = Arc::new(std::mem::take(&mut image.db));
         let output = finish_groups(
             chain_id,
             staking,
             fee_policy,
             strategy,
-            parent,
+            Arc::clone(&parent),
             block,
             parent_eth_hash,
             txs,
-            self.settled,
-        )?;
-        Ok((output, self.root, checks))
+            settled,
+        );
+        image.db = Arc::into_inner(parent).expect("execution workers have joined");
+        Ok((output?, root, checks))
     }
 }
 
-fn reserved(block: BlockEnv<CwEvmTypes>, txs: &[InputTx]) -> Option<u64> {
-    txs.iter()
-        .try_fold(block.gas_limit.to::<u64>(), |left, input| {
-            left.checked_sub(input.tx.inner().gas_limit())
-        })
+fn extend(
+    refill: &mut Option<&mut Refill<'_>>,
+    txs: &mut Vec<InputTx>,
+    gas: u64,
+) -> Option<Range<usize>> {
+    let start = txs.len();
+    txs.extend((refill.as_mut()?.next)(gas));
+    (txs.len() > start).then_some(start..txs.len())
 }
 
 struct Batch {
@@ -158,12 +305,14 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(txs: &[InputTx], system: Preload, strategy: &impl Strategy) -> Self {
+    fn new(txs: &[InputTx], system: Preload, strategy: &impl Strategy, proposing: bool) -> Self {
         let batch = |keys, indices: Range<usize>| Batch {
             keys: reads(keys, &txs[indices.clone()], strategy),
             indices,
         };
-        if txs.len() <= PIPELINE_THRESHOLD {
+        // Let ready calls anywhere in the proposal pass an earlier miss.
+        // A follower already knows the order and can pipeline both halves.
+        if proposing || txs.len() <= PIPELINE_THRESHOLD {
             return Self {
                 first: batch(system, 0..txs.len()),
                 second: None,
@@ -196,7 +345,7 @@ pub(crate) async fn execute_staged<E, P, Staking, S>(
     block: BlockEnv<CwEvmTypes>,
     parent_eth_hash: B256,
     txs: Vec<InputTx>,
-    proposing: bool,
+    mut refill: Option<&mut Refill<'_>>,
 ) -> Result<(BlockExecution, StagedState<E, S>, B256), ExecutionError>
 where
     E: Context + Spawner,
@@ -212,9 +361,8 @@ where
         trie::root(&inputs, |input| input.raw.as_ref(), &pool)
     });
 
-    // Ethereum permits reusing unspent gas. Run such blocks in order so
-    // speculation can never spend more than one block's gas.
-    let reserved = reserved(block, &txs);
+    // Staging boundaries are independent of gas reservations.
+    let initial = txs.len();
     let Plan { first, second } = if db.complete {
         // Genesis has no positions in QMDB yet.
         Plan {
@@ -224,22 +372,15 @@ where
             },
             second: None,
         }
-    } else if reserved.is_none() {
-        let indices = 0..txs.len();
-        let keys = reads(system, &txs, strategy);
-        Plan {
-            first: Batch { indices, keys },
-            second: None,
-        }
     } else {
-        Plan::new(&txs, system, strategy)
+        Plan::new(&txs, system, strategy, refill.is_some())
     };
     let mut current = first.indices;
     let mut staged = first.keys.stage(batches, db, strategy).await?;
 
     // Resolve the remaining positions while the first worker sees an immutable
     // prefix. A failed pass leaves only the parent reads for ordered replay.
-    let mut execution = reserved.map(|_| Execution::new(txs.len()));
+    let mut execution = Some(Execution::new(txs.len()));
     if let Some(Batch { indices, keys }) = second {
         let inputs = Arc::clone(&txs);
         let snapshot = Arc::clone(staged.snapshot());
@@ -261,26 +402,59 @@ where
         current = indices;
     }
 
-    // The last batch inherits the first one's conflict table and result slots.
-    let execution = execution.and_then(|partial| {
+    // The second batch inherits the first one's conflict table and result slots.
+    // Finish the initial execution alongside the transaction trie.
+    let run = |partial: Execution, parent: &PreloadedDb, inputs: &[InputTx], range| {
         partial.run(
             chain_id,
             block,
             strategy,
             signatures,
-            staged.snapshot(),
+            parent,
             &staking.precompiles(),
-            &txs,
-            current,
+            inputs,
+            range,
         )
-    });
-
-    // A complete pass preserves both the order and membership of the input.
+    };
+    execution = execution.and_then(|partial| run(partial, staged.snapshot(), &txs, current));
     let candidate_root = root.await;
     let mut txs = Arc::into_inner(txs).expect("transaction workers have joined");
-    if let Some(execution) = execution
-        && staged.snapshot().misses.lock().is_empty()
-    {
+
+    // Expand from the same staged parent after all readers have released it.
+    while let Some(partial) = execution.take() {
+        if partial.pending() {
+            let misses = staged.snapshot().take_misses();
+            (staged, execution) = partial
+                .resolve(
+                    staged,
+                    misses,
+                    &mut txs,
+                    chain_id,
+                    block,
+                    staking,
+                    strategy,
+                    signatures,
+                    refill.as_deref().map(|p| p.expired),
+                )
+                .await?;
+            continue;
+        }
+        let Some(next) = extend(&mut refill, &mut txs, partial.gas_used()) else {
+            execution = Some(partial);
+            break;
+        };
+        if !staged.snapshot().complete {
+            let keys = reads(Preload::default(), &txs[next.clone()], strategy);
+            (staged, ()) = keys
+                .expand_while(staged, strategy, std::future::ready(()))
+                .await?;
+        }
+        execution = run(partial, staged.snapshot(), &txs, next);
+    }
+
+    // Only an unchanged sequence can reuse the transaction trie.
+    if let Some(execution) = execution {
+        let original = !execution.reordered;
         let result = settle(execution, block.gas_limit.to(), strategy).and_then(|settled| {
             finish_groups(
                 chain_id,
@@ -295,19 +469,25 @@ where
             )
         });
         match result {
-            Ok(output) => return Ok((output, staged, candidate_root)),
+            Ok(output) => {
+                let root = if original && initial == output.included_raws.len() {
+                    candidate_root
+                } else {
+                    trie::root(&output.included_raws, |raw| raw.as_ref(), strategy)
+                };
+                return Ok((output, staged, root));
+            }
             Err(ExecutionError::Invalid(_)) => {}
             Err(error) => return Err(error),
         }
     }
 
-    // A read missed in the first batch remains speculative even if the
-    // second batch later loaded its key. Replay sees all resolved positions.
+    // Replay a conflicting pass in order, retaining resolved parent values.
     let misses = staged.snapshot().take_misses();
     if !misses.is_empty() {
         staged = staged.expand(misses).await?;
     }
-    let count = txs.len();
+    let proposing = refill.is_some();
     let (output, staged) = execute_ordered(
         chain_id,
         signatures,
@@ -317,13 +497,15 @@ where
         block,
         parent_eth_hash,
         txs,
-        proposing,
+        refill,
     )
     .await?;
-    let root = if count == output.included_raws.len() {
-        candidate_root
-    } else {
+    // An ordered proposer can both skip and append calls. Equal lengths
+    // alone do not identify the original transaction sequence.
+    let root = if proposing {
         trie::root(&output.included_raws, |raw| raw.as_ref(), strategy)
+    } else {
+        candidate_root
     };
     Ok((output, staged, root))
 }

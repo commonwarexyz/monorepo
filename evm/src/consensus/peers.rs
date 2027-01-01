@@ -1,9 +1,9 @@
-//! Translate finalized validator records into typed P2P peer sets.
+//! Install voting and secondary peers from the same finalized epoch.
 
 use crate::EvmError;
 use commonware_consensus::types::Epoch;
-use commonware_evm_rules::ValidatorPeer;
-use commonware_p2p::{Address, AddressableManager};
+use commonware_evm_rules::{EpochPeers, ValidatorPeer};
+use commonware_p2p::{Address, AddressableManager, TrackedPeers};
 use commonware_stream::Entry;
 use commonware_utils::{Array, ordered::Map};
 use std::net::SocketAddr;
@@ -11,7 +11,8 @@ use std::net::SocketAddr;
 /// Install an epoch's credentials or refresh its addresses after finalization.
 /// New sets arrive oldest first. A refresh can revisit any retained set
 /// and keeps every name and handshake key fixed.
-pub type PeerUpdates<N, P> = Box<dyn FnMut(Epoch, &Map<N, P>) -> Result<(), EvmError> + Send>;
+pub type PeerUpdates<N, P> =
+    Box<dyn FnMut(Epoch, &EpochPeers<N, P>) -> Result<(), EvmError> + Send>;
 
 fn address<K>(peer: &ValidatorPeer<K>) -> Address {
     if peer.ingress.ip() == peer.egress {
@@ -37,12 +38,24 @@ where
         // Overwrite changes both dialing and inbound IP filtering. The
         // immutable handshake suite only changes on a new set index.
         if tracked.is_some_and(|latest| epoch <= latest) {
-            let addresses = peers.map_values(|_, peer| address(peer));
+            let addresses = peers
+                .validators
+                .iter_pairs()
+                .chain(peers.secondaries.iter_pairs())
+                .map(|(name, peer)| (name.clone(), address(peer)))
+                .collect::<Vec<_>>();
+            let addresses = Map::try_from(addresses)
+                .map_err(|_| EvmError::Config("duplicate peer name".into()))?;
             if !manager.overwrite(addresses).accepted() {
                 return Err(EvmError::Closed);
             }
         } else {
-            let keyed = peers.map_values(|_, peer| (address(peer), peer.network_key.clone()));
+            let bind =
+                |_: &M::Name, peer: &ValidatorPeer<K>| (address(peer), peer.network_key.clone());
+            let keyed = TrackedPeers::new(
+                peers.validators.map_values(bind),
+                peers.secondaries.map_values(bind),
+            );
             if !manager.track(epoch.get(), entry.peers(keyed)).accepted() {
                 return Err(EvmError::Closed);
             }

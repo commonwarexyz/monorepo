@@ -6,7 +6,7 @@ pub(crate) use admission::decode;
 mod pending;
 
 use crate::{
-    BlockLimits, Fork, Forks, consensus::application::CachedOutcome, state::PreloadedDb,
+    BaseFee, BlockLimits, Fork, Forks, consensus::application::CachedOutcome, state::PreloadedDb,
     types::MAX_TX_BYTES,
 };
 use ahash::{AHashMap, AHashSet};
@@ -14,8 +14,11 @@ use alloy_consensus::{Header, Transaction as _, transaction::Recovered};
 use alloy_eips::eip2718::Typed2718 as _;
 use alloy_primitives::{Address, B256, Bytes, U256, U512};
 use commonware_evm_rules::{
-    AaAuthMode, CwEvmTypes, CwTxEnvelope, DEFAULT_CHAIN_ID, SigningKey, aa::verification::Verified,
-    eip1559_effective_gas_price, tx::custom_type,
+    AaAuthMode, CwEvmTypes, CwTxEnvelope, DEFAULT_CHAIN_ID, SigningKey,
+    aa::verification::Verified,
+    eip1559_effective_gas_price,
+    evm::{BASE_GAS, DATA_FLOOR_PER_BYTE},
+    tx::custom_type,
 };
 use commonware_macros::select;
 use commonware_parallel::{Sequential, Strategy};
@@ -27,7 +30,7 @@ use commonware_utils::{
 use evm2::precompiles::Precompile;
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, BinaryHeap},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
     num::NonZeroUsize,
     sync::{
         Arc, Weak,
@@ -241,7 +244,7 @@ impl Queue {
 }
 
 /// Pool entries made ineligible by this proposal's unfinalized ancestors.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Ancestors {
     pub(crate) consumed: AHashMap<QueueKey, u64>,
     pub(crate) rejected: AHashSet<B256>,
@@ -429,8 +432,8 @@ impl Mempool {
             .try_into()
             .unwrap_or_else(|_| unreachable!());
         let base_fee = match &rules {
-            Rules::Static(rules) => rules.min_base_fee,
-            Rules::Scheduled(forks) => forks.genesis().min_base_fee,
+            Rules::Static(rules) => rules.base_fee.initial(),
+            Rules::Scheduled(forks) => forks.genesis().base_fee.initial(),
         };
         Self {
             config,
@@ -451,9 +454,20 @@ impl Mempool {
         ((b[0] as usize) ^ (b[19] as usize)) & (MEMPOOL_SHARDS - 1)
     }
 
-    /// Updates the tracked base fee used by standalone admission.
+    fn standalone_fee(&self, supplied: u64) -> u64 {
+        match &self.rules {
+            Rules::Static(Fork {
+                base_fee: BaseFee::Fixed(price),
+                ..
+            }) => *price,
+            _ => supplied,
+        }
+    }
+
+    /// Update the tracked price. A standalone fixed fee takes precedence.
     pub fn set_base_fee(&self, base_fee: u64) {
-        self.base_fee.store(base_fee, Ordering::Relaxed);
+        self.base_fee
+            .store(self.standalone_fee(base_fee), Ordering::Relaxed);
     }
 
     /// Returns the current base fee tracked by the mempool.
@@ -615,6 +629,13 @@ impl Mempool {
                 "transaction length must be in 1..={MAX_TX_BYTES}"
             )));
         }
+        // Standalone insertion bypasses the EVM handler. Its gas reservation
+        // must still cover the transaction and every byte in the envelope.
+        if position.is_none()
+            && (tx.gas_limit < BASE_GAS || tx.gas_limit < size as u64 * DATA_FLOOR_PER_BYTE)
+        {
+            return Err(MempoolError::InvalidGasLimit(tx.gas_limit));
+        }
         if size > self.config.max_bytes {
             return Err(MempoolError::Full);
         }
@@ -751,13 +772,18 @@ impl Mempool {
         None
     }
 
-    /// Selects contiguous nonce prefixes in fee order within the block limits.
+    /// Select contiguous nonce prefixes at the fixed or supplied base fee.
     pub fn select_for_block(&self, limits: BlockLimits, base_fee: u64) -> Vec<Arc<PoolTx>> {
-        self.select_after(&Sequential, &Ancestors::default(), limits, base_fee)
-            .0
-            .into_iter()
-            .map(|entry| Arc::clone(&entry.tx))
-            .collect()
+        self.select_after(
+            &Sequential,
+            &Ancestors::default(),
+            limits,
+            self.standalone_fee(base_fee),
+        )
+        .0
+        .into_iter()
+        .map(|entry| Arc::clone(&entry.tx))
+        .collect()
     }
 
     /// Select from the parent's nonce prefixes. Report heads that exceed the
@@ -769,6 +795,64 @@ impl Mempool {
         limits: BlockLimits,
         base_fee: u64,
     ) -> (Vec<Arc<Queued>>, Vec<B256>) {
+        self.rank(strategy, ancestors, limits, base_fee, limits.gas(), |tx| {
+            tx.gas_limit
+        })
+    }
+
+    /// Reuse the proposal's ranked suffix until it runs out or its head
+    /// no longer fits. A fresh selection can then pick up smaller or new bids.
+    pub(crate) fn select_remaining(
+        &self,
+        strategy: &impl Strategy,
+        ancestors: &Ancestors,
+        limits: BlockLimits,
+        base_fee: u64,
+        gas_used: u64,
+        pending: &mut VecDeque<Arc<Queued>>,
+    ) -> (Vec<Arc<Queued>>, Vec<B256>) {
+        let mut gas_left = limits.gas() - gas_used;
+        let mut oversized = Vec::new();
+        if pending
+            .front()
+            .is_none_or(|head| head.tx.gas_limit > gas_left)
+        {
+            // Rank at most one block's worth of candidates. Every accepted
+            // transaction pays the base floor even after a refund.
+            let (ranked, invalid) =
+                self.rank(strategy, ancestors, limits, base_fee, gas_left, |_| {
+                    BASE_GAS
+                });
+            *pending = ranked.into();
+            oversized = invalid;
+        }
+
+        // Reserve the full signed limit before dispatching each batch.
+        let mut selected = Vec::new();
+        while let Some(head) = pending.front()
+            && head.tx.gas_limit <= gas_left
+        {
+            gas_left -= head.tx.gas_limit;
+            selected.push(pending.pop_front().expect("ranked head"));
+        }
+        (selected, oversized)
+    }
+
+    // Only a bid that exceeds the entire block budget can be retired.
+    // A bid too large for the remainder can still start the next block.
+    fn rank(
+        &self,
+        strategy: &impl Strategy,
+        ancestors: &Ancestors,
+        limits: BlockLimits,
+        base_fee: u64,
+        mut gas_left: u64,
+        reserve: impl Fn(&PoolTx) -> u64,
+    ) -> (Vec<Arc<Queued>>, Vec<B256>) {
+        if gas_left < BASE_GAS {
+            return (Vec::new(), Vec::new());
+        }
+
         // Snapshot each shard under its own lock. A single flat buffer holds
         // all its contiguous lane prefixes, including single-payment lanes.
         let shards = strategy.map_collect_vec(self.shards.as_slice(), |shard| {
@@ -785,8 +869,11 @@ impl Mempool {
                     {
                         break;
                     }
-                    if tx.gas_limit > limits.gas() || tx.raw.len() > limits.body() {
+                    if tx.gas_limit > limits.gas() {
                         oversized.push(tx.hash);
+                        break;
+                    }
+                    if tx.gas_limit > gas_left {
                         break;
                     }
                     if tx.max_fee_per_gas < u128::from(base_fee) && !entry.registration() {
@@ -820,23 +907,17 @@ impl Mempool {
             .collect::<Vec<_>>();
         strategy.sort_unstable_by(&mut lanes, |a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-        // Take one transaction per lane per round. A head that does not fit
-        // blocks its successors for the rest of this proposal.
+        // Take one transaction per lane per round. Stop each lane at
+        // the first nonce that cannot fit behind the selected prefix.
         let mut selected = Vec::new();
-        let mut gas_left = limits.gas();
-        let mut bytes_left = limits.body();
         while !lanes.is_empty() {
             lanes.retain_mut(|(_, _, queue)| {
                 let (entry, rest) = queue.split_first().expect("nonempty lane");
                 let tx = &entry.tx;
-                if tx.gas_limit > gas_left
-                    || tx.raw.len() > bytes_left
-                    || selected.len() == limits.transactions()
-                {
+                if tx.gas_limit > gas_left {
                     return false;
                 }
-                gas_left -= tx.gas_limit;
-                bytes_left -= tx.raw.len();
+                gas_left -= reserve(tx);
                 selected.push(Arc::clone(entry));
                 *queue = rest;
                 !rest.is_empty()
@@ -1193,6 +1274,41 @@ mod tests {
     }
 
     #[test]
+    fn standalone_reservations_cover_the_wire_limits() {
+        let pool = Mempool::new(MempoolConfig::default());
+        let bid = |size, gas_limit| PoolTx {
+            raw: Bytes::from(vec![TX_AA_NATIVE_TYPE; size]),
+            hash: B256::repeat_byte(1),
+            sender: Address::ZERO,
+            nonce_key: 0,
+            nonce: 0,
+            value: U256::ZERO,
+            gas_limit,
+            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: 1,
+            tx_type: TX_AA_NATIVE_TYPE,
+            authorization_hint: None,
+        };
+
+        // Both minimums hold even when the host supplies the metadata.
+        let limits = BlockLimits::new(BASE_GAS).unwrap();
+        for tx in [bid(1, BASE_GAS - 1), bid(limits.body() + 1, BASE_GAS)] {
+            let gas = tx.gas_limit;
+            assert_eq!(
+                pool.insert_validated(tx),
+                Err(MempoolError::InvalidGasLimit(gas))
+            );
+        }
+        assert_eq!(pool.status(), (0, 0));
+
+        // The largest body covered by the minimum charge fits exactly once.
+        let hash = pool.insert_validated(bid(limits.body(), BASE_GAS)).unwrap();
+        let selected = pool.select_for_block(limits, 1);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].hash, hash);
+    }
+
+    #[test]
     fn smaller_fork_reports_oversized_heads_without_removing_them() {
         let pool = Mempool::new(MempoolConfig::default());
         let sender = Address::repeat_byte(9);
@@ -1231,5 +1347,55 @@ mod tests {
         );
         assert_eq!(large.iter().map(|e| e.tx.nonce).collect::<Vec<_>>(), [0, 1]);
         assert!(oversized.is_empty());
+
+        // A bid too large for the remaining gas stays eligible. One
+        // less gas charged by the prefix lets the same bid fit exactly.
+        let refill = |charged| {
+            let (entries, oversized) = pool.select_remaining(
+                &Sequential,
+                &ancestors,
+                BlockLimits::new(90_000).unwrap(),
+                DEFAULT_BASE_FEE,
+                charged,
+                &mut VecDeque::new(),
+            );
+            assert!(oversized.is_empty());
+            entries.into_iter().map(|e| e.tx.nonce).collect::<Vec<_>>()
+        };
+        assert!(refill(25_001).is_empty());
+        assert_eq!(refill(25_000), [0]);
+
+        // The two limits total 86,000. Only the first fits in this batch.
+        // Its refund makes the second affordable without another pool scan.
+        let mut pending = VecDeque::new();
+        let mut ancestors = ancestors;
+        let next = |pending: &mut VecDeque<_>, ancestors: &Ancestors, charged| {
+            let (entries, oversized) = pool.select_remaining(
+                &Sequential,
+                ancestors,
+                BlockLimits::new(120_000).unwrap(),
+                DEFAULT_BASE_FEE,
+                charged,
+                pending,
+            );
+            assert!(oversized.is_empty());
+            entries.into_iter().map(|e| e.tx.nonce).collect::<Vec<_>>()
+        };
+        assert_eq!(next(&mut pending, &ancestors, 35_000), [0]);
+        assert_eq!(pending.len(), 1);
+        ancestors.consumed.insert((sender, 0), 1);
+
+        // A later nonce arrives between the two batches. Once the ranked
+        // suffix drains, the next scan starts at that nonce.
+        pool.insert_validated(PoolTx {
+            hash: B256::with_last_byte(3),
+            nonce: 2,
+            ..large[1].tx.as_ref().clone()
+        })
+        .unwrap();
+        assert_eq!(next(&mut pending, &ancestors, 60_000), [1]);
+        assert!(pending.is_empty());
+        ancestors.consumed.insert((sender, 0), 2);
+        assert_eq!(next(&mut pending, &ancestors, 81_000), [2]);
     }
 }

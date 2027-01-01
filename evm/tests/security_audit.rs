@@ -1188,7 +1188,7 @@ fn admin_adds_validator_66_and_rejects_an_out_of_range_index() {
     // Add the next validator within the Osaka transaction gas cap.
     let add_call = Bytes::from(
         ValidatorPeer::symmetric(new_val.clone(), ([127, 0, 0, 1], 4200).into())
-            .registration(&new_val)
+            .validator_registration(&new_val)
             .abi_encode(),
     );
     let tx_add = owner_call(
@@ -1522,7 +1522,7 @@ fn replay_reads_an_earlier_validator_registration_in_the_same_block() {
         &policy.genesis_storage().unwrap(),
     );
     let db = Arc::new(PreloadedDb::from_genesis_alloc(&alloc, Default::default()));
-    let add = peer(&second, 4002).registration(&second);
+    let add = peer(&second, 4002).validator_registration(&second);
     let read = IValidatorManager::getPeerCall {
         name: add.name.clone(),
     };
@@ -1924,7 +1924,7 @@ fn bootstrap_admin_rotates_validators_with_fn_dsa() {
 
     let add_call = Bytes::from(
         ValidatorPeer::symmetric(new_val.clone(), ([127, 0, 0, 1], 4200).into())
-            .registration(&new_val)
+            .validator_registration(&new_val)
             .abi_encode(),
     );
     let mut aa_tx = TxAaNative {

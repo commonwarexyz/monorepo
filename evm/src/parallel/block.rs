@@ -20,12 +20,19 @@ use evm2::{
     env::BlockEnv,
     evm::{
         AccountChangeRef, DatabaseRef as _, DbRef, PendingState, StateChangeSink as _,
-        StateChangeSource as _, SystemTx,
+        StateChangeSource as _, SystemTx, TxResultWithState,
     },
 };
 pub(crate) use ordered::execute_ordered;
 pub(crate) use pipeline::{Prepared, execute_staged};
 use std::{collections::BTreeMap, sync::Arc};
+
+// Only a proposer has a source of additional transactions. The selector
+// receives the cumulative gas charged by the execution so far.
+pub(crate) struct Refill<'a> {
+    pub(crate) next: &'a mut (dyn FnMut(u64) -> Vec<InputTx> + Send + 'a),
+    pub(crate) expired: &'a (dyn Fn() -> bool + Sync + 'a),
+}
 
 pub(crate) struct InputTx {
     pub(crate) raw: Bytes,
@@ -252,24 +259,14 @@ struct ParallelTxOutcome {
     sender_nonce: Option<u64>,
 }
 
-fn execute_detached(
-    batch: &mut verification::Batch<'_, impl Strategy>,
-    evm: &mut evm2::Evm<'_, CwEvmTypes>,
-    i: usize,
+fn outcome(
     input: &InputTx,
-) -> Result<(ParallelTxOutcome, PendingState), ExecutionError> {
+    detached: TxResultWithState<CwEvmTypes>,
+) -> (ParallelTxOutcome, PendingState) {
     let recovered = &input.tx;
     let sender = recovered.signer();
     let tx_type = alloy_eips::eip2718::Typed2718::ty(recovered.inner());
     let tx_gas_limit = recovered.inner().gas_limit();
-
-    let detached = batch
-        .transact(
-            evm,
-            recovered,
-            input.verified.as_deref().unwrap_or_default(),
-        )
-        .map_err(|e| ExecutionError::Invalid(format!("parallel tx {i} failed: {e}")))?;
 
     let (nonce_key, sender_nonce) = match explicit_nonce(recovered.inner()) {
         Some((key, nonce)) => (key, Some(nonce)),
@@ -282,7 +279,7 @@ fn execute_detached(
         ),
     };
 
-    Ok((
+    (
         ParallelTxOutcome {
             tx_type,
             tx_gas_limit,
@@ -296,7 +293,7 @@ fn execute_detached(
             sender_nonce,
         },
         detached.pending_state,
-    ))
+    )
 }
 
 /// Replay against the parent with the supplied epoch and state price.
@@ -445,6 +442,9 @@ fn settle(
     strategy: &impl Strategy,
 ) -> Result<Settled, ExecutionError> {
     // Assign cumulative gas before distributing the log bloom work.
+    if execution.pending() {
+        return Err(ExecutionError::Invalid("incomplete parent reads".into()));
+    }
     let (mut per_tx_results, changes, checks) = execution.finish();
     let mut extra_key_blobs = BTreeMap::new();
     let mut committed_nonces = Vec::with_capacity(per_tx_results.len());

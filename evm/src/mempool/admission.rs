@@ -155,7 +155,7 @@ fn block(
         number: U256::from(height),
         timestamp: U256::from(timestamp),
         gas_limit: U256::from(rules.block_gas_limit),
-        basefee: U256::from(base_fee.max(rules.min_base_fee)),
+        basefee: U256::from(rules.base_fee.resolve(base_fee)),
         ext: rules.environment(epoch),
         ..Default::default()
     }
@@ -1010,7 +1010,7 @@ pub(crate) fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BlockLimits, mempool::MempoolConfig, state::GenesisAccount};
+    use crate::{BaseFee, BlockLimits, mempool::MempoolConfig, state::GenesisAccount};
     use alloy_primitives::{TxKind, keccak256};
     use commonware_cryptography::Secret;
     use commonware_evm_rules::{
@@ -1343,7 +1343,7 @@ mod tests {
         };
         let upgraded = Fork {
             block_gas_limit: 50_000,
-            min_base_fee: 40,
+            base_fee: BaseFee::Eip1559 { minimum: 40 },
             state_gas_per_byte: 100,
             require_access_lists: true,
             ..genesis
@@ -1373,12 +1373,57 @@ mod tests {
     }
 
     #[test]
+    fn fixed_price_admission_uses_the_child_fork_after_a_full_parent() {
+        // A signed cap of exactly 1 gwei covers only the fixed-price child.
+        let ([wallet], db) = wallets([73]);
+        let raw = payment(&wallet, 0, 0);
+        let dynamic = Fork::default();
+        let fixed = Fork {
+            base_fee: BaseFee::Fixed(DEFAULT_BASE_FEE),
+            ..dynamic
+        };
+        let parent = Header {
+            number: dynamic.blocks_per_epoch - 1,
+            gas_limit: dynamic.block_gas_limit,
+            gas_used: dynamic.block_gas_limit,
+            base_fee_per_gas: Some(DEFAULT_BASE_FEE),
+            ..Default::default()
+        };
+        let mut forks = Forks::new(dynamic).unwrap();
+        let id = forks.schedule(1, fixed).unwrap();
+        let pool = Mempool::with_forks(
+            MempoolConfig::default(),
+            DEFAULT_CHAIN_ID,
+            forks,
+            Vec::new(),
+        );
+        assert_eq!(
+            pool.submit_raw_tx_with_db_at(raw.clone(), &db, &parent, dynamic.id()),
+            Err(MempoolError::InvalidTransaction(
+                "max fee below the block base fee".into()
+            ))
+        );
+        let hash = pool
+            .submit_raw_tx_with_db_at(raw.clone(), &db, &parent, id)
+            .unwrap();
+
+        // A standalone caller cannot override the fixed price at either step.
+        let pool = Mempool::with_rules(MempoolConfig::default(), DEFAULT_CHAIN_ID, fixed);
+        let adjusted = dynamic.base_fee.next(&parent);
+        pool.set_base_fee(adjusted);
+        assert_eq!(pool.base_fee(), DEFAULT_BASE_FEE);
+        assert_eq!(pool.submit_raw_tx_with_db(raw, &db, 0), Ok(hash));
+        let selected = pool.select_for_block(BlockLimits::default(), adjusted);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].hash, hash);
+    }
+
+    #[test]
     fn static_rules_use_their_budget_fee_and_list_requirements() {
         let ([wallet], db) = wallets([5]);
         let raw = payment(&wallet, 0, 0);
         let rules = Fork {
             block_gas_limit: 600_000,
-            min_base_fee: DEFAULT_BASE_FEE,
             ..Fork::default()
         };
         let pool = Mempool::with_rules(MempoolConfig::default(), DEFAULT_CHAIN_ID, rules);
@@ -1387,7 +1432,7 @@ mod tests {
             &Sequential,
             &Default::default(),
             BlockLimits::new(rules.block_gas_limit).unwrap(),
-            rules.min_base_fee,
+            rules.base_fee.initial(),
         );
         let [entry] = entries.as_slice() else {
             panic!("expected the admitted transaction");
@@ -1405,7 +1450,9 @@ mod tests {
             ..rules
         };
         let higher_fee = Fork {
-            min_base_fee: DEFAULT_BASE_FEE + 1,
+            base_fee: BaseFee::Eip1559 {
+                minimum: DEFAULT_BASE_FEE + 1,
+            },
             ..rules
         };
         let strict = Fork {
@@ -1446,7 +1493,7 @@ mod tests {
             number: rules.blocks_per_epoch - 1,
             gas_limit: rules.block_gas_limit,
             gas_used: rules.block_gas_limit / 2,
-            base_fee_per_gas: Some(rules.min_base_fee),
+            base_fee_per_gas: Some(rules.base_fee.initial()),
             ..Default::default()
         };
         assert_eq!(

@@ -80,6 +80,176 @@ fn choice(evm: &mut Evm<'_, CwEvmTypes>, index: u16) -> B256 {
 }
 
 #[test]
+fn secondary_registration_keeps_voting_seats_and_network_keys_distinct() {
+    let admin = Address::with_last_byte(0xa1);
+    let public = |seed| ed25519::PrivateKey::from_seed(seed).public_key();
+    let [voter, name, other, rotated] = [1, 2, 3, 4].map(public);
+    let validators = Map::try_from([(voter.clone(), peer(voter.clone(), 3001))]).unwrap();
+    let policy = AdminValidatorPolicy::new(admin, validators);
+    let mut evm = build_evm(CHAIN, block(0), database(&policy), policy.precompiles());
+    let add = |name: &ed25519::PublicKey, key: &ed25519::PublicKey| {
+        peer(key.clone(), 3002).secondary_registration(name)
+    };
+
+    // A secondary must have its own name and handshake key.
+    assert!(!registry_call(&mut evm, Address::ZERO, add(&name, &name)).is_success());
+    assert!(!registry_call(&mut evm, admin, add(&voter, &name)).is_success());
+    assert!(!registry_call(&mut evm, admin, add(&name, &voter)).is_success());
+    assert!(registry_call(&mut evm, admin, add(&name, &name)).is_success());
+    assert!(!registry_call(&mut evm, admin, add(&other, &name)).is_success());
+    let names = registry_call(&mut evm, admin, Manager::getSecondariesCall {});
+    assert_eq!(
+        Manager::getSecondariesCall::abi_decode_returns(&names.output).unwrap(),
+        [Bytes::from(name.encode())]
+    );
+    let voters = registry_call(&mut evm, admin, Manager::getValidatorsCall {});
+    assert_eq!(
+        Manager::getValidatorsCall::abi_decode_returns(&voters.output).unwrap(),
+        [Bytes::from(voter.encode())]
+    );
+
+    // A network registration cannot be used as a shortcut to leadership.
+    let id = Bytes::from(name.encode());
+    let is_secondary = Manager::isSecondaryCall { name: id.clone() };
+    let query = registry_call(&mut evm, admin, is_secondary.clone());
+    assert!(Manager::isSecondaryCall::abi_decode_returns(&query.output).unwrap());
+    let query = registry_call(
+        &mut evm,
+        admin,
+        Manager::isValidatorCall { name: id.clone() },
+    );
+    assert!(!Manager::isValidatorCall::abi_decode_returns(&query.output).unwrap());
+    let query = registry_call(
+        &mut evm,
+        admin,
+        Manager::isProposerCall { name: id.clone() },
+    );
+    assert!(!Manager::isProposerCall::abi_decode_returns(&query.output).unwrap());
+    let promote = Manager::setProposerCall {
+        name: id.clone(),
+        proposer: true,
+    };
+    assert!(!registry_call(&mut evm, admin, promote).is_success());
+    let relay = Manager::setSubmissionCall {
+        name: id.clone(),
+        host: "tx.example".into(),
+        port: 443,
+    };
+    assert!(!registry_call(&mut evm, admin, relay).is_success());
+    let query = registry_call(
+        &mut evm,
+        admin,
+        Manager::getSubmissionCall { name: id.clone() },
+    );
+    let relay = Manager::getSubmissionCall::abi_decode_returns(&query.output).unwrap();
+    assert!(relay.host.is_empty() && relay.port == 0);
+    assert!(
+        !registry_call(
+            &mut evm,
+            admin,
+            peer(other.clone(), 3003).validator_registration(&name)
+        )
+        .is_success()
+    );
+
+    // A key rotation and a bulk validator replacement obey the same uniqueness rule.
+    let rotate = |name: &ed25519::PublicKey, key: &ed25519::PublicKey| Manager::setNetworkKeyCall {
+        name: name.encode().into(),
+        networkKey: key.encode().into(),
+    };
+    assert!(!registry_call(&mut evm, admin, rotate(&voter, &name)).is_success());
+    assert!(!registry_call(&mut evm, admin, rotate(&name, &voter)).is_success());
+    assert!(registry_call(&mut evm, admin, rotate(&name, &rotated)).is_success());
+    let replace =
+        |name: &ed25519::PublicKey, key: &ed25519::PublicKey| Manager::setValidatorsCall {
+            names: name.encode().into(),
+            networkKeys: key.encode().into(),
+            endpoints: vec![peer(key.clone(), 3100).endpoint()],
+            proposers: vec![true],
+        };
+    assert!(!registry_call(&mut evm, admin, replace(&name, &other)).is_success());
+    assert!(!registry_call(&mut evm, admin, replace(&other, &rotated)).is_success());
+    assert!(registry_call(&mut evm, admin, replace(&other, &other)).is_success());
+
+    // Replacing the committee leaves the secondary reachable until removal.
+    let address = Manager::setAddressCall {
+        name: id.clone(),
+        endpoint: peer(rotated.clone(), 3101).endpoint(),
+    };
+    assert!(registry_call(&mut evm, admin, address).is_success());
+    let query = registry_call(&mut evm, admin, Manager::getPeerCall { name: id.clone() });
+    let entry = Manager::getPeerCall::abi_decode_returns(&query.output).unwrap();
+    assert_eq!(entry.networkKey.as_ref(), rotated.as_ref());
+    assert_eq!(entry.endpoint.port, 3101);
+    let remove = Manager::removeSecondaryCall { name: id };
+    assert!(!registry_call(&mut evm, Address::ZERO, remove.clone()).is_success());
+    assert!(registry_call(&mut evm, admin, remove).is_success());
+    let query = registry_call(&mut evm, admin, is_secondary);
+    assert!(!Manager::isSecondaryCall::abi_decode_returns(&query.output).unwrap());
+}
+
+#[test]
+fn secondary_cannot_register_roots_or_endorse_an_upgrade() {
+    type Tree = TreeLayout<1, 1>;
+    let admin = Address::with_last_byte(0xa1);
+    let voter = voting::IdentityKey::from_seed(15).public_key();
+    let key = voting::IdentityKey::from_seed(16);
+    let name = key.public_key();
+    let mut secondary = ValidatorPeer::secondary(name.clone(), ([127, 0, 0, 1], 3002).into());
+    let validators = Map::try_from([(voter.clone(), peer(voter.clone(), 3001))]).unwrap();
+    let policy = AdminValidatorPolicy::new(admin, validators)
+        .with_secondaries(Map::try_from([(name.clone(), secondary.clone())]).unwrap())
+        .with_wots::<Tree>();
+    let mut evm = build_evm(CHAIN, block(0), database(&policy), policy.precompiles());
+
+    // Both signatures are valid. The only seat belongs to the voter.
+    let roots =
+        EpochTree::<WotsCKeccakW512, Tree>::build([4; 32], voting::label::<Tree>(CHAIN, &name, 1))
+            .roots();
+    let record = voting::sign(&key, CHAIN, 1, roots);
+    let renewal = signed(&voting::transaction(CHAIN, GAS_LIMIT, 0, &name, &record));
+    let endorse = |epoch| {
+        signed(&signals::transaction(
+            CHAIN,
+            GAS_LIMIT,
+            0,
+            &name,
+            epoch,
+            RULES,
+            &signals::sign(&key, CHAIN, epoch, RULES),
+        ))
+    };
+    for tx in [&renewal, &endorse(0)] {
+        assert!(Check::prepare(&mut evm, tx).is_err());
+        assert!(evm.transact(tx).is_err());
+    }
+    assert_eq!(choice(&mut evm, 0), B256::ZERO);
+    let count = registry_call(&mut evm, admin, Manager::getActiveValidatorCountCall {});
+    assert_eq!(
+        Manager::getActiveValidatorCountCall::abi_decode_returns(&count.output).unwrap(),
+        U256::ONE
+    );
+
+    // Move the same identity into pending seat zero. It can now register
+    // the same roots, but only the outgoing voter can endorse in epoch zero.
+    let remove = Manager::removeSecondaryCall {
+        name: name.encode().into(),
+    };
+    assert!(registry_call(&mut evm, admin, remove).is_success());
+    secondary.proposer = true;
+    assert!(registry_call(&mut evm, admin, secondary.validator_registration(&name)).is_success());
+    let remove = Manager::removeValidatorCall {
+        name: voter.encode().into(),
+    };
+    assert!(registry_call(&mut evm, admin, remove).is_success());
+    assert!(evm.transact(&renewal).unwrap().commit().is_success());
+    assert!(evm.transact(&endorse(0)).is_err());
+    evm.set_block(block(1));
+    assert!(evm.transact(&endorse(1)).unwrap().commit().is_success());
+    assert_eq!(choice(&mut evm, 0), RULES);
+}
+
+#[test]
 fn falcon_endorsement_requires_the_active_signer_and_is_consumed_once() {
     let validator = FalconKey::<FnDsa512>::from_seed(10);
     let outsider = FalconKey::<FnDsa512>::from_seed(11);
@@ -221,7 +391,7 @@ fn slh_endorsements_follow_the_active_roster_across_pending_edits() {
     );
 
     // Replace pending seat zero. Active seat zero still belongs to its original occupant.
-    let add = peer(replacement.clone(), 3002).registration(&replacement);
+    let add = peer(replacement.clone(), 3002).validator_registration(&replacement);
     let remove = Manager::removeValidatorCall {
         name: name.encode().into(),
     };

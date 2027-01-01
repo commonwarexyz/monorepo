@@ -19,7 +19,8 @@ use commonware_consensus::simplex::marshal::ancestry;
 use commonware_cryptography::{Digested, Secret, Signer as _, Verifier as _};
 use commonware_cryptography_fn_dsa::{self as falcon, FnDsa512};
 use commonware_evm::{
-    EvmConfig, Fork, Forks, GenesisAccount, Mempool, MempoolConfig, MempoolError, NodeHandle,
+    BaseFee, EvmConfig, Fork, Forks, GenesisAccount, Mempool, MempoolConfig, MempoolError,
+    NodeHandle,
     node::StateReader,
     state::PreloadedDb,
     types::state::{account_key, storage_db_key, storage_value_u256},
@@ -542,7 +543,7 @@ fn native_accounts_are_selected_by_the_host_revision() {
 
 fn rules() -> Fork {
     Fork {
-        min_base_fee: BASE_FEE,
+        base_fee: BaseFee::Eip1559 { minimum: BASE_FEE },
         extension: Some(EXTENSION),
         require_access_lists: true,
         ..Fork::default()

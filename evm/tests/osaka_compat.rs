@@ -41,15 +41,15 @@ use commonware_cryptography::{
 use commonware_cryptography_keccak::Keccak256;
 use commonware_cryptography_wots_c::{TreeLayout, consensus::EpochCommitment};
 use commonware_evm::{
-    BlockLimits, Bootstrap, ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmError, EvmNode,
-    FinalizedBlock, Fork, Forks, GenesisAccount, Mempool, MempoolConfig, MempoolError, NodeHandle,
-    OrchestratorConfig, OutboxEvent, PoolTx, SchemeBuilder, ValidatorNetwork, WotsCPreset,
-    channels,
+    BaseFee, BlockLimits, Bootstrap, ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmError,
+    EvmNode, FinalizedBlock, Fork, Forks, GenesisAccount, Mempool, MempoolConfig, MempoolError,
+    NodeHandle, OrchestratorConfig, OutboxEvent, PoolTx, SchemeBuilder, ValidatorNetwork,
+    WotsCPreset, channels,
     consensus::wots,
     lookup_peers, max_p2p_message_size,
     rules::{
         ACCOUNT_MANAGER_ADDRESS, AdminValidatorPolicy, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID,
-        EIP2935_HISTORY_ADDRESS, FeePolicy, IValidatorManager, StakingPolicy as _,
+        EIP2935_HISTORY_ADDRESS, EpochPeers, FeePolicy, IValidatorManager, StakingPolicy as _,
         StaticCommitteePolicy, Submission, VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
         compute_state_root,
         staking::{signals, voting},
@@ -62,12 +62,12 @@ use commonware_evm::{
 };
 use commonware_glue::stateful::{Application as _, Input, db::DatabaseSet as _};
 use commonware_p2p::{
-    Manager as _, Provider as _,
+    Manager as _, Provider as _, Recipients,
     simulated::{Config as SimNetConfig, Link, Network},
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock as _, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock as _, IoBuf, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_storage::{merkle::mmr, qmdb::sync};
 use commonware_utils::{
@@ -793,7 +793,7 @@ fn bootstrap_rejects_incomplete_history_and_conflicting_genesis_keys() {
             )
             .with_bootstrap(Bootstrap {
                 epoch: Epoch::new(1),
-                validators: genesis.clone(),
+                current: EpochPeers::new(genesis.clone()),
                 previous,
             })
         };
@@ -807,13 +807,13 @@ fn bootstrap_rejects_incomplete_history_and_conflicting_genesis_keys() {
         let different = genesis.map_values(|_, peer| {
             ValidatorPeer::symmetric(ed25519::PrivateKey::from_seed(2).public_key(), peer.ingress)
         });
-        let result = build(vec![different])
+        let result = build(vec![EpochPeers::new(different)])
             .build_components(&context, cache.clone())
             .await;
         assert!(matches!(result, Err(EvmError::Policy(_))));
 
         // Restoring the original key makes the checkpoint valid.
-        build(vec![genesis.clone()])
+        build(vec![EpochPeers::new(genesis.clone())])
             .build_components(&context, cache)
             .await
             .unwrap();
@@ -892,6 +892,7 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
     };
     let upgrade = Fork {
         block_gas_limit: 8_000_000,
+        base_fee: BaseFee::Fixed(DEFAULT_BASE_FEE / 2),
         ..initial
     };
     let mut forks = Forks::new(initial).unwrap();
@@ -948,8 +949,15 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
             .encode_2718()
         })
         .collect::<Vec<_>>();
+    // A sixth name receives a handshake key without a voting seat.
+    let secondary = wots::IdentityKey::from_seed(6).public_key();
+    let observer = ValidatorPeer::secondary(
+        wots::IdentityKey::from_seed(26).public_key(),
+        ([127, 0, 0, 1], 4105).into(),
+    );
     let calls = [
-        entries[4].1.registration(&names[4]).abi_encode(),
+        observer.secondary_registration(&secondary).abi_encode(),
+        entries[4].1.validator_registration(&names[4]).abi_encode(),
         IValidatorManager::setNetworkKeyCall {
             name: Bytes::copy_from_slice(names[0].as_ref()),
             networkKey: Bytes::copy_from_slice(rotated.as_ref()),
@@ -966,14 +974,26 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
             port: 8443,
         }
         .abi_encode(),
+        IValidatorManager::setProposerCall {
+            name: Bytes::copy_from_slice(names[0].as_ref()),
+            proposer: false,
+        }
+        .abi_encode(),
         IValidatorManager::scheduleUpgradeCall {
             epoch: 3,
             rules: revision,
         }
         .abi_encode(),
     ];
+    let secondaries = Map::try_from([(secondary.clone(), observer)]).unwrap();
     entries[0].1.network_key = rotated;
+    entries[0].1.proposer = false;
+    entries[0].1.submission = None;
     let active = Map::try_from(entries.clone()).unwrap();
+    let leaders = active
+        .iter()
+        .filter(|&name| name != &names[0])
+        .collect::<Vec<_>>();
     let mut third = active.clone();
     third.get_value_mut(&names[4]).unwrap().voting_roots = Some(third_keys);
     let mut fourth = active.clone();
@@ -1027,7 +1047,7 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
             max_size: max_p2p_message_size::<Preset>(5, forks.limits()).unwrap(),
             disconnect_on_block: true,
             tracked_peer_sets: NZUsize!(4),
-            max_peers_per_set: NZUsize!(5),
+            max_peers_per_set: NZUsize!(6),
         },
     );
     network.start();
@@ -1060,14 +1080,31 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
         let mut lookup = lookup_peers(manager.clone(), SimulatedEntry);
         let history = Arc::new(Mutex::new(Vec::new()));
         events.push(history.clone());
+
+        // The secondary never connects. Observe requests before the network
+        // drops them so a successful retry cannot hide the wrong destination.
+        let register = async |channel| {
+            let (sender, receiver) = ctrl.register(channel, quota).await.unwrap();
+            let secondary = secondary.clone();
+            let (sender, _) =
+                sender.split_with(move |_, to: &Recipients<wots::Identity>, _: &IoBuf| {
+                    if channel == channels::QMDB_SYNC
+                        && let Recipients::One(peer) = to
+                    {
+                        assert_ne!(peer, &secondary, "state sync requested from secondary");
+                    }
+                    Some(to.clone())
+                });
+            (sender, receiver)
+        };
         let network = ValidatorNetwork {
-            votes: ctrl.register(channels::VOTES, quota).await.unwrap(),
-            certificates: ctrl.register(channels::CERTIFICATES, quota).await.unwrap(),
-            resolver: ctrl.register(channels::RESOLVER, quota).await.unwrap(),
-            backfill: ctrl.register(channels::BACKFILL, quota).await.unwrap(),
-            broadcast: ctrl.register(channels::BROADCAST, quota).await.unwrap(),
-            qmdb_sync: ctrl.register(channels::QMDB_SYNC, quota).await.unwrap(),
-            probe: ctrl.register(channels::PROBE, quota).await.unwrap(),
+            votes: register(channels::VOTES).await,
+            certificates: register(channels::CERTIFICATES).await,
+            resolver: register(channels::RESOLVER).await,
+            backfill: register(channels::BACKFILL).await,
+            broadcast: register(channels::BROADCAST).await,
+            qmdb_sync: register(channels::QMDB_SYNC).await,
+            probe: register(channels::PROBE).await,
             peer_provider: manager,
             blocker: ctrl,
             on_peers: Some(Box::new(move |epoch, peers| {
@@ -1116,7 +1153,7 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
                 }
             }
 
-            // The live relay changes before the new voter can join the committee.
+            // The outgoing proposer keeps the updated relay through epoch two.
             while nodes.iter().any(|n| n.finalized_height() < 2 * EPOCH + 10) {
                 context.sleep(Duration::from_millis(10)).await;
             }
@@ -1162,9 +1199,13 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
             for peers in checkpoint
                 .previous
                 .iter_mut()
-                .chain([&mut checkpoint.validators])
+                .chain([&mut checkpoint.current])
             {
-                for (_, peer) in peers.iter_pairs_mut() {
+                for (_, peer) in peers
+                    .validators
+                    .iter_pairs_mut()
+                    .chain(peers.secondaries.iter_pairs_mut())
+                {
                     peer.ingress.set_port(4099);
                 }
             }
@@ -1219,7 +1260,15 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
                     revision
                 };
                 assert_eq!(block.header.gas_limit, active.block_gas_limit);
+                assert_eq!(
+                    block.header.base_fee_per_gas,
+                    Some(active.base_fee.initial())
+                );
                 assert_eq!(block.next_fork, next);
+                if block.epoch >= 3 {
+                    let index = (block.epoch + block.view) as usize % leaders.len();
+                    assert_eq!(block.leader.as_ref(), leaders[index].as_ref());
+                }
                 if restart.is_none() && i < boundary.len() {
                     if block.number() == 3 * EPOCH - 1 {
                         boundary[i][0] = true;
@@ -1277,19 +1326,28 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
         for changes in &events[..4] {
             let changes = changes.lock();
             for epoch in 0..=2 {
-                assert!(changes.contains(&(epoch, genesis.clone())));
-                assert!(changes.contains(&(epoch, updated.clone())));
+                assert!(changes.contains(&(epoch, EpochPeers::new(genesis.clone()))));
+                assert!(changes.contains(&(epoch, EpochPeers::new(updated.clone()))));
             }
-            assert!(changes.contains(&(3, third.clone())));
-            assert!(changes.contains(&(4, fourth.clone())));
+            for (epoch, validators) in [(3, &third), (4, &fourth)] {
+                assert!(changes.contains(&(
+                    epoch,
+                    EpochPeers {
+                        validators: validators.clone(),
+                        secondaries: secondaries.clone(),
+                    }
+                )));
+            }
         }
         let updates = events[4].lock();
         for (i, (epoch, peers)) in updates[..4].iter().enumerate() {
             assert_eq!(*epoch, i as u64);
             assert!(
                 peers
+                    .validators
                     .values()
                     .iter()
+                    .chain(peers.secondaries.values())
                     .all(|peer| peer.ingress.port() == 4099)
             );
         }
@@ -1316,10 +1374,8 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
         assert_eq!(routes.genesis, node.state().genesis_hash());
         assert_eq!(routes.chain_id, DEFAULT_CHAIN_ID);
         assert!(routes.view > 0);
-        assert_eq!(
-            u64::from(routes.leader),
-            (current + routes.view) % active.len() as u64
-        );
+        let leader = leaders[(current + routes.view) as usize % leaders.len()];
+        assert_eq!(active.get(routes.leader as usize), Some(leader));
         assert_eq!(
             routes.validators,
             active
@@ -1361,12 +1417,23 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
                 4 => &fourth,
                 _ => &active,
             };
-            assert_eq!(&tracked.unwrap().primary, expected.keys());
-            let resolved = policy.validators(epoch, &snapshot).await.unwrap();
-            assert_eq!(&resolved, expected);
+            let tracked = tracked.unwrap();
+            let resolved = policy.peers(epoch, &snapshot).await.unwrap();
+            assert_eq!(&tracked.primary, expected.keys());
+            assert_eq!(&resolved.validators, expected);
+            assert_eq!(
+                &policy.validators(epoch, &snapshot).await.unwrap(),
+                expected
+            );
+            if epoch < 3 {
+                assert!(tracked.secondary.is_empty() && resolved.secondaries.is_empty());
+            } else {
+                assert_eq!(&tracked.secondary, secondaries.keys());
+                assert_eq!(resolved.secondaries, secondaries);
+            }
             let updates = updates.lock();
             let (_, last) = updates.iter().rev().find(|(e, _)| *e == epoch).unwrap();
-            assert_eq!(last, expected);
+            assert_eq!(last, &resolved);
         }
     }
     height

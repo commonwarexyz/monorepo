@@ -12,10 +12,16 @@
 //! Cached values carry no journal locations. QMDB resolves those
 //! from the batches supplied for each block.
 
-use super::{PreloadedDb, staged::record};
-use crate::types::{AccountRecord, StateDiff};
+use super::{EvmUnmerkleized, PreloadedDb, StateMisses, map_batch_err, staged::record};
+use crate::types::{
+    AccountRecord, StateDiff,
+    state::{account_key, code_hash_key, storage_db_keys, storage_value_u256},
+};
 use alloy_primitives::{Address, B256, Bytes, U256};
-use commonware_parallel::Strategy;
+use commonware_glue::stateful::ExecutionError;
+use commonware_parallel::{Sequential, Strategy};
+use commonware_runtime::Spawner;
+use commonware_storage::Context;
 use evm2::bytecode::Bytecode;
 use std::sync::Arc;
 
@@ -32,6 +38,60 @@ impl Image {
             .block_hashes
             .retain(|&h, _| h >= height.saturating_sub(256) && h < height);
         self.db.block_hashes.insert(height - 1, hash);
+    }
+
+    /// Fill only gaps in this parent. The caller supplies its exact fork.
+    pub(crate) async fn load<E: Context + Spawner, S: Strategy>(
+        &mut self,
+        batches: &EvmUnmerkleized<E, S>,
+        misses: StateMisses,
+    ) -> Result<(), ExecutionError> {
+        // Only the application of an execution diff can change a known value.
+        let addresses: Vec<_> = misses.accounts.iter().copied().map(account_key).collect();
+        let slots = storage_db_keys(misses.storage.iter().copied(), &Sequential);
+        let codes: Vec<_> = misses.codes.iter().copied().map(code_hash_key).collect();
+        let (accounts, storage, code) = futures::try_join!(
+            async {
+                if addresses.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    batches.0.get_many(&addresses).await
+                }
+            },
+            async {
+                if slots.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    batches.1.get_many(&slots).await
+                }
+            },
+            async {
+                if codes.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    batches.2.get_many(&codes).await
+                }
+            },
+        )
+        .map_err(map_batch_err)?;
+
+        // Cache explicit zeros and absences so a suspended read always resumes.
+        self.db
+            .accounts
+            .extend(misses.accounts.into_iter().zip(accounts));
+        for ((address, slot), value) in misses.storage.into_iter().zip(storage) {
+            self.db.insert_storage(
+                address,
+                slot,
+                value.as_ref().map_or(U256::ZERO, storage_value_u256),
+            );
+        }
+        for (hash, value) in misses.codes.into_iter().zip(code) {
+            self.code_bytes += self.db.cache_code(hash, || {
+                Bytecode::new_legacy(value.map_or_else(Bytes::new, |code| code.0))
+            });
+        }
+        Ok(())
     }
 
     /// Incorporate cold reads and advance them to the executed state.

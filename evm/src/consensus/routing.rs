@@ -29,8 +29,8 @@ use commonware_evm_rules::StakingPolicy;
 use commonware_utils::{Array, channel::ring, ordered::Map, sync::Mutex};
 use std::sync::{Arc, Weak};
 
-/// The next proposal view and the active roster in unshuffled election order.
-/// Missing endpoints retain their positions in the rotation.
+/// The next proposal view and the active roster in voting order.
+/// Vote-only seats and proposers without a relay have no endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "submission", derive(serde::Serialize))]
 pub struct Routes {
@@ -62,7 +62,12 @@ impl Routes {
         self.validators = peers
             .values()
             .iter()
-            .map(|peer| P::submission(peer).map(|s| (s.host().to_owned(), s.port())))
+            .map(|peer| {
+                if !P::is_proposer(peer) {
+                    return None;
+                }
+                P::submission(peer).map(|s| (s.host().to_owned(), s.port()))
+            })
             .collect();
     }
 

@@ -26,7 +26,7 @@ use bytes::Bytes;
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::certificate::Provider as _;
 use commonware_evm_rules::{
-    DEFAULT_CHAIN_ID, PEER_HISTORY, PolicyError, StakingPolicy, StateSnapshot,
+    DEFAULT_CHAIN_ID, EpochPeers, PEER_HISTORY, PolicyError, StakingPolicy, StateSnapshot,
 };
 use commonware_p2p::{Blocker, Provider, Receiver, Sender};
 use commonware_parallel::Strategy;
@@ -80,19 +80,19 @@ impl Default for EvmConfig {
 /// The chain's genesis allocation and the committee resolved from that allocation.
 pub(crate) struct Genesis<N, Peer> {
     pub(crate) alloc: BTreeMap<Address, GenesisAccount>,
-    pub(crate) validators: Map<N, Peer>,
+    pub(crate) peers: EpochPeers<N, Peer>,
 }
 
-/// Peer sets from a single trusted checkpoint. Only the newest set votes
-/// at the checkpoint epoch and answers the initial probe.
+/// Peer sets from a single trusted checkpoint. Only the current validators
+/// vote at the checkpoint epoch and answer the initial probe.
 #[derive(Clone, Debug)]
 pub struct Bootstrap<N, Peer> {
     /// The oldest epoch from which a finalization may be accepted.
     pub epoch: Epoch,
-    /// The committee to solicit for a recent finalization.
-    pub validators: Map<N, Peer>,
+    /// The voting committee and secondary peers at the checkpoint.
+    pub current: EpochPeers<N, Peer>,
     /// The preceding peer sets, oldest first, back to genesis or the retention limit.
-    pub previous: Vec<Map<N, Peer>>,
+    pub previous: Vec<EpochPeers<N, Peer>>,
 }
 
 impl<N: Array, Peer> Bootstrap<N, Peer> {
@@ -104,12 +104,12 @@ impl<N: Array, Peer> Bootstrap<N, Peer> {
     ) -> Result<Self, PolicyError> {
         let mut previous = Vec::new();
         for e in Self::previous_epochs(epoch) {
-            previous.push(policy.validators(e, state).await?);
+            previous.push(policy.peers(e, state).await?);
         }
-        let validators = policy.validators(epoch.get(), state).await?;
+        let current = policy.peers(epoch.get(), state).await?;
         Ok(Self {
             epoch,
-            validators,
+            current,
             previous,
         })
     }
@@ -118,11 +118,11 @@ impl<N: Array, Peer> Bootstrap<N, Peer> {
         epoch.get().saturating_sub(PEER_HISTORY as u64 - 1)..epoch.get()
     }
 
-    pub(crate) fn sets(&self) -> impl Iterator<Item = (Epoch, &Map<N, Peer>)> {
+    pub(crate) fn sets(&self) -> impl Iterator<Item = (Epoch, &EpochPeers<N, Peer>)> {
         Self::previous_epochs(self.epoch)
             .map(Epoch::new)
             .zip(&self.previous)
-            .chain(std::iter::once((self.epoch, &self.validators)))
+            .chain(std::iter::once((self.epoch, &self.current)))
     }
 
     pub(crate) fn install(
@@ -299,8 +299,8 @@ where
         // All consumers, including the coding configuration, use this snapshot.
         let slots = self.staking.genesis_storage()?;
         let alloc = build_genesis_alloc(&self.config.genesis_alloc, &system, &slots);
-        let validators = self.staking.validators(0, &GenesisSnapshot(&alloc)).await?;
-        Ok(Genesis { alloc, validators })
+        let peers = self.staking.peers(0, &GenesisSnapshot(&alloc)).await?;
+        Ok(Genesis { alloc, peers })
     }
 
     fn assemble<E, F: BlockFormat<SB::Name>>(
@@ -317,11 +317,11 @@ where
     {
         // Size the codec from the chain configuration before spawning any actors.
         let limits = self.config.forks.limits();
-        if !F::supports(genesis.validators.len())
+        if !F::supports(genesis.peers.validators.len())
             || self
                 .bootstrap
                 .as_ref()
-                .is_some_and(|b| !F::supports(b.validators.len()))
+                .is_some_and(|b| !F::supports(b.current.validators.len()))
             || self
                 .trusted_committees
                 .iter()
@@ -331,7 +331,7 @@ where
                 "unsupported committee size for block delivery".into(),
             ));
         }
-        max_p2p_message_size::<SB>(genesis.validators.len() as u32, limits)?;
+        max_p2p_message_size::<SB>(genesis.peers.validators.len() as u32, limits)?;
 
         // The genesis verifier always comes from the policy. Later verifiers
         // can be provisioned to authenticate replies newer than the peer set.
@@ -346,7 +346,7 @@ where
         };
         let initial_scheme = self
             .scheme_builder
-            .verifier(&committee(Epoch::zero(), &genesis.validators))?;
+            .verifier(&committee(Epoch::zero(), &genesis.peers.validators))?;
         let unbounded_cfg =
             <SB::Scheme as commonware_cryptography::certificate::UnboundedCodec>::certificate_codec_config_unbounded();
         let provider = DynamicProvider::new(Epoch::zero(), initial_scheme, unbounded_cfg);
@@ -356,10 +356,12 @@ where
                 return Err(EvmError::Config("incomplete bootstrap peer history".into()));
             }
             for (epoch, peers) in bootstrap.sets() {
-                let known = (epoch == Epoch::zero()).then_some(&genesis.validators);
+                let known = (epoch == Epoch::zero()).then_some(&genesis.peers);
                 self.staking.validate_bootstrap(peers, known)?;
                 if epoch != Epoch::zero() {
-                    let scheme = self.scheme_builder.verifier(&committee(epoch, peers))?;
+                    let scheme = self
+                        .scheme_builder
+                        .verifier(&committee(epoch, &peers.validators))?;
                     provider.register(epoch, scheme);
                 }
             }
@@ -372,10 +374,12 @@ where
                     "expected a distinct verifier after the bootstrap epoch".into(),
                 ));
             }
+            let peers = EpochPeers::new(peers);
             self.staking.validate_bootstrap(&peers, None)?;
             provider.register(
                 epoch,
-                self.scheme_builder.verifier(&committee(epoch, &peers))?,
+                self.scheme_builder
+                    .verifier(&committee(epoch, &peers.validators))?,
             );
         }
 
@@ -457,7 +461,7 @@ where
         let strategy = self.strategy.clone();
         // The delivery format is fixed for the chain. Small committees have
         // no fault budget for erasure coding.
-        if genesis.validators.len() >= <Coded as BlockFormat<SB::Name>>::MIN_VALIDATORS {
+        if genesis.peers.validators.len() >= <Coded as BlockFormat<SB::Name>>::MIN_VALIDATORS {
             let built = self.assemble::<E, Coded>(&context, page_cache.clone(), genesis)?;
             Box::pin(start_coded(
                 context,

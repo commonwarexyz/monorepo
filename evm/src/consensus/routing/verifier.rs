@@ -1,7 +1,10 @@
 use super::{Routes, next_view};
 use crate::{
     EvmError, Forks,
-    consensus::{Committee, OrchestratorConfig, SchemeBuilder, orchestrator::Schedule},
+    consensus::{
+        Committee, OrchestratorConfig, SchemeBuilder,
+        orchestrator::{Schedule, proposers},
+    },
     types::block::{BlockFormat, Whole},
 };
 use alloy_consensus::Header;
@@ -63,10 +66,7 @@ where
         // The verifier and elector must index the same seats as the relay list.
         let committee = Committee::from_peers::<P>(chain_id, epoch, &peers);
         let verifier = preset.verifier(&committee)?;
-        if verifier.participants() != peers.keys() {
-            return Err(EvmError::Config("voting roster mismatch".into()));
-        }
-        let schedule = OrchestratorConfig::default().schedule(&fork);
+        let schedule = OrchestratorConfig::default().schedule::<_, P>(&fork, &peers, &verifier)?;
         let elector = Config::<B::Scheme>::build(schedule, peers.keys());
         let mut routes = Routes {
             chain_id,
@@ -120,7 +120,9 @@ where
             .await?;
         } else {
             let peers = policy.validators(epoch.get(), state).await?;
-            if peers.keys() != self.verifier.participants() {
+            if peers.keys() != self.verifier.participants()
+                || proposers::<_, P>(&peers) != self.elector.proposers
+            {
                 return Err(EvmError::Config("committee changed within epoch".into()));
             }
             self.routes

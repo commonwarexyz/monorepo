@@ -12,14 +12,56 @@ use crate::{
     BlockLimits, EvmError,
     types::{DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_TERM_LENGTH},
 };
+use alloy_consensus::Header;
 use alloy_primitives::{B256, keccak256};
 use commonware_consensus::types::{Epoch, EpochInfo, Epocher, Height};
 use commonware_evm_rules::{
     CwBlockEnv, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, FeePolicy, PolicyError, StakingPolicy,
-    StateSnapshot,
+    StateSnapshot, eip1559_next_base_fee,
 };
 use commonware_utils::Array;
 use std::{collections::BTreeMap, sync::Arc};
+
+/// Price per gas in wei, before any priority fee. The child's fork sets
+/// the price even when its parent used a different rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseFee {
+    /// Adjust the parent's price according to gas usage.
+    Eip1559 {
+        /// Initial price and lower bound on subsequent prices.
+        minimum: u64,
+    },
+    /// Charge the same base fee at every height in this fork.
+    Fixed(u64),
+}
+
+impl Default for BaseFee {
+    fn default() -> Self {
+        Self::Eip1559 {
+            minimum: DEFAULT_BASE_FEE,
+        }
+    }
+}
+
+impl BaseFee {
+    /// Price in the genesis header.
+    pub fn initial(self) -> u64 {
+        self.resolve(0)
+    }
+
+    /// Price in the child of `parent`.
+    pub fn next(self, parent: &Header) -> u64 {
+        self.resolve(eip1559_next_base_fee(parent, 0))
+    }
+
+    // Admission can cache the parent's adjustment before it knows the child fork.
+    pub(crate) fn resolve(self, adjusted: u64) -> u64 {
+        match self {
+            Self::Eip1559 { minimum } => adjusted.max(minimum),
+            Self::Fixed(price) => price,
+        }
+    }
+}
 
 /// Chain rules in effect for an entire epoch. Worker counts, cache sizes and
 /// other local choices stay in [crate::EvmConfig].
@@ -38,8 +80,8 @@ pub struct Fork {
     pub max_timestamp_drift_secs: u64,
     /// Gas available to an entire block.
     pub block_gas_limit: u64,
-    /// Lowest base fee per gas, in wei.
-    pub min_base_fee: u64,
+    /// Base fee charged per unit of gas.
+    pub base_fee: BaseFee,
     /// Destination of transaction tips.
     pub fee_policy: FeePolicy,
     /// Gas per byte of new state. Zero keeps Osaka pricing.
@@ -59,7 +101,7 @@ impl Default for Fork {
             rotate_epoch_leader: true,
             max_timestamp_drift_secs: 2,
             block_gas_limit: DEFAULT_BLOCK_GAS_LIMIT,
-            min_base_fee: DEFAULT_BASE_FEE,
+            base_fee: BaseFee::default(),
             fee_policy: FeePolicy::default(),
             state_gas_per_byte: 0,
             require_access_lists: false,
@@ -79,9 +121,13 @@ impl Fork {
         bytes.push(self.rotate_epoch_leader.into());
         bytes.extend_from_slice(&self.max_timestamp_drift_secs.to_be_bytes());
         bytes.extend_from_slice(&self.block_gas_limit.to_be_bytes());
-        bytes.extend_from_slice(&self.min_base_fee.to_be_bytes());
+        bytes.extend_from_slice(&self.base_fee.initial().to_be_bytes());
         bytes.extend_from_slice(&self.state_gas_per_byte.to_be_bytes());
-        bytes.push(self.require_access_lists.into());
+
+        //   bit 1            bit 0
+        //   fixed base fee   required access list
+        let fixed = matches!(self.base_fee, BaseFee::Fixed(_));
+        bytes.push(u8::from(self.require_access_lists) | (u8::from(fixed) << 1));
         match self.fee_policy {
             FeePolicy::Eip1559CoinbaseEndOfBlock => bytes.push(0),
             FeePolicy::Eip1559TreasuryEndOfBlock(address) => {
@@ -291,6 +337,29 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn the_child_selects_the_base_fee_after_a_full_block() {
+        let mut parent = Header {
+            base_fee_per_gas: Some(DEFAULT_BASE_FEE),
+            gas_limit: DEFAULT_BLOCK_GAS_LIMIT,
+            gas_used: DEFAULT_BLOCK_GAS_LIMIT,
+            ..Default::default()
+        };
+        let dynamic = Fork::default().base_fee;
+        let fixed = BaseFee::Fixed(DEFAULT_BASE_FEE);
+        assert_eq!(dynamic.initial(), DEFAULT_BASE_FEE);
+        assert_eq!(dynamic.next(&parent), 1_125_000_000);
+        assert_eq!(fixed.next(&parent), DEFAULT_BASE_FEE);
+
+        // Enter the fixed fork below the previous price, then return to EIP-1559.
+        parent.base_fee_per_gas = Some(2 * DEFAULT_BASE_FEE);
+        assert_eq!(fixed.next(&parent), DEFAULT_BASE_FEE);
+        parent.base_fee_per_gas = Some(fixed.next(&parent));
+        assert_eq!(dynamic.next(&parent), 1_125_000_000);
+        parent.gas_used = 0;
+        assert_eq!(dynamic.next(&parent), DEFAULT_BASE_FEE);
+    }
+
+    #[test]
     fn fork_id_binds_each_rule_and_the_host_revision() {
         let base = Fork::default();
         let extension = Extension {
@@ -325,7 +394,22 @@ mod tests {
                 ..base
             },
             Fork {
-                min_base_fee: base.min_base_fee + 1,
+                base_fee: BaseFee::Eip1559 {
+                    minimum: DEFAULT_BASE_FEE + 1,
+                },
+                ..base
+            },
+            Fork {
+                base_fee: BaseFee::Fixed(DEFAULT_BASE_FEE),
+                ..base
+            },
+            Fork {
+                base_fee: BaseFee::Fixed(DEFAULT_BASE_FEE + 1),
+                ..base
+            },
+            Fork {
+                base_fee: BaseFee::Fixed(DEFAULT_BASE_FEE),
+                require_access_lists: true,
                 ..base
             },
             Fork {

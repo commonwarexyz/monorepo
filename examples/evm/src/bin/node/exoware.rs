@@ -1,12 +1,12 @@
-//! Publish finalized blocks to Exoware. Only submission and indexed reads use RPC.
-//! Transaction execution and signature checks belong to the Commonware validator.
+//! Publish the registered secondary's finalized blocks to Exoware.
+//! RPC forwards signed transactions to the proposer and serves indexed reads.
 
-use super::{BOB, Local};
+use super::{BOB, Local, SecondaryGenesis};
 use alloy_consensus::{Eip658Value, Header};
-use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy_primitives::{B256, Bytes, U256, keccak256};
 use anyhow::{Context as _, Result, ensure};
 use commonware_evm::{
-    FinalizedBlock, GenesisAccount,
+    FinalizedBlock,
     rules::{TxAaNative, eip1559_effective_gas_price, tx::TX_AA_NATIVE_TYPE},
 };
 use exoware_evm::{
@@ -22,13 +22,12 @@ use exoware_sdk::{
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     num::NonZeroUsize,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
-// There is one validator in this process. Every RPC request submits to its pool once.
+// Each submission goes directly to the local proposer.
 impl RpcExtensions for Local {
     fn supports_submit(&self) -> bool {
         true
@@ -88,11 +87,11 @@ impl History {
     pub(super) async fn open(
         url: &str,
         chain_id: u64,
-        header: &Header,
-        alloc: &BTreeMap<Address, GenesisAccount>,
+        genesis: SecondaryGenesis,
         local: Local,
     ) -> Result<Self> {
         // Each fresh wallet changes the genesis hash and selects a separate Store namespace.
+        let SecondaryGenesis { header, alloc } = genesis;
         let chain = ChainIdentity::new(chain_id, header.hash_slow());
         let prefix = format!("evm/{:x}/", chain.genesis);
         Reader::check_transport(
@@ -115,15 +114,15 @@ impl History {
         let mut batch = StoreWriteBatch::new();
         let writer = Writer::create(space, chain, &mut batch).await?;
         let alloc = alloc
-            .iter()
-            .map(|(&address, a)| {
+            .into_iter()
+            .map(|(address, a)| {
                 (
                     address,
                     exoware_evm::GenesisAccount {
                         balance: a.balance,
                         nonce: a.nonce,
-                        code: a.code.clone(),
-                        storage: a.storage.clone(),
+                        code: a.code,
+                        storage: a.storage,
                     },
                 )
             })
@@ -139,7 +138,7 @@ impl History {
         };
         let genesis = PreparedBlock::with_codec(
             &CustomBlockInput {
-                header,
+                header: &header,
                 hash: chain.genesis,
                 transactions: &[],
                 senders: &[],

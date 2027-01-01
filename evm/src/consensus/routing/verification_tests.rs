@@ -28,7 +28,11 @@ fn header(number: u64, epoch: u64, view: u64) -> Header {
     }
 }
 
-fn registry(presets: &[Ed25519Preset], port: u16) -> (Policy, BTreeMap<Address, GenesisAccount>) {
+fn registry(
+    presets: &[Ed25519Preset],
+    port: u16,
+    proposers: &[usize],
+) -> (Policy, BTreeMap<Address, GenesisAccount>) {
     let mut names: Vec<_> = presets.iter().map(SchemeBuilder::name).collect();
     names.sort();
     let peers = names
@@ -37,13 +41,17 @@ fn registry(presets: &[Ed25519Preset], port: u16) -> (Policy, BTreeMap<Address, 
         .map(|(i, name)| {
             let mut peer =
                 ValidatorPeer::symmetric(name.clone(), (Ipv4Addr::LOCALHOST, 1234).into());
-            if i != 0 {
+            peer.proposer = proposers.contains(&i);
+            if peer.proposer && i != 0 {
                 peer.submission = Some(Submission::new("relay.example", port + i as u16).unwrap());
             }
             (name, peer)
         })
         .collect::<Vec<_>>();
-    let policy = Policy::new(Address::ZERO, Map::try_from(peers).unwrap());
+    let observer = ed25519::PrivateKey::from_seed(9).public_key();
+    let secondary = ValidatorPeer::secondary(observer.clone(), (Ipv4Addr::LOCALHOST, 1235).into());
+    let policy = Policy::new(Address::ZERO, Map::try_from(peers).unwrap())
+        .with_secondaries(Map::try_from([(observer, secondary)]).unwrap());
     let alloc = build_genesis_alloc(
         &BTreeMap::new(),
         &policy.system_accounts(),
@@ -73,14 +81,18 @@ fn nullify(signers: &[Scheme], epoch: u64, view: u64) -> Bytes {
 #[test]
 fn certificates_and_finalized_state_advance_independently() {
     deterministic::Runner::default().start(|_| async move {
-        // Read the roster from registry storage with an observer outside the committee.
+        // The observer has a handshake record but no voting seat.
         let presets: Vec<_> = (1..=4)
             .map(|i| Ed25519Preset::new(ed25519::PrivateKey::from_seed(i)))
             .collect();
         let observer = Ed25519Preset::new(ed25519::PrivateKey::from_seed(9));
-        let (policy, alloc) = registry(&presets, 3000);
+        let (policy, alloc) = registry(&presets, 3000, &[0, 1, 2, 3]);
         let state = GenesisSnapshot(&alloc);
         let peers = policy.validators(0, &state).await.unwrap();
+        let network = policy.peers(0, &state).await.unwrap();
+        assert_eq!(network.secondaries.get(0), Some(&observer.name()));
+        assert_eq!(network.validators, peers);
+        assert_eq!(peers.len(), 4);
         let committee = Committee::from_peers::<Policy>(1, Epoch::zero(), &peers);
         let signers = schemes(&presets, &committee);
         let fork = Fork {
@@ -118,8 +130,10 @@ fn certificates_and_finalized_state_advance_independently() {
         // A vote, an altered signed payload and malformed frames all leave view one intact.
         let round = Round::new(Epoch::zero(), View::new(1));
         let proposal = Proposal::new(round, View::zero(), keccak256::Digest([3; 32]));
+        assert!(Notarize::sign(&observer.build(&committee).unwrap(), proposal.clone()).is_none());
         let votes: Vec<_> = signers
             .iter()
+            .take(3)
             .map(|s| Notarize::sign(s, proposal.clone()).unwrap())
             .collect();
         let proof =
@@ -160,7 +174,7 @@ fn certificates_and_finalized_state_advance_independently() {
         assert_eq!((verifier.routes().view, verifier.routes().leader), (5, 2));
 
         // A newly finalized address overrides the old one without rolling back the skip.
-        let (_, edited) = registry(&presets, 4000);
+        let (_, edited) = registry(&presets, 4000, &[0, 1, 2, 3]);
         let updated = GenesisSnapshot(&edited);
         let first = header(1, 0, 1);
         assert!(
@@ -202,6 +216,19 @@ fn certificates_and_finalized_state_advance_independently() {
         .await
         .unwrap();
         assert_eq!(restored.routes().view, 6);
+
+        // Keep every voting key, but restrict leadership to seats 0 and 3.
+        // A snapshot cannot replace the schedule before the epoch boundary.
+        let (_, restricted) = registry(&presets, 4000, &[0, 3]);
+        let restricted = GenesisSnapshot(&restricted);
+        let original = verifier.routes().clone();
+        assert!(
+            verifier
+                .refresh(&second, &forks, &policy, &observer, &restricted)
+                .await
+                .is_err()
+        );
+        assert_eq!(verifier.routes(), &original);
         assert!(
             verifier
                 .refresh(&second, &forks, &policy, &observer, &updated)
@@ -209,9 +236,11 @@ fn certificates_and_finalized_state_advance_independently() {
                 .unwrap()
         );
         assert_eq!(verifier.routes(), restored.routes());
+
+        // The boundary installs the new rules and proposer set together.
         assert!(
             verifier
-                .refresh(&header(3, 0, 6), &forks, &policy, &observer, &updated)
+                .refresh(&header(3, 0, 6), &forks, &policy, &observer, &restricted)
                 .await
                 .unwrap()
         );
@@ -221,11 +250,20 @@ fn certificates_and_finalized_state_advance_independently() {
                 verifier.routes().view,
                 verifier.routes().leader
             ),
-            (1, 1, 1)
+            (1, 1, 3)
         );
+        assert_eq!(
+            verifier.routes().validators,
+            [None, None, None, Some(("relay.example".into(), 4003))]
+        );
+
+        // All four voters can sign. A proposer without a relay still takes
+        // its turn, so RPC cannot silently substitute the other proposer.
         assert!(!verifier.observe(&skip, &mut rng, &Sequential));
         assert!(verifier.observe(&nullify(&signers, 1, 1), &mut rng, &Sequential));
-        assert_eq!((verifier.routes().view, verifier.routes().leader), (2, 2));
+        assert_eq!((verifier.routes().view, verifier.routes().leader), (2, 0));
+        assert!(verifier.observe(&nullify(&signers, 1, 2), &mut rng, &Sequential));
+        assert_eq!((verifier.routes().view, verifier.routes().leader), (3, 3));
 
         // Both formats use the same keys but sign different proposal commitments.
         let mut coded = RouteVerifier::<Ed25519Preset, Coded>::new(

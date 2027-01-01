@@ -9,8 +9,9 @@ use alloy_eips::eip2930::AccessList;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, address};
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_evm::{
-    ChannelSink, Ed25519Preset, EvmConfig, EvmNode, Forks, GenesisAccount, OrchestratorConfig,
-    OutboxEvent, SchemeBuilder, ValidatorNetwork, channels, max_p2p_message_size,
+    ChannelSink, Ed25519Preset, EvmConfig, EvmNode, Fork, Forks, GenesisAccount,
+    OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, channels,
+    max_p2p_message_size,
     parallel::{execute_parallel, execute_sequential},
     rules::{
         ACCOUNT_MANAGER_ADDRESS, CwEvmTypes, CwTxEnvelope, DEFAULT_BASE_FEE,
@@ -224,7 +225,13 @@ fn four_validator_rayon_consensus_agrees_on_receipts_and_roots() {
             presets.iter().map(SchemeBuilder::name).collect();
         let participants = Set::try_from(participants_vec.clone()).unwrap();
         let n = u32::try_from(participants_vec.len()).unwrap();
-        let forks = Forks::default();
+        // The openings alone reserve 15 million gas. Their unused gas
+        // lets later payments execute in the same block.
+        let forks = Forks::new(Fork {
+            block_gas_limit: 10_000_000,
+            ..Default::default()
+        })
+        .unwrap();
 
         let (network, oracle) = Network::new(
             context.child("sim_network"),
@@ -332,6 +339,14 @@ fn four_validator_rayon_consensus_agrees_on_receipts_and_roots() {
             .rposition(|b| !b.receipts.is_empty())
             .expect("mixed workload finalized");
         let through = 3.max(last_payment_block + 1);
+        assert!(per_val[0].iter().any(|block| {
+            let reserved: u64 = block
+                .transactions
+                .iter()
+                .map(|raw| TxAaNative::decode_2718(raw).unwrap().gas_limit)
+                .sum();
+            reserved > block.header.gas_limit && block.header.gas_used <= block.header.gas_limit
+        }));
         for blocks in &per_val {
             assert_eq!(blocks.iter().map(|b| b.receipts.len()).sum::<usize>(), 50);
             for (block, reference) in blocks[..through].iter().zip(&per_val[0][..through]) {

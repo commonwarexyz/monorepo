@@ -29,7 +29,7 @@ shows local finality, an optional Exoware index and a multi-validator fleet.
 
 This host uses Falcon-512. Each validator's public key is its name in
 the registry. It keeps voting across epoch boundaries without publishing
-new keys. The host can choose another [voting scheme](#validator-names-and-keys).
+new keys. The host can choose another [voting scheme](#validator-names-roles-and-keys).
 
 ```rust,ignore
 use commonware_evm::{
@@ -70,7 +70,7 @@ can select `Whole` or `Coded` with `components`.
 ## Choosing the rules for a block
 
 A validator installs implementations locally. The parent block tells it
-which one to use. `Fork` bundles the gas limit, fee policy, state price,
+which one to use. `Fork` bundles the gas limit, base fee, tip policy, state price,
 access rule, clock and leader settings with the host's consensus ID and
 execution extension. Changing the set of available implementations leaves
 the existing genesis and history intact.
@@ -84,6 +84,12 @@ let mut forks = Forks::new(initial)?;
 let strict_id = forks.install(strict)?;
 let config = EvmConfig { forks, ..Default::default() };
 ```
+
+`Fork::base_fee` defaults to EIP-1559 with a 1 gwei minimum. Use
+`BaseFee::Fixed(1_000_000_000)` to hold the base fee at 1 gwei per gas.
+The child's rule applies from the first block of its epoch. Switching back
+to EIP-1559 adjusts the last fixed price using the parent's gas usage.
+Both modes enforce the signed fee cap and settle tips under `Fork::fee_policy`.
 
 For a fixed activation, call `forks.schedule(8, strict)?` before moving
 `forks` into the config. For an on-chain decision, the admin can call `scheduleUpgrade(8, strict_id)` on
@@ -143,9 +149,10 @@ and `getUpgradeSignal` to count support from the current roster.
 
 Each validator executes the signed transactions against the named parent.
 Once A has executed, its gas total fixes the fee for B. A stable leader
-can select B while computing the roots for A. A bid that arrives after
-selection waits for the following block, even if it pays more. A different
-parent, leader, epoch or skipped view requires a fresh selection.
+can prepare the first batch of B while computing the roots for A.
+When asked to propose B, it can append newly admitted bids without
+reordering that batch. A different parent, leader, epoch or skipped view
+requires a fresh selection.
 
 A follower can start B as soon as it has the body and A's updated state.
 It keeps the result private until A passes verification. A call that needs
@@ -154,7 +161,7 @@ A's block hash waits for the sealed header.
 ```text
 leader      seal A -----------------------> disperse A
             select B -----+
-            update A -----+--> execute B --> seal B
+            update A -----+--> execute prefix --> append --> seal B
 
 follower    seal A -----------------------> check A ------+
             receive B ----+                               |
@@ -194,8 +201,7 @@ These dependencies are hints. The validator also checks actual reads,
 including those from reverted calls. A read cannot observe a later write.
 A write cannot follow a higher numbered read or write to the same key.
 If either check fails, the validator replays in order from the same
-parent. Ordered execution can suspend a call while QMDB supplies a
-missing value.
+parent. The same checks apply to a call that resumes after a read.
 
 ### Requiring access lists
 
@@ -242,8 +248,8 @@ with a one-time key. A corrected call needs the next key and nonce.
 ### Loading the parent
 
 The validator keeps a bounded set of decoded parent values. When they
-cover all reads, only writes need QMDB positions. A cold block can load
-the second half of its inputs while it executes the first half.
+cover all reads, only writes need QMDB positions. For a large received
+block, the validator can load the second half while executing the first.
 
 ```text
 cached parent   execute 0..N ------------> stage writes --> seal
@@ -259,19 +265,26 @@ and unused capacity also consume memory.
 The second half sees the preceding writes. A different branch loads its
 own reads from its QMDB batches.
 
-If a parallel pass completes with missing values, the validator discards
-its results. It adds all observed addresses and slots to the next load,
-including undeclared reads that hit the cache.
+A call that needs a missing value releases its worker. Independent
+calls can finish while its successors stay queued. Once the first
+values are available, the stalled call restarts on a resumable
+interpreter. Further reads can suspend it at the instruction that
+needs the value. Calls waiting on different keys can share a QMDB read.
 
 ```text
-decoded view   read X (hit)   read Y (miss)   discard results
-QMDB           load X and Y from the same parent
-parallel       recheck the calls, signatures and access order
+fee order       A1      B1      A2
+workers         A1 misses X     A2 waits for A1
+                B1 finishes
+QMDB            load X --> A1 reads X, needs Y --> load Y
+proposal        B1         A1 resumes at Y        A2
 ```
 
-The real value of Y may lead the contract to read Z. A staged pass that
-still misses falls back to ordered execution. Each new dependent read
-can then suspend the call and delay the rest of the block.
+Within a gas reservation the proposer can put completed calls before
+stalled calls and their successors. It keeps the relative order within
+each group. Only the original signed transactions go in the block.
+Validators execute that order regardless of which values they cache.
+An actual conflict can still require ordered replay. A chain of reads
+where each result names the next key still takes successive reads.
 
 ### Checking signatures and roots
 
@@ -325,13 +338,36 @@ hold existing records.
 
 ## Gas and block size
 
-The proposer reserves each candidate's gas limit and signed length before
-execution. Skipping a candidate can only shrink the block. The decoder uses
-the locally configured gas budget to bound lengths before allocating.
+The leader reserves the signed gas limits of one parallel batch at a time.
+After execution, only the gas charged counts against the next batch.
+The minimum charge for each transaction covers its signed bytes, so this
+one budget also bounds the number of transactions and the size of the body.
+
+```text
+block limit       1,000,000 gas
+batch             available     reserved     charged     remaining
+1                 1,000,000      900,000     350,000       650,000
+2                   650,000      600,000     400,000       250,000
+```
+
+The leader stops adding batches when no bid fits or half the configured
+leader timeout has elapsed since the proposal request. Between reads it
+can then seal completed calls and leave unfinished calls in the pool.
+If nothing has completed, it continues until it can make progress. This
+deadline does not interrupt I/O already in flight. Followers
+derive their own parallel batches from the ordered transactions. Each
+transaction's gas limit must fit after subtracting all earlier charges.
+The decoder uses the local gas budget to bound lengths before allocating.
+
+Only included calls pay. A proposer can read state for a deferred call
+that later loses authorization or takes a cheaper path. A retained parent
+cache can save a repeated read, but cannot guarantee payment. Followers
+receive only the included calls and discover any unlisted keys themselves.
 
 ```text
 data floor  = 21,000 + 64 * variable bytes
-gas charged = max(normal gas after refunds, data floor)
+wire floor  = 64 * signed bytes
+gas charged = max(normal gas after refunds, data floor, wire floor)
 
 block gas         count limit           signed bytes
 300,000,000       14,285                4,687,500
@@ -379,20 +415,54 @@ fixed history ring is reserved for epoch transitions and exempt from the
 creation charge. The transaction gas cap limits how much code or new state
 a single transaction can install.
 
-## Validator names and keys
+## Validator names, roles and keys
 
-`StakingPolicy::validators(epoch, snapshot)` resolves the names that vote
-and the peer information for those names. The builder reads epoch zero from
-the complete genesis allocation. The first block commits that allocation to
-QMDB. After that, the driver reads the registry from finalized state.
+`StakingPolicy::validators(epoch, snapshot)` resolves the voting committee.
+`StakingPolicy::peers` returns that committee and any registered secondary
+peers. The builder reads epoch zero from the complete genesis allocation.
+The first block commits that allocation to QMDB. After that, the driver
+reads the registry from finalized state.
 
 `AdminValidatorPolicy` owns the storage at `0x0200`. Supply an ordered map
 from each stable name to a `ValidatorPeer` with its handshake public key,
-ingress socket, egress IP and optional transaction relay. A wallet, native
+ingress socket, egress IP and proposer eligibility. A wallet, native
 multisig or governance contract can act as admin by calling the manager
 directly with zero value. A zero admin disables membership and endpoint
-edits. Each of up to 256 names has one vote. There are no deposits or
-stake weights.
+edits. The registry accepts up to 256 voters and 256 secondary peers.
+Each voter has one vote. There are no deposits or stake weights.
+
+```text
+role         connect   vote   propose   register a relay
+proposer        yes     yes      yes           yes
+vote-only       yes     yes       no            no
+secondary       yes      no       no            no
+```
+
+A secondary dials validators and can follow the chain over authenticated
+P2P. It has no committee index, voting roots or upgrade endorsement.
+It cannot change the quorum or the number of shards. For a working example,
+see the [Exoware publisher](../examples/evm/README.md#publish-to-exoware).
+
+`ValidatorPeer::symmetric` starts with `proposer = true`. Set it to
+`false` for a validator that only votes. Simplex rotates leadership among
+the eligible names in voting order. Votes, shards and submission routes
+keep their full committee indices. A proposer can operate without a
+public relay. No other validator can register one.
+
+```text
+voting seat         0        1        2        3
+can propose         no       yes      no       yes
+relay               -        A        -        -
+
+epoch 0, term       1        2        3        4
+leader seat         3        1        3        1
+```
+
+The registry requires more proposers than the maximum number of faulty
+voters. With 50 voters, up to 16 can be faulty, so at least 17 must be
+eligible to propose. A certificate still needs 34 votes. A custom
+`StakingPolicy` can define `is_proposer` for its own peer type. By default
+every voter is eligible.
 
 Membership is independent of voting key renewal. The admin registers
 the name and peer information once. Each epoch has a voting scheme.
@@ -412,32 +482,54 @@ Only the [WOTS+C preset](#wotsc-votes) enables `registerVoteKeys` and
 0x0200 edit                   after finalization          first vote
 setAddress(A, new IP)         A uses new IP               A uses new IP
 setSubmission(A, host, port)  A uses new relay            A uses new relay
+setProposer(A, false)         A can still propose         A only votes
 setNetworkKey(A, new key)     A uses old key              A uses new key
 registerVoteKeys(i, A, R8)    A keeps voting in epoch 7   A can use R8
 addValidator(B, ...)          B absent                    B joins
 removeValidator(C)            C still votes               C leaves
+addSecondary(D, ...)          D absent                    D joins as a peer
+removeSecondary(E)            E still listed               E leaves the new set
 ```
 
-The last block's edits count toward the next committee. The first membership
-or key edit in an epoch saves the active name and key IDs in authenticated
+The last block's edits count toward the next committee. The first membership,
+role or key edit saves the active names, roles and key IDs in authenticated
 storage. Unchanged epochs share the same roster. All retained keys for one
 name use its latest finalized address. `getValidators()` returns the pending
 names and `getPeer(name)` returns the pending key and live endpoint. Encode
-IPv4 as IPv4-mapped IPv6 in the two `bytes16` fields. For `setValidators`,
-concatenate the fixed-width names and keys in endpoint order.
+IPv4 as IPv4-mapped IPv6 in the two `bytes16` fields. For
+`setValidators(names, networkKeys, endpoints, proposers)`, concatenate
+the fixed-width names and keys in endpoint order and supply one boolean
+per endpoint. Bulk replacement changes only the voter roster.
 
-The admin can set a relay at genesis or in
-`addValidator(name, networkKey, endpoint, host, port)`. Use a DNS name, IPv4
-address or unbracketed IPv6 address and a nonzero HTTPS port. For example,
+Use `AdminValidatorPolicy::with_secondaries` and `ValidatorPeer::secondary`
+at genesis. After launch, the admin can call
+`addSecondary(name, networkKey, endpoint)` and `removeSecondary(name)`.
+The Rust helpers are `secondary_registration` for network access and
+`validator_registration` for voting seats. A name or handshake key can
+appear only once across both rosters in an epoch. To move a name to the
+other roster, remove it first. `getSecondaries()` and `isSecondary(name)`
+show pending membership. `getPeer`, `setAddress` and `setNetworkKey` work
+for either roster.
+
+The admin can set a proposer's relay at genesis or in
+`addValidator(name, networkKey, endpoint, proposer, host, port)`.
+Pass an empty host and port zero for a vote-only seat. A relay takes a DNS
+name, IPv4 address or unbracketed IPv6 address and a nonzero HTTPS port.
 `setSubmission(name, "tx.example.org", 443)` changes only where RPC servers
-send transactions. Use `getSubmission(name)` to read it and
-`setSubmission(name, "", 0)` to clear it. Bulk `setValidators` preserves
-relays for continuing names and starts new names without one.
+send transactions. Use `setSubmission(name, "", 0)` to clear it.
+
+`isProposer(name)` and `getSubmission(name)` describe the pending roster.
+Demotion hides the relay there immediately. The outgoing proposer keeps
+its live route until the epoch ends. A new or returning proposer starts
+without a relay unless the admin supplies one. Bulk replacement preserves
+relays only for names that remain eligible. A promoted seat can register
+a relay in advance. Routing starts when the seat becomes eligible.
 
 Configure lookup to keep `PEER_HISTORY` sets (four). A restart restores the
 current epoch and up to three preceding epochs in order before Simplex starts.
-Only the current set votes. A rotation pending for the next epoch occupies
-no peer set.
+Only the current committee votes. Lookup still accepts connections authorized
+by a retained set, so a removed peer can connect until its last set expires.
+A rotation pending for the next epoch occupies no peer set.
 
 ```text
                       tracked epochs      voting epoch
@@ -448,11 +540,11 @@ enter epoch 8            5  6  7  8            8
 
 Use `lookup_peers(manager, entry)` for a named handshake suite. It calls
 `AddressableManager::track` once per epoch and `overwrite` to update addresses
-across retained sets. Allocate peer and message capacity for the largest
-supported committee, including an extra peer slot if the local node can be
-an observer. Install the private handshake key locally before its epoch
-starts. Hosts may supply their own `on_peers` callback or manage the
-network externally. `StaticCommitteePolicy` takes a fixed set of
+across retained sets. Allocate lookup capacity for both rosters and the local
+node. `staking::PEER_SET_LIMIT` covers the registry maximum. Size consensus
+messages for the voting committee. Install the private handshake key locally
+before its epoch starts. Hosts may supply their own `on_peers` callback or
+manage the network externally. `StaticCommitteePolicy` takes a fixed set of
 names for externally managed networks. For a switch of signature algorithms,
 see [`examples/upgrade`](https://github.com/commonwarexyz/monorepo/tree/main/examples/upgrade).
 
@@ -476,15 +568,19 @@ Use a fixed view for `snapshot`. A live `StateReader` follows new blocks
 and can span a registry update across calls.
 
 The node asks the checkpoint's newest committee for a recent finalization.
-It verifies replies under their signing epochs and takes
-the highest verified reply from `f + 1` distinct members. For four validators,
-two must reply. If the tip is already in a later epoch, provide its trusted
-roster, including that epoch's voting roots, with `with_trusted_committee`. A node cannot authenticate an unknown later committee from a peer's
-claim alone. Keep the checkpoint available until state sync completes.
+It verifies replies under their signing epochs and takes the highest verified
+reply from `f + 1` distinct members. For four validators, two must reply.
+If the tip is already in a later epoch, provide its trusted roster, including
+that epoch's voting roots, with `with_trusted_committee`. A node cannot
+authenticate an unknown later committee from a peer's claim alone.
 
-After sync, the node verifies each overlapping set's names, handshake keys
-and voting roots against the registry. It refreshes addresses and installs
-any newer sets.
+The node fetches QMDB operations from the same checkpoint committee until
+state sync completes. Secondary peers can request state without taking on
+responsibility for serving it. Keep the checkpoint available throughout sync.
+
+After sync, the node verifies each overlapping set's voter and secondary
+names, handshake keys, proposer eligibility and voting roots against the
+registry. It refreshes addresses and installs any newer sets.
 An interior finalization can start Simplex without the previous epoch's last
 block. At a boundary the next epoch starts from the finalized block commitment.
 A completed store recovers locally on restart.
@@ -502,17 +598,18 @@ roster, or implement the trait for the chain's own contract. The policy
 owns the contract address, initial storage and peer record format.
 
 A host can put contract bytecode in the genesis allocation or supply a
-native precompile. Read the roster from the snapshot passed to
-`validators`. It can include the last transaction in a proposed block.
+native precompile. Read both rosters from the same snapshot. It can include
+the last transaction in a proposed block. The default `peers` implementation
+calls `validators` and supplies an empty secondary roster.
 
 ```text
-                  validators(epoch, snapshot)
-                               |
-                     stable name -> peer
-                      /        |         \
-          PeerUpdates      voting_key     submission
-               |               |                |
-           P2P lookup     SchemeBuilder       RPC routing
+peers(epoch, snapshot)
+    |
+    +-- secondaries -------------------> P2P lookup
+    |
+    +-- validators --------------------> P2P lookup
+            +-- voting_key ------------> SchemeBuilder
+            +-- eligible + submission -> RPC routing
 ```
 
 A host can use an enum for its peer credentials. Preconfigure every

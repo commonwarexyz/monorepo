@@ -71,7 +71,7 @@ commonware_macros::stability_scope!(ALPHA {
     };
     pub use receipt::{CanonicalReceipt, compute_logs_bloom, compute_receipts_root};
     pub use staking::{
-        AdminValidatorPolicy, IValidatorManager, PEER_HISTORY, PolicyError, StakingPolicy,
+        AdminValidatorPolicy, EpochPeers, IValidatorManager, PEER_HISTORY, PolicyError, StakingPolicy,
         StateSnapshot, StaticCommitteePolicy, Submission, ValidatorPeer,
     };
     pub use tx::{

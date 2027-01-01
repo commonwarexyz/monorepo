@@ -1,10 +1,10 @@
 //! Admin calls edit the pending membership and the stable address table.
 
 use super::{
-    CURRENT_IDS_BASE, CwEvmTypes, History, IValidatorManager as Manager, MAX_KEY_BYTES,
-    MAX_VALIDATORS, Member, SLOT_ADMIN, SLOT_COUNT, SLOT_MIN_COUNT, SLOT_REGISTRY_COUNT,
-    SLOT_UPGRADE_COUNT, Submission, VALIDATOR_PRECOMPILE_ADDRESS, decode_key_words,
-    encode_key_words, endpoint_slots, key_id_lookup_slot, member_id_slot, registry_key_word_slot,
+    CwEvmTypes, History, IValidatorManager as Manager, MAX_KEY_BYTES, MAX_ROSTER_SIZE, Member,
+    Roster, SECONDARIES, SLOT_ADMIN, SLOT_MIN_COUNT, SLOT_REGISTRY_COUNT, SLOT_UPGRADE_COUNT,
+    Submission, VALIDATOR_PRECOMPILE_ADDRESS, VALIDATORS, decode_key_words, encode_key_words,
+    endpoint_slots, enough_proposers, key_id_lookup_slot, member_id_slot, registry_key_word_slot,
     signals, submission, upgrade_slot, voting,
 };
 use alloy_primitives::{Address, B256, Bytes, U256};
@@ -50,8 +50,8 @@ fn write_slot(
     value: U256,
 ) -> Result<(), PrecompileError> {
     gas.spend(SSTORE_SET_GAS)?;
-    // The fixed history ring is reserved for committee transitions. Charging
-    // its first fill to one edit could prevent a full committee from rotating.
+    // Each roster has a fixed history ring. Charging its first fill to
+    // one edit could prevent a full roster from rotating.
     let cost = evm
         .version()
         .gas_params
@@ -78,8 +78,8 @@ fn read_count(
     slot: U256,
 ) -> Result<usize, PrecompileError> {
     let count = read_slot(evm, gas, slot)?;
-    if count > U256::from(MAX_VALIDATORS) {
-        return Err(revert(b"invalid validator count"));
+    if count > U256::from(MAX_ROSTER_SIZE) {
+        return Err(revert(b"invalid roster count"));
     }
     Ok(count.to())
 }
@@ -102,21 +102,25 @@ fn read_key_by_id(
     Ok(decode_key_words(len, &words))
 }
 
-fn read_member_ids(
+fn pending(
     evm: &mut Evm<'_, CwEvmTypes>,
     gas: &mut GasTracker,
-    base: u64,
-    count: usize,
+    roster: Roster,
 ) -> Result<Vec<Member>, PrecompileError> {
-    let mut ids = Vec::with_capacity(count);
+    let count = read_count(evm, gas, roster.count)?;
+    let mut members = Vec::with_capacity(count);
     for i in 0..count {
-        ids.push(Member::unpack(read_slot(
-            evm,
-            gas,
-            member_id_slot(base, i),
-        )?));
+        let word = read_slot(evm, gas, member_id_slot(roster.ids, i))?;
+        members.push(Member::unpack(word));
     }
-    Ok(ids)
+    Ok(members)
+}
+
+fn check_proposers(members: &[Member]) -> Result<(), PrecompileError> {
+    if !enough_proposers(members.iter().map(|m| m.proposer)) {
+        return Err(revert(b"too few proposers"));
+    }
+    Ok(())
 }
 
 fn write_member_ids(
@@ -164,11 +168,12 @@ fn intern_validator_key(
 fn snapshot_before_epoch_mutation(
     evm: &mut Evm<'_, CwEvmTypes>,
     gas: &mut GasTracker,
+    roster: Roster,
     members: &[Member],
 ) -> Result<(), PrecompileError> {
     // A zero tag denotes a bucket untouched since genesis.
     let epoch = evm.block().ext.epoch;
-    let history = History::for_epoch(epoch);
+    let history = roster.history(epoch);
     let tag = U256::from(epoch) + U256::ONE;
     if read_slot(evm, gas, history.tag)? == tag {
         return Ok(());
@@ -289,16 +294,73 @@ fn intern<K: Array>(
     intern_validator_key(evm, gas, bytes)
 }
 
-fn member_position(
+fn member_position(members: &[Member], id: U256) -> Option<usize> {
+    members
+        .iter()
+        .position(|m| U256::from(m.name) + U256::ONE == id)
+}
+
+fn peer(
     evm: &mut Evm<'_, CwEvmTypes>,
     gas: &mut GasTracker,
-    members: &[Member],
     name: &[u8],
-) -> Result<Option<usize>, PrecompileError> {
+) -> Result<Member, PrecompileError> {
     let id = read_slot(evm, gas, key_id_lookup_slot(name))?;
-    Ok(members
+    for roster in [VALIDATORS, SECONDARIES] {
+        let members = pending(evm, gas, roster)?;
+        if let Some(i) = member_position(&members, id) {
+            return Ok(members[i]);
+        }
+    }
+    Err(revert(b"peer not found"))
+}
+
+fn add_peer<P: Array, K: Array>(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    gas: &mut GasTracker,
+    roster: Roster,
+    name: &[u8],
+    key: &[u8],
+    endpoint: &Manager::Endpoint,
+    proposer: bool,
+) -> Result<u64, PrecompileError> {
+    // Names identify live addresses and each handshake key belongs to one peer.
+    let mut peers = pending(evm, gas, roster)?;
+    let index = peers.len();
+    if index >= MAX_ROSTER_SIZE {
+        return Err(revert(b"peer roster full"));
+    }
+    let name = intern::<P>(evm, gas, name)?;
+    let key = intern::<K>(evm, gas, key)?;
+    let other = if roster == VALIDATORS {
+        SECONDARIES
+    } else {
+        VALIDATORS
+    };
+    let others = pending(evm, gas, other)?;
+    if peers
         .iter()
-        .position(|m| U256::from(m.name) + U256::ONE == id))
+        .chain(&others)
+        .any(|m| m.name == name || m.key == key)
+    {
+        return Err(revert(b"duplicate name or network key"));
+    }
+
+    // Only a new voter can raise the required number of proposers.
+    snapshot_before_epoch_mutation(evm, gas, roster, &peers)?;
+    let member = Member {
+        name,
+        key,
+        proposer,
+    };
+    peers.push(member);
+    if roster == VALIDATORS {
+        check_proposers(&peers)?;
+    }
+    write_endpoint(evm, gas, name, endpoint)?;
+    write_slot(evm, gas, member_id_slot(roster.ids, index), member.pack())?;
+    write_slot(evm, gas, roster.count, U256::from(peers.len()))?;
+    Ok(name)
 }
 
 fn decode<T: SolCall>(input: &[u8]) -> Result<T, PrecompileError> {
@@ -310,7 +372,7 @@ fn active_roster(
     gas: &mut GasTracker,
     epoch: u64,
 ) -> Result<(u64, usize), PrecompileError> {
-    let history = History::for_epoch(epoch);
+    let history = VALIDATORS.history(epoch);
     let tag = read_slot(evm, gas, history.tag)?;
     let expected = voting::tag(epoch);
     if tag > expected {
@@ -319,7 +381,7 @@ fn active_roster(
     if tag == expected {
         Ok((history.ids, read_count(evm, gas, history.count)?))
     } else {
-        Ok((CURRENT_IDS_BASE, read_count(evm, gas, SLOT_COUNT)?))
+        Ok((VALIDATORS.ids, read_count(evm, gas, VALIDATORS.count)?))
     }
 }
 
@@ -459,14 +521,11 @@ pub(super) fn with_voting<K: Array, E: EpochConfig>(
             let name = voting::Identity::decode(Copying(&call.name))
                 .map_err(|_| revert(b"invalid validator name"))?;
             let index = usize::from(call.index);
-            if index >= read_count(evm, gas, SLOT_COUNT)? {
+            if index >= read_count(evm, gas, VALIDATORS.count)? {
                 return Err(revert(b"invalid validator index"));
             }
-            let member = Member::unpack(read_slot(
-                evm,
-                gas,
-                member_id_slot(CURRENT_IDS_BASE, index),
-            )?);
+            let member =
+                Member::unpack(read_slot(evm, gas, member_id_slot(VALIDATORS.ids, index))?);
             let id = read_slot(evm, gas, key_id_lookup_slot(&call.name))?;
             if U256::from(member.name) + U256::ONE != id {
                 return Err(revert(b"not a pending validator"));
@@ -587,46 +646,64 @@ pub(super) fn validator_manager_precompile<P: Array, K: Array>(
         )?;
         return output(Vec::new());
     }
-    let count = read_count(evm, gas, SLOT_COUNT)?;
     if selector == Manager::getValidatorCountCall::SELECTOR {
+        let count = read_count(evm, gas, VALIDATORS.count)?;
         return output(Manager::getValidatorCountCall::abi_encode_returns(
             &U256::from(count),
         ));
     }
     if selector == Manager::getValidatorCall::SELECTOR {
         let i = decode::<Manager::getValidatorCall>(&input)?.index;
-        if i >= U256::from(count) {
+        if i >= U256::from(read_count(evm, gas, VALIDATORS.count)?) {
             return Err(revert(b"validator index out of bounds"));
         }
-        let member = Member::unpack(read_slot(
-            evm,
-            gas,
-            member_id_slot(CURRENT_IDS_BASE, i.to()),
-        )?);
+        let member = Member::unpack(read_slot(evm, gas, member_id_slot(VALIDATORS.ids, i.to()))?);
         let name = Bytes::from(read_key_by_id(evm, gas, member.name)?);
         return output(Manager::getValidatorCall::abi_encode_returns(&name));
     }
 
     // The ABI shows the pending roster. Consensus reads the epoch snapshot.
-    let mut members = read_member_ids(evm, gas, CURRENT_IDS_BASE, count)?;
-    let missing = || revert(b"validator not found");
     match selector {
-        Manager::getValidatorsCall::SELECTOR => {
-            let mut names = Vec::with_capacity(count);
+        Manager::getValidatorsCall::SELECTOR | Manager::getSecondariesCall::SELECTOR => {
+            let voters = selector == Manager::getValidatorsCall::SELECTOR;
+            let members = pending(evm, gas, if voters { VALIDATORS } else { SECONDARIES })?;
+            let mut names = Vec::with_capacity(members.len());
             for member in members {
                 names.push(Bytes::from(read_key_by_id(evm, gas, member.name)?));
             }
-            return output(Manager::getValidatorsCall::abi_encode_returns(&names));
+            return output(if voters {
+                Manager::getValidatorsCall::abi_encode_returns(&names)
+            } else {
+                Manager::getSecondariesCall::abi_encode_returns(&names)
+            });
+        }
+        Manager::isSecondaryCall::SELECTOR => {
+            let call = decode::<Manager::isSecondaryCall>(&input)?;
+            let id = read_slot(evm, gas, key_id_lookup_slot(&call.name))?;
+            let found = member_position(&pending(evm, gas, SECONDARIES)?, id).is_some();
+            return output(Manager::isSecondaryCall::abi_encode_returns(&found));
         }
         Manager::isValidatorCall::SELECTOR => {
             let call = decode::<Manager::isValidatorCall>(&input)?;
-            let found = member_position(evm, gas, &members, &call.name)?.is_some();
+            let id = read_slot(evm, gas, key_id_lookup_slot(&call.name))?;
+            let found = member_position(&pending(evm, gas, VALIDATORS)?, id).is_some();
             return output(Manager::isValidatorCall::abi_encode_returns(&found));
+        }
+        Manager::isProposerCall::SELECTOR => {
+            let call = decode::<Manager::isProposerCall>(&input)?;
+            let id = read_slot(evm, gas, key_id_lookup_slot(&call.name))?;
+            let members = pending(evm, gas, VALIDATORS)?;
+            let proposer = member_position(&members, id).is_some_and(|i| members[i].proposer);
+            return output(Manager::isProposerCall::abi_encode_returns(&proposer));
         }
         Manager::getSubmissionCall::SELECTOR => {
             let call = decode::<Manager::getSubmissionCall>(&input)?;
-            let i = member_position(evm, gas, &members, &call.name)?.ok_or_else(missing)?;
-            let endpoint = read_submission(evm, gas, members[i].name)?;
+            let member = peer(evm, gas, &call.name)?;
+            let endpoint = if member.proposer {
+                read_submission(evm, gas, member.name)?
+            } else {
+                None
+            };
             let result = Manager::getSubmissionReturn {
                 host: endpoint
                     .as_ref()
@@ -637,85 +714,144 @@ pub(super) fn validator_manager_precompile<P: Array, K: Array>(
         }
         Manager::getPeerCall::SELECTOR => {
             let call = decode::<Manager::getPeerCall>(&input)?;
-            let i = member_position(evm, gas, &members, &call.name)?.ok_or_else(missing)?;
+            let member = peer(evm, gas, &call.name)?;
             let peer = Manager::getPeerReturn {
-                networkKey: read_key_by_id(evm, gas, members[i].key)?.into(),
-                endpoint: endpoint(evm, gas, members[i].name)?,
+                networkKey: read_key_by_id(evm, gas, member.key)?.into(),
+                endpoint: endpoint(evm, gas, member.name)?,
             };
             return output(Manager::getPeerCall::abi_encode_returns(&peer));
         }
         _ => require_admin_and_mutable(evm, message, gas)?,
     }
 
-    // Editing an address alone never copies or replaces the active credentials.
+    // Keys must be unique across both rosters. Address edits apply to all
+    // retained keys for a name and leave the roster snapshots unchanged.
     match selector {
         Manager::setSubmissionCall::SELECTOR => {
             let call = decode::<Manager::setSubmissionCall>(&input)?;
-            let i = member_position(evm, gas, &members, &call.name)?.ok_or_else(missing)?;
+            let members = pending(evm, gas, VALIDATORS)?;
+            let id = read_slot(evm, gas, key_id_lookup_slot(&call.name))?;
+            let i = member_position(&members, id).ok_or_else(|| revert(b"validator not found"))?;
+            if !members[i].proposer {
+                return Err(revert(b"not a proposer"));
+            }
             write_submission(evm, gas, members[i].name, &call.host, call.port)?;
         }
-        Manager::setAddressCall::SELECTOR => {
-            let call = decode::<Manager::setAddressCall>(&input)?;
-            let i = member_position(evm, gas, &members, &call.name)?.ok_or_else(missing)?;
-            write_endpoint(evm, gas, members[i].name, &call.endpoint)?;
-        }
-        Manager::setNetworkKeyCall::SELECTOR => {
-            let call = decode::<Manager::setNetworkKeyCall>(&input)?;
-            let i = member_position(evm, gas, &members, &call.name)?.ok_or_else(missing)?;
-            let key = intern::<K>(evm, gas, &call.networkKey)?;
-            if members
-                .iter()
-                .enumerate()
-                .any(|(j, m)| j != i && m.key == key)
-            {
-                return Err(revert(b"duplicate network key"));
+        Manager::setProposerCall::SELECTOR => {
+            let call = decode::<Manager::setProposerCall>(&input)?;
+            let mut members = pending(evm, gas, VALIDATORS)?;
+            let id = read_slot(evm, gas, key_id_lookup_slot(&call.name))?;
+            let i = member_position(&members, id).ok_or_else(|| revert(b"validator not found"))?;
+            if members[i].proposer == call.proposer {
+                return output(Vec::new());
             }
-            snapshot_before_epoch_mutation(evm, gas, &members)?;
-            members[i].key = key;
+            snapshot_before_epoch_mutation(evm, gas, VALIDATORS, &members)?;
+            members[i].proposer = call.proposer;
+            check_proposers(&members)?;
+
+            // A departing proposer keeps its relay through the current epoch.
+            // Promotion must never restore a previous registration.
+            if call.proposer {
+                write_submission(evm, gas, members[i].name, "", 0)?;
+            }
             write_slot(
                 evm,
                 gas,
-                member_id_slot(CURRENT_IDS_BASE, i),
+                member_id_slot(VALIDATORS.ids, i),
                 members[i].pack(),
             )?;
         }
-        Manager::addValidatorCall::SELECTOR => {
-            if count >= MAX_VALIDATORS {
-                return Err(revert(b"max validators reached"));
-            }
-            let call = decode::<Manager::addValidatorCall>(&input)?;
-            let name = intern::<P>(evm, gas, &call.name)?;
+        Manager::setAddressCall::SELECTOR => {
+            let call = decode::<Manager::setAddressCall>(&input)?;
+            let member = peer(evm, gas, &call.name)?;
+            write_endpoint(evm, gas, member.name, &call.endpoint)?;
+        }
+        Manager::setNetworkKeyCall::SELECTOR => {
+            let call = decode::<Manager::setNetworkKeyCall>(&input)?;
+            let id = read_slot(evm, gas, key_id_lookup_slot(&call.name))?;
+            let members = pending(evm, gas, VALIDATORS)?;
+            let secondaries = pending(evm, gas, SECONDARIES)?;
+            let (roster, peers, i) = [(VALIDATORS, &members), (SECONDARIES, &secondaries)]
+                .into_iter()
+                .find_map(|(roster, peers)| member_position(peers, id).map(|i| (roster, peers, i)))
+                .ok_or_else(|| revert(b"peer not found"))?;
+            let mut member = peers[i];
             let key = intern::<K>(evm, gas, &call.networkKey)?;
-            if members.iter().any(|m| m.name == name || m.key == key) {
-                return Err(revert(b"duplicate name or network key"));
+            if members
+                .iter()
+                .chain(&secondaries)
+                .any(|m| m.name != member.name && m.key == key)
+            {
+                return Err(revert(b"duplicate network key"));
             }
-            snapshot_before_epoch_mutation(evm, gas, &members)?;
-            write_endpoint(evm, gas, name, &call.endpoint)?;
-            write_submission(evm, gas, name, &call.host, call.port)?;
-            write_slot(
+            snapshot_before_epoch_mutation(evm, gas, roster, peers)?;
+            member.key = key;
+            write_slot(evm, gas, member_id_slot(roster.ids, i), member.pack())?;
+        }
+        Manager::addValidatorCall::SELECTOR => {
+            let call = decode::<Manager::addValidatorCall>(&input)?;
+            if !call.proposer && (!call.host.is_empty() || call.port != 0) {
+                return Err(revert(b"not a proposer"));
+            }
+            let name = add_peer::<P, K>(
                 evm,
                 gas,
-                member_id_slot(CURRENT_IDS_BASE, count),
-                Member { name, key }.pack(),
+                VALIDATORS,
+                &call.name,
+                &call.networkKey,
+                &call.endpoint,
+                call.proposer,
             )?;
-            write_slot(evm, gas, SLOT_COUNT, U256::from(count + 1))?;
+            if call.proposer {
+                write_submission(evm, gas, name, &call.host, call.port)?;
+            }
         }
-        Manager::removeValidatorCall::SELECTOR => {
-            let call = decode::<Manager::removeValidatorCall>(&input)?;
-            let i = member_position(evm, gas, &members, &call.name)?.ok_or_else(missing)?;
-            if U256::from(count) <= read_slot(evm, gas, SLOT_MIN_COUNT)? {
+        Manager::addSecondaryCall::SELECTOR => {
+            let call = decode::<Manager::addSecondaryCall>(&input)?;
+            add_peer::<P, K>(
+                evm,
+                gas,
+                SECONDARIES,
+                &call.name,
+                &call.networkKey,
+                &call.endpoint,
+                false,
+            )?;
+        }
+        Manager::removeValidatorCall::SELECTOR | Manager::removeSecondaryCall::SELECTOR => {
+            let (roster, name) = if selector == Manager::removeValidatorCall::SELECTOR {
+                (
+                    VALIDATORS,
+                    decode::<Manager::removeValidatorCall>(&input)?.name,
+                )
+            } else {
+                (
+                    SECONDARIES,
+                    decode::<Manager::removeSecondaryCall>(&input)?.name,
+                )
+            };
+            let mut peers = pending(evm, gas, roster)?;
+            let id = read_slot(evm, gas, key_id_lookup_slot(&name))?;
+            let i = member_position(&peers, id).ok_or_else(|| revert(b"peer not found"))?;
+            let old_count = peers.len();
+            if roster == VALIDATORS && U256::from(old_count) <= read_slot(evm, gas, SLOT_MIN_COUNT)?
+            {
                 return Err(revert(b"committee would be too small"));
             }
-            snapshot_before_epoch_mutation(evm, gas, &members)?;
-            members.remove(i);
-            write_member_ids(evm, gas, CURRENT_IDS_BASE, count, &members)?;
-            write_slot(evm, gas, SLOT_COUNT, U256::from(members.len()))?;
+            snapshot_before_epoch_mutation(evm, gas, roster, &peers)?;
+            peers.remove(i);
+            if roster == VALIDATORS {
+                check_proposers(&peers)?;
+            }
+            write_member_ids(evm, gas, roster.ids, old_count, &peers)?;
+            write_slot(evm, gas, roster.count, U256::from(peers.len()))?;
         }
         Manager::setValidatorsCall::SELECTOR => {
             let call = decode::<Manager::setValidatorsCall>(&input)?;
             let n = call.endpoints.len();
             if n == 0
-                || n > MAX_VALIDATORS
+                || n > MAX_ROSTER_SIZE
+                || call.proposers.len() != n
                 || U256::from(n) < read_slot(evm, gas, SLOT_MIN_COUNT)?
                 || call.names.len() != n * P::SIZE
                 || call.networkKeys.len() != n * K::SIZE
@@ -725,24 +861,37 @@ pub(super) fn validator_manager_precompile<P: Array, K: Array>(
 
             // Keys are fixed-width. Do not let dynamic offsets amplify one
             // encoded public key into an array of attacker-sized byte strings.
-            let mut names = BTreeSet::new();
-            let mut keys = BTreeSet::new();
-            snapshot_before_epoch_mutation(evm, gas, &members)?;
-            let previous: BTreeSet<_> = members.drain(..).map(|m| m.name).collect();
+            let mut members = pending(evm, gas, VALIDATORS)?;
+            let count = members.len();
+            let secondaries = pending(evm, gas, SECONDARIES)?;
+            let mut names: BTreeSet<_> = secondaries.iter().map(|m| m.name).collect();
+            let mut keys: BTreeSet<_> = secondaries.iter().map(|m| m.key).collect();
+            snapshot_before_epoch_mutation(evm, gas, VALIDATORS, &members)?;
+            let previous: BTreeSet<_> = members
+                .drain(..)
+                .filter(|m| m.proposer)
+                .map(|m| m.name)
+                .collect();
             for (i, address) in call.endpoints.iter().enumerate() {
                 let name = intern::<P>(evm, gas, &call.names[i * P::SIZE..(i + 1) * P::SIZE])?;
                 let key = intern::<K>(evm, gas, &call.networkKeys[i * K::SIZE..(i + 1) * K::SIZE])?;
                 if !names.insert(name) || !keys.insert(key) {
                     return Err(revert(b"duplicate name or network key"));
                 }
-                members.push(Member { name, key });
+                let proposer = call.proposers[i];
+                members.push(Member {
+                    name,
+                    key,
+                    proposer,
+                });
                 write_endpoint(evm, gas, name, address)?;
-                if !previous.contains(&name) {
+                if proposer && !previous.contains(&name) {
                     write_submission(evm, gas, name, "", 0)?;
                 }
             }
-            write_member_ids(evm, gas, CURRENT_IDS_BASE, count, &members)?;
-            write_slot(evm, gas, SLOT_COUNT, U256::from(n))?;
+            check_proposers(&members)?;
+            write_member_ids(evm, gas, VALIDATORS.ids, count, &members)?;
+            write_slot(evm, gas, VALIDATORS.count, U256::from(n))?;
         }
         _ => return Err(revert(b"unknown validator selector")),
     }

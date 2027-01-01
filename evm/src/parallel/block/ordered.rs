@@ -8,7 +8,7 @@
 //!                             resume B at SLOAD
 //! ```
 
-use super::{BlockExecution, InputTx};
+use super::{BlockExecution, InputTx, Refill};
 use crate::state::{PreloadedDb, StagedState, StateMisses, state_diff_from_accumulator};
 use alloy_consensus::Transaction as _;
 use alloy_eips::eip2718::Typed2718 as _;
@@ -27,10 +27,10 @@ use evm2::{
     bytecode::Bytecode,
     env::BlockEnv,
     evm::{
-        AccountChangeRef, AccountInfo, StateChangeSink as _, SystemTx,
+        AccountChangeRef, AccountInfo, StateChangeSink as _, SystemTx, TxResultWithState,
         r#async::{AsyncDatabase, AsyncDb, AsyncError},
     },
-    precompiles::Precompiles,
+    precompiles::{Precompile, Precompiles},
     registry::HandlerError,
 };
 use std::collections::BTreeMap;
@@ -135,8 +135,8 @@ impl AsMut<CwEvmExt> for Machine {
 }
 
 impl Machine {
-    fn new<E: Context + Spawner, S: Strategy>(mut evm: Evm<'static, CwEvmTypes>) -> Self {
-        evm.evm_is_send::<AsyncDb<Parent<E, S>>, Precompiles<CwEvmTypes>>();
+    fn new<D: AsyncDatabase + Send + 'static>(mut evm: Evm<'static, CwEvmTypes>) -> Self {
+        evm.evm_is_send::<AsyncDb<D>, Precompiles<CwEvmTypes>>();
         Self(evm)
     }
 
@@ -163,6 +163,35 @@ impl Machine {
     }
 }
 
+// A speculative call has its own overlay. Keep the checked machine inside
+// this module so replacing the erased database cannot cross a suspension.
+pub(super) async fn detached<D: AsyncDatabase + Send + 'static>(
+    chain_id: u64,
+    block: BlockEnv<CwEvmTypes>,
+    db: D,
+    precompiles: &[Precompile<CwEvmTypes>],
+    input: &InputTx,
+    signatures: &impl Strategy,
+) -> Result<TxResultWithState<CwEvmTypes>, ExecutionError> {
+    let mut vm = Machine::new::<D>(build_evm(
+        chain_id,
+        block,
+        AsyncDb::new(db),
+        precompiles.iter().cloned(),
+    ));
+    // A resumed call authenticates before publishing its writes. Only an
+    // exact local admission proof can stand in for signature verification.
+    let result = Batch::new(signatures)
+        .ordered(&mut vm, true, input.verified.clone(), async |vm| {
+            vm.0.transact_async_send(&input.tx)
+                .await
+                .map(|out| out.detach())
+        })
+        .await;
+    vm.0.evm_is_send::<AsyncDb<D>, Precompiles<CwEvmTypes>>();
+    result.map_err(failure)
+}
+
 fn failure(error: AsyncError<HandlerError>) -> ExecutionError {
     match error {
         AsyncError::Cancelled => ExecutionError::Closed,
@@ -183,8 +212,8 @@ pub(crate) async fn execute_ordered<E, S, P, Staking>(
     staged: StagedState<E, S>,
     block: BlockEnv<CwEvmTypes>,
     parent_hash: B256,
-    txs: Vec<InputTx>,
-    proposing: bool,
+    mut txs: Vec<InputTx>,
+    mut refill: Option<&mut Refill<'_>>,
 ) -> Result<(BlockExecution, StagedState<E, S>), ExecutionError>
 where
     E: Context + Spawner,
@@ -194,7 +223,8 @@ where
 {
     // Keep the parent immutable. Only the EVM overlay sees preceding writes.
     let db = AsyncDb::new(Parent(Ok(staged)));
-    let mut vm = Machine::new::<E, S>(build_evm(chain_id, block, db, staking.precompiles()));
+    let mut vm =
+        Machine::new::<Parent<E, S>>(build_evm(chain_id, block, db, staking.precompiles()));
     let mut changes = BlockStateAccumulator::new();
     let mut blobs = BTreeMap::new();
     let mut nonces = BTreeMap::new();
@@ -220,54 +250,68 @@ where
     // A revert still pays gas and consumes its nonce. A handler error never
     // advances the overlay and is fatal to a received block.
     let mut batch = Batch::new(signatures);
-    for input in txs {
-        let tx = input.tx.inner();
-        if tx.gas_limit() > block.gas_limit.to::<u64>() - gas {
-            if proposing {
-                continue;
+    let proposing = refill.is_some();
+    loop {
+        for input in txs {
+            let tx = input.tx.inner();
+            if tx.gas_limit() > block.gas_limit.to::<u64>() - gas {
+                if proposing {
+                    continue;
+                }
+                return Err(ExecutionError::Invalid("block gas limit exceeded".into()));
             }
-            return Err(ExecutionError::Invalid("block gas limit exceeded".into()));
-        }
-        let sender = input.tx.signer();
-        let result = batch
-            .ordered(&mut vm, proposing, input.verified, async |vm| {
-                vm.0.transact_async_send(&input.tx).await.map(|out| {
-                    let (lane, nonce) = match super::explicit_nonce(tx) {
-                        Some((key, nonce)) => (key, Some(nonce)),
-                        None => (
-                            0,
-                            out.changes()
-                                .account_changes_for(&sender)
-                                .and_then(|c| c.current.map(|a| a.nonce)),
-                        ),
-                    };
-                    (lane, nonce, out.commit_to(&mut changes))
+            let sender = input.tx.signer();
+            let result = batch
+                .ordered(&mut vm, proposing, input.verified, async |vm| {
+                    vm.0.transact_async_send(&input.tx).await.map(|out| {
+                        let (lane, nonce) = match super::explicit_nonce(tx) {
+                            Some((key, nonce)) => (key, Some(nonce)),
+                            None => (
+                                0,
+                                out.changes()
+                                    .account_changes_for(&sender)
+                                    .and_then(|c| c.current.map(|a| a.nonce)),
+                            ),
+                        };
+                        (lane, nonce, out.commit_to(&mut changes))
+                    })
                 })
-            })
-            .await;
-        vm.check::<E, S>()?;
-        let (lane, nonce, result) = match result.map_err(failure) {
-            Ok(out) => out,
-            Err(ExecutionError::Invalid(_)) if proposing => {
-                rejected_hashes.push(keccak256(&input.raw));
-                continue;
+                .await;
+            vm.check::<E, S>()?;
+            let (lane, nonce, result) = match result.map_err(failure) {
+                Ok(out) => out,
+                Err(ExecutionError::Invalid(_)) if proposing => {
+                    rejected_hashes.push(keccak256(&input.raw));
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(nonce) = nonce {
+                nonces.insert((sender, lane), nonce);
             }
-            Err(err) => return Err(err),
-        };
-        if let Some(nonce) = nonce {
-            nonces.insert((sender, lane), nonce);
+            tips += result.ext.priority_fee;
+            gas += result.tx_gas_used();
+            receipts.push(CanonicalReceipt::new(
+                tx.ty(),
+                result.is_success(),
+                gas,
+                result.logs,
+            ));
+            blobs.extend(result.ext.new_key_blobs);
+            included_raws.push(input.raw);
+            included_senders.push(sender);
         }
-        tips += result.ext.priority_fee;
-        gas += result.tx_gas_used();
-        receipts.push(CanonicalReceipt::new(
-            tx.ty(),
-            result.is_success(),
-            gas,
-            result.logs,
-        ));
-        blobs.extend(result.ext.new_key_blobs);
-        included_raws.push(input.raw);
-        included_senders.push(sender);
+
+        // A rejected predecessor cannot authorize a later nonce. End the
+        // selection on that prefix and leave other pending calls in the pool.
+        let Some(next) = &mut refill else { break };
+        if !rejected_hashes.is_empty() {
+            break;
+        }
+        txs = (next.next)(gas);
+        if txs.is_empty() {
+            break;
+        }
     }
 
     // The staking hook runs before the recipient receives the block tip.
@@ -345,7 +389,7 @@ mod tests {
             AsyncDb::new(parent),
             [],
         );
-        let mut machine = Machine::new::<Worker, Sequential>(vm);
+        let mut machine = Machine::new::<Parent<Worker, Sequential>>(vm);
 
         // The erased database must still be the checked parent on the new worker.
         thread::spawn(move || {

@@ -14,7 +14,7 @@ use crate::{
     metrics::EvmMetrics,
     node::{Bootstrap, EvmConfig, Genesis},
     outbox::OutboxSender,
-    parallel::{BlockExecution, InputTx, Prepared, execute_staged, trie},
+    parallel::{BlockExecution, InputTx, Prepared, Refill, execute_staged, trie},
     state::{
         BoundarySnapshot, Commit, EvmDatabases, EvmMerkleized, EvmReaders, EvmUnmerkleized,
         GenesisAccount, Image, PreloadedDb, QmdbStateSnapshot, StorageQmdb,
@@ -64,7 +64,12 @@ use futures::{
     FutureExt as _, StreamExt as _,
     future::{BoxFuture, MaybeDone, maybe_done},
 };
-use std::{collections::BTreeMap, pin::Pin, sync::Arc, time::UNIX_EPOCH};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tracing::warn;
 
 /// Hard safety ceiling preventing timestamp saturation at `u64::MAX`.
@@ -236,12 +241,12 @@ async fn read_parent<B: commonware_consensus::Block>(
     }
 }
 
-// The parent's gas total fixes the fee for the next selection.
-// New bids join the following selection.
+// Keep a local preview open until the proposal request. A follower
+// has the complete transaction sequence as soon as the block arrives.
 //
-//   parent N   seal state and receipts ----------> encode and disperse
+//   parent N   seal state and receipts ---------> encode and disperse
 //   child N+1  update reads ----+
-//              select ----------+--> execute -------------------> seal
+//              select ----------+--> execute prefix --> refill --> seal
 struct Preview {
     // A received block can only be reused for its own digest. A local
     // selection belongs to the next proposal in this leader's term.
@@ -258,32 +263,42 @@ struct Ready {
     preview: Option<Preview>,
 }
 
-// The next leader may finish a child's state commitment during
-// dissemination. Its actor owns the job across proposal requests.
-//
-//    parent    execute --> seal --> disperse --> notarize
-//    child                execute ---> seal -----------> request --> publish
-struct Building<B> {
-    block: BlockEnv<CwEvmTypes>,
-    output: BlockExecution,
-    root: B256,
-    trie: ReceiptWork,
-    successor: BoxFuture<'static, Ready>,
-    commit: BoxFuture<'static, Result<(B, StateDiff), ExecutionError>>,
-}
-
-enum Work<B> {
-    State(Box<Ready>),
-    Building(Box<Building<B>>),
-}
-
-type Pending<B> = BoxFuture<'static, Result<Work<B>, ExecutionError>>;
-struct Next<B> {
+struct Next {
     parent: keccak256::Digest,
-    worker: AsyncMutex<Option<Pending<B>>>,
+    worker: AsyncMutex<Option<BoxFuture<'static, Result<Ready, ExecutionError>>>>,
 }
 
-type NextProposal<B> = Arc<Mutex<Option<Arc<Next<B>>>>>;
+// Only a local proposal draws additional transactions from the pool.
+enum Source {
+    Proposal(Box<Selection>),
+    Block(keccak256::Digest),
+}
+
+struct Selection {
+    ancestors: Ancestors,
+    limits: BlockLimits,
+    fork: Fork,
+    deadline: SystemTime,
+}
+
+impl Selection {
+    // This cursor excludes rows already tried in the current proposal. Only
+    // the nonces returned by execution can advance the next block's floor.
+    fn reserve(&mut self, inputs: &[InputTx]) {
+        for input in inputs {
+            let tx = input.tx.inner();
+            if let Some(next) = tx.nonce().checked_add(1) {
+                self.ancestors
+                    .consumed
+                    .insert((input.tx.signer(), tx.nonce_key()), next);
+            } else {
+                self.ancestors
+                    .rejected
+                    .insert(alloy_primitives::keccak256(&input.raw));
+            }
+        }
+    }
+}
 
 // Only the first waiter can use the positions from the worker's batch.
 // A replacement caller accepts the computed values and resolves fresh
@@ -314,7 +329,8 @@ where
     staking: Staking,
     mempool: Arc<Mempool>,
     builder: Arc<E>,
-    next: NextProposal<EvmMerkleized<E, S>>,
+    next: Arc<Mutex<Option<Arc<Next>>>>,
+    pub(super) leader_timeout: Duration,
     pub(super) incoming: Arc<Incoming<EvmBlock<V::Name, F>>>,
     replay: ReplayCache<E, S>,
     outbox: OutboxSender,
@@ -348,6 +364,7 @@ where
             mempool: Arc::clone(&self.mempool),
             builder: Arc::clone(&self.builder),
             next: Arc::clone(&self.next),
+            leader_timeout: self.leader_timeout,
             incoming: Arc::clone(&self.incoming),
             replay: Arc::clone(&self.replay),
             outbox: self.outbox.clone(),
@@ -395,6 +412,7 @@ where
             mempool,
             builder: Arc::new(builder),
             next: Arc::default(),
+            leader_timeout: super::OrchestratorConfig::default().leader_timeout,
             incoming: Arc::default(),
             replay: Arc::default(),
             outbox,
@@ -515,7 +533,7 @@ where
                 batches: batches.clone(),
                 round: block.context.round,
                 timestamp: block.header.timestamp,
-                // Admission applies the child's price floor after resolving the revision.
+                // Admission resolves the child's pricing rule from next_fork.
                 base_fee: eip1559_next_base_fee(&block.header, 0),
                 next_fork: block.next_fork,
             },
@@ -601,13 +619,14 @@ where
     }
 
     fn set_parent(&self, parent: keccak256::Digest, worker: BoxFuture<'static, Ready>) {
-        self.set_work(
-            parent,
-            async move { Ok(Work::State(Box::new(worker.await))) }.boxed(),
-        );
+        self.set_next(parent, async move { Ok(worker.await) }.boxed());
     }
 
-    fn set_work(&self, parent: keccak256::Digest, worker: Pending<EvmMerkleized<E, S>>) {
+    fn set_next(
+        &self,
+        parent: keccak256::Digest,
+        worker: BoxFuture<'static, Result<Ready, ExecutionError>>,
+    ) {
         *self.next.lock() = Some(Arc::new(Next {
             parent,
             worker: AsyncMutex::new(Some(worker)),
@@ -616,10 +635,7 @@ where
 
     // Keep the worker in its slot while waiting. A second waiter can
     // resume a canceled call. A sibling never waits for this parent.
-    async fn take_work(
-        &self,
-        parent: keccak256::Digest,
-    ) -> Result<Work<EvmMerkleized<E, S>>, ExecutionError> {
+    async fn take_parent(&self, parent: keccak256::Digest) -> Result<Ready, ExecutionError> {
         let Some(next) = self
             .next
             .lock()
@@ -627,38 +643,22 @@ where
             .filter(|n| n.parent == parent)
             .cloned()
         else {
-            return Ok(Work::State(Box::default()));
+            return Ok(Ready::default());
         };
         let mut slot = next.worker.lock().await;
         let Some(worker) = slot.as_mut() else {
-            return Ok(Work::State(Box::default()));
+            return Ok(Ready::default());
         };
         let ready = worker.await;
         *slot = None;
         ready
     }
 
-    async fn take_parent(&self, parent: keccak256::Digest) -> Result<Ready, ExecutionError> {
-        match self.take_work(parent).await? {
-            Work::State(ready) => Ok(*ready),
-            Work::Building(_) => Ok(Ready::default()),
-        }
-    }
-
     fn seal(
         &self,
-        block: BlockEnv<CwEvmTypes>,
-        execution: Execution<E, S>,
-    ) -> Building<EvmMerkleized<E, S>> {
-        let Execution {
-            mut output,
-            root,
-            trie,
-            successor,
-            staged,
-        } = execution;
-        let staged = staged.expect("proposer owns its batches");
-        let diff = std::mem::take(&mut output.diff);
+        staged: Commit<E, S>,
+        diff: StateDiff,
+    ) -> BoxFuture<'static, Result<(EvmMerkleized<E, S>, StateDiff), ExecutionError>> {
         let pool = self.shared.clone();
         let task = self
             .builder
@@ -672,70 +672,7 @@ where
                 commitment
             })
             .abort_on_drop();
-        let commit = async move { task.join().await.map_err(worker_error)? }.boxed();
-        Building {
-            block,
-            output,
-            root,
-            trie,
-            successor,
-            commit,
-        }
-    }
-
-    // The worker belongs to the node. A proposal task ends when the
-    // parent is handed off and would abort its own unfinished children.
-    fn start_seal(
-        &self,
-        parent: keccak256::Digest,
-        parent_hash: B256,
-        merkleized: &EvmMerkleized<E, S>,
-        worker: BoxFuture<'static, Ready>,
-    ) {
-        let batches = EvmDatabases::<E, S>::fork_batches(merkleized);
-        let mut app = self.clone();
-        // A private worker must never retain the slot that owns it.
-        app.next = Arc::default();
-        let task = self
-            .builder
-            .child("candidate")
-            .shared(true)
-            .spawn(move |ctx| async move {
-                let mut ready = worker.await;
-                let Some(p) = ready.preview.take() else {
-                    return Ok(Work::State(Box::new(ready)));
-                };
-                if p.received.is_some() || p.prepared.is_err() {
-                    ready.preview = Some(p);
-                    return Ok(Work::State(Box::new(ready)));
-                }
-
-                // Fork only the parent's batches. No result enters the
-                // admission view or the ancestor cache during speculation.
-                let result = app
-                    .execute(
-                        &ctx,
-                        batches,
-                        parent_hash,
-                        p.block,
-                        p.inputs,
-                        ready.image,
-                        Some(p.prepared),
-                        None,
-                    )
-                    .await;
-                if let Err(ExecutionError::Fatal(cause)) = &result {
-                    panic!("candidate execution failed with {cause:?}");
-                }
-                let mut execution = result?;
-                execution.output.rejected_hashes.extend(p.rejected);
-                Ok(Work::Building(Box::new(app.seal(p.block, execution))))
-            })
-            .abort_on_drop();
-        self.set_work(
-            parent,
-            async move { task.join().await.map_err(worker_error)? }.boxed(),
-        );
+        async move { task.join().await.map_err(worker_error)? }.boxed()
     }
 
     fn block_env(
@@ -941,8 +878,8 @@ where
         Ok(())
     }
 
-    /// Run on the actor's supervised worker. A miss and a cold start
-    /// follow the same staged path and produce the same kind of result.
+    /// Resolve missing reads against the supplied parent. A preview can
+    /// finish on its own image or replay from the same QMDB batches.
     #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
@@ -953,9 +890,9 @@ where
         mut txs: Vec<InputTx>,
         mut image: Option<Image>,
         attempt: Option<Result<Prepared, Preload>>,
-        received: Option<keccak256::Digest>,
+        source: Source,
     ) -> BoxFuture<'static, Result<Execution<E, S>, ExecutionError>> {
-        let proposing = received.is_none();
+        let pool = Arc::clone(&self.mempool);
         let incoming = Arc::clone(&self.incoming);
         let budget = self.config.state_cache_bytes;
         let height = block.number.to::<u64>();
@@ -971,7 +908,57 @@ where
         let worker = env
             .child("execution")
             .shared(true)
-            .spawn(move |_| async move {
+            .spawn(move |ctx| async move {
+                // Advance a private cursor. A replay has neither a pool
+                // selection nor a deadline and must consume the entire body.
+                let mut rejected = Vec::new();
+                let (received, mut selection) = match source {
+                    Source::Block(digest) => (Some(digest), None),
+                    Source::Proposal(selection) => (None, Some(selection)),
+                };
+                let deadline = selection.as_ref().map(|s| s.deadline);
+                let expired = || deadline.is_some_and(|deadline| ctx.current() >= deadline);
+                let mut next = selection.as_mut().map(|selection| {
+                    selection.reserve(&txs);
+                    let mut pending = VecDeque::new();
+                    let strategy = &strategy;
+                    let rejected = &mut rejected;
+                    let ctx = &ctx;
+                    move |gas| {
+                        if ctx.current() >= selection.deadline {
+                            return Vec::new();
+                        }
+
+                        // Only gas charged by earlier calls reduces the next budget.
+                        let entries = pool.select_remaining(
+                            strategy,
+                            &selection.ancestors,
+                            selection.limits,
+                            block.basefee.to(),
+                            gas,
+                            &mut pending,
+                        );
+                        let (inputs, invalid) =
+                            Self::decode_candidates(chain, entries, selection.fork, strategy);
+                        if ctx.current() >= selection.deadline {
+                            return Vec::new();
+                        }
+                        // Rebuild nonce prefixes after a failed decode.
+                        if !invalid.is_empty() {
+                            pending.clear();
+                            selection.ancestors.rejected.extend(invalid.iter().copied());
+                        }
+                        rejected.extend(invalid);
+                        selection.reserve(&inputs);
+                        inputs
+                    }
+                });
+                let mut proposal = next.as_mut().map(|next| Refill {
+                    next,
+                    expired: &expired,
+                });
+                let mut refill = proposal.as_mut();
+
                 // History is known only once the parent header is complete.
                 Self::history(&mut image, &batches, height, parent).await?;
                 let mut result = None;
@@ -990,19 +977,21 @@ where
                     match trial {
                         Err(observed) => keys.extend(vec![observed]),
                         Ok(trial) => {
-                            let db = Arc::new(std::mem::take(&mut view.db));
-                            let finished = trial.finish(
-                                proposing,
-                                chain,
-                                &staking,
-                                fees,
-                                &strategy,
-                                Arc::clone(&db),
-                                block,
-                                parent,
-                                &mut txs,
-                            );
-                            view.db = Arc::into_inner(db).expect("execution workers have joined");
+                            let finished = trial
+                                .finish::<_, E, S>(
+                                    refill.as_deref_mut(),
+                                    chain,
+                                    &staking,
+                                    fees,
+                                    &strategy,
+                                    &signatures,
+                                    view,
+                                    &batches,
+                                    block,
+                                    parent,
+                                    &mut txs,
+                                )
+                                .await;
                             match finished {
                                 Ok(pair) => result = Some(pair),
                                 Err(ExecutionError::Invalid(_)) => {
@@ -1041,11 +1030,13 @@ where
                             block,
                             parent,
                             txs,
-                            proposing,
+                            refill,
                         )
                         .await?;
                         (output, Commit::Loaded(staged), root, Default::default())
                     };
+
+                output.rejected_hashes.extend(rejected);
 
                 // Both the original and any resumed seal include the allocation.
                 if height == 1 && !genesis.alloc.is_empty() {
@@ -1159,7 +1150,7 @@ where
             gas_limit: fork.block_gas_limit,
             gas_used: 0,
             timestamp: self.config.genesis_timestamp,
-            base_fee_per_gas: fork.min_base_fee,
+            base_fee_per_gas: fork.base_fee.initial(),
             extra_data: ExtraData::new(0, 0),
         });
         let eth_hash = header.hash_slow();
@@ -1168,6 +1159,7 @@ where
         let zero_digest = keccak256::Digest::from([0u8; 32]);
         let genesis_leader = self
             .genesis
+            .peers
             .validators
             .iter()
             .next()
@@ -1179,7 +1171,7 @@ where
                 leader: genesis_leader,
                 parent: (
                     View::zero(),
-                    F::genesis_parent(self.genesis.validators.len()),
+                    F::genesis_parent(self.genesis.peers.validators.len()),
                 ),
             },
             parent: zero_digest,
@@ -1188,7 +1180,7 @@ where
                 let committee = Committee::from_peers::<Staking>(
                     self.config.chain_id,
                     Epoch::zero(),
-                    &self.genesis.validators,
+                    &self.genesis.peers.validators,
                 );
                 checkpoint(&committee).expect("validated genesis committee")
             }),
@@ -1221,6 +1213,12 @@ where
         batches: EvmUnmerkleized<E, S>,
         _input: Input<Self::Input, Self::Provider>,
     ) -> Result<Option<Proposed<Self, E>>, ExecutionError> {
+        // Leave the second half of the leader timeout for sealing and
+        // dissemination. Simplex owns cancellation of the proposal.
+        let started = env.current();
+        let deadline = started
+            .checked_add(self.leader_timeout / 2)
+            .unwrap_or(started);
         let Some(parent_digested) = read_parent(ancestry).await else {
             return Ok(None);
         };
@@ -1229,7 +1227,7 @@ where
         let parent_eth_hash = parent.eth_hash();
         let height = parent.number().saturating_add(1);
         let fork = self.rules(height, consensus_ctx.round.epoch(), parent.next_fork)?;
-        let base_fee = eip1559_next_base_fee(&parent.header, fork.min_base_fee);
+        let base_fee = fork.base_fee.next(&parent.header);
 
         // An idle chain still advances epochs and consumes voting keys.
         // Wake on admission and sample the clock after the wait.
@@ -1286,62 +1284,60 @@ where
                         epoch,
                     )
         };
-        let building = match self.take_work(parent_digest).await? {
-            Work::Building(job) if matches(&job.block) => *job,
-            work => {
-                let Ready { image, preview } = match work {
-                    Work::State(ready) => *ready,
-                    Work::Building(_) => Ready::default(),
-                };
-                let (block, inputs, rejected, attempt) = match preview
-                    .filter(|p| p.received.is_none() && matches(&p.block))
-                {
-                    Some(p) => (p.block, p.inputs, p.rejected, Some(p.prepared)),
-                    None => {
-                        let block = self.block_env(
-                            fork,
-                            height,
-                            timestamp,
-                            base_fee,
-                            self.config.beneficiary,
-                            epoch,
-                        );
-                        let entries =
-                            self.mempool
-                                .select_after(&self.strategy, &ancestors, limits, base_fee);
-                        let (inputs, rejected) = Self::decode_candidates(
-                            self.config.chain_id,
-                            entries,
-                            fork,
-                            &self.strategy,
-                        );
-                        (block, inputs, rejected, None)
-                    }
-                };
-                let mut execution = self
-                    .execute(
-                        &env,
-                        batches,
-                        parent_eth_hash,
-                        block,
-                        inputs,
-                        image,
-                        attempt,
-                        None,
-                    )
-                    .await?;
-                execution.output.rejected_hashes.extend(rejected);
-                self.seal(block, execution)
+        let Ready { image, preview } = self.take_parent(parent_digest).await?;
+        let (block, inputs, rejected, attempt) = match preview
+            .filter(|p| p.received.is_none() && matches(&p.block))
+        {
+            Some(p) => (p.block, p.inputs, p.rejected, Some(p.prepared)),
+            None => {
+                let block = self.block_env(
+                    fork,
+                    height,
+                    timestamp,
+                    base_fee,
+                    self.config.beneficiary,
+                    epoch,
+                );
+                let entries =
+                    self.mempool
+                        .select_after(&self.strategy, &ancestors, limits, base_fee);
+                let (inputs, rejected) =
+                    Self::decode_candidates(self.config.chain_id, entries, fork, &self.strategy);
+                (block, inputs, rejected, None)
             }
         };
-        let Building {
-            block,
-            output,
+
+        // Seal exactly once, after the last batch. History, tips and the
+        // validator hook all belong to the complete block.
+        ancestors.rejected.extend(rejected.iter().copied());
+        let Execution {
+            mut output,
             root: transactions_root,
             trie,
             successor,
-            mut commit,
-        } = building;
+            staged,
+        } = self
+            .execute(
+                &env,
+                batches,
+                parent_eth_hash,
+                block,
+                inputs,
+                image,
+                attempt,
+                Source::Proposal(Box::new(Selection {
+                    ancestors: ancestors.clone(),
+                    limits,
+                    fork,
+                    deadline,
+                })),
+            )
+            .await?;
+        output.rejected_hashes.extend(rejected);
+        let mut commit = self.seal(
+            staged.expect("proposer owns its batches"),
+            std::mem::take(&mut output.diff),
+        );
         let timestamp = block.timestamp.to::<u64>();
         let included_senders = output.included_senders;
         let gas_used = output.gas_used;
@@ -1349,8 +1345,7 @@ where
         debug_assert!(limits.fits(&output.included_raws));
         let transactions = output.included_raws;
 
-        // The child starts once these writes and its selection are ready.
-        // New bids join the following selection.
+        // The child can prepare a prefix while this block commits.
         let next = height.checked_add(1).filter(|&next| {
             fork.term_length > 1
                 && !transactions.is_empty()
@@ -1366,7 +1361,9 @@ where
             ancestors
                 .rejected
                 .extend(output.rejected_hashes.iter().copied());
-            let fee = next_base_fee(base_fee, fork.block_gas_limit, gas_used, fork.min_base_fee);
+            let fee =
+                fork.base_fee
+                    .resolve(next_base_fee(base_fee, fork.block_gas_limit, gas_used, 0));
             let selection = self.select_next(ancestors, limits, fee, fork);
             let clock = env
                 .current()
@@ -1391,7 +1388,7 @@ where
         // for a queue lock or its private view.
         //
         //   parent    seal -----------------> header --> publish
-        //   child     select -> execute ---------------+--> seal
+        //   child     select -> execute ---------------+--> refill on request
         let ((acc_m, stor_m, code_m), diff) = commonware_macros::select! {
             result = &mut commit => result?,
             ready = worker.as_mut() => {
@@ -1461,7 +1458,16 @@ where
             },
         );
         if next.is_some() {
-            self.start_seal(digest, block.inner().eth_hash(), &merkleized, worker);
+            // The node owns the preview across proposal requests.
+            let task = self
+                .builder
+                .child("candidate")
+                .spawn(move |_| worker)
+                .abort_on_drop();
+            self.set_next(
+                digest,
+                async move { task.join().await.map_err(worker_error) }.boxed(),
+            );
         } else {
             self.set_parent(digest, worker);
         }
@@ -1537,7 +1543,7 @@ where
                 "block exceeds gas-derived wire limits".into(),
             ));
         }
-        let expected_base_fee = eip1559_next_base_fee(&parent.header, fork.min_base_fee);
+        let expected_base_fee = fork.base_fee.next(&parent.header);
         if block.header.base_fee_per_gas != Some(expected_base_fee) {
             return Err(ExecutionError::Invalid("base_fee_per_gas mismatch".into()));
         }
@@ -1593,7 +1599,7 @@ where
                     inputs,
                     image,
                     attempt,
-                    Some(block_digest),
+                    Source::Block(block_digest),
                 )
             })
             .await;
@@ -1779,7 +1785,7 @@ where
                 .forks
                 .resolve(info.epoch().get(), block.next_fork)
         {
-            base_fee = base_fee.max(fork.min_base_fee);
+            base_fee = fork.base_fee.resolve(base_fee);
             self.mempool.set_base_fee(base_fee);
         }
         let view = Some(Applied {
@@ -1876,11 +1882,11 @@ where
                 Bootstrap::from_snapshot(epoch, &self.staking, &snapshot).await
             } else {
                 self.staking
-                    .validators(epoch.get(), &snapshot)
+                    .peers(epoch.get(), &snapshot)
                     .await
-                    .map(|validators| Bootstrap {
+                    .map(|current| Bootstrap {
                         epoch,
-                        validators,
+                        current,
                         previous: Vec::new(),
                     })
             };
@@ -1921,12 +1927,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BuiltEvmNode, Ed25519Preset, EvmNode, Forks, SchemeBuilder};
+    use crate::{BaseFee, BuiltEvmNode, Ed25519Preset, EvmNode, Forks, SchemeBuilder};
     use commonware_consensus::simplex::marshal::ancestry;
     use commonware_cryptography::{Secret, Signer as _, ed25519};
     use commonware_evm_rules::{
-        ACCOUNT_MANAGER_ADDRESS, AdminValidatorPolicy, StateSnapshot, StaticCommitteePolicy,
-        TxAaNative, VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
+        ACCOUNT_MANAGER_ADDRESS, AdminValidatorPolicy, DEFAULT_BASE_FEE, StateSnapshot,
+        StaticCommitteePolicy, TxAaNative, VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
         aa::{AaAuthMode, wots::wallet::Wallet},
     };
     use commonware_parallel::Sequential;
@@ -2160,16 +2166,26 @@ mod tests {
     }
 
     fn payment(wallet: &Wallet, config: &EvmConfig, nonce: u64) -> Bytes {
+        payment_to(wallet, config, nonce, Address::repeat_byte(0x52), 1)
+    }
+
+    fn payment_to(
+        wallet: &Wallet,
+        config: &EvmConfig,
+        nonce: u64,
+        target: Address,
+        tip: u128,
+    ) -> Bytes {
         let call = TxAaNative {
             chain_id: config.chain_id,
             sender: wallet.address(),
             auth_mode: AaAuthMode::BootstrapPq as u8,
             nonce_key: 0,
             nonce,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: u128::from(config.forks.genesis().min_base_fee) * 2 + 1,
+            max_priority_fee_per_gas: tip,
+            max_fee_per_gas: u128::from(config.forks.genesis().base_fee.initial()) * 2 + tip,
             gas_limit: 500_000,
-            to: alloy_primitives::TxKind::Call(Address::repeat_byte(0x52)),
+            to: alloy_primitives::TxKind::Call(target),
             value: U256::from(17),
             data: Bytes::new(),
             access_list: Default::default(),
@@ -2184,10 +2200,172 @@ mod tests {
     }
 
     #[test]
+    fn ready_payment_passes_a_cold_call_but_its_next_nonce_waits() {
+        deterministic::Runner::default().start(|context| async move {
+            // The first read names the second slot. Its nonzero value causes a paid revert.
+            let mut config = EvmConfig::default();
+            let target = Address::repeat_byte(0x53);
+            let account = config.genesis_alloc.entry(target).or_default();
+            account.code = Bytes::from_static(&[
+                0x5f, 0x54, 0x54, 0x15, 0x60, 0x0a, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00,
+            ]);
+            account.storage.insert(U256::ZERO, U256::ONE);
+            account.storage.insert(U256::ONE, U256::from(9));
+            let [a, b] = [71, 72].map(|seed| {
+                let wallet = Wallet::native(&Secret::new([seed; 32]), config.chain_id);
+                config
+                    .genesis_alloc
+                    .entry(wallet.address())
+                    .or_default()
+                    .balance = U256::MAX;
+                wallet
+            });
+            let openings = [payment(&a, &config, 0), payment(&b, &config, 0)];
+            let cold = payment_to(&a, &config, 1, target, 2);
+            let next = payment(&a, &config, 2);
+            let hot = payment(&b, &config, 1);
+            let built = validator(&context, config).await;
+            let db = Databases::init(context.child("db"), built.db_config, None).await;
+            let mut app = built.application;
+            let state = PreloadedDb::from_genesis_alloc(&app.genesis.alloc, Default::default());
+            let genesis = Digested::compute(app.genesis().await, &Sequential).await;
+            let turn = |view, parent| Context {
+                round: Round::new(Epoch::zero(), View::new(view)),
+                leader: genesis.inner().context.leader.clone(),
+                parent: (View::new(view - 1), parent),
+            };
+            let submit = |raws: &[Bytes]| {
+                for result in app.mempool.submit_batch_with_db_at(
+                    raws,
+                    &state,
+                    &genesis.inner().header,
+                    genesis.inner().next_fork,
+                    &Sequential,
+                ) {
+                    result.unwrap();
+                }
+            };
+
+            // Both wallets open on the same unfinalized parent.
+            submit(&openings);
+            let parent = Box::pin(app.clone().propose(
+                (context.child("open"), turn(1, genesis.digest())),
+                ancestry::from_iter([genesis.clone()]),
+                Databases::new_batches(&db.readers()).await.unwrap(),
+                Input {
+                    upstream: (),
+                    provider: (),
+                },
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            let digest = parent.block.digest();
+            let ready = app.take_parent(digest).await.unwrap();
+            let image = ready.image.unwrap();
+            submit(&[cold.clone(), hot.clone(), next.clone()]);
+
+            // Change only the proposer's decoded working set.
+            //
+            //   fee order    A1    B1    A2
+            //   cold A1      B1    A1    A2
+            let propose = |miss: bool, expired: bool| {
+                let mut node = app.clone();
+                node.next = Arc::default();
+                if expired {
+                    node.leader_timeout = Duration::from_nanos(1);
+                }
+                let mut view = Image::default();
+                view.db = image.db.clone_isolated();
+                if miss {
+                    view.db.complete = false;
+                    view.db.cleared_storage.insert(ACCOUNT_MANAGER_ADDRESS);
+                    for key in [U256::ZERO, U256::ONE] {
+                        assert!(view.db.storage.swap_remove(&(target, key)).is_some());
+                    }
+                }
+                node.set_parent(
+                    digest,
+                    futures::future::ready(Ready {
+                        image: Some(view),
+                        preview: None,
+                    })
+                    .boxed(),
+                );
+                let chain = ancestry::from_iter([parent.block.clone()]);
+                let batches = Databases::fork_batches(&parent.merkleized);
+                let env = (context.child("build"), turn(2, digest));
+                async move {
+                    Box::pin(node.propose(
+                        env,
+                        chain,
+                        batches,
+                        Input {
+                            upstream: (),
+                            provider: (),
+                        },
+                    ))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                }
+            };
+            let warm = propose(false, false).await;
+            assert_eq!(
+                warm.block.inner().transactions,
+                [cold.clone(), hot.clone(), next.clone()]
+            );
+            let child = propose(true, false).await;
+            assert_eq!(
+                child.block.inner().transactions,
+                [hot.clone(), cold.clone(), next.clone()]
+            );
+            let outcome = app.finalized_height.executed.lock()[&child.block.digest()]
+                .outcome
+                .clone();
+            assert_eq!(
+                outcome
+                    .receipts
+                    .iter()
+                    .map(|r| r.status)
+                    .collect::<Vec<_>>(),
+                [true, false, true]
+            );
+            assert!(outcome.rejected_hashes.is_empty());
+
+            // A replica with no preview checks the exact sequence and all roots.
+            let mut follower = validator(&context.child("follower"), (*app.config).clone())
+                .await
+                .application;
+            let replay = Box::pin(follower.process(
+                (context.child("replay"), turn(2, digest)),
+                ancestry::from_iter([child.block, parent.block.clone()]),
+                Databases::fork_batches(&parent.merkleized),
+                Finality::Candidate,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(replay.0.target(), child.merkleized.0.target());
+            assert_eq!(replay.1.target(), child.merkleized.1.target());
+            assert_eq!(replay.2.target(), child.merkleized.2.target());
+
+            // An expired selection can seal the ready payment without retiring A.
+            let short = propose(true, true).await;
+            assert_eq!(short.block.inner().transactions, [hot]);
+            let outcome = app.finalized_height.executed.lock()[&short.block.digest()]
+                .outcome
+                .clone();
+            assert!(outcome.rejected_hashes.is_empty());
+            assert_eq!(outcome.committed_nonces, [((b.address(), 0), 2)]);
+        });
+    }
+
+    #[test]
     fn a_preview_advances_past_each_unfinalized_payment() {
         deterministic::Runner::default().start(|context| async move {
-            // One payment fills a block. A view change invalidates
-            // the last selection even when the parent still matches.
+            // Spend 1 consumes all gas on INVALID. The next preview must
+            // keep the fixed price. A skipped view invalidates the last selection.
             //
             //   pool     [opening, spend 1, spend 2, spend 3]
             //   block 1   opening  --> prepare 1
@@ -2195,20 +2373,29 @@ mod tests {
             //   block 3                             spend 2 --> prepare 3
             //   view 5                                          empty
             let mut config = EvmConfig {
+                beneficiary: Address::repeat_byte(0x33),
                 forks: crate::Forks::new(Fork {
                     block_gas_limit: 500_000,
+                    base_fee: BaseFee::Fixed(DEFAULT_BASE_FEE),
                     ..Default::default()
                 })
                 .unwrap(),
                 ..Default::default()
             };
             let wallet = Wallet::native(&Secret::new([14; 32]), config.chain_id);
+            let invalid = Address::repeat_byte(0x53);
+            config.genesis_alloc.entry(invalid).or_default().code = Bytes::from_static(&[0xfe]);
             config
                 .genesis_alloc
                 .entry(wallet.address())
                 .or_default()
                 .balance = U256::MAX;
-            let raws = [0, 1, 2, 3].map(|nonce| payment(&wallet, &config, nonce));
+            let raws = [
+                payment(&wallet, &config, 0),
+                payment_to(&wallet, &config, 1, invalid, 1),
+                payment(&wallet, &config, 2),
+                payment(&wallet, &config, 3),
+            ];
             let built = validator(&context, config).await;
             let db = Databases::init(context.child("db"), built.db_config, None).await;
             let mut app = built.application;
@@ -2226,6 +2413,8 @@ mod tests {
 
             // Check both the private selection and the eventual block.
             let mut batches = Databases::new_batches(&db.readers()).await.unwrap();
+            let mut balance = U256::MAX;
+            let mut tips = U256::ZERO;
             for (index, raw) in raws.iter().enumerate() {
                 let skipped = index == 3;
                 let view = index as u64 + 1 + u64::from(skipped);
@@ -2262,26 +2451,238 @@ mod tests {
                 assert_eq!(app.mempool.status().0, 4);
                 batches = Databases::fork_batches(&proposal.merkleized);
                 parent = proposal.block;
+
+                // The failed call pays for gas and its tip but transfers no value.
+                let header = &parent.inner().header;
+                assert_eq!(header.base_fee_per_gas, Some(DEFAULT_BASE_FEE));
+                let outcome = app.finalized_height.executed.lock()[&parent.digest()]
+                    .outcome
+                    .clone();
+                assert_eq!(outcome.receipts[0].status, index != 1);
+                if index == 1 {
+                    assert_eq!(header.gas_used, header.gas_limit);
+                } else {
+                    balance -= U256::from(17);
+                }
+                let gas = U256::from(header.gas_used);
+                balance -= gas * U256::from(DEFAULT_BASE_FEE + 1);
+                tips += gas;
+                let paid = |address| {
+                    outcome
+                        .diff
+                        .accounts
+                        .iter()
+                        .find(|a| a.address == address)
+                        .unwrap()
+                        .balance
+                };
+                assert_eq!(paid(wallet.address()), balance);
+                assert_eq!(paid(app.config.beneficiary), tips);
+
+                // The preview prices the next nonce before this parent finalizes.
                 if let Some(next) = raws.get(index + 1) {
-                    let work = app.take_work(parent.digest()).await.unwrap();
-                    let Work::Building(candidate) = &work else {
-                        panic!("missing candidate");
-                    };
-                    assert_eq!(&candidate.output.included_raws, std::slice::from_ref(next));
-                    assert_eq!(candidate.block.number, U256::from(view + 1));
+                    let ready = app.take_parent(parent.digest()).await.unwrap();
+                    let preview = ready.preview.as_ref().expect("missing candidate");
+                    assert!(preview.prepared.is_ok());
+                    assert_eq!(preview.inputs.len(), 1);
+                    assert_eq!(&preview.inputs[0].raw, next);
+                    assert_eq!(preview.block.number, U256::from(view + 1));
+                    assert_eq!(preview.block.basefee, U256::from(DEFAULT_BASE_FEE));
                     assert_eq!(app.finalized_height.executed.lock().len(), view as usize);
-                    app.set_work(parent.digest(), futures::future::ready(Ok(work)).boxed());
+                    app.set_parent(parent.digest(), futures::future::ready(ready).boxed());
                 }
             }
         });
     }
 
     #[test]
+    fn a_late_nonce_uses_gas_released_by_the_preview() {
+        // PUSH0 PUSH0 REVERT
+        assert!(late_payments(Bytes::from_static(&[0x5f, 0x5f, 0xfd])));
+    }
+
+    #[test]
+    fn a_history_read_keeps_late_payments_in_ordered_execution() {
+        // Reading block one's hash requires the sealed parent.
+        // PUSH1 1 BLOCKHASH POP PUSH0 PUSH0 REVERT
+        assert!(!late_payments(Bytes::from_static(&[
+            0x60, 0x01, 0x40, 0x50, 0x5f, 0x5f, 0xfd,
+        ])));
+    }
+
+    // Return whether the preview completed without the parent's header.
+    fn late_payments(code: Bytes) -> bool {
+        deterministic::Runner::default().start(|context| async move {
+            // Every call reverts after authentication. Each signed limit
+            // fits alone, but two reservations exceed the entire block.
+            let mut config = EvmConfig {
+                beneficiary: Address::repeat_byte(0x33),
+                forks: Forks::new(Fork {
+                    block_gas_limit: 700_000,
+                    ..Default::default()
+                })
+                .unwrap(),
+                ..Default::default()
+            };
+            let wallet = Wallet::native(&Secret::new([72; 32]), config.chain_id);
+            config
+                .genesis_alloc
+                .entry(wallet.address())
+                .or_default()
+                .balance = U256::MAX;
+            config
+                .genesis_alloc
+                .entry(Address::repeat_byte(0x52))
+                .or_default()
+                .code = code;
+            let raws = [0, 1, 2, 3].map(|nonce| payment(&wallet, &config, nonce));
+            let built = validator(&context, config).await;
+            let db = Databases::init(context.child("db"), built.db_config, None).await;
+            let mut app = built.application;
+            let state = PreloadedDb::from_genesis_alloc(&app.genesis.alloc, Default::default());
+            let genesis = Digested::compute(app.genesis().await, &Sequential).await;
+            let submit = |raws: &[Bytes]| {
+                for result in app.mempool.submit_batch_with_db_at(
+                    raws,
+                    &state,
+                    &genesis.inner().header,
+                    genesis.inner().next_fork,
+                    &Sequential,
+                ) {
+                    result.unwrap();
+                }
+            };
+            let turn = |view, parent| Context {
+                round: Round::new(Epoch::zero(), View::new(view)),
+                leader: genesis.inner().context.leader.clone(),
+                parent: (View::new(view - 1), parent),
+            };
+
+            // Close the refill window for the opening, then let the leader
+            // prepare nonce one before the remaining bids arrive.
+            //
+            //   proposal 1      opening
+            //   preview  2              [1]
+            //   proposal 2              [1] --> [2] --> [3]
+            submit(&raws[..2]);
+            let mut first = app.clone();
+            first.leader_timeout = Duration::from_nanos(1);
+            let parent = Box::pin(first.propose(
+                (context.child("opening"), turn(1, genesis.digest())),
+                ancestry::from_iter([genesis.clone()]),
+                Databases::new_batches(&db.readers()).await.unwrap(),
+                Input {
+                    upstream: (),
+                    provider: (),
+                },
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(parent.block.inner().transactions, raws[..1]);
+            let digest = parent.block.digest();
+            let ready = app.take_parent(digest).await.unwrap();
+            let preview = ready.preview.as_ref().unwrap();
+            let prepared = preview.prepared.is_ok();
+            assert_eq!(preview.inputs.len(), 1);
+            assert_eq!(preview.inputs[0].raw, raws[1]);
+            app.set_parent(digest, futures::future::ready(ready).boxed());
+            submit(&raws[2..]);
+
+            // Rebuild on the same parent without the preview. Only the
+            // deadline distinguishes the two cold proposals.
+            let propose = |mut node: EvmApplication<_, _, _, _>| {
+                let inputs = ancestry::from_iter([parent.block.clone()]);
+                let batches = Databases::fork_batches(&parent.merkleized);
+                let env = (context.child("child"), turn(2, digest));
+                async move {
+                    Box::pin(node.propose(
+                        env,
+                        inputs,
+                        batches,
+                        Input {
+                            upstream: (),
+                            provider: (),
+                        },
+                    ))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                }
+            };
+            let mut cold = app.clone();
+            cold.next = Arc::default();
+            let mut expired = cold.clone();
+            expired.leader_timeout = Duration::from_nanos(1);
+            let limited = propose(expired).await;
+            assert_eq!(limited.block.inner().transactions, raws[1..2]);
+            assert!(limited.block.inner().header.gas_used + 500_000 <= 700_000);
+            let rebuilt = propose(cold).await;
+
+            // Check each receipt and the single end-of-block tip.
+            let child = propose(app.clone()).await;
+            let block = child.block.inner();
+            assert_eq!(block.transactions, raws[1..]);
+            assert_eq!(rebuilt.block.inner().transactions, block.transactions);
+            assert_eq!(rebuilt.block.inner().header, block.header);
+            let outcome = app.finalized_height.executed.lock()[&child.block.digest()]
+                .outcome
+                .clone();
+            assert_eq!(outcome.committed_nonces, [((wallet.address(), 0), 4)]);
+            assert!(outcome.rejected_hashes.is_empty());
+            assert_eq!(outcome.receipts.len(), 3);
+            let mut gas = 0;
+            for receipt in &outcome.receipts {
+                assert!(!receipt.status);
+                assert!(gas + 500_000 <= block.header.gas_limit);
+                assert!(receipt.cumulative_gas_used > gas);
+                gas = receipt.cumulative_gas_used;
+            }
+            assert_eq!(gas, block.header.gas_used);
+            let tip = outcome
+                .diff
+                .accounts
+                .iter()
+                .find(|a| a.address == app.config.beneficiary)
+                .unwrap();
+            assert_eq!(
+                tip.balance,
+                U256::from(parent.block.inner().header.gas_used + gas)
+            );
+
+            // A cold follower receives only the final ordered bytes.
+            let mut follower = validator(&context.child("follower"), (*app.config).clone())
+                .await
+                .application;
+            let replay = Box::pin(follower.process(
+                (context.child("replay"), turn(2, digest)),
+                ancestry::from_iter([child.block, parent.block]),
+                Databases::fork_batches(&parent.merkleized),
+                Finality::Candidate,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(replay.0.target(), child.merkleized.0.target());
+            assert_eq!(replay.1.target(), child.merkleized.1.target());
+            assert_eq!(replay.2.target(), child.merkleized.2.target());
+            prepared
+        })
+    }
+
+    #[test]
     fn a_wrong_payment_signature_vetoes_an_otherwise_matching_block() {
         deterministic::Runner::default().start(|context| async move {
-            // Keep the opening in the parent so the next block checks a
-            // full batch of registered payments and one partial batch.
-            let mut config = EvmConfig::default();
+            // The registered payments span multiple gas reservations and
+            // end with a partial batch of signature checks.
+            let mut config = EvmConfig {
+                forks: Forks::new(Fork {
+                    block_gas_limit: 9_500_000,
+                    ..Default::default()
+                })
+                .unwrap(),
+                ..Default::default()
+            };
             let wallet = Wallet::native(&Secret::new([17; 32]), config.chain_id);
             config
                 .genesis_alloc
@@ -2355,10 +2756,10 @@ mod tests {
             // Change one nonzero signature byte without changing intrinsic
             // gas, nonce, successor or call. Commit to the modified bytes.
             let mut wrong = child.inner().clone();
-            let mut raw = wrong.transactions[3].to_vec();
+            let mut raw = wrong.transactions[128].to_vec();
             let byte = raw.iter_mut().rfind(|b| **b > 1).unwrap();
             *byte ^= 1;
-            wrong.transactions[3] = raw.into();
+            wrong.transactions[128] = raw.into();
             wrong.header.transactions_root = compute_transactions_root(&wrong.transactions);
             let wrong = Digested::compute(wrong, &Sequential).await;
             let digest = wrong.digest();
@@ -2493,7 +2894,7 @@ mod tests {
                 app.config.forks.genesis(),
                 1,
                 parent.inner().header.timestamp,
-                app.config.forks.genesis().min_base_fee,
+                app.config.forks.genesis().base_fee.initial(),
                 Address::ZERO,
                 0,
             );

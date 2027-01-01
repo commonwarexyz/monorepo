@@ -1,4 +1,4 @@
-//! Validator names, epoch keys and live peer addresses at `0x0200`.
+//! Voting and secondary peers, epoch keys and live addresses at `0x0200`.
 
 use crate::{CwEvmTypes, VALIDATOR_PRECOMPILE_ADDRESS};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
@@ -9,7 +9,7 @@ use commonware_cryptography_wots_c::{
     consensus::{EpochConfig, EpochRoots},
 };
 use commonware_utils::{
-    Array,
+    Array, Faults, N3f1,
     ordered::{Map, Set},
 };
 use evm2::precompiles::{Precompile, PrecompileFn, PrecompileId};
@@ -17,6 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     net::{IpAddr, Ipv6Addr, SocketAddr},
+    num::NonZeroU32,
     sync::Arc,
 };
 
@@ -27,8 +28,11 @@ pub mod voting;
 
 pub use submission::Submission;
 
-/// Maximum number of registered validators per epoch.
-pub const MAX_VALIDATORS: usize = 256;
+/// Each epoch can have this many validators and this many secondary peers.
+pub const MAX_ROSTER_SIZE: usize = 256;
+
+/// Lookup counts both rosters and the local node, even when it belongs to neither.
+pub const PEER_SET_LIMIT: usize = 2 * MAX_ROSTER_SIZE + 1;
 
 /// Number of consecutive peer sets retained by the validator network.
 pub const PEER_HISTORY: usize = 4;
@@ -41,7 +45,6 @@ pub const VALIDATOR_KEY_WORDS: u64 = 64;
 const MAX_KEY_BYTES: usize = ((VALIDATOR_KEY_WORDS - 1) * 32) as usize;
 
 const SLOT_ADMIN: U256 = U256::from_limbs([0, 0, 0, 0]);
-const SLOT_COUNT: U256 = U256::from_limbs([1, 0, 0, 0]);
 const SLOT_REGISTRY_COUNT: U256 = U256::from_limbs([4, 0, 0, 0]);
 const SLOT_VOTING_LAYOUT: U256 = U256::from_limbs([6, 0, 0, 0]);
 const SLOT_MIN_COUNT: U256 = U256::from_limbs([5, 0, 0, 0]);
@@ -59,13 +62,34 @@ fn upgrade_slot(index: u64) -> U256 {
     U256::from(9 + 2 * (index % UPGRADE_HISTORY))
 }
 
-const CURRENT_IDS_BASE: u64 = 0x1000;
+// A secondary edit must leave voting indices and their signed access lists intact.
+//
+//                count    pending IDs    history buckets
+// validators        1       0x1000       0 .. PEER_HISTORY
+// secondaries       2       0x1100       PEER_HISTORY .. 2 * PEER_HISTORY
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Roster {
+    count: U256,
+    ids: u64,
+    first_bucket: u64,
+}
+
+const VALIDATORS: Roster = Roster {
+    count: U256::from_limbs([1, 0, 0, 0]),
+    ids: 0x1000,
+    first_bucket: 0,
+};
+const SECONDARIES: Roster = Roster {
+    count: U256::from_limbs([2, 0, 0, 0]),
+    ids: VALIDATORS.ids + MAX_ROSTER_SIZE as u64,
+    first_bucket: PEER_HISTORY as u64,
+};
 
 // The first edit in epoch e saves the IDs active in e. The next edit
 // in that bucket is at least PEER_HISTORY epochs later.
 //
-//   bucket e % PEER_HISTORY     [e + 1 | count | (name ID, key ID) ...]
-//   current                     [(name ID, key ID) ...]
+//   bucket e % PEER_HISTORY     [e + 1 | count | (name ID, key ID, role) ...]
+//   current                     [(name ID, key ID, role) ...]
 //                                      |       |
 //                               live address   immutable key
 struct History {
@@ -76,17 +100,19 @@ struct History {
 
 impl History {
     const BASE: u64 = 0x2000;
-    const WIDTH: u64 = MAX_VALIDATORS as u64 + 2;
+    const WIDTH: u64 = MAX_ROSTER_SIZE as u64 + 2;
 
     fn contains(slot: U256) -> bool {
-        let end = Self::BASE + PEER_HISTORY as u64 * Self::WIDTH;
+        let end = Self::BASE + 2 * PEER_HISTORY as u64 * Self::WIDTH;
         (U256::from(Self::BASE)..U256::from(end)).contains(&slot)
     }
+}
 
-    const fn for_epoch(epoch: u64) -> Self {
-        let index = epoch % PEER_HISTORY as u64;
-        let base = Self::BASE + index * Self::WIDTH;
-        Self {
+impl Roster {
+    const fn history(self, epoch: u64) -> History {
+        let index = self.first_bucket + epoch % PEER_HISTORY as u64;
+        let base = History::BASE + index * History::WIDTH;
+        History {
             tag: member_id_slot(base, 0),
             count: member_id_slot(base, 1),
             ids: base + 2,
@@ -122,21 +148,29 @@ sol! {
         function getValidator(uint256 index) external view returns (bytes);
         function getValidators() external view returns (bytes[]);
         function isValidator(bytes name) external view returns (bool);
+        /// Secondary peers authenticate on the network without a voting seat.
+        function getSecondaries() external view returns (bytes[]);
+        function isSecondary(bytes name) external view returns (bool);
+        function addSecondary(bytes name, bytes networkKey, Endpoint endpoint) external;
+        function removeSecondary(bytes name) external;
+        /// Eligibility in the pending roster, effective at the next epoch.
+        function isProposer(bytes name) external view returns (bool);
+        function setProposer(bytes name, bool proposer) external;
         function getPeer(bytes name) external view returns (bytes networkKey, Endpoint endpoint);
         /// An empty host and port zero mean there is no public relay.
         function getSubmission(bytes name) external view returns (string host, uint16 port);
         function setSubmission(bytes name, string host, uint16 port) external;
         function setAdmin(address newAdmin) external;
-        function addValidator(bytes name, bytes networkKey, Endpoint endpoint, string host, uint16 port) external;
+        function addValidator(bytes name, bytes networkKey, Endpoint endpoint, bool proposer, string host, uint16 port) external;
         function removeValidator(bytes name) external;
         function setNetworkKey(bytes name, bytes networkKey) external;
         function setAddress(bytes name, Endpoint endpoint) external;
         /// Each byte string concatenates one fixed-width encoding per endpoint.
-        function setValidators(bytes names, bytes networkKeys, Endpoint[] endpoints) external;
+        function setValidators(bytes names, bytes networkKeys, Endpoint[] endpoints, bool[] proposers) external;
     }
 }
 
-/// Handshake credential and dial and filter addresses for one stable validator name.
+/// Network credentials for one stable name. Only voters can carry consensus metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatorPeer<K> {
     /// Key used by the epoch's named handshake suite.
@@ -145,23 +179,33 @@ pub struct ValidatorPeer<K> {
     pub ingress: SocketAddr,
     /// Source IP other validators accept.
     pub egress: IpAddr,
-    /// Optional public relay. Its address never authorizes a P2P connection.
+    /// Eligible for leadership in this epoch. Always false for secondary peers.
+    pub proposer: bool,
+    /// Optional public relay for a proposer. Its address never authorizes a P2P connection.
     pub submission: Option<Submission>,
-    /// Encoded voting roots for this exact epoch. A missing set leaves the
-    /// stable identity eligible to vote with its stateless key.
+    /// Voting roots for this epoch. A voter without roots uses its stateless key.
     pub voting_roots: Option<Bytes>,
 }
 
 impl<K: Array> ValidatorPeer<K> {
-    /// Use the same IP in both directions.
+    /// A proposer that uses the same IP in both directions.
     pub const fn symmetric(network_key: K, ingress: SocketAddr) -> Self {
         Self {
             network_key,
             ingress,
             egress: ingress.ip(),
+            proposer: true,
             submission: None,
             voting_roots: None,
         }
+    }
+
+    /// A record for [`AdminValidatorPolicy::with_secondaries`]. The roster
+    /// in which the name is registered determines its voting rights.
+    pub const fn secondary(network_key: K, ingress: SocketAddr) -> Self {
+        let mut peer = Self::symmetric(network_key, ingress);
+        peer.proposer = false;
+        peer
     }
 
     /// Encode the endpoint for a registry call.
@@ -180,12 +224,13 @@ impl<K: Array> ValidatorPeer<K> {
         }
     }
 
-    /// Encode this name and peer in an admin transaction.
-    pub fn registration(&self, name: &impl Array) -> IValidatorManager::addValidatorCall {
+    /// Encode an admin transaction that adds a voting seat.
+    pub fn validator_registration(&self, name: &impl Array) -> IValidatorManager::addValidatorCall {
         IValidatorManager::addValidatorCall {
             name: Bytes::copy_from_slice(&name.encode()),
             networkKey: Bytes::copy_from_slice(&self.network_key.encode()),
             endpoint: self.endpoint(),
+            proposer: self.proposer,
             host: self
                 .submission
                 .as_ref()
@@ -194,9 +239,19 @@ impl<K: Array> ValidatorPeer<K> {
         }
     }
 
+    /// Encode an admin transaction that grants only network access.
+    pub fn secondary_registration(&self, name: &impl Array) -> IValidatorManager::addSecondaryCall {
+        IValidatorManager::addSecondaryCall {
+            name: Bytes::copy_from_slice(&name.encode()),
+            networkKey: Bytes::copy_from_slice(&self.network_key.encode()),
+            endpoint: self.endpoint(),
+        }
+    }
+
     fn from_endpoint(
         network_key: K,
         endpoint: &IValidatorManager::Endpoint,
+        proposer: bool,
         submission: Option<Submission>,
     ) -> Result<Self, PolicyError> {
         let (ingress, egress) = endpoint.addresses()?;
@@ -204,6 +259,7 @@ impl<K: Array> ValidatorPeer<K> {
             network_key,
             ingress,
             egress,
+            proposer,
             submission,
             voting_roots: None,
         })
@@ -249,19 +305,32 @@ impl IValidatorManager::Endpoint {
 struct Member {
     name: u64,
     key: u64,
+    proposer: bool,
 }
 
 impl Member {
     const fn pack(self) -> U256 {
-        U256::from_limbs([self.name, self.key, 0, 0])
+        // The third limb marks a non-proposer. A zero word is also the
+        // valid first entry when both dictionary IDs are zero.
+        U256::from_limbs([self.name, self.key, (!self.proposer) as u64, 0])
     }
 
     const fn unpack(word: U256) -> Self {
         Self {
             name: word.as_limbs()[0],
             key: word.as_limbs()[1],
+            proposer: word.as_limbs()[2] == 0,
         }
     }
+}
+
+// At least one leader in a full rotation must be honest even if every
+// faulty validator is eligible to propose.
+fn enough_proposers(roles: impl ExactSizeIterator<Item = bool>) -> bool {
+    let Some(n) = NonZeroU32::new(roles.len() as u32) else {
+        return false;
+    };
+    roles.filter(|&proposer| proposer).count() > N3f1::max_faults(n) as usize
 }
 
 const fn member_id_slot(base: u64, index: usize) -> U256 {
@@ -347,6 +416,25 @@ pub trait StateSnapshot: Send + Sync {
     ) -> impl Future<Output = Result<U256, PolicyError>> + Send;
 }
 
+/// The two disjoint sets authenticated by the network for one epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochPeers<N, P> {
+    /// The voting committee, including every eligible proposer.
+    pub validators: Map<N, P>,
+    /// Peers with network access only.
+    pub secondaries: Map<N, P>,
+}
+
+impl<N, P> EpochPeers<N, P> {
+    /// A voting committee with no additional peers.
+    pub fn new(validators: Map<N, P>) -> Self {
+        Self {
+            validators,
+            secondaries: Map::default(),
+        }
+    }
+}
+
 /// Resolves validator names and peer credentials from finalized state.
 pub trait StakingPolicy<P: Array>: Clone + Send + Sync + 'static {
     /// Per-name material handed to the host's peer manager.
@@ -363,29 +451,42 @@ pub trait StakingPolicy<P: Array>: Clone + Send + Sync + 'static {
         Ok(Vec::new())
     }
 
-    /// Resolve the names and credentials that may participate in `epoch`.
-    /// Startup reads the latest [`PEER_HISTORY`] epochs from the same snapshot.
-    /// A new chain resolves epoch zero from the genesis allocation.
+    /// Resolve only the names and credentials that may vote in `epoch`.
     fn validators<R: StateSnapshot>(
         &self,
         epoch: u64,
         state: &R,
     ) -> impl Future<Output = Result<Map<P, Self::Peer>, PolicyError>> + Send;
 
+    /// Resolve the same voters as [`Self::validators`] plus any secondary peers.
+    /// Startup reads the latest [`PEER_HISTORY`] epochs from a single snapshot.
+    fn peers(
+        &self,
+        epoch: u64,
+        state: &impl StateSnapshot,
+    ) -> impl Future<Output = Result<EpochPeers<P, Self::Peer>, PolicyError>> + Send {
+        async move { self.validators(epoch, state).await.map(EpochPeers::new) }
+    }
+
     /// Check trusted input before connecting, and again against the synced roster.
     /// Policies with separate handshake keys must also compare those keys.
     fn validate_bootstrap(
         &self,
-        trusted: &Map<P, Self::Peer>,
-        active: Option<&Map<P, Self::Peer>>,
+        trusted: &EpochPeers<P, Self::Peer>,
+        active: Option<&EpochPeers<P, Self::Peer>>,
     ) -> Result<(), PolicyError> {
         if let Some(peers) = active
-            && (peers.keys() != trusted.keys()
+            && (peers.validators.keys() != trusted.validators.keys()
+                || peers.secondaries.keys() != trusted.secondaries.keys()
                 || peers
+                    .validators
                     .values()
                     .iter()
-                    .zip(trusted.values())
-                    .any(|(a, b)| Self::voting_key(a) != Self::voting_key(b)))
+                    .zip(trusted.validators.values())
+                    .any(|(a, b)| {
+                        Self::is_proposer(a) != Self::is_proposer(b)
+                            || Self::voting_key(a) != Self::voting_key(b)
+                    }))
         {
             return Err(PolicyError::InvalidCommittee(
                 "bootstrap roster mismatch".into(),
@@ -417,7 +518,13 @@ pub trait StakingPolicy<P: Array>: Clone + Send + Sync + 'static {
         None
     }
 
-    /// Public transaction relay for this peer, if the chain supports submission.
+    /// Whether this voter participates in the epoch's leader rotation.
+    /// Eligibility must remain fixed for the entire epoch.
+    fn is_proposer(_peer: &Self::Peer) -> bool {
+        true
+    }
+
+    /// Public transaction relay for this proposer, if the chain supports submission.
     fn submission(_peer: &Self::Peer) -> Option<&Submission> {
         None
     }
@@ -482,7 +589,7 @@ struct Registration {
 #[derive(Clone, Debug)]
 pub struct AdminValidatorPolicy<P: Array, K: Array = P> {
     admin: Address,
-    genesis: Arc<Map<P, ValidatorPeer<K>>>,
+    genesis: Arc<EpochPeers<P, ValidatorPeer<K>>>,
     voting: Option<Registration>,
     signals: Option<PrecompileFn<CwEvmTypes>>,
 }
@@ -492,10 +599,17 @@ impl<P: Array, K: Array> AdminValidatorPolicy<P, K> {
     pub fn new(admin: Address, validators: Map<P, ValidatorPeer<K>>) -> Self {
         Self {
             admin,
-            genesis: Arc::new(validators),
+            genesis: Arc::new(EpochPeers::new(validators)),
             voting: None,
             signals: None,
         }
+    }
+
+    /// Set the network-only peers at genesis. Leave proposer eligibility,
+    /// voting roots and transaction submission disabled on each entry.
+    pub fn with_secondaries(mut self, peers: Map<P, ValidatorPeer<K>>) -> Self {
+        Arc::make_mut(&mut self.genesis).secondaries = peers;
+        self
     }
 
     /// A PQ admin can activate its wallet and update the registry in the same transaction.
@@ -551,15 +665,39 @@ impl<K: Array> AdminValidatorPolicy<voting::Identity, K> {
 }
 
 fn validate_keys<P: Array, K: Array>(
-    validators: &Map<P, ValidatorPeer<K>>,
+    peers: &EpochPeers<P, ValidatorPeer<K>>,
 ) -> Result<(), PolicyError> {
-    if validators.is_empty() || validators.len() > MAX_VALIDATORS {
+    let EpochPeers {
+        validators,
+        secondaries,
+    } = peers;
+    if validators.is_empty() || validators.len() > MAX_ROSTER_SIZE {
         return Err(PolicyError::InvalidCommittee(
             "invalid validator count".into(),
         ));
     }
+    if !enough_proposers(validators.values().iter().map(|p| p.proposer)) {
+        return Err(PolicyError::InvalidCommittee("too few proposers".into()));
+    }
+    if secondaries.len() > MAX_ROSTER_SIZE {
+        return Err(PolicyError::InvalidCommittee(
+            "too many secondary peers".into(),
+        ));
+    }
+    for (name, peer) in secondaries {
+        if validators.position(name).is_some() || peer.proposer || peer.voting_roots.is_some() {
+            return Err(PolicyError::InvalidCommittee(
+                "secondary peer has a voting role or credentials".into(),
+            ));
+        }
+    }
     let mut keys = BTreeSet::new();
-    for peer in validators.values() {
+    for peer in validators.values().iter().chain(secondaries.values()) {
+        if !peer.proposer && peer.submission.is_some() {
+            return Err(PolicyError::InvalidCommittee(
+                "only proposers can register a submission endpoint".into(),
+            ));
+        }
         if !keys.insert(&peer.network_key) {
             return Err(PolicyError::InvalidCommittee(
                 "duplicate network key".into(),
@@ -621,8 +759,8 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
         // The transport format is fixed at genesis. A coded chain must retain
         // enough members to reconstruct a block after any committee change.
         validate_keys(&self.genesis)?;
-        self.validate_voting_keys(&self.genesis)?;
-        let count = self.genesis.len();
+        self.validate_voting_keys(&self.genesis.validators)?;
+        let count = self.genesis.validators.len();
         let minimum = if count >= MIN_CODED_VALIDATORS {
             MIN_CODED_VALIDATORS
         } else {
@@ -631,7 +769,6 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
         let mut slots = vec![
             (SLOT_MIN_COUNT, U256::from(minimum)),
             (SLOT_ADMIN, U256::from_be_bytes(self.admin.into_word().0)),
-            (SLOT_COUNT, U256::from(count)),
         ];
 
         if let Some(profile) = self.voting_profile() {
@@ -644,37 +781,47 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
 
         // Names and handshake keys share the immutable key dictionary.
         let mut keys = BTreeMap::new();
-        for (index, (name, peer)) in self.genesis.iter_pairs().enumerate() {
-            let mut intern = |key: &[u8]| -> Result<u64, PolicyError> {
-                if let Some(id) = keys.get(key) {
-                    return Ok(*id);
-                }
-                let id = keys.len() as u64;
-                for (w, word) in encode_key_words(key)?.into_iter().enumerate() {
-                    slots.push((registry_key_word_slot(id, w), word));
-                }
-                slots.push((key_id_lookup_slot(key), U256::from(id + 1)));
-                keys.insert(key.to_vec(), id);
-                Ok(id)
-            };
-            let member = Member {
-                name: intern(&name.encode())?,
-                key: intern(&peer.network_key.encode())?,
-            };
-            slots.push((member_id_slot(CURRENT_IDS_BASE, index), member.pack()));
-            if let Some(roots) = &peer.voting_roots {
-                slots.extend(voting::words(&name.encode(), 0, roots)?);
+        for (roster, peers) in [
+            (VALIDATORS, &self.genesis.validators),
+            (SECONDARIES, &self.genesis.secondaries),
+        ] {
+            if peers.is_empty() {
+                continue;
             }
-            slots.extend(
-                endpoint_slots(member.name)
+            slots.push((roster.count, U256::from(peers.len())));
+            for (index, (name, peer)) in peers.iter_pairs().enumerate() {
+                let mut intern = |key: &[u8]| -> Result<u64, PolicyError> {
+                    if let Some(id) = keys.get(key) {
+                        return Ok(*id);
+                    }
+                    let id = keys.len() as u64;
+                    for (w, word) in encode_key_words(key)?.into_iter().enumerate() {
+                        slots.push((registry_key_word_slot(id, w), word));
+                    }
+                    slots.push((key_id_lookup_slot(key), U256::from(id + 1)));
+                    keys.insert(key.to_vec(), id);
+                    Ok(id)
+                };
+                let member = Member {
+                    name: intern(&name.encode())?,
+                    key: intern(&peer.network_key.encode())?,
+                    proposer: peer.proposer,
+                };
+                slots.push((member_id_slot(roster.ids, index), member.pack()));
+                if let Some(roots) = &peer.voting_roots {
+                    slots.extend(voting::words(&name.encode(), 0, roots)?);
+                }
+                slots.extend(
+                    endpoint_slots(member.name)
+                        .into_iter()
+                        .zip(peer.endpoint().words()),
+                );
+                for (index, word) in submission::encode(peer.submission.as_ref())
                     .into_iter()
-                    .zip(peer.endpoint().words()),
-            );
-            for (index, word) in submission::encode(peer.submission.as_ref())
-                .into_iter()
-                .enumerate()
-            {
-                slots.push((submission::slot(member.name, index), word));
+                    .enumerate()
+                {
+                    slots.push((submission::slot(member.name, index), word));
+                }
             }
         }
         slots.push((SLOT_REGISTRY_COUNT, U256::from(keys.len())));
@@ -686,19 +833,25 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
 
     fn validate_bootstrap(
         &self,
-        trusted: &Map<P, Self::Peer>,
-        active: Option<&Map<P, Self::Peer>>,
+        trusted: &EpochPeers<P, Self::Peer>,
+        active: Option<&EpochPeers<P, Self::Peer>>,
     ) -> Result<(), PolicyError> {
         validate_keys(trusted)?;
-        self.validate_voting_keys(trusted)?;
+        self.validate_voting_keys(&trusted.validators)?;
+        let matches = |a: &Map<P, ValidatorPeer<K>>, b: &Map<P, ValidatorPeer<K>>| {
+            a.keys() == b.keys()
+                && a.values().iter().zip(b.values()).all(|(a, b)| {
+                    a.network_key == b.network_key
+                        && a.voting_roots == b.voting_roots
+                        && a.proposer == b.proposer
+                })
+        };
         if let Some(active) = active
-            && (active.keys() != trusted.keys()
-                || active.values().iter().zip(trusted.values()).any(|(a, b)| {
-                    a.network_key != b.network_key || a.voting_roots != b.voting_roots
-                }))
+            && (!matches(&active.validators, &trusted.validators)
+                || !matches(&active.secondaries, &trusted.secondaries))
         {
             return Err(PolicyError::InvalidCommittee(
-                "bootstrap names or keys differ from registry".into(),
+                "bootstrap names, roles or keys differ from registry".into(),
             ));
         }
         Ok(())
@@ -742,6 +895,10 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
         peer.voting_roots.clone()
     }
 
+    fn is_proposer(peer: &Self::Peer) -> bool {
+        peer.proposer
+    }
+
     fn submission(peer: &Self::Peer) -> Option<&Submission> {
         peer.submission.as_ref()
     }
@@ -766,12 +923,44 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
             ));
         }
 
+        let voters = EpochPeers::new(self.read_roster(VALIDATORS, epoch, state).await?);
+        validate_keys(&voters)?;
+        Ok(voters.validators)
+    }
+
+    async fn peers(
+        &self,
+        epoch: u64,
+        state: &impl StateSnapshot,
+    ) -> Result<EpochPeers<P, Self::Peer>, PolicyError> {
+        let validators = self.validators(epoch, state).await?;
+        let secondaries = self.read_roster(SECONDARIES, epoch, state).await?;
+        let peers = EpochPeers {
+            validators,
+            secondaries,
+        };
+        if !peers.secondaries.is_empty() {
+            validate_keys(&peers)?;
+        }
+        Ok(peers)
+    }
+}
+
+impl<P: Array, K: Array> AdminValidatorPolicy<P, K> {
+    async fn read_roster(
+        &self,
+        roster: Roster,
+        epoch: u64,
+        state: &impl StateSnapshot,
+    ) -> Result<Map<P, ValidatorPeer<K>>, PolicyError> {
+        let read = |slot| state.storage(VALIDATOR_PRECOMPILE_ADDRESS, slot);
+
         // The first edit at or after the requested epoch saved its roster.
         // A newer tag in the same bucket means that history was overwritten.
-        let mut base = CURRENT_IDS_BASE;
-        let mut count_slot = SLOT_COUNT;
+        let mut base = roster.ids;
+        let mut count_slot = roster.count;
         for e in epoch..=epoch.saturating_add(PEER_HISTORY as u64 - 1) {
-            let history = History::for_epoch(e);
+            let history = roster.history(e);
             let tag = read(history.tag).await?;
             let expected = U256::from(e) + U256::ONE;
             if tag > expected {
@@ -786,7 +975,7 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
             }
         }
         let count = read(count_slot).await?;
-        if count.is_zero() || count > U256::from(MAX_VALIDATORS) {
+        if count > U256::from(MAX_ROSTER_SIZE) {
             return Err(PolicyError::InvalidCommittee(format!(
                 "invalid count {count} at epoch {epoch}"
             )));
@@ -813,26 +1002,32 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
                 read(ingress).await?,
                 read(egress).await?,
             ]);
-            let first = read(submission::slot(member.name, 0)).await?;
-            let count = submission::words(first)?;
-            let mut words = Vec::with_capacity(count);
-            if count > 0 {
-                words.push(first);
-                for w in 1..count {
-                    words.push(read(submission::slot(member.name, w)).await?);
+            // A live address for a newly promoted name is invisible to
+            // earlier epochs in which that name could not propose.
+            let relay = if roster == VALIDATORS && member.proposer {
+                let first = read(submission::slot(member.name, 0)).await?;
+                let count = submission::words(first)?;
+                let mut words = Vec::with_capacity(count);
+                if count > 0 {
+                    words.push(first);
+                    for w in 1..count {
+                        words.push(read(submission::slot(member.name, w)).await?);
+                    }
                 }
-            }
-            let mut peer =
-                ValidatorPeer::from_endpoint(key, &endpoint, submission::decode(&words)?)?;
-            if let Some(registration) = self.voting {
+                submission::decode(&words)?
+            } else {
+                None
+            };
+            let mut peer = ValidatorPeer::from_endpoint(key, &endpoint, member.proposer, relay)?;
+            if roster == VALIDATORS
+                && let Some(registration) = self.voting
+            {
                 peer.voting_roots =
                     voting::read(state, &name.encode(), epoch, registration.width).await?;
             }
             peers.push((name, peer));
         }
-        let peers = Map::try_from(peers)
-            .map_err(|e| PolicyError::InvalidCommittee(format!("duplicate name: {e}")))?;
-        validate_keys(&peers)?;
-        Ok(peers)
+        Map::try_from(peers)
+            .map_err(|e| PolicyError::InvalidCommittee(format!("duplicate name: {e}")))
     }
 }

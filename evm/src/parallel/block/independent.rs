@@ -11,9 +11,11 @@
 //!   C writes z
 //! ```
 
-use super::{InputTx, ParallelTxOutcome, execute_detached, verification};
+mod suspended;
+
+use super::{InputTx, ParallelTxOutcome, outcome, verification};
 use crate::{
-    state::{PreloadedDb, preload::Preload},
+    state::{PreloadedDb, StateMisses, preload::Preload},
     types::{AccountDiff, AccountRecord, StateDiff, StorageDiff},
 };
 use ahash::{AHashMap, RandomState};
@@ -27,15 +29,20 @@ use evm2::{
     bytecode::Bytecode,
     env::BlockEnv,
     evm::{
-        AccountChangeRef, AccountInfo, Database, DatabaseRef as _, Db, DbRef, StateChangeSink as _,
+        AccountChangeRef, AccountInfo, Database, Db, DbRef, PendingState, StateChangeSink as _,
         StorageChange,
     },
     precompiles::Precompile,
 };
 use std::{
-    cell::Cell, cmp::Reverse, collections::BinaryHeap, convert::Infallible, hash::Hash,
-    num::NonZeroUsize, ops::Range,
+    cell::Cell,
+    cmp::Reverse,
+    collections::{BinaryHeap, hash_map::Entry},
+    hash::Hash,
+    num::NonZeroUsize,
+    ops::Range,
 };
+pub(super) use suspended::Parent;
 
 #[derive(Default)]
 struct Node {
@@ -51,7 +58,7 @@ struct Schedule {
 }
 
 impl Schedule {
-    fn new(txs: &[InputTx]) -> Self {
+    fn new<'a>(txs: impl ExactSizeIterator<Item = &'a InputTx> + DoubleEndedIterator) -> Self {
         let mut nodes: Vec<Node> = (0..txs.len()).map(|_| Node::default()).collect();
         let mut children = Vec::with_capacity(txs.len());
         let mut accounts = AHashMap::with_capacity(txs.len());
@@ -67,7 +74,7 @@ impl Schedule {
         //
         //   children   [2 | 3 1]
         //   parent      1    0
-        for (i, input) in txs.iter().enumerate().rev() {
+        for (i, input) in txs.enumerate().rev() {
             let start = children.len();
             let mut depth = 0;
             let mut link = |next: Option<usize>| {
@@ -115,16 +122,24 @@ impl Schedule {
 
     // Publish writes before releasing successors. No worker waits for
     // another job, so the same schedule works on a single thread.
-    fn claim(&mut self, finished: Option<usize>) -> Option<usize> {
-        if let Some(i) = finished {
-            for &child in &self.children[self.nodes[i].children.clone()] {
-                let node = &mut self.nodes[child];
-                node.waiting -= 1;
-                if node.waiting == 0 {
-                    self.ready.push((node.depth, Reverse(child)));
-                }
+    fn release(&mut self, i: usize) {
+        for &child in &self.children[self.nodes[i].children.clone()] {
+            let node = &mut self.nodes[child];
+            node.waiting -= 1;
+            if node.waiting == 0 {
+                self.ready.push((node.depth, Reverse(child)));
             }
         }
+    }
+
+    fn claim(&mut self, finished: Option<usize>) -> Option<usize> {
+        if let Some(i) = finished {
+            self.release(i);
+        }
+        self.pop()
+    }
+
+    fn pop(&mut self) -> Option<usize> {
         self.ready.pop().map(|(_, Reverse(i))| i)
     }
 }
@@ -168,16 +183,19 @@ impl<K: Copy + Eq + Hash, V: Copy> Table<K, V> {
         &self,
         key: K,
         position: usize,
-        load: impl FnOnce() -> Option<V>,
-    ) -> Result<Option<V>, ()> {
+        load: impl FnOnce() -> Result<Option<V>, ReadError>,
+    ) -> Result<Option<V>, ReadError> {
         let mut shard = self.shard(key).lock();
-        let version = shard.entry(key).or_insert_with(|| Version {
-            reader: 0,
-            writer: 0,
-            value: load(),
-        });
+        let version = match shard.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Version {
+                reader: 0,
+                writer: 0,
+                value: load()?,
+            }),
+        };
         if version.writer > position {
-            return Err(());
+            return Err(ReadError::Conflict);
         }
         version.reader = version.reader.max(position);
         Ok(version.value)
@@ -247,68 +265,113 @@ pub(super) struct Changes {
     storage: Table<(Address, U256), U256>,
 }
 
-// Reads include peeks and reverted frames. An out-of-order read or a
-// history dependency invalidates the pass even if the call reverts.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+enum ReadError {
+    #[error("parent value not loaded")]
+    Missing,
+    #[error("read outside the speculative order")]
+    Conflict,
+}
+
+// Track errors even if a precompile catches a failed read.
 struct Reads<'a> {
     parent: &'a PreloadedDb,
     changes: &'a Changes,
     position: usize,
-    invalid: &'a Cell<bool>,
+    error: &'a Cell<Option<ReadError>>,
+}
+
+impl Reads<'_> {
+    fn checked<T>(&self, value: Result<T, ReadError>) -> Result<T, ReadError> {
+        value.inspect_err(|&err| self.error.set(Some(err)))
+    }
 }
 
 impl Database for Reads<'_> {
-    type Error = Infallible;
+    type Error = ReadError;
 
-    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Infallible> {
+    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, ReadError> {
         if *address == EIP2935_HISTORY_ADDRESS {
-            self.invalid.set(true);
+            return self.checked(Err(ReadError::Conflict));
         }
-        match self.changes.accounts.read(*address, self.position, || {
-            self.parent.account_record(address)
-        }) {
-            Ok(Some(record)) => Ok(Some(record.to_account_info())),
-            Ok(None) => Ok(None),
-            Err(()) => {
-                self.invalid.set(true);
-                Ok(None)
-            }
-        }
+        let record = self.changes.accounts.read(*address, self.position, || {
+            self.parent
+                .accounts
+                .get(address)
+                .copied()
+                .or(self.parent.complete.then_some(None))
+                .ok_or_else(|| {
+                    self.parent.misses.lock().accounts.insert(*address);
+                    ReadError::Missing
+                })
+        });
+        Ok(self.checked(record)?.map(|r| r.to_account_info()))
     }
 
-    fn get_code_by_hash(&mut self, hash: &B256) -> Result<Bytecode, Infallible> {
-        self.parent.get_code_by_hash(hash)
+    fn get_code_by_hash(&mut self, hash: &B256) -> Result<Bytecode, ReadError> {
+        self.checked(self.parent.loaded_code(hash).ok_or_else(|| {
+            self.parent.misses.lock().codes.insert(*hash);
+            ReadError::Missing
+        }))
     }
 
-    fn get_storage(&mut self, address: &Address, slot: &U256) -> Result<U256, Infallible> {
+    fn get_storage(&mut self, address: &Address, slot: &U256) -> Result<U256, ReadError> {
         if *address == EIP2935_HISTORY_ADDRESS {
-            self.invalid.set(true);
+            return self.checked(Err(ReadError::Conflict));
         }
-        match self
+        let word = self
             .changes
             .storage
             .read((*address, *slot), self.position, || {
-                Some(
-                    self.parent
-                        .get_storage(address, slot)
-                        .expect("infallible snapshot"),
-                )
-            }) {
-            Ok(Some(value)) => Ok(value),
-            Ok(None) => unreachable!("storage reads return a word"),
-            Err(()) => {
-                self.invalid.set(true);
-                Ok(U256::ZERO)
-            }
-        }
+                self.parent
+                    .loaded_storage(address, slot)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        self.parent.misses.lock().storage.insert((*address, *slot));
+                        ReadError::Missing
+                    })
+            });
+        Ok(self.checked(word)?.expect("storage reads return a word"))
     }
 
-    fn get_block_hash(&mut self, number: &U256) -> Result<B256, Infallible> {
-        self.invalid.set(true);
-        self.parent.get_block_hash(number)
+    fn get_block_hash(&mut self, _: &U256) -> Result<B256, ReadError> {
+        self.checked(Err(ReadError::Conflict))
     }
 }
 
 impl Changes {
+    fn publish(&self, position: usize, pending: &PendingState) -> Option<()> {
+        // The table holds values only. Code changes, deletions
+        // and wipes require the ordered interpreter.
+        for change in pending.account_changes() {
+            let addr = change.address;
+            if addr == EIP2935_HISTORY_ADDRESS
+                || change.created
+                || change.selfdestructed
+                || change.storage.wiped
+                || change.code.is_some()
+            {
+                return None;
+            }
+            if change.is_info_changed() {
+                let info = change.current.filter(|info| !info.is_empty())?;
+                self.accounts.write(
+                    addr,
+                    position,
+                    AccountRecord {
+                        nonce: info.nonce,
+                        balance: info.balance,
+                        code_hash: info.code_hash,
+                    },
+                )?;
+            }
+            for (&key, value) in change.storage.changed_slots() {
+                self.storage.write((addr, key), position, value.current)?;
+            }
+        }
+        Some(())
+    }
+
     pub(super) fn account(&self, address: Address) -> Option<AccountInfo> {
         let shard = self.accounts.shard(address).lock();
         Some(
@@ -421,7 +484,11 @@ impl Changes {
 pub(super) struct Execution {
     checks: verification::Verification,
     changes: Changes,
+    // Holes in this gas reservation are stalled calls and their successors.
+    pending: Option<Range<usize>>,
+    pub(super) reordered: bool,
     ordered: Vec<Option<ParallelTxOutcome>>,
+    gas_used: u64,
 }
 
 impl Execution {
@@ -432,10 +499,48 @@ impl Execution {
                 accounts: Table::new(len),
                 storage: Table::new(len),
             },
-            ordered: (0..len).map(|_| None).collect(),
+            pending: None,
+            reordered: false,
+            ordered: Vec::with_capacity(len),
+            gas_used: 0,
         }
     }
 
+    pub(super) const fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    // A partially cached parent may lack several keys from one access list.
+    // Request them together when the first missing read suspends the call.
+    pub(super) fn declared(&self, txs: &[InputTx], parent: &PreloadedDb, misses: &mut StateMisses) {
+        let mut keys = Preload::default();
+        for i in self.pending.clone().expect("unfinished reservation") {
+            if self.ordered[i].is_none() {
+                keys.add(&txs[i].tx, txs[i].hint);
+            }
+        }
+        misses.accounts.extend(
+            keys.accounts
+                .into_iter()
+                .filter(|a| parent.loaded_account(a).is_none()),
+        );
+        misses.storage.extend(
+            keys.storage
+                .into_iter()
+                .filter(|(a, s)| parent.loaded_storage(a, s).is_none()),
+        );
+    }
+
+    pub(super) const fn gas_used(&self) -> u64 {
+        self.gas_used
+    }
+
+    // A follower can recover safe parallel batches from the signed limits.
+    // Only completed batches release gas for reuse.
+    //
+    //   gas left    100                 65
+    //   limits      [60, 40]            [50]
+    //   charged     [20, 15]            [30]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         mut self,
@@ -446,12 +551,61 @@ impl Execution {
         parent: &PreloadedDb,
         precompiles: &[Precompile<CwEvmTypes>],
         txs: &[InputTx],
-        range: Range<usize>,
+        mut range: Range<usize>,
     ) -> Option<Self> {
-        let schedule = Mutex::new(Schedule::new(&txs[range.clone()]));
+        if self.pending() {
+            return Some(self);
+        }
+        if range.end > self.ordered.len() {
+            self.ordered.resize_with(range.end, || None);
+        }
+        while !range.is_empty() {
+            let mut left = env.gas_limit.to::<u64>() - self.gas_used;
+            let start = range.start;
+            while range.start < range.end {
+                let limit = txs[range.start].tx.inner().gas_limit();
+                let Some(rest) = left.checked_sub(limit) else {
+                    break;
+                };
+                left = rest;
+                range.start += 1;
+            }
+            if start == range.start {
+                return None;
+            }
+            self.batch(
+                chain_id,
+                env,
+                strategy,
+                signatures,
+                parent,
+                precompiles,
+                txs,
+                start..range.start,
+            )?;
+            if self.pending() {
+                break;
+            }
+        }
+        Some(self)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch(
+        &mut self,
+        chain_id: u64,
+        env: BlockEnv<CwEvmTypes>,
+        strategy: &impl Strategy,
+        signatures: &impl Strategy,
+        parent: &PreloadedDb,
+        precompiles: &[Precompile<CwEvmTypes>],
+        txs: &[InputTx],
+        range: Range<usize>,
+    ) -> Option<()> {
+        let schedule = Mutex::new(Schedule::new(txs[range.clone()].iter()));
         let changes = &self.changes;
         let execute = |batch: &mut verification::Batch<'_, _>| {
-            let invalid = Cell::new(false);
+            let error = Cell::new(None);
             let mut evm = build_evm(
                 chain_id,
                 env,
@@ -463,53 +617,36 @@ impl Execution {
             loop {
                 // Release the queue lock before touching the EVM or dispatching
                 // verification. A job can run inline on this same worker.
-                let Some(job) = schedule.lock().claim(finished) else {
+                let Some(job) = schedule.lock().claim(finished.take()) else {
                     break;
                 };
                 let i = range.start + job;
-                let position = i + 1;
+                // Leave room after the ready calls for a deferred proposal tail.
+                // A validator always uses the original positions.
+                //
+                //   batch [2, 5)    ready 5 6 7    deferred 8 9 10
+                //   batch [5, 7)    ready 11 12    deferred 13 14
+                let position = range.start + i + 1;
                 evm.set_database(Db::new(Reads {
                     parent,
                     changes,
                     position,
-                    invalid: &invalid,
+                    error: &error,
                 }));
                 *evm.ext_mut() = Default::default();
-                let (out, pending) = execute_detached(batch, &mut evm, i, &txs[i]).ok()?;
-                if invalid.get() {
-                    return None;
+                let input = &txs[i];
+                let detached = batch.transact(
+                    &mut evm,
+                    &input.tx,
+                    input.verified.as_deref().unwrap_or_default(),
+                );
+                match error.take() {
+                    Some(ReadError::Missing) => continue,
+                    Some(ReadError::Conflict) => return None,
+                    None => {}
                 }
-
-                // The table holds values only. Code changes, deletions
-                // and wipes require the ordered interpreter.
-                for change in pending.account_changes() {
-                    let addr = change.address;
-                    if addr == EIP2935_HISTORY_ADDRESS
-                        || change.created
-                        || change.selfdestructed
-                        || change.storage.wiped
-                        || change.code.is_some()
-                    {
-                        return None;
-                    }
-                    if change.is_info_changed() {
-                        let info = change.current.filter(|info| !info.is_empty())?;
-                        changes.accounts.write(
-                            addr,
-                            position,
-                            AccountRecord {
-                                nonce: info.nonce,
-                                balance: info.balance,
-                                code_hash: info.code_hash,
-                            },
-                        )?;
-                    }
-                    for (&key, value) in change.storage.changed_slots() {
-                        changes
-                            .storage
-                            .write((addr, key), position, value.current)?;
-                    }
-                }
+                let (out, pending) = outcome(input, detached.ok()?);
+                changes.publish(position, &pending)?;
                 outcomes.push((i, out));
                 finished = Some(job);
             }
@@ -524,20 +661,27 @@ impl Execution {
                 |_| self.checks.collect(signatures, execute),
             )
         });
+        let mut remaining = range.len();
         for run in runs {
-            for (i, out) in run? {
+            let run = run?;
+            remaining -= run.len();
+            for (i, out) in run {
+                self.gas_used += out.tx_gas;
                 self.ordered[i] = Some(out);
             }
         }
-        Some(self)
+        if remaining != 0 {
+            self.pending = Some(range);
+        }
+        Some(())
     }
 
-    // A miss invalidates every result. Keep only the key set, including
-    // undeclared reads that succeeded in the decoded parent.
+    // A preview with no completed calls can still seed staging with known reads.
     pub(super) fn into_reads(self) -> Preload {
         let mut keys = Preload::default();
-        keys.accounts.extend(self.changes.accounts.keys());
-        keys.storage.extend(self.changes.storage.keys());
+        let changes = self.changes;
+        keys.accounts.extend(changes.accounts.keys());
+        keys.storage.extend(changes.storage.keys());
         keys
     }
 
@@ -556,7 +700,11 @@ mod tests {
     use super::*;
     use crate::{
         GenesisAccount,
-        parallel::{Prepared, block::execute_groups, execute_sequential},
+        parallel::{
+            Prepared,
+            block::{execute_groups, finish_groups, settle},
+            execute_sequential,
+        },
         wallet::{payment, wallet},
     };
     use alloy_consensus::{TxEip1559, transaction::Recovered};
@@ -572,7 +720,13 @@ mod tests {
     use commonware_parallel::Sequential;
     use commonware_utils::ordered::Set;
     use evm2::ethereum::TxEnvelope;
-    use std::{collections::BTreeMap, sync::Arc};
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     #[test]
     fn a_shared_slot_orders_only_its_successors() {
@@ -598,7 +752,7 @@ mod tests {
         // Transactions 0 and 1 can run together. Only their joint successor
         // waits. Transaction 2 touches the same contract but another slot.
         let mut txs = [order(1, 1), order(2, 2), order(3, 3), order(1, 2)];
-        let mut queue = Schedule::new(&txs);
+        let mut queue = Schedule::new(txs.iter());
         assert_eq!(queue.claim(None), Some(0));
         assert_eq!(queue.claim(None), Some(1));
         assert_eq!(queue.claim(Some(0)), Some(2));
@@ -607,7 +761,7 @@ mod tests {
 
         // Two hints for the same edge must release the successor exactly once.
         txs[3] = order(1, 1);
-        let mut queue = Schedule::new(&txs);
+        let mut queue = Schedule::new(txs.iter());
         assert_eq!(queue.claim(None), Some(0));
         assert_eq!(queue.claim(Some(0)), Some(1));
         assert_eq!(queue.claim(None), Some(2));
@@ -616,7 +770,7 @@ mod tests {
 
         // The overlapping sender and slot form one edge from 1 to 2.
         let txs = [order(1, 1), order(2, 1), order(2, 1), order(1, 2)];
-        let mut queue = Schedule::new(&txs);
+        let mut queue = Schedule::new(txs.iter());
         assert_eq!(queue.children.len(), 3);
         assert_eq!(queue.claim(None), Some(0));
         assert_eq!(queue.claim(None), None);
@@ -631,33 +785,54 @@ mod tests {
         let table = Table::<u64, u64>::new(2);
 
         // A repeated parent read can reuse a value without exporting a write.
-        assert_eq!(table.read(6, 1, || Some(9)).unwrap(), Some(9));
+        assert_eq!(table.read(6, 1, || Ok(Some(9))).unwrap(), Some(9));
         assert_eq!(
             table.read(6, 2, || panic!("already read")).unwrap(),
             Some(9)
         );
 
         // A later read has already returned the parent value.
-        assert_eq!(table.read(7, 2, || None).unwrap(), None);
+        assert_eq!(table.read(7, 2, || Ok(None)).unwrap(), None);
         assert!(table.write(7, 1, 41).is_none());
 
         // An earlier read or write cannot observe a later write.
         table.write(8, 2, 42).unwrap();
-        assert!(table.read(8, 1, || None).is_err());
+        assert!(table.read(8, 1, || Ok(None)).is_err());
         assert!(table.write(8, 1, 41).is_none());
 
         // Reading the same version out of order is harmless.
-        assert_eq!(table.read(8, 4, || None).unwrap(), Some(42));
-        assert_eq!(table.read(8, 3, || None).unwrap(), Some(42));
+        assert_eq!(table.read(8, 4, || Ok(None)).unwrap(), Some(42));
+        assert_eq!(table.read(8, 3, || Ok(None)).unwrap(), Some(42));
         table.write(8, 4, 43).unwrap();
-        assert_eq!(table.read(8, 5, || None).unwrap(), Some(43));
+        assert_eq!(table.read(8, 5, || Ok(None)).unwrap(), Some(43));
         assert_eq!(table.writes().collect::<Vec<_>>(), vec![(8, 43)]);
+    }
+
+    struct ColdWriter(PreloadedDb);
+
+    impl Parent for ColdWriter {
+        fn snapshot(&self) -> &PreloadedDb {
+            &self.0
+        }
+
+        async fn expand(mut self, misses: StateMisses) -> Result<Self, ExecutionError> {
+            let address = Address::repeat_byte(12);
+            let key = if self.0.loaded_storage(&address, &U256::from(2)).is_none() {
+                U256::from(2)
+            } else {
+                U256::from(3)
+            };
+            assert_eq!(misses.storage, [(address, key)].into());
+            assert!(misses.accounts.is_empty() && misses.codes.is_empty());
+            self.0.insert_storage(address, key, U256::ZERO);
+            Ok(self)
+        }
     }
 
     #[test]
     fn independent_calls_match_ordered_execution_and_conflicts_retry() {
-        // Nonempty calldata stores one. Empty calldata reads slots one and
-        // zero, then succeeds only when slot zero is unset.
+        // With calldata, read slots two and three and store one in slot zero.
+        // Without calldata, read slots one and zero and revert if slot zero is set.
         let [a, b, reader, observer, writer] = [10, 11, 12, 13, 14].map(wallet);
         let contract = Address::repeat_byte(12);
         let mut alloc = BTreeMap::new();
@@ -676,8 +851,9 @@ mod tests {
             (
                 contract,
                 Bytes::from_static(&[
-                    0x36, 0x15, 0x60, 0x0a, 0x57, 0x60, 0x01, 0x5f, 0x55, 0x00, 0x5b, 0x60, 0x01,
-                    0x54, 0x50, 0x5f, 0x54, 0x15, 0x60, 0x18, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00,
+                    0x36, 0x15, 0x60, 0x12, 0x57, 0x60, 0x02, 0x54, 0x50, 0x60, 0x03, 0x54, 0x50,
+                    0x60, 0x01, 0x5f, 0x55, 0x00, 0x5b, 0x60, 0x01, 0x54, 0x50, 0x5f, 0x54, 0x15,
+                    0x60, 0x20, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00,
                 ]),
             ),
         ] {
@@ -783,6 +959,7 @@ mod tests {
         let mut cold = db.clone_isolated();
         cold.complete = false;
         cold.cleared_storage.insert(ACCOUNT_MANAGER_ADDRESS);
+        cold.insert_storage(EIP2935_HISTORY_ADDRESS, U256::ZERO, U256::ZERO);
         cold.insert_storage(contract, U256::ONE, U256::ZERO);
         let mut cold = Arc::new(cold);
         let read = [call(&reader, 0, 12, false)];
@@ -832,6 +1009,31 @@ mod tests {
         assert_eq!(serial.diff, concurrent.diff);
         assert_eq!(serial.committed_nonces, concurrent.committed_nonces);
 
+        // A can spend the gas returned by both openings. The last call
+        // still needs its entire signed limit before it can revert.
+        let limit = serial.receipts[1].cumulative_gas_used + 500_000;
+        let replay = |gas: u64| {
+            Execution::new(txs.len()).run(
+                DEFAULT_CHAIN_ID,
+                BlockEnv::<CwEvmTypes> {
+                    gas_limit: U256::from(gas),
+                    ..env
+                },
+                &Sequential,
+                &Sequential,
+                &db,
+                &staking.precompiles(),
+                &inputs(&txs),
+                0..txs.len(),
+            )
+        };
+        let complete = replay(limit).unwrap();
+        assert_eq!(complete.gas_used(), serial.gas_used);
+        let (results, _, checks) = complete.finish();
+        futures::executor::block_on(checks.finish()).unwrap();
+        assert!(!results[2].status);
+        assert!(replay(limit - 1).is_none());
+
         // Run the first two transactions in either physical order. A
         // separate call for the third preserves the sender's nonce order.
         let across_batches = |txs: &[(Bytes, Address)], first_a: bool| {
@@ -861,10 +1063,94 @@ mod tests {
             );
         }
 
+        // The first call misses before writing a key read by the second.
+        // A follower must discard the stale success. A proposer can instead
+        // put the successful read first, preserving A's nonce order.
+        //
+        //   received    A writes 1 --> B reverts    --> A reverts
+        //   proposed    B reads 0  --> A writes 1   --> A reverts
+        let observed = call(&observer, 0, 12, false);
+        txs[1] = observed.clone();
+        assert!(!ordered(&txs).receipts[1].status);
+        for (proposing, cut_short) in [(false, false), (true, false), (true, true)] {
+            let mut view = db.clone_isolated();
+            view.complete = false;
+            view.cleared_storage.insert(ACCOUNT_MANAGER_ADDRESS);
+            for key in [U256::ZERO, U256::ONE] {
+                view.insert_storage(contract, key, U256::ZERO);
+            }
+            let mut candidates = inputs(&txs);
+            let mut partial = Execution::new(3)
+                .run(
+                    DEFAULT_CHAIN_ID,
+                    env,
+                    &Sequential,
+                    &Sequential,
+                    &view,
+                    &staking.precompiles(),
+                    &candidates,
+                    0..3,
+                )
+                .unwrap();
+            assert!(partial.ordered[0].is_none() && partial.ordered[2].is_none());
+            assert!(partial.ordered[1].as_ref().unwrap().status);
+            let misses = view.take_misses();
+
+            // Expire between loads with the writer still suspended on its stack.
+            let started = AtomicBool::new(false);
+            let expired = || cut_short && started.swap(true, Ordering::Relaxed);
+            let deadline = proposing.then_some(&expired as &(dyn Fn() -> bool + Sync));
+            let (loaded, end) = futures::executor::block_on(partial.resume(
+                ColdWriter(view),
+                &mut candidates,
+                DEFAULT_CHAIN_ID,
+                env,
+                &staking.precompiles(),
+                &Sequential,
+                deadline,
+                misses,
+            ))
+            .unwrap();
+            if !proposing {
+                assert!(end.is_none());
+                assert_eq!(candidates[0].raw, txs[0].0);
+                continue;
+            }
+            assert!(loaded.0.storage.contains_key(&(contract, U256::from(2))));
+            assert_eq!(
+                loaded.0.storage.contains_key(&(contract, U256::from(3))),
+                !cut_short
+            );
+            let expected = [txs[1].clone(), txs[0].clone(), txs[2].clone()];
+            let count = if cut_short { 1 } else { 3 };
+            assert_eq!(end, Some(count));
+
+            // An omitted call contributes no gas, nonce, receipt or write.
+            let serial = ordered(&expected[..count]);
+            let settled = settle(partial, DEFAULT_BLOCK_GAS_LIMIT, &Sequential).unwrap();
+            let mut result = finish_groups(
+                DEFAULT_CHAIN_ID,
+                &staking,
+                FeePolicy::default(),
+                &Sequential,
+                Arc::clone(&db),
+                env,
+                B256::ZERO,
+                &mut candidates,
+                settled,
+            )
+            .unwrap();
+            result.diff.sort_keys(&Sequential);
+            assert_eq!(result.included_raws, serial.included_raws);
+            assert_eq!(result.receipts, serial.receipts);
+            assert_eq!(result.committed_nonces, serial.committed_nonces);
+            assert_eq!(result.diff, serial.diff);
+        }
+
         // Undeclared reads and writes are safe only when they actually
         // observe block order. B's read now reverts on the newly written slot.
-        for (signer, writes) in [(&observer, false), (&writer, true)] {
-            txs[1] = call(signer, 0, 12, writes);
+        for (input, writes) in [(observed, false), (call(&writer, 0, 12, true), true)] {
+            txs[1] = input;
             let serial = ordered(&txs);
             assert_eq!(serial.receipts[1].status, writes);
             let (outcomes, _, checks) = across_batches(&txs, true).unwrap().finish();

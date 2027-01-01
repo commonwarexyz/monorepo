@@ -11,7 +11,7 @@ mod wallet;
 commonware_macros::stability_scope!(ALPHA {
     pub mod consensus;
     pub mod fork;
-    pub use fork::{Fork, Forks};
+    pub use fork::{BaseFee, Fork, Forks};
     pub mod mempool;
     pub mod metrics;
     pub mod node;

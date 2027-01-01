@@ -71,7 +71,7 @@ pub struct Generate {
     /// Outstanding calls per replay wallet. Defaults to the mempool's sender limit.
     #[arg(long, requires = "activity")]
     max_txs_per_sender: Option<NonZeroUsize>,
-    /// Block gas budget. The workload defaults target an 8 MB encoded block.
+    /// Block gas budget. Defaults depend on the workload.
     #[arg(long)]
     block_gas_limit: Option<u64>,
     /// Gas per new state byte. Use zero for Osaka pricing.

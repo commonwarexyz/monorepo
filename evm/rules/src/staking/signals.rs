@@ -3,8 +3,8 @@
 //! contract can count endorsements before scheduling a rules change.
 
 use super::{
-    CURRENT_IDS_BASE, History, IValidatorManager, MAX_KEY_BYTES, MAX_VALIDATORS, SLOT_COUNT,
-    key_id_lookup_slot, member_id_slot, voting,
+    IValidatorManager, MAX_KEY_BYTES, MAX_ROSTER_SIZE, VALIDATORS, key_id_lookup_slot,
+    member_id_slot, voting,
 };
 use crate::TxAaNative;
 use alloy_eips::eip2930::AccessList;
@@ -95,15 +95,15 @@ pub(super) fn slots(index: usize) -> [U256; 2] {
 
 fn access_list(index: u16, name: &[u8], epoch: u64) -> AccessList {
     let index = usize::from(index);
-    let history = History::for_epoch(epoch);
+    let history = VALIDATORS.history(epoch);
     // A preceding committee edit can change which roster storage is read.
     voting::registry_access(
         [
             history.tag,
             history.count,
             member_id_slot(history.ids, index),
-            SLOT_COUNT,
-            member_id_slot(CURRENT_IDS_BASE, index),
+            VALIDATORS.count,
+            member_id_slot(VALIDATORS.ids, index),
             key_id_lookup_slot(name),
         ]
         .into_iter()
@@ -117,7 +117,7 @@ pub(super) fn decode(input: &[u8]) -> Result<IValidatorManager::signalUpgradeCal
     }
     let call = IValidatorManager::signalUpgradeCall::abi_decode_validate(input)
         .map_err(|_| "invalid upgrade endorsement call")?;
-    if usize::from(call.index) >= MAX_VALIDATORS
+    if usize::from(call.index) >= MAX_ROSTER_SIZE
         || call.rules.is_zero()
         || !(1..=MAX_KEY_BYTES).contains(&call.name.len())
         || !(1..=MAX_SIGNATURE_BYTES).contains(&call.signature.len())
