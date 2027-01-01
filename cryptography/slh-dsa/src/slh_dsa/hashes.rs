@@ -10,7 +10,7 @@ use commonware_cryptography::{Digest, SecretHasher, secret::WipeOnDrop};
 use commonware_cryptography_keccak::{SHAKE256, Sponge, shake256};
 use commonware_cryptography_sha2::{Sha256, Sha512, sha256, sha512};
 use core::fmt::Debug;
-use zeroize::{Zeroize, Zeroizing, optimization_barrier};
+use zeroize::{Zeroize, optimization_barrier};
 
 /// Internal SLH-DSA tweakable hash suite.
 pub trait HashSuite: Copy + Debug + Ord + Send + Sync + 'static {
@@ -227,10 +227,12 @@ fn h_msg_sha2_secret<const SIZE: usize>(
     parts: &[&[u8]; 8],
     out: &mut [u8],
 ) {
-    let digest = Zeroizing::new(hash(parts));
+    let mut digest = hash(parts);
+    let digest = WipeOnDrop::new(&mut digest);
     for (counter, chunk) in out.chunks_mut(SIZE).enumerate() {
         let counter = (counter as u32).to_be_bytes();
-        let block = Zeroizing::new(hash(&[parts[0], parts[1], &digest[..], &counter]));
+        let mut block = hash(&[parts[0], parts[1], &digest[..], &counter]);
+        let block = WipeOnDrop::new(&mut block);
         chunk.copy_from_slice(&block[..chunk.len()]);
     }
 }

@@ -51,9 +51,11 @@
 //! path. The other leaves and nodes are not secret either, because a signature on another path
 //! reveals them or lets a verifier compute them.
 //!
-//! [Scratch] and [Nodes] hold all secret values of an operation, the nodes that replace them, and the
-//! digest of the message. They are wiped once, on return and on unwind. Verification uses the same hash suites with buffers
-//! that it does not wipe. Hash kernels do not wipe their vectors, schedules and states.
+//! [Scratch] and [Nodes] hold the secret values of the trees of an operation, the nodes that replace
+//! them, and the digest of the message. They are wiped once, on return and on unwind. The hashes of
+//! the message keep a guarded state of their own, and the key stays in its `Secret`. Verification
+//! uses the same hash suites with buffers that it does not wipe. Hash kernels do not wipe their
+//! vectors, schedules and states.
 
 mod blake3_simd;
 pub(crate) mod hashes;

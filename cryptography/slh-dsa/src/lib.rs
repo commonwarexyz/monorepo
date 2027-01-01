@@ -28,15 +28,17 @@
 //! A [PrivateKey] zeroizes its seeds when the last clone drops. On every way out, key generation and
 //! signing zeroize the buffers that hold seeds, secret values of the trees, the chains that start from
 //! them, the state of the hashes that read a seed or the message, and the digest of the message.
-//! Signing makes no copy of the message, which can be secret, for example the summary of a transcript.
+//! Signing does not join the namespace and the message in a buffer of its own. A message can be
+//! secret, for example the summary of a transcript.
 //!
 //! A hash kernel does not zeroize its registers, or its working memory on the stack, which can hold
 //! its last inputs. The state that a Keccak permutation leaves determines its input. Nor are copies
 //! zeroized that the compiler makes on the stack, or the addresses of the hashes, which hold the tree
 //! and the leaf that the digest of the message selects.
 //!
-//! A BLAKE3 hash of more than 1 KiB leaves chaining values and one block of its input in buffers of
-//! the BLAKE3 crate. For a signer the input includes the message, and in one hash also a seed.
+//! A BLAKE3 hash of more than 1 KiB leaves chaining values in buffers of the BLAKE3 crate, and a
+//! block of its input each time an update closes a chunk that is already buffered. For a signer the
+//! input includes the message, and in one hash also a seed.
 //!
 //! Verification treats all of its inputs as public, also the message, and zeroizes nothing.
 //!
