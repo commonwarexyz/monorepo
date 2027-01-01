@@ -2541,6 +2541,7 @@ dependencies = [
  "commonware-cryptography-faest",
  "commonware-cryptography-fn-dsa",
  "commonware-cryptography-ml-dsa",
+ "commonware-cryptography-quasi",
  "commonware-cryptography-slh-dsa",
  "commonware-cryptography-wots-c",
  "commonware-formatting",
@@ -2869,6 +2870,32 @@ dependencies = [
  "arbitrary",
  "commonware-cryptography-ml-kem",
  "libfuzzer-sys",
+]
+
+[[package]]
+name = "commonware-cryptography-quasi"
+version = "2026.12.0"
+dependencies = [
+ "arbitrary",
+ "bytes",
+ "commonware-allocator",
+ "commonware-bench",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-cryptography-blake3",
+ "commonware-cryptography-keccak",
+ "commonware-cryptography-sha2",
+ "commonware-cryptography-wots-c",
+ "commonware-formatting",
+ "commonware-macros",
+ "commonware-parallel",
+ "commonware-simd",
+ "commonware-utils",
+ "criterion",
+ "rand_core 0.10.1",
+ "rstest",
+ "zeroize",
 ]
 
 [[package]]

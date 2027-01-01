@@ -16,7 +16,7 @@ use std::vec;
 use zeroize::Zeroize as _;
 
 /// Largest node in bytes across the supported profiles.
-pub(crate) const MAX_N: usize = 32;
+pub const MAX_N: usize = 32;
 
 /// Maximum `u32` lane count across all `commonware-simd` backends.
 const MAX_U32_LANES: usize = 16;
@@ -39,13 +39,13 @@ const LANE_OFFSETS: [u32; MAX_U32_LANES] = {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChainJob {
     /// Public tweak shared by all chains of one one-time key.
-    pub(crate) key: [u8; 32],
+    pub key: [u8; 32],
     /// The first `n` bytes hold the node that this job advances in place.
-    pub(crate) val: [u8; MAX_N],
+    pub val: [u8; MAX_N],
     /// Packed chain index and starting position. Each step increments the position by one.
-    pub(crate) start_pos: u32,
+    pub start_pos: u32,
     /// Number of chain steps to execute.
-    pub(crate) steps: u32,
+    pub steps: u32,
 }
 
 /// Writes the digits from low to high and returns their sum. Profiles whose digits do not fill
@@ -3864,6 +3864,7 @@ mod tests {
         }
     }
 
+    /// SHA-256 chains and salt searches must agree with scalar results across all profiles.
     #[test]
     fn sha256_chains_and_grind_match_scalar_and_all_profiles() {
         // Use a fixed key and salt prefix for all SHA-256 parameter sets.
@@ -3876,8 +3877,10 @@ mod tests {
             (24, 256, 3060),
             (32, 256, 4080),
         ] {
-            // Compare chains of unequal lengths with independent scalar steps.
-            let init = make_jobs(20, n, false);
+            // Compare chains of unequal lengths with independent scalar steps. Job 1 uses an
+            // all-zero key to cover initialization of the midstate cache.
+            let mut init = make_jobs(20, n, false);
+            init[1].key = [0u8; 32];
             let (got_vals, _) = check_dispatch(&RunSha256Chains {
                 jobs: &init,
                 n,

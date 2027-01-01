@@ -19,8 +19,10 @@ fn max_backfill_size<V: Variant, S: Verifier>(participants: u32, application: us
     // finalization with the application block. `max_message_size` covers the widest of these and
     // a request for a key, each with its resolver framing.
     let block = V::max_backfill_block_size(application);
-    let notarized = Notarization::<S, V::Commitment>::max_encode_size(participants) + block;
-    let finalized = Finalization::<S, V::Commitment>::max_encode_size(participants) + application;
+    let notarized =
+        Notarization::<S, V::Commitment>::max_encode_size(participants).saturating_add(block);
+    let finalized =
+        Finalization::<S, V::Commitment>::max_encode_size(participants).saturating_add(application);
     let value = block.max(notarized).max(finalized);
 
     // A resolver value has a u32 length prefix. At that limit the response
@@ -67,7 +69,7 @@ mod tests {
             },
             scheme::{
                 Scheme, bls12381_multisig, bls12381_threshold, ed25519, faest, fn_dsa, ml_dsa,
-                secp256r1, slh_dsa, wots_c,
+                quasi, secp256r1, slh_dsa, wots_c,
             },
             types::{Finalization, Notarization, Proposal, Subject},
         },
@@ -79,12 +81,13 @@ mod tests {
         Committable, Sha256 as Sha256Hasher,
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::{Scoped, mocks::Fixture},
-        ed25519::PublicKey,
+        ed25519::{PrivateKey, PublicKey},
         sha256::Digest as Sha256,
     };
     use commonware_cryptography_faest::FaestEm128f;
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
+    use commonware_cryptography_quasi::{QuasiBlake3Q16, SugarBlake3S2W1024Compact};
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
     use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
     use commonware_math::algebra::Random as _;
@@ -96,12 +99,26 @@ mod tests {
     /// Signing namespace for the certificates these tests assemble.
     const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MARSHAL_LIMITS";
 
+    /// Maximum epoch so epoch-bound schemes exercise the widest 9-byte varint encoding.
+    const EPOCH: Epoch = Epoch::new(u64::MAX);
+
+    /// Erasure coding scheme used by the coding variant tests.
     type RS = ReedSolomon<Sha256Hasher>;
 
     /// Both variants over the coding harness block. Its context names its parent by commitment, so
     /// it is an application block of either variant.
     type StandardVariant = Standard<CodingB>;
     type CodingVariant = Coding<CodingB, RS, Sha256Hasher, PublicKey>;
+
+    /// WOTS+C / Deterministic QUASI suite with 4-view notarize and decision layouts for bound
+    /// checks.
+    type QuasiWots =
+        quasi::Wots<WotsCBlake3W16, TreeLayout<4, 0>, QuasiBlake3Q16, TreeLayout<8, 0>>;
+
+    /// Salted Sugar-QUASI / Deterministic QUASI suite with 4-view notarize and decision layouts for
+    /// bound checks.
+    type QuasiSugar =
+        quasi::Sugar<SugarBlake3S2W1024Compact, TreeLayout<4, 0>, QuasiBlake3Q16, TreeLayout<8, 0>>;
 
     /// Checks backfill bounds and encodings for application blocks of at most `application` bytes.
     fn check_encoding<V: Variant, S: Scheme<V::Commitment>>(
@@ -141,45 +158,62 @@ mod tests {
         }
         assert!(block + MAX_RESPONSE_OVERHEAD <= backfill);
 
-        // Certificates for views around the one-byte varint boundary and the largest view, from a
-        // quorum or every signer, fit `max_certificate_size` and decode. A notarized response adds
-        // the backfill block to a notarization and a finalized response the application block to a
-        // finalization. Each fits the limit.
+        // Views cover the one-byte varint boundary and the largest view. Signing Notarize and
+        // Finalize once per view lets stateful and epoch-bound schemes exercise both roles
+        // (one-time on view 1, fallback on later views) at quorum and full committee size.
+        let sign = |subject: Subject<'_, V::Commitment>| -> Vec<_> {
+            schemes
+                .iter()
+                .map(|scheme| scheme.sign_after::<V::Commitment>(subject, 0).unwrap())
+                .collect()
+        };
         for view in [1, 127, 128, u64::MAX] {
             let proposal = Proposal::new(
-                Round::new(Epoch::new(view), View::new(view)),
+                Round::new(EPOCH, View::new(view)),
                 View::new(view - 1),
                 V::Commitment::random(test_rng()),
             );
+            let notarize_votes = sign(Subject::Notarize {
+                proposal: &proposal,
+            });
+            let finalize_votes = sign(Subject::Finalize {
+                proposal: &proposal,
+            });
+
+            // Certificates from a quorum or every signer fit `max_certificate_size` and decode. A
+            // notarized response adds the backfill block to a notarization and a finalized
+            // response the application block to a finalization. Each fits the limit.
             for count in [
                 Widen::widen(schemes[0].participants().quorum::<S::Faults>()),
                 schemes.len(),
             ] {
-                let attestations = schemes.iter().take(count).map(|scheme| {
-                    scheme
-                        .sign_after::<V::Commitment>(
-                            Subject::Notarize {
-                                proposal: &proposal,
-                            },
-                            0,
-                        )
-                        .unwrap()
-                });
-                let certificate = schemes[0]
-                    .assemble(non_empty![@attestations], &Sequential)
+                let notarize_cert = schemes[0]
+                    .assemble(
+                        non_empty![@notarize_votes[..count].iter().cloned()],
+                        &Sequential,
+                    )
                     .unwrap();
-                let encoded = certificate.encode();
-                assert!(encoded.len() <= max_certificate_size);
-                assert!(
-                    S::Certificate::decode_cfg(encoded, &scoped.certificate_codec_config()).is_ok()
-                );
+                let finalize_cert = schemes[0]
+                    .assemble(
+                        non_empty![@finalize_votes[..count].iter().cloned()],
+                        &Sequential,
+                    )
+                    .unwrap();
+                for certificate in [&notarize_cert, &finalize_cert] {
+                    let encoded = certificate.encode();
+                    assert!(encoded.len() <= max_certificate_size);
+                    assert!(
+                        S::Certificate::decode_cfg(encoded, &scoped.certificate_codec_config())
+                            .is_ok()
+                    );
+                }
                 let notarization = Notarization::<S, V::Commitment> {
                     proposal: proposal.clone(),
-                    certificate: certificate.clone(),
+                    certificate: notarize_cert,
                 };
                 let finalization = Finalization::<S, V::Commitment> {
                     proposal: proposal.clone(),
-                    certificate,
+                    certificate: finalize_cert,
                 };
                 let notarized = notarization.encode().len() + block + MAX_RESPONSE_OVERHEAD;
                 let finalized = finalization.encode().len() + application + MAX_RESPONSE_OVERHEAD;
@@ -241,6 +275,33 @@ mod tests {
         );
         check_encoding::<StandardVariant, _>(
             wots_c::fixture::<WotsCBlake3W16, TreeLayout<1, 8>, _>(&mut rng, NAMESPACE, 4),
+            0,
+        );
+
+        // Epoch-bound fallback schemes use one-time keys on view 1 and stateless fallback keys on
+        // views 127, 128, and u64::MAX. Partial registrations (2 of 4 per role, quorum = 3)
+        // produce both HybridNotarize and HybridDecision certificates.
+        check_encoding::<StandardVariant, _>(
+            wots_c::fallback::fixture::<WotsCBlake3W16, TreeLayout<2, 2>, PrivateKey, _>(
+                &mut rng,
+                NAMESPACE,
+                EPOCH,
+                wots_c::fallback::Policy::Assigned,
+                4,
+                4,
+            ),
+            0,
+        );
+        check_encoding::<StandardVariant, _>(
+            quasi::fixture::<QuasiWots, PrivateKey, _>(&mut rng, NAMESPACE, EPOCH, 4, 4, 4),
+            0,
+        );
+        check_encoding::<StandardVariant, _>(
+            quasi::fixture::<QuasiSugar, PrivateKey, _>(&mut rng, NAMESPACE, EPOCH, 5, 5, 5),
+            0,
+        );
+        check_encoding::<StandardVariant, _>(
+            quasi::fixture::<QuasiWots, PrivateKey, _>(&mut rng, NAMESPACE, EPOCH, 4, 2, 2),
             0,
         );
         check_encoding::<StandardVariant, _>(

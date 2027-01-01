@@ -994,6 +994,35 @@ macro_rules! impl_certificate_bls12381_threshold {
             fn is_batchable() -> bool {
                 $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::is_batchable()
             }
+
+            fn is_shrinkable<D: $crate::Digest>(
+                &self,
+                _subject: Self::Subject<'_, D>,
+                _certificate: &Self::Certificate,
+            ) -> bool {
+                false
+            }
+
+            fn shrink<'a, R, D, I, J>(
+                &self,
+                _rng: &mut R,
+                _subject: Self::Subject<'_, D>,
+                certificate: Self::Certificate,
+                _pending: I,
+                _verified: J,
+                _strategy: &impl commonware_parallel::Strategy,
+            ) -> (
+                Self::Certificate,
+                $crate::certificate::__private::Vec<commonware_utils::Participant>,
+            )
+            where
+                R: rand_core::CryptoRng,
+                D: $crate::Digest,
+                I: IntoIterator<Item = $crate::certificate::Attestation<Self>>,
+                J: IntoIterator<Item = &'a $crate::certificate::Attestation<Self>>,
+            {
+                (certificate, $crate::certificate::__private::Vec::new())
+            }
         }
 
         impl<
