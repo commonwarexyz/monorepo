@@ -1,10 +1,11 @@
 //! Backend-typed register composition.
 
-use commonware_simd::{
+use crate::{
     ArmV9, Neon, Operation, Simd, X86V4C, check_consistent, dispatch,
     emulated::{EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C},
     test_dispatch,
 };
+use std::{vec, vec::Vec};
 
 #[derive(Debug, PartialEq)]
 enum Path {
@@ -90,19 +91,19 @@ fn typed_register_composition() {
 
     #[cfg(target_arch = "x86_64")]
     {
-        if let Some(simd) = commonware_simd::native::NativeX86V4C::new() {
+        if let Some(simd) = crate::native::NativeX86V4C::new() {
             check(simd, Path::X86V4C);
         }
-        if let Some(simd) = commonware_simd::native::NativeX86V3::new() {
+        if let Some(simd) = crate::native::NativeX86V3::new() {
             check(simd, Path::Portable);
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if let Some(simd) = commonware_simd::native::NativeArmV9::new() {
+        if let Some(simd) = crate::native::NativeArmV9::new() {
             check(simd, Path::ArmV9);
         }
-        if let Some(simd) = commonware_simd::native::NativeNeon::new() {
+        if let Some(simd) = crate::native::NativeNeon::new() {
             check(simd, Path::Neon);
         }
     }
@@ -169,19 +170,19 @@ fn kernel_closure_owns_input_and_borrows_mutably() {
 
     #[cfg(target_arch = "x86_64")]
     {
-        if let Some(simd) = commonware_simd::native::NativeX86V4C::new() {
+        if let Some(simd) = crate::native::NativeX86V4C::new() {
             check(simd, Path::X86V4C);
         }
-        if let Some(simd) = commonware_simd::native::NativeX86V3::new() {
+        if let Some(simd) = crate::native::NativeX86V3::new() {
             check(simd, Path::Portable);
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if let Some(simd) = commonware_simd::native::NativeArmV9::new() {
+        if let Some(simd) = crate::native::NativeArmV9::new() {
             check(simd, Path::ArmV9);
         }
-        if let Some(simd) = commonware_simd::native::NativeNeon::new() {
+        if let Some(simd) = crate::native::NativeNeon::new() {
             check(simd, Path::Neon);
         }
     }
@@ -234,19 +235,19 @@ fn cast_bytes_to_words_and_back() {
 
     #[cfg(target_arch = "x86_64")]
     {
-        if let Some(simd) = commonware_simd::native::NativeX86V4C::new() {
+        if let Some(simd) = crate::native::NativeX86V4C::new() {
             check(simd);
         }
-        if let Some(simd) = commonware_simd::native::NativeX86V3::new() {
+        if let Some(simd) = crate::native::NativeX86V3::new() {
             check(simd);
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if let Some(simd) = commonware_simd::native::NativeArmV9::new() {
+        if let Some(simd) = crate::native::NativeArmV9::new() {
             check(simd);
         }
-        if let Some(simd) = commonware_simd::native::NativeNeon::new() {
+        if let Some(simd) = crate::native::NativeNeon::new() {
             check(simd);
         }
     }
@@ -375,7 +376,7 @@ fn hex_decode_reference(input: &[u8; 64]) -> Result<[u8; 32], usize> {
 fn hex_byte_kernels() {
     // Dispatch selects native x86-64-v3 only on CPUs without x86v4c, so check it directly.
     #[cfg(target_arch = "x86_64")]
-    let x86_v3 = commonware_simd::native::NativeX86V3::new();
+    let x86_v3 = crate::native::NativeX86V3::new();
     let inputs: Vec<[u8; 32]> = vec![
         [0; 32],
         [0xff; 32],
