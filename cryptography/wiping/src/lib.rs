@@ -55,18 +55,22 @@
 //! # Blocks with unwritten parts
 //!
 //! A future and an enum have parts that nothing wrote, and a move to the heap copies what the stack
-//! held there. Such a block has addresses that the recorder does not resolve, so the check above
-//! would call the case inconclusive. `residue::residue_in_noise` accepts it and has further limits:
+//! held there. Such a block has addresses, and parts of them, that the recorder does not resolve, so
+//! the check above would call the case inconclusive. `residue::residue_in_noise` accepts it and has
+//! further limits:
 //!
-//! - It leaves out a word that differs between runs with one secret if the word can hold part of an
-//!   address. A secret of less than eight bytes, one with few values and one that looks like an
-//!   address go unseen in such a word. The check counts the words that it leaves out, and a case
-//!   bounds them.
-//! - Four bytes in a row that a public value has for all eight secrets excuse each other, if they
-//!   have at least five different values.
+//! - It leaves out a word that differs between runs with one secret if each value of it is an
+//!   address or a small number, or has a half that is public or the same for all secrets. It does
+//!   not check what such a word holds. A secret goes unseen there if it is a number of at most
+//!   26 bits, takes the place of the low five bytes of an address, or fills only the other half. A
+//!   case bounds the number of words of each kind.
+//! - Four bytes in a row excuse each other if a position of a public value has them for all eight
+//!   secrets, and if they have at least five different values.
 //!
-//! A copy of eight aligned bytes, a key with gaps between its words and a key that trades places
-//! with another block still count. The tests of `src/residue.rs` run each control in both modes.
+//! A stable word is compared byte by byte, so a copy of eight aligned bytes and a key with gaps
+//! between its words are found. A key that comes and goes, trades places with another block, or
+//! belongs to an earlier run makes the case inconclusive. The tests of `src/residue.rs` have a control
+//! for each.
 //!
 //! For a field with few values, assert the exact contents of its block, as `src/secret.rs` does.
 //!

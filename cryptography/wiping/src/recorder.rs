@@ -16,10 +16,10 @@ use std::{
 pub const FILL: u8 = 0xaa;
 
 /// Bytes that the log of one run can hold.
-const CAPACITY: usize = 32 << 20;
+pub const CAPACITY: usize = 32 << 20;
 
 /// Size of the stack of a run.
-const STACK: usize = 8 << 20;
+pub const STACK: usize = 8 << 20;
 
 /// Size of an address or a length.
 const WORD: usize = size_of::<usize>();

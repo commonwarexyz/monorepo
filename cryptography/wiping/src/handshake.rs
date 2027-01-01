@@ -24,16 +24,19 @@
 //! # The stack
 //!
 //! A future has unwritten parts, and a move to the heap copies what the stack held there. Each poll
-//! starts on a cleared stack, so a block can hold only what the same poll left. Production code does
-//! not clear the stack between polls. An unwritten part can then also hold working values of an
-//! earlier poll, such as those of a key agreement or a signature. The cases do not see that. They
-//! show that no owner of a secret leaves a copy of it.
+//! starts on a cleared stack, and each random draw clears the stack below it. A block can hold only
+//! what the same poll left, and in the frames below a draw only what came after the last one.
+//! Production code does neither. An unwritten part can then also hold working values of an earlier
+//! poll, such as those of a key agreement or a signature. The cases do not see that. They show that no
+//! owner of a secret leaves a copy of it, except in the words that `residue_in_noise` leaves out.
 
 use crate::{
     recorder::{freed, read},
     residue::{Noisy, Residue, SECRETS, Seed, nothing, residue, residue_in_noise},
 };
-use commonware_codec::{Copying, Decode as _, DecodeExt as _, Encode, FixedSize, Read};
+use commonware_codec::{
+    Copying, Decode as _, DecodeExt as _, Encode, Error as CodecError, FixedSize, Read,
+};
 use commonware_cryptography::{
     Blake3, ChaCha20Poly1305, Hasher as _, Kem, PublicKey, Secret, SecretHasher as _, Sha3_256,
     Signer, Verifier, X25519, bls12381, ed25519,
@@ -832,13 +835,25 @@ fn public<S: Setup>(seed: Seed, fault: Fault, limit: usize) -> Vec<Vec<u8>> {
     public
 }
 
-/// Most words that a case may leave out because they differ between runs with one secret.
-const SKIPPED: usize = 64;
+/// Most words that a case may leave out because all their values are addresses or small numbers. Their
+/// number depends on the state of the heap.
+const ADDRESSES: usize = 40;
+
+/// Most other words that a case may leave out. They have half of an address beside a field of four
+/// bytes.
+const HALVES: usize = 4;
 
 /// Returns the blocks that hold part of the secret of a case.
 fn dependent(public: impl Fn(Seed) -> Vec<Vec<u8>>, run: impl Fn(Seed) + Sync) -> Vec<Residue> {
-    let Noisy { found, skipped } = residue_in_noise(public, run).unwrap();
-    assert!(skipped <= SKIPPED, "left out {skipped} words");
+    let Noisy {
+        found,
+        addresses,
+        halves,
+    } = residue_in_noise(public, run).unwrap();
+    assert!(
+        addresses <= ADDRESSES && halves <= HALVES,
+        "left out {addresses} words with addresses and {halves} with a half of one"
+    );
     found
 }
 
@@ -1016,11 +1031,9 @@ fn connections_free_wiped_owners() {
         let cipher = ChaCha20Poly1305::random(TestRng::new(0));
         assert_eq!(wiped(size(cipher)), [4, 0]);
 
-        // Both sides fork several transcripts.
+        // Each fork of a transcript has a block. A change of the protocol can change their number.
         let transcript = Transcript::<S::Hasher>::new(NAMESPACE, Version::V1);
-        let [transcripts, others] = wiped(size(transcript));
-        assert!(transcripts >= 2);
-        assert_eq!(others, 0);
+        assert_eq!(wiped(size(transcript)), [16, 0]);
 
         // Messages and hashes can have the size of a decapsulation key.
         let [found, _] = wiped(size(K::generate(TestRng::new(0)).0));
@@ -1221,24 +1234,31 @@ fn soil_stack(mut seed: Seed) {
     black_box(&bytes);
 }
 
-/// A key or signature that does not decode gives an error in a block. The block holds nothing that
-/// was on the stack.
+/// The error of a key or signature that does not decode is a value without a block, so it takes
+/// nothing from the stack to the heap. A decoder frees only the blocks of a private key, wiped.
 #[test]
 fn malformed_encodings() {
-    fn check<T: Read<Cfg = ()> + FixedSize>() {
+    fn check<T: Read<Cfg = ()> + FixedSize>(context: &str, message: &str, blocks: usize) {
+        let decode = || match T::decode(Copying(&[0; 256][..T::SIZE])) {
+            Err(CodecError::Invalid(found, reason)) => {
+                assert_eq!((found, reason), (context, message));
+            }
+            Err(error) => panic!("unexpected error {error:?}"),
+            Ok(_) => panic!("zeros must not decode"),
+        };
         let found = residue(nothing, |seed| {
             soil_stack(seed);
-            let encoded = &[0; 256][..T::SIZE];
-            assert!(T::decode(Copying(encoded)).is_err());
+            decode();
         });
         assert_eq!(found, Ok(vec![]));
+        assert_eq!(freed(decode), vec![vec![0; 32]; blocks]);
     }
-    check::<secp256r1::standard::PrivateKey>();
-    check::<secp256r1::standard::PublicKey>();
-    check::<secp256r1::standard::Signature>();
-    check::<secp256r1::recoverable::PrivateKey>();
-    check::<secp256r1::recoverable::Signature>();
-    check::<bls12381::PrivateKey>();
-    check::<bls12381::PublicKey>();
-    check::<bls12381::Signature>();
+    check::<secp256r1::standard::PrivateKey>("secp256r1", "malformed private key", 1);
+    check::<secp256r1::standard::PublicKey>("secp256r1", "Invalid PublicKey", 0);
+    check::<secp256r1::standard::Signature>("secp256r1", "malformed signature", 0);
+    check::<secp256r1::recoverable::PrivateKey>("secp256r1", "malformed private key", 1);
+    check::<secp256r1::recoverable::Signature>("secp256r1", "malformed signature", 0);
+    check::<bls12381::PrivateKey>("Scalar", "Invalid", 2);
+    check::<bls12381::PublicKey>("G1", "Bad encoding", 0);
+    check::<bls12381::Signature>("G2", "Bad encoding", 0);
 }
