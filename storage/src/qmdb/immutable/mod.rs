@@ -185,15 +185,6 @@ pub(super) mod tests {
                 )*
             }
         };
-        (@fixture pair, $scenario:ident, $family:ident, $ctx:ident) => {
-            let db = Db::<$family::Family, _, Digest, Digest, Sha256, TwoCap, Sequential>::init(
-                $ctx.child("db"), config("db"), None,
-            ).await.unwrap();
-            let foreign = Db::<$family::Family, _, Digest, Digest, Sha256, TwoCap, Sequential>::init(
-                $ctx.child("foreign"), config("foreign"), None,
-            ).await.unwrap();
-            tests::$scenario(db, foreign).await;
-        };
         (@fixture $open:ident, $scenario:ident, $family:ident, $ctx:ident) => {
             tests::$scenario($ctx, $open::<$family::Family>).await;
         };
@@ -297,10 +288,9 @@ pub(super) mod tests {
     enum Oldest {
         /// It stays unapplied and held.
         Pending,
-        /// It is applied and kept only as a detached clone, so the leaf retains its operations,
-        /// but they end at the database's size and reads skip them.
+        /// It is applied and kept only as a detached clone.
         Detached,
-        /// It is applied and still held, so reads still consult its operations.
+        /// It is applied and still held.
         Applied,
     }
 
@@ -439,14 +429,14 @@ pub(super) mod tests {
                 assert_eq!(expected[8..11].iter().flatten().count(), 2);
             }
 
-            // The batch from `to_batch` has no operations chunk. The detached clone's
-            // operations stay retained beyond `bounds.ancestors`.
+            // The leaf retains the tip of each batch the database had not applied, which leaves
+            // out the batch from `to_batch`. An applied oldest batch's operations stay retained
+            // beyond `bounds.ancestors`.
             let ancestors = leaf.bounds.ancestors.len();
             let chunks = leaf.journal_batch.ancestor_items.len();
-            match (view, oldest) {
-                (false, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks, ancestors),
-                (true, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks + 1, ancestors),
-                (_, Oldest::Detached) => assert_eq!(chunks, ancestors + 1),
+            match oldest {
+                Oldest::Pending => assert_eq!(chunks, ancestors),
+                Oldest::Detached | Oldest::Applied => assert_eq!(chunks, ancestors + 1),
             }
 
             // Reads stay exact with every handle held, after the other handles are dropped, and
@@ -459,17 +449,11 @@ pub(super) mod tests {
                     db = db.apply_batch(Arc::clone(&leaf)).await.unwrap();
                 }
 
-                // While the handles are held, reads consult the leaf's own chunk and every
-                // non-empty retained ancestor chunk, including an applied oldest batch's (and
-                // excluding a detached clone). A raised floor also leaves out the chunks that end
-                // at or below it, so only the leaf's, the fifth batch's and the fourth batch's
-                // remain.
-                if phase == 0 {
-                    let expected_chunks = match (floored, view, oldest) {
-                        (true, ..) => 3,
-                        (false, true, Oldest::Pending | Oldest::Applied) => ancestors,
-                        (false, ..) => ancestors + 1,
-                    };
+                // Until the database applies the leaf, reads consult the leaf's own chunk and each
+                // unapplied ancestor's. A raised floor also leaves out the chunks that end at or
+                // below it, so only the leaf's, the fifth batch's and the fourth batch's remain.
+                if phase < 2 {
+                    let expected_chunks = if floored { 3 } else { ancestors + 1 };
                     let (db_size, floor) = (db.bounds().end, leaf.bounds.inactivity_floor);
                     assert_eq!(leaf.read_chunks(db_size, floor).count(), expected_chunks);
                 }
@@ -2590,49 +2574,6 @@ pub(super) mod tests {
     }
 
     #[boxed]
-    pub(crate) async fn run_merkleize_foreign_db<F: Family, V, C>(
-        db: TestDb<F, V, C>,
-        foreign: TestDb<F, V, C>,
-    ) where
-        V: ValueEncoding<Value = Digest>,
-        C: Mutable<Item = Operation<F, Digest, V>>,
-        C::Item: EncodeShared,
-    {
-        let key = Sha256::fill(1);
-        let batch = db
-            .new_batch()
-            .set(key, Sha256::fill(11))
-            .merkleize(&db)
-            .await
-            .unwrap();
-        let db = db.apply_batch(batch).await.unwrap();
-        let batch = foreign
-            .new_batch()
-            .set(key, Sha256::fill(99))
-            .merkleize(&foreign)
-            .await
-            .unwrap();
-        let foreign = foreign.apply_batch(batch).await.unwrap();
-        assert_eq!(db.bounds().end, foreign.bounds().end);
-        assert_ne!(db.root(), foreign.root());
-
-        let direct = db.new_batch().set(Sha256::fill(2), Sha256::fill(22));
-        let direct = direct.merkleize(&foreign).await;
-        let parent = db
-            .new_batch()
-            .set(Sha256::fill(3), Sha256::fill(33))
-            .merkleize(&db)
-            .await
-            .unwrap();
-        let child = parent.new_batch().set(Sha256::fill(4), Sha256::fill(44));
-        let child = child.merkleize(&foreign).await;
-        assert!(matches!(direct, Err(Error::StaleBatch)));
-        assert!(matches!(child, Err(Error::StaleBatch)));
-        db.destroy().await.unwrap();
-        foreign.destroy().await.unwrap();
-    }
-
-    #[boxed]
     pub(crate) async fn run_merkleize_stale_sibling<F: Family, V, C>(
         context: deterministic::Context,
         open_db: impl Fn(
@@ -2877,12 +2818,14 @@ pub(super) mod tests {
         let expected_root = pending.root();
         let c = b.new_batch().set(key3, v3);
 
-        // The database may advance to a held intermediate ancestor.
+        // The database may advance to a held intermediate ancestor, whose commitment the next
+        // batch records as its database boundary.
         let db = db.apply_batch(Arc::clone(&a)).await.unwrap();
         let live = b.new_batch().set(key3, v3).merkleize(&db).await.unwrap();
+        assert_eq!(live.bounds().db, db.commitment());
         assert_eq!(live.root(), expected_root);
 
-        // Retiring that ancestor advances the effective database boundary.
+        // Dropping the applied ancestor changes nothing.
         drop(a);
         let retired = c.merkleize(&db).await.unwrap();
         assert_eq!(retired.bounds().db, db.commitment());

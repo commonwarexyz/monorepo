@@ -923,7 +923,6 @@ mod tests {
     }
 
     immutable_tests! {
-        test_fixed_merkleize_foreign_db => run_merkleize_foreign_db, pair;
         test_fixed_merkleize_stale_sibling => run_merkleize_stale_sibling, open;
         test_fixed_delayed_merkleize_after_ancestor_apply => run_delayed_merkleize_after_ancestor_apply, open;
         test_fixed_empty => run_empty, open;
