@@ -26,6 +26,19 @@ fn benchmark_difference(c: &mut Criterion) {
             b.iter(|| black_box(&theirs_a - &theirs_b));
         });
     }
+    super::bench_runs(&mut group, Bitmap::difference);
+
+    let (mut full, mut prefix) = (Bitmap::new(), Bitmap::new());
+    full.insert_range(0..65536);
+    prefix.insert_range(0..65535);
+    group.bench_function("runs=1 other=prefix limit=1 impl=ours", |b| {
+        b.iter(|| black_box(&full).difference(black_box(&prefix), 1));
+    });
+
+    let dense: Bitmap = (0..65536).filter(|v| v % 25 != 0).collect();
+    group.bench_function("runs=1 other=bitmap limit=4096 impl=ours", |b| {
+        b.iter(|| black_box(&full).difference(black_box(&dense), 4096));
+    });
     group.finish();
 }
 

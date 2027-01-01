@@ -33,7 +33,7 @@ pub struct Run {
     ///
     /// Invariant: for any consecutive entries `(s1, e1)` and `(s2, e2)`, `e1 + 1 < s2`
     /// (non-overlapping AND non-adjacent — adjacent runs would have been merged).
-    runs: Vec<(u16, u16)>,
+    pub(super) runs: Vec<(u16, u16)>,
 }
 
 impl Default for Run {
@@ -75,40 +75,19 @@ impl From<&bitmap::Bitmap> for Run {
             return Self::full();
         }
 
-        let mut runs: Vec<(u16, u16)> = Vec::new();
-        let mut run_start: Option<u16> = None;
-
-        for (word_idx, &word) in bitmap.words().iter().enumerate() {
-            let base = (word_idx as u16) << 6;
-
-            if word == 0 {
-                // All zeros - end any active run.
-                if let Some(s) = run_start {
-                    runs.push((s, base - 1));
-                    run_start = None;
+        let mut runs = Vec::with_capacity(bitmap.run_count() as usize);
+        let mut run_start = None;
+        for (i, &word) in bitmap.words().iter().enumerate() {
+            // Mark each bit that differs from the preceding bit, carrying across words.
+            let mut changes = word ^ ((word << 1) | u64::from(run_start.is_some()));
+            while changes != 0 {
+                let value = (i as u16) << 6 | changes.trailing_zeros() as u16;
+                if let Some(start) = run_start.take() {
+                    runs.push((start, value - 1));
+                } else {
+                    run_start = Some(value);
                 }
-            } else if word == !0u64 {
-                // All ones - extend or start run.
-                if run_start.is_none() {
-                    run_start = Some(base);
-                }
-            } else {
-                // Mixed word - process bit by bit.
-                let mut bit_idx = 0u16;
-                while bit_idx < 64 {
-                    let value = base | bit_idx;
-                    let is_set = (word & (1u64 << bit_idx)) != 0;
-
-                    match (is_set, run_start) {
-                        (true, None) => run_start = Some(value),
-                        (false, Some(s)) => {
-                            runs.push((s, value - 1));
-                            run_start = None;
-                        }
-                        _ => {}
-                    }
-                    bit_idx += 1;
-                }
+                changes &= changes - 1;
             }
         }
 
@@ -344,6 +323,51 @@ impl Run {
         validate_runs(&runs)?;
         Ok(Self { runs })
     }
+}
+
+/// Splits two sorted lists of runs wherever a run in either list starts or ends. Returns the pieces
+/// that `keep` selects, given whether each list contains them.
+pub(super) fn merge(
+    mut left: impl Iterator<Item = (u16, u16)>,
+    mut right: impl Iterator<Item = (u16, u16)>,
+    keep: impl Fn(bool, bool) -> bool,
+) -> impl Iterator<Item = (u16, u16)> {
+    // Returns the next run with an exclusive end, or an empty run past every value.
+    fn next(runs: &mut impl Iterator<Item = (u16, u16)>) -> (u32, u32) {
+        runs.next()
+            .map_or((bitmap::BITS, bitmap::BITS), |(start, end)| {
+                (u32::from(start), u32::from(end) + 1)
+            })
+    }
+
+    let (mut a, mut b) = (next(&mut left), next(&mut right));
+    core::iter::from_fn(move || {
+        loop {
+            let start = a.0.min(b.0);
+            if start == bitmap::BITS {
+                return None;
+            }
+            let (in_a, in_b) = (a.0 == start, b.0 == start);
+            let end = (if in_a { a.1 } else { a.0 }).min(if in_b { b.1 } else { b.0 });
+            if in_a {
+                a = if a.1 == end {
+                    next(&mut left)
+                } else {
+                    (end, a.1)
+                };
+            }
+            if in_b {
+                b = if b.1 == end {
+                    next(&mut right)
+                } else {
+                    (end, b.1)
+                };
+            }
+            if keep(in_a, in_b) {
+                return Some((start as u16, (end - 1) as u16));
+            }
+        }
+    })
 }
 
 impl Write for Run {
@@ -775,6 +799,19 @@ mod tests {
 
         assert_eq!(run.run_count(), 1);
         assert_eq!(run.len(), 65536);
+    }
+
+    #[test]
+    fn test_from_bitmap_word_boundaries() {
+        let mut bitmap = bitmap::Bitmap::new();
+        bitmap.insert_range(0..64);
+        bitmap.insert_range(127..193);
+        bitmap.insert_range(256..258);
+        bitmap.insert(u16::MAX);
+        assert_eq!(
+            Run::from(&bitmap).runs,
+            [(0, 63), (127, 192), (256, 257), (u16::MAX, u16::MAX)]
+        );
     }
 
     #[test]

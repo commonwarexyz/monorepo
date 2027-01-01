@@ -140,6 +140,32 @@ impl Bitmap {
         }
     }
 
+    /// Keeps the first `limit` values in this bitmap.
+    pub(super) fn truncate(&mut self, limit: u32) {
+        if self.len() <= limit {
+            return;
+        }
+        let mut remaining = limit;
+        for (i, word) in self.words.iter_mut().enumerate() {
+            let count = word.count_ones();
+            if count <= remaining {
+                remaining -= count;
+                continue;
+            }
+
+            // Only the word containing the cut needs individual bits cleared.
+            let mut excess = *word;
+            for _ in 0..remaining {
+                excess &= excess - 1;
+            }
+            *word ^= excess;
+            self.words[i + 1..].fill(0);
+            break;
+        }
+        self.cardinality = limit;
+        self.run_count = count_runs(&self.words);
+    }
+
     /// Returns the number of maximal consecutive `1`-bit sequences.
     ///
     /// Used by the [`super::Container`] auto-conversion logic to decide when to switch
@@ -592,6 +618,23 @@ mod tests {
         assert!(container.contains(5));
         assert!(container.contains(7));
         assert!(!container.contains(4));
+    }
+
+    #[test]
+    fn test_truncate() {
+        let mut bitmap = Bitmap::new();
+        bitmap.insert_range(0..65);
+        bitmap.insert_range(192..320);
+        bitmap.insert(u16::MAX);
+        for limit in [0, 1, 63, 64, 65, 66, 128, 193, 194, 195] {
+            let mut expected = Bitmap::new();
+            for value in bitmap.iter().take(limit) {
+                expected.insert(value);
+            }
+            let mut truncated = bitmap.clone();
+            truncated.truncate(limit as u32);
+            assert_eq!(truncated, expected);
+        }
     }
 
     #[test]
