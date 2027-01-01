@@ -50,6 +50,9 @@
 //! 3. Start marshal from [`SyncPlan::marshal_start`] and pass the same plan to [`Stateful`] as
 //!    [`Config::plan`].
 //!
+//! If opening the plan or persisting the floor returns [`db::Closed`], stop startup. Only the
+//! plan recovered on the next open can establish where to resume.
+//!
 //! With a persisted floor, [`Stateful`] runs [state sync](#state-sync). Otherwise, it opens the
 //! databases at the later of the recorded completion block and the block backing marshal's
 //! processed position (genesis on a new node), rewinding databases that are ahead.
@@ -154,10 +157,10 @@ use commonware_consensus::{
     types::Epoch,
 };
 use commonware_cryptography::certificate::{ScopeCfg, Verifier};
-use commonware_storage::{Error as _, merkle::Family, qmdb};
+use commonware_storage::{Error as StorageError, merkle::Family, qmdb};
 use commonware_utils::BoxedError;
 use db::DatabaseSet;
-use std::future::Future;
+use std::{fmt::Display, future::Future};
 use thiserror::Error;
 
 mod actor;
@@ -168,6 +171,16 @@ pub mod probe;
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Only an interrupted storage operation lets the owner stop quietly.
+fn storage_error<E: StorageError>(operation: impl Display) -> impl FnOnce(E) -> db::Closed {
+    move |error| {
+        if error.is_closed_or_aborted() {
+            return db::Closed;
+        }
+        panic!("{operation}: {error}");
+    }
+}
 
 /// Why an [`Application`] call failed to execute a block.
 ///

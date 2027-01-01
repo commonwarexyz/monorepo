@@ -632,7 +632,8 @@ impl EngineDefinition for MultiDbEngine {
             partition_prefix.clone(),
             (),
         )
-        .await;
+        .await
+        .unwrap();
         let requested = self.enable_state_sync && delayed;
         let should_state_sync = plan.should_sync(requested);
 
@@ -652,7 +653,7 @@ impl EngineDefinition for MultiDbEngine {
         probe.start(probe_network);
         let mut state_sync_height = if should_state_sync {
             let finalization = probe_mailbox.subscribe().await.expect("probe stopped");
-            plan = plan.set_floor(finalization).await;
+            plan = plan.set_floor(finalization).await.unwrap();
             None
         } else if requested {
             plan.completed().map(|height| height.get())

@@ -440,7 +440,9 @@ mod tests {
             true,
         )
         .await;
-        let plan = SyncPlan::init(context.child("plan"), "stateful-handoff-stateful", ()).await;
+        let plan = SyncPlan::init(context.child("plan"), "stateful-handoff-stateful", ())
+            .await
+            .unwrap();
         let publication_context = context.child("publication");
         let (stateful, mailbox) = Stateful::new(
             context.child("stateful"),
@@ -538,7 +540,8 @@ mod tests {
                 "startup-serve-stateful".to_string(),
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             let publication_context = context.child("publication");
             let (snapshot_publisher, snapshot_subscriber) = Publisher::new(&publication_context);
             let (stateful, _mailbox) = Stateful::new(
@@ -594,7 +597,8 @@ mod tests {
                 "pending-floor-stateful".to_string(),
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             let publication_context = context.child("publication");
             let (stateful, mut mailbox) = Stateful::new(
                 context.child("stateful"),
@@ -604,7 +608,7 @@ mod tests {
                     provider: (),
                     marshal: (marshal.mailbox, marshal.floor),
                     mailbox_size: NZUsize!(8),
-                    plan: plan.set_floor(finalization).await,
+                    plan: plan.set_floor(finalization).await.unwrap(),
                     resolvers: (),
                     snapshot_publisher: Publisher::new(&publication_context).0,
                     sync_config: SyncEngineConfig {
@@ -654,8 +658,9 @@ mod tests {
             .await;
 
             let (startup_started, startup_release) = TestDb::gate_next_snapshot();
-            let plan =
-                SyncPlan::init(context.child("plan"), format!("{prefix}-stateful"), ()).await;
+            let plan = SyncPlan::init(context.child("plan"), format!("{prefix}-stateful"), ())
+                .await
+                .unwrap();
             let publication_context = context.child("publication");
             let (stateful, mut mailbox) = Stateful::new(
                 context.child("stateful"),

@@ -1452,7 +1452,8 @@ fn out_of_order_certifications_complete_on_qmdb() {
             "certify-qmdb-stateful".to_string(),
             (),
         )
-        .await;
+        .await
+        .unwrap();
         let publication_context = context.child("publication");
         let (snapshot_publisher, _snapshot_subscriber) = Publisher::new(&publication_context);
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -1580,7 +1581,8 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
             "deferred-qmdb-stateful".to_string(),
             (),
         )
-        .await;
+        .await
+        .unwrap();
         let publication_context = context.child("publication");
         let (snapshot_publisher, _snapshot_subscriber) = Publisher::new(&publication_context);
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -1784,7 +1786,8 @@ fn stable_leader_finalizations_outpace_slow_qmdb_sync() {
                 Standard<Block>,
             >::init(delayed.child("metadata"), "stable-leader-qmdb-stateful", ()),
         )
-        .await;
+        .await
+        .unwrap();
         let mut db_config = qmdb_config("stable-leader-qmdb-stateful", page_cache);
         db_config.log.items_per_blob = NZU64!(1024);
         let publication_context = delayed.child("publication");
@@ -1961,7 +1964,8 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
             "certify-multi-qmdb-stateful".to_string(),
             (),
         )
-        .await;
+        .await
+        .unwrap();
         let publication_context = context.child("publication");
         let (snapshot_publisher, _snapshot_subscriber) = Publisher::new(&publication_context);
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -2443,7 +2447,7 @@ macro_rules! start_qmdb_node {
             concat!($prefix, "-stateful").to_string(),
             (),
         )
-        .await;
+        .await.unwrap();
         let publication_context = $context.child("publication");
         let (snapshot_publisher, snapshot_subscriber) = Publisher::new(&publication_context);
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -3296,7 +3300,8 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
             "prune-overlap-multi-qmdb-stateful".to_string(),
             (),
         )
-        .await;
+        .await
+        .unwrap();
         let publication_context = context.child("publication");
         let (snapshot_publisher, _snapshot_subscriber) = Publisher::new(&publication_context);
         let (stateful, stateful_mailbox) = StatefulActor::new(

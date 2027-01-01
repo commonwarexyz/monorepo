@@ -711,7 +711,7 @@ macro_rules! serving_engine {
                 let genesis_block = <$layout as Layout>::genesis();
                 let startup = context.child("stateful_startup");
                 let mut plan =
-                    SyncPlan::init(startup.child("plan"), partition_prefix.clone(), ()).await;
+                    SyncPlan::init(startup.child("plan"), partition_prefix.clone(), ()).await.unwrap();
                 let should_state_sync = plan.should_sync(delayed);
                 let provider = ConstantProvider::new(scheme.clone());
                 let (probe, probe_mailbox) = Probe::new(ProbeConfig {
@@ -726,7 +726,7 @@ macro_rules! serving_engine {
                 probe.start(probe_network);
                 if should_state_sync {
                     let finalization = probe_mailbox.subscribe().await.expect("probe must deliver a finalization");
-                    plan = plan.set_floor(finalization).await;
+                    plan = plan.set_floor(finalization).await.unwrap();
                 }
 
                 let (marshal_actor, marshal_mailbox, floor) =
