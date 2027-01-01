@@ -247,6 +247,7 @@ impl<D, R> StateSyncDb<D::Context, R> for D
 where
     D: Qmdb,
     R: sync::SourceFor<D>,
+    R::Error: commonware_storage::Error,
 {
     type SyncError = sync::Error<D::Family, R::Error, D::Digest>;
 

@@ -14,6 +14,13 @@ use std::collections::VecDeque;
 #[error("response dropped before completion")]
 pub struct ResponseDropped;
 
+impl commonware_storage::Error for ResponseDropped {
+    fn is_closed_or_aborted(&self) -> bool {
+        // The local resolver keeps a sender through rejected peer responses.
+        true
+    }
+}
+
 /// Candidate responses and the channels through which callers judge them.
 pub(super) type Reply<R> = mpsc::Sender<(R, oneshot::Sender<bool>)>;
 
@@ -166,7 +173,7 @@ mod tests {
     use super::*;
     use commonware_cryptography::sha256;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-    use commonware_storage::mmr;
+    use commonware_storage::{Error as _, mmr};
     use commonware_utils::{NZU64, NZUsize};
 
     type TestResponse = Response<mmr::Family, u64, sha256::Digest>;
@@ -243,7 +250,7 @@ mod tests {
             };
 
             let (result, mut receiver) = futures::join!(get, observe);
-            assert!(matches!(result, Err(ResponseDropped)));
+            assert!(result.is_err_and(|error| error.is_closed_or_aborted()));
             assert!(receiver.try_recv().is_err());
         });
     }

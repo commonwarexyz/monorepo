@@ -302,7 +302,7 @@ where
             strategy: self.strategy,
         };
 
-        // A closed completion channel can mean a cleanly interrupted floor.
+        // Floor resolution or database sync can stop without producing an artifact.
         // Only the task handle distinguishes that exit from a caught panic.
         let (result, _) = join!(syncer.start(databases), syncing.run());
         assert!(
@@ -377,7 +377,7 @@ mod tests {
         db::{Publisher, StateSyncDb, SyncEngineConfig},
         tests::{
             fixtures,
-            mocks::{DbCall, TestApp, TestBlock, TestDb, digested},
+            mocks::{DbCall, TestApp, TestBlock, TestDb, TestScheme, TestVariant, digested},
         },
     };
     use commonware_consensus::{
@@ -400,10 +400,10 @@ mod tests {
         channel::{mpsc, ring},
     };
     use futures::poll;
-    use std::{convert::Infallible, sync::Arc, time::Duration};
+    use std::{sync::Arc, time::Duration};
 
     impl<S: Send> StateSyncDb<deterministic::Context, S> for TestDb {
-        type SyncError = Infallible;
+        type SyncError = RuntimeError;
 
         async fn sync_db(
             _context: deterministic::Context,
@@ -415,6 +415,7 @@ mod tests {
             _reached_target: Option<ring::Sender<Self::SyncTarget>>,
             _sync_config: SyncEngineConfig,
         ) -> Result<Self, Self::SyncError> {
+            Self::check(DbCall::Sync)?;
             Ok(Self::default())
         }
     }
@@ -526,15 +527,22 @@ mod tests {
     #[case::aborted(Some(RuntimeError::Aborted))]
     #[should_panic(expected = "injected database open failure")]
     #[case::failed(Some(std::io::Error::other("injected database open failure").into()))]
-    fn startup_serves_recovered_state_before_any_block(#[case] fault: Option<RuntimeError>) {
+    fn startup_serves_recovered_state_before_any_block(
+        #[case] fault: Option<RuntimeError>,
+        #[values(DbCall::Init, DbCall::Sync)] call: DbCall,
+    ) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             let mut signing_context = context.child("signing");
             let fixture = scheme_mocks::fixture(&mut signing_context, b"startup-serve", 1);
+
+            // The same local anchor can seed ordinary recovery or a state sync.
+            let genesis = TestBlock::new(0, 0);
+            let floor = fixtures::finalization(&fixture, 0, Sha256Digest::from([0; 32]));
             let marshal = fixtures::marshal_fixture(
                 context.child("marshal_fixture"),
                 "startup-serve",
                 fixture.schemes[0].clone(),
-                None,
+                (call == DbCall::Sync).then(|| (&genesis, floor.clone())),
                 NZUsize!(1),
                 true,
             )
@@ -547,6 +555,11 @@ mod tests {
             )
             .await
             .unwrap();
+            let plan = if call == DbCall::Sync {
+                plan.set_floor(floor).await.unwrap()
+            } else {
+                plan
+            };
             let publication_context = context.child("publication");
             let (snapshot_publisher, snapshot_subscriber) = Publisher::new(&publication_context);
             let (stateful, _mailbox) = Stateful::new(
@@ -570,11 +583,22 @@ mod tests {
                 },
             );
 
-            // An interrupted open cannot publish a snapshot.
+            // Neither startup path may publish a snapshot after an interruption.
             if let Some(error) = fault {
-                TestDb::fail_next(DbCall::Init, error);
+                TestDb::fail_next(call, error);
                 stateful.start().await.unwrap();
                 assert!(has_metric_value(&context.encode(), "publications_total", 0));
+
+                // The next start must repeat the same recovery or sync.
+                let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                    context.child("reopen"),
+                    "startup-serve-stateful",
+                    (),
+                )
+                .await
+                .unwrap();
+                assert!(reopened.completed().is_none());
+                assert_eq!(reopened.floor().is_some(), call == DbCall::Sync);
                 return;
             }
             let handle = stateful.start();

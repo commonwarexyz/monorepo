@@ -139,8 +139,9 @@
 //! parent, conflicts with the tip at the same height or fails to reproduce its committed state.
 //!
 //! State sync, storage and metadata failures are fatal, as is a missing block during local
-//! recovery. If marshal stops before confirming a state sync floor, the actor exits with the plan
-//! still in progress. See [database failures](db#failures).
+//! recovery. If floor resolution or database sync is interrupted, the actor stops with the plan
+//! still in progress. Interrupted mutations leave the affected blocks unacknowledged.
+//! See [database failures](db#failures).
 //!
 //! # Compatibility
 //!

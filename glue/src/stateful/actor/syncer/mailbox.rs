@@ -50,8 +50,8 @@ where
     }
 }
 
-// Replacing a queued update drops its response sender. `Mailbox::retarget` has one caller, which
-// awaits each update before sending the next, so a live response is never dropped.
+// The only caller waits for each reply before sending the next update, so replacing a
+// queued update cannot displace a live request.
 impl<E, A> Policy for Message<E, A>
 where
     A: Application<E>,
@@ -97,8 +97,7 @@ where
                 return None;
             }
 
-            // The syncer answers every message it handles. With one sequential caller no newer
-            // update can displace this one, so a dropped response means the syncer stopped.
+            // A dropped reply means the syncer stopped before it could confirm this update.
             let outcome = receiver.await.ok()?;
             if outcome == UpdateOutcome::SyncCompleted {
                 return Some(outcome);

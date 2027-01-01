@@ -5,7 +5,8 @@ use super::{
 };
 use crate::stateful::{
     Application,
-    db::{Anchor, DatabaseSet, StateSyncSet, SyncEngineConfig},
+    db::{Anchor, Closed, DatabaseSet, StateSyncSet, SyncEngineConfig},
+    storage_error,
 };
 use commonware_actor::mailbox::{self as actor_mailbox, Receiver};
 use commonware_consensus::simplex::{
@@ -136,15 +137,16 @@ where
             self.sync_config,
         );
 
-        // A completed task has sent the artifact. Dropping the ring receiver releases
-        // any unobserved update, so the caller can retry and learn that sync finished.
+        // Only success sends the artifact and lets a retarget report completion.
+        // An interruption drops both replies so the caller stops with its plan intact.
         let mut task = OptionFuture::from(Some(Box::pin(async move {
             // Fetched operations are proof-verified. Bad peer data triggers a retry
             // through resolver feedback, so an engine error here is fatal.
             let (databases, anchor) = sync
                 .await
-                .unwrap_or_else(|err| panic!("state sync task failed: {err:?}"));
+                .map_err(storage_error("state sync task failed"))?;
             self.completion.send_lossy(Artifact { databases, anchor });
+            Ok::<_, Closed>(())
         })));
 
         select_loop! {
@@ -152,7 +154,7 @@ where
             on_stopped => {
                 debug!("syncer received stop signal, shutting down");
             },
-            _ = &mut task => {
+            Ok(()) = &mut task else break => {
                 task = None.into();
             },
             Some(message) = self.mailbox.recv() else {
@@ -160,21 +162,23 @@ where
                 break;
             } => match message {
                 Message::Retarget { update, response } => {
-                    if task.is_none() {
-                        response.send_lossy(UpdateOutcome::SyncCompleted);
-                        continue;
-                    }
-
-                    // The coordinator can stop accepting targets before returning its result.
-                    if !tip_updates_tx.send_lossy(update) {
-                        select! {
-                            _ = &mut shutdown => break,
-                            _ = &mut task => task = None.into(),
+                    if let Some(sync) = task.as_mut() {
+                        if tip_updates_tx.send_lossy(update) {
+                            response.send_lossy(UpdateOutcome::Observed);
+                            continue;
                         }
-                        response.send_lossy(UpdateOutcome::SyncCompleted);
-                        continue;
+
+                        // The coordinator can close before the last database finishes.
+                        let result = select! {
+                            _ = &mut shutdown => break,
+                            result = sync => result,
+                        };
+                        if result.is_err() {
+                            break;
+                        }
+                        task = None.into();
                     }
-                    response.send_lossy(UpdateOutcome::Observed);
+                    response.send_lossy(UpdateOutcome::SyncCompleted);
                 }
             },
         }
@@ -217,8 +221,8 @@ mod tests {
     };
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Clock as _, Handle, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
-        deterministic,
+        Clock as _, Error as RuntimeError, Handle, Metrics as _, Runner as _, Spawner as _,
+        Supervisor as _, deterministic,
         mocks::{DelayedReadContext, DelayedSyncContext, Gates, PendingSyncs},
         reschedule,
         telemetry::metrics::has_metric_value,
@@ -227,10 +231,9 @@ mod tests {
         NZU64, NZUsize,
         channel::{oneshot, ring},
     };
-    use std::{convert::Infallible, time::Duration};
+    use std::time::Duration;
 
-    /// Database set whose sync holds the tip-update ring receiver without draining it, then
-    /// completes once the actor has parked a forwarded update in the ring buffer.
+    /// Holds a tip unobserved, then closes the ring before returning the sync result.
     struct WedgeSet {
         target: u64,
         context: deterministic::Context,
@@ -300,24 +303,25 @@ mod tests {
         }
     }
 
-    impl StateSyncSet<deterministic::Context, ()> for WedgeSet {
-        type Error = Infallible;
+    impl StateSyncSet<deterministic::Context, Result<(), RuntimeError>> for WedgeSet {
+        type Error = RuntimeError;
 
         async fn sync<D: Digest>(
             context: deterministic::Context,
             _config: Self::Config,
-            _resolvers: (),
+            outcome: Result<(), RuntimeError>,
             anchor: Anchor<D>,
             targets: Self::SyncTargets,
             tip_updates: ring::Receiver<TipUpdate<D, Self::SyncTargets>>,
             _sync_config: SyncEngineConfig,
         ) -> Result<(Self, Anchor<D>), Self::Error> {
-            // Hold the ring receiver without draining it. The deterministic clock advances
-            // only at quiescence, so the sleep fires only once every other task has parked,
-            // which includes the actor forwarding a tip update into the ring buffer.
-            // Completing then drops the receiver with the update still queued.
+            // Leave the first tip unobserved until the caller parks, then drop it.
             context.sleep(Duration::from_secs(1)).await;
             drop(tip_updates);
+
+            // The retry reaches the syncer after the coordinator has stopped taking tips.
+            context.sleep(Duration::from_secs(1)).await;
+            outcome?;
             Ok((
                 Self {
                     target: targets,
@@ -921,7 +925,7 @@ mod tests {
                 marshal: (marshal.mailbox.clone(), marshal.floor),
                 mailbox_size: NZUsize!(1),
                 plan,
-                resolvers: (),
+                resolvers: Ok(()),
                 snapshot_publisher,
                 sync_config: SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
@@ -1413,10 +1417,12 @@ mod tests {
         });
     }
 
-    /// A tip update stranded in the ring buffer by sync completion must resolve through the
-    /// caller's retry with the completed artifact, not wedge its observation forever.
-    #[test]
-    fn stranded_tip_update_resolves_to_artifact() {
+    /// An unobserved tip retries after the coordinator closes. Only success can report
+    /// completion to the waiting caller.
+    #[rstest::rstest]
+    #[case::completed(Ok(()))]
+    #[case::interrupted(Err(RuntimeError::Aborted))]
+    fn stranded_tip_update_waits_for_the_sync_outcome(#[case] outcome: Result<(), RuntimeError>) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
             let fixture = scheme_mocks::fixture(&mut context, b"syncer-wedge", 1);
             let block = TestBlock::new(0, 0);
@@ -1436,7 +1442,8 @@ mod tests {
             .await;
 
             let (sender, receiver) = oneshot::channel();
-            let (syncer, mailbox) = Syncer::<_, WedgeApp, (), TestVariant>::new(Config {
+            let interrupted = outcome.is_err();
+            let (syncer, mailbox) = Syncer::<_, WedgeApp, _, TestVariant>::new(Config {
                 context: context.child("syncer"),
                 db_config: 0,
                 sync_config: SyncEngineConfig {
@@ -1444,20 +1451,26 @@ mod tests {
                     apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
-                resolvers: (),
+                resolvers: outcome,
                 finalization,
                 marshal: (marshal, floor),
                 completion: sender,
             });
             let actor = syncer.start(context.child("databases"));
 
-            // The update is forwarded into the ring buffer and its observation parks before
-            // the sync task completes (the task's clock only advances at quiescence). The
-            // stranded observation must resolve through a retry that returns the artifact.
+            // The update reaches the coordinator's ring before the sync task finishes.
             let update = context
                 .child("update")
                 .spawn(move |_| async move { mailbox.retarget(anchor(1, 1), 1).await });
             let result = update.await.expect("update task failed");
+
+            // An interruption cancels the retry and the artifact together.
+            if interrupted {
+                assert!(result.is_none());
+                assert!(receiver.await.is_err());
+                actor.await.unwrap();
+                return;
+            }
             assert_eq!(
                 result,
                 Some(UpdateOutcome::SyncCompleted),
