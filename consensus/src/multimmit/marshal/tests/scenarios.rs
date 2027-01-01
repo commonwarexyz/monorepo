@@ -17,7 +17,7 @@ use crate::{
 use commonware_actor::Feedback;
 use commonware_broadcast::buffered;
 use commonware_codec::Encode;
-use commonware_cryptography::{Sha256, ed25519};
+use commonware_cryptography::{Hasher as _, Sha256, ed25519};
 use commonware_p2p::simulated;
 use commonware_parallel::Sequential;
 use commonware_resolver::p2p;
@@ -1852,6 +1852,167 @@ fn a_floor_before_an_undispatched_boundary_at_the_same_index_installs() {
         wait_public_ack(&context, &node.mailbox, OutputIndex::new(5)).await;
         assert_eq!(app.blocks(), vec![1, 2, 3, 4, 5]);
         assert_eq!(app.boundaries(), vec![(0, h0), (3, h1)]);
+        node.stop(&app).await;
+    });
+}
+
+#[test]
+fn a_floor_with_a_behind_or_conflicting_frontier_is_rejected() {
+    runner(20).start(|context| async move {
+        let mut script = Script::new(20);
+        let first = script.certify([2, 1]).clone();
+        let second = script.certify([1, 2]).clone();
+        let h0 = first.history.commitment::<Sha256>();
+        let h1 = second.history.commitment::<Sha256>();
+        let id0 = script.committee.identities[0].clone();
+        let oracle = start_network(&context, vec![id0.clone()], 4 * 1024 * 1024).await;
+        link_all(&oracle, std::slice::from_ref(&id0)).await;
+        let app = StreamApp::new(false);
+        let limits = public_test_limits();
+        let node = start_public_node(&context, &oracle, &script, id0, limits, app.clone(), 0).await;
+
+        for view in 0..2 {
+            script.stage(&node.mailbox, view).await;
+        }
+        // Deliver view 0 (heights [2, 1], index 3) without acknowledging it so floor frontiers
+        // at or ahead of index 3 advance past ack (0) and reach the delivered frontier check.
+        script.prove(&node.mailbox, 0);
+        wait_stream_blocks(&context, &app, 3).await;
+        let before_reject = node.mailbox.progress().await.unwrap();
+        assert_eq!(before_reject.acknowledged, OutputIndex::zero());
+        assert_eq!(before_reject.delivered, OutputIndex::new(3));
+        assert_eq!(before_reject.floor, None);
+
+        // Behind delivered chain 0 (height 1 < 2), at the delivered index (1 + 2 = 3) and ahead
+        // of it (1 + 3 = 4).
+        let behind_at_index = vec![
+            first.blocks[0][0].reference(),
+            second.blocks[1][0].reference(),
+        ];
+        let behind_ahead = vec![
+            first.blocks[0][0].reference(),
+            second.blocks[1][1].reference(),
+        ];
+
+        // Conflicts with delivered chain 1 at height 1, at the delivered index (2 + 1 = 3) and
+        // ahead of it (3 + 1 = 4).
+        let delivered_chain1 = script.tips[1][1];
+        let conflicting_chain1 = BlockRef::new(
+            delivered_chain1.chain(),
+            delivered_chain1.height(),
+            Sha256::hash(&[b"conflicting"]),
+        );
+        let conflict_at_index = vec![script.tips[1][0], conflicting_chain1];
+        let conflict_ahead = vec![second.blocks[0][0].reference(), conflicting_chain1];
+
+        for boundary in [
+            behind_at_index,
+            behind_ahead,
+            conflict_at_index,
+            conflict_ahead,
+        ] {
+            assert!(matches!(
+                node.mailbox.install_floor(second.floor(boundary)).await,
+                Err(Error::Rejected(
+                    "the floor conflicts with or is behind delivered blocks"
+                ))
+            ));
+        }
+
+        // Rejected floors leave marshal unchanged and delivery completes normally.
+        assert_eq!(node.mailbox.progress().await.unwrap(), before_reject);
+
+        script.prove(&node.mailbox, 1);
+        wait_stream_blocks(&context, &app, 6).await;
+        app.ack_all();
+        wait_public_ack(&context, &node.mailbox, OutputIndex::new(6)).await;
+        assert_eq!(node.mailbox.progress().await.unwrap().floor, None);
+        assert_eq!(app.blocks(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(app.boundaries(), vec![(0, h0), (3, h1)]);
+        node.stop(&app).await;
+    });
+}
+
+#[test]
+fn a_floor_at_the_acknowledged_index_advances_only_with_matching_connected_history() {
+    runner(20).start(|context| async move {
+        let mut script = Script::new(20);
+        let first = script.certify([2, 1]).clone();
+        let second = script.certify([0, 0]).clone();
+        let third = script.certify([1, 1]).clone();
+        let h0 = first.history.commitment::<Sha256>();
+        let h1 = second.history.commitment::<Sha256>();
+        let h2 = third.history.commitment::<Sha256>();
+        let id0 = script.committee.identities[0].clone();
+        let oracle = start_network(&context, vec![id0.clone()], 4 * 1024 * 1024).await;
+        link_all(&oracle, std::slice::from_ref(&id0)).await;
+        let app = StreamApp::new(false);
+        let limits = public_test_limits();
+        let node = start_public_node(&context, &oracle, &script, id0, limits, app.clone(), 0).await;
+
+        for view in 0..3 {
+            script.stage(&node.mailbox, view).await;
+        }
+        script.prove(&node.mailbox, 0);
+        wait_stream_blocks(&context, &app, 3).await;
+        app.ack_all();
+        wait_public_ack(&context, &node.mailbox, OutputIndex::new(3)).await;
+        let acked = node.mailbox.progress().await.unwrap();
+        assert_eq!(acked.closed_history, Some(h0));
+        assert_eq!(acked.floor, None);
+
+        // View 1 emits nothing, so its floor shares index 3 and the acknowledged frontier, but
+        // its history is not connected yet and must be rejected.
+        assert!(matches!(
+            node.mailbox
+                .install_floor(second.floor(script.tips[2].clone()))
+                .await,
+            Err(Error::Rejected(
+                "the floor is behind the acknowledged output"
+            ))
+        ));
+        assert_eq!(node.mailbox.progress().await.unwrap(), acked);
+
+        // Connect view 1's history while leaving Boundary(3, h1) unacknowledged so ack stays
+        // closed at h0 (index 3) and h1 is a connected descendant.
+        script.prove(&node.mailbox, 1);
+        wait_stream_boundaries(&context, &app, 2).await;
+        assert_eq!(app.pending_len(), 1);
+
+        // A floor at the acknowledged index whose frontier differs from ack.emitted is rejected
+        // even when its history descends from ack.history.
+        let mismatched = vec![
+            first.blocks[0][0].reference(),
+            third.blocks[1][0].reference(),
+        ];
+        assert!(matches!(
+            node.mailbox.install_floor(second.floor(mismatched)).await,
+            Err(Error::Rejected(
+                "the floor is behind the acknowledged output"
+            ))
+        ));
+        assert_eq!(node.mailbox.progress().await.unwrap(), acked);
+
+        // Once h1 is connected and the frontier matches, the equal-index floor advances the
+        // closed history from h0 to h1 and retires the pending Boundary(3, h1) handle.
+        let pre_floor = app.pending_len();
+        node.mailbox
+            .install_floor(second.floor(script.tips[2].clone()))
+            .await
+            .unwrap();
+        let after_install = node.mailbox.progress().await.unwrap();
+        assert_eq!(after_install.acknowledged, OutputIndex::new(3));
+        assert_eq!(after_install.closed_history, Some(h1));
+        assert_eq!(after_install.floor, Some(second.lqc.id::<Sha256>()));
+        app.drop_pending_front(pre_floor);
+
+        // View 2 resumes cleanly after the floor without repeating Boundary(3, h1).
+        script.prove(&node.mailbox, 2);
+        wait_stream_blocks(&context, &app, 5).await;
+        app.ack_all();
+        wait_public_ack(&context, &node.mailbox, OutputIndex::new(5)).await;
+        assert_eq!(app.blocks(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(app.boundaries(), vec![(0, h0), (3, h1), (3, h2)]);
         node.stop(&app).await;
     });
 }
