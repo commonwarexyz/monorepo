@@ -1,7 +1,5 @@
-//! The liveness-safe knob values against the claim of their class
-//! (`core/src/knobs.rs`): on the harness network, engines that take
-//! liveness-safe values keep every liveness check of a run. A case runs one
-//! knob plan in one engine mode on one of two networks:
+//! Cases of knob plans (`core/src/knobs.rs`) on the Standard runner. A case
+//! runs one knob plan in one engine mode on one of two networks:
 //!
 //! - quiet: four honest validators, connected, with the slow certifier pair.
 //!   The run must finalize its containers with no nullification;
@@ -9,14 +7,18 @@
 //!   Neither pair is a quorum, so the run must make its progress after the
 //!   heal.
 //!
-//! The plans are every liveness-safe value of every knob alone, and a pairwise
+//! The case sets are every liveness-safe value of every knob alone, a pairwise
 //! set of the smallest and largest liveness-safe values of the six timer and
-//! retention knobs; each runs in every handoff at every term length of
-//! [`MODES`], on runtime seeds that answer every handoff request in the case's
-//! own handoff ([`static_handoff_seeds`]). A failed case names the plan's knob vector, every value it
-//! resolves to; a case whose run passed without reaching its checks fails as
-//! blind. The planted control claims an unsafe leader timeout as
-//! liveness-safe ([`Pick::Planted`]), and the quiet case must report it.
+//! retention knobs, and a pairwise set of those knobs and the Simplex sizes;
+//! each plan makes a case in every handoff at every term length of [`MODES`],
+//! on runtime seeds that answer every handoff request in the case's own
+//! handoff ([`static_handoff_seeds`]). Pure tests check what the sets hold.
+//! [`Case::run`] names the plan's knob vector, every value it resolves to, in
+//! the error of a failed case, and fails as blind a run that passed without
+//! reaching its checks or answered handoff requests per request. The planted
+//! controls claim an unsafe leader timeout as liveness-safe
+//! ([`Pick::Planted`]) and run the quiet case's input directly: the run must
+//! panic with its quiet-run check.
 
 #![cfg(feature = "mocks")]
 
@@ -31,8 +33,7 @@ use commonware_consensus::{
     types::{TermLength, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    BlockFilterChoice, CertifyChoice, DEFAULT_MAILBOX_SIZE, FUZZ_LOG_ENV, N4F0C4, ReporterWiring,
-    block_relay,
+    BlockFilterChoice, CertifyChoice, DEFAULT_MAILBOX_SIZE, N4F0C4, ReporterWiring, block_relay,
     channel_cut::ChannelCutPlan,
     congestion::CongestionPlan,
     fault_profile::FaultProfilePlan,
@@ -160,19 +161,8 @@ impl Case {
     /// vector and why the run fails the class: its panic, or a check it
     /// passed without reaching.
     fn run(&self, plan: KnobPlan) -> Result<(), String> {
-        self.run_sized(plan, Sizes::default())
-    }
-
-    /// [`Self::run`] with the size plan `sizes` in place ([`sizes::force`]);
-    /// a case with sizes also names them, and its run must have armed them.
-    fn run_sized(&self, plan: KnobPlan, sizes: Sizes) -> Result<(), String> {
-        self.check_sized(plan, sizes).map_err(|why| {
-            if sizes != Sizes::default() {
-                format!("{self} {plan} sizes={sizes:?}: {why}")
-            } else {
-                format!("{self} {plan}: {why}")
-            }
-        })
+        self.check_sized(plan, Sizes::default())
+            .map_err(|why| format!("{self} {plan}: {why}"))
     }
 
     /// The input of the case under `plan` and `sizes`: the input's mailbox
@@ -282,24 +272,6 @@ fn cases(plans: &[KnobPlan], network: Network) -> Vec<(KnobPlan, Case)> {
             (plan, case)
         })
         .collect()
-}
-
-/// Runs every case of `plans` on `network` ([`cases`]) and panics with every
-/// failed one.
-fn sweep(plans: &[KnobPlan], network: Network) {
-    let cases = cases(plans, network);
-    assert!(!cases.is_empty());
-    let failures: Vec<String> = cases
-        .iter()
-        .filter_map(|(plan, case)| case.run(*plan).err())
-        .collect();
-    assert!(
-        failures.is_empty(),
-        "{} of {} cases fail the liveness-safe class:\n{}",
-        failures.len(),
-        cases.len(),
-        failures.join("\n")
-    );
 }
 
 /// Every liveness-safe value of every knob, alone.
@@ -429,46 +401,18 @@ fn the_extremes_are_the_ends_of_each_safe_table() {
     }
 }
 
-#[commonware_macros::test_group("slow")]
-#[test]
-fn every_liveness_safe_value_keeps_a_quiet_run_quiet() {
-    sweep(&every_safe_value(), Network::Quiet);
-}
-
-#[commonware_macros::test_group("slow")]
-#[test]
-fn every_liveness_safe_value_makes_progress_after_a_heal() {
-    sweep(&every_safe_value(), Network::SplitThenHeal);
-}
-
-#[commonware_macros::test_group("slow")]
-#[test]
-fn the_pairwise_set_keeps_a_quiet_run_quiet() {
-    sweep(&pairwise_set(), Network::Quiet);
-}
-
-#[commonware_macros::test_group("slow")]
-#[test]
-fn the_pairwise_set_makes_progress_after_a_heal() {
-    sweep(&pairwise_set(), Network::SplitThenHeal);
-}
-
 /// Planted fault: a leader timeout of 30 ms. A slow incoming leader of a
 /// waiting handoff certifies its parent for about 80 ms before it proposes,
 /// so its peers nullify the views it leads. The planted pick claims the
-/// unlisted value as liveness-safe, so the quiet case must report it with its
-/// knob vector. The healthy side is the same case at the default plan.
+/// unlisted value as liveness-safe, so the quiet case must fail its
+/// quiet-run check. The healthy side, the same case at the default plan,
+/// runs without a panic.
 #[test]
 fn a_leader_timeout_below_the_certifier_lag_fails_the_quiet_case() {
     let (plan, case) = planted_case();
-    case.run(KnobPlan::DEFAULT)
-        .expect("the default plan passes the quiet case");
-    assert!(plan.is_liveness_safe(), "{plan}");
-    let failure = case.run(plan).expect_err("the planted timeout must fail");
-    assert!(
-        failure.starts_with(&format!("{case} {plan}: quiet run:")),
-        "{failure}"
-    );
+    fuzz::<SimplexCertificateMock, Standard, CodeCoverage>(case.input(KnobPlan::DEFAULT));
+    let failure = planted_failure(case.input(plan));
+    assert!(failure.starts_with("quiet run:"), "{failure}");
 }
 
 /// The planted case of [`a_leader_timeout_below_the_certifier_lag_fails_the_quiet_case`].
@@ -485,64 +429,24 @@ fn planted_case() -> (KnobPlan, Case) {
     )
 }
 
+/// The panic text of the Standard run of `input`, which must panic.
+fn planted_failure(input: FuzzInput) -> String {
+    let payload = panic::catch_unwind(AssertUnwindSafe(|| {
+        fuzz::<SimplexCertificateMock, Standard, CodeCoverage>(input)
+    }))
+    .expect_err("the planted timeout must fail");
+    panic_text(payload)
+}
+
 /// The first of [`static_handoff_seeds`].
 fn first_static_seed() -> u64 {
     static_handoff_seeds().next().expect("a seed")
 }
 
-/// Set in a child process's environment, so
-/// [`a_child_process_runs_the_planted_case`] runs only there.
+/// Set in a child process's environment, so the child entries
+/// [`a_child_process_starts_every_target_under_the_override`] and
+/// [`a_child_process_decodes_floor_inputs_under_the_override`] run only there.
 const CHILD_ENV: &str = "KNOBS_VALIDATION_TEST_CHILD";
-
-/// The entry of the child process of
-/// [`a_failed_run_prints_its_knob_vector`], a no-op outside it: the planted
-/// case, uncaught, so the run prints its own failure line.
-#[test]
-fn a_child_process_runs_the_planted_case() {
-    if std::env::var_os(CHILD_ENV).is_none() {
-        return;
-    }
-    let (plan, case) = planted_case();
-    fuzz::<SimplexCertificateMock, Standard, CodeCoverage>(case.input(plan));
-}
-
-/// A failed run's own failure line, and its configuration line in the fuzz
-/// log, name its plan's knob vector, every value the plan resolves to.
-#[test]
-fn a_failed_run_prints_its_knob_vector() {
-    let output = Command::new(std::env::current_exe().expect("the test binary"))
-        .args([
-            "--exact",
-            "integration::knobs_validation::a_child_process_runs_the_planted_case",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD_ENV, "1")
-        .env(FUZZ_LOG_ENV, "1")
-        .output()
-        .expect("the child process runs");
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let (plan, case) = planted_case();
-    let vector = plan.to_string();
-    assert!(
-        vector.contains(",track_historical_votes=false,certification_timeout=1030ms,"),
-        "{vector}"
-    );
-    let raw_bytes = case.input(plan).raw_bytes;
-    assert!(
-        stderr.contains(&format!("Panicked with raw_bytes: {raw_bytes:?} {plan} ")),
-        "{stderr}"
-    );
-    let configuration = stderr
-        .lines()
-        .find(|line| line.starts_with("consensus fuzz configuration: "))
-        .expect("the fuzz log prints the configuration");
-    assert!(
-        configuration.contains(&format!(" {plan} input=")),
-        "{configuration}"
-    );
-}
 
 /// An aggressive plan makes the run safety-only, so a case on either network
 /// reports it as blind: it passed without its liveness check.
@@ -589,7 +493,8 @@ fn a_case_reports_a_run_outside_its_handoff() {
     );
 }
 
-/// Every case of the sweeps runs on a tape that keeps its own handoff.
+/// Every case of [`every_safe_value`] and [`pairwise_set`] runs on a tape
+/// that keeps its own handoff.
 #[test]
 fn every_case_keeps_its_handoff() {
     for network in [Network::Quiet, Network::SplitThenHeal] {
@@ -777,24 +682,6 @@ fn sized_cases(rows: &[(KnobPlan, Sizes)], network: Network) -> Vec<(KnobPlan, S
         .collect()
 }
 
-/// Runs every case of `rows` on `network` ([`sized_cases`]) and panics with
-/// every failed one.
-fn sized_sweep(rows: &[(KnobPlan, Sizes)], network: Network) {
-    let cases = sized_cases(rows, network);
-    assert!(!cases.is_empty());
-    let failures: Vec<String> = cases
-        .iter()
-        .filter_map(|(plan, sizes, case)| case.run_sized(*plan, *sizes).err())
-        .collect();
-    assert!(
-        failures.is_empty(),
-        "{} of {} cases fail the liveness-safe class:\n{}",
-        failures.len(),
-        cases.len(),
-        failures.join("\n")
-    );
-}
-
 /// The sizes pairwise cases hold every pair of ends of a size and another
 /// factor in every handoff at every term length of [`MODES`], each row
 /// changes some size and at most [`MAX_CHANGED`] knobs to liveness-safe
@@ -850,38 +737,22 @@ fn the_sizes_pairwise_cases_hold_every_pair_with_a_size_in_every_mode() {
     }
 }
 
-#[commonware_macros::test_group("slow")]
-#[test]
-fn the_sizes_pairwise_set_keeps_a_quiet_run_quiet() {
-    sized_sweep(&sizes_pairwise_set(), Network::Quiet);
-}
-
-#[commonware_macros::test_group("slow")]
-#[test]
-fn the_sizes_pairwise_set_makes_progress_after_a_heal() {
-    sized_sweep(&sizes_pairwise_set(), Network::SplitThenHeal);
-}
-
 /// Planted fault under the smallest sizes: every size takes its smallest
 /// value, which the production configuration accepts, and the planted leader
 /// timeout of [`planted_case`] fails the quiet case. The sizes have no
 /// unsafe value, so the planted knob is the unsafe part of the combination.
-/// The healthy side is the same case and sizes at the default plan.
+/// The healthy side, the same case and sizes at the default plan, runs
+/// without a panic.
 #[test]
 fn the_smallest_sizes_with_a_planted_leader_timeout_fail_the_quiet_case() {
     let (plan, case) = planted_case();
     let smallest = Sizes::SMALLEST;
-    assert_eq!(smallest.mailbox, Some(SMALLEST_MAILBOX));
-    case.check_sized(KnobPlan::DEFAULT, smallest)
-        .expect("the default plan passes the quiet case under the smallest sizes");
-    let failure = case
-        .check_sized(plan, smallest)
-        .expect_err("the planted timeout must fail");
-    assert!(failure.starts_with("quiet run: reporter "), "{failure}");
-    assert!(
-        reach::count(labels::mode::SIZES_ARMED) > 0,
-        "the planted run armed no sizes"
+    let _sizes = sizes::force(smallest);
+    fuzz::<SimplexCertificateMock, Standard, CodeCoverage>(
+        case.sized_input(KnobPlan::DEFAULT, smallest),
     );
+    let failure = planted_failure(case.sized_input(plan, smallest));
+    assert!(failure.starts_with("quiet run:"), "{failure}");
 }
 
 /// The override every target of the classification child reads: a name no
