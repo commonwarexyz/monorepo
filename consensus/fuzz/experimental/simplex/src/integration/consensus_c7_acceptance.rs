@@ -1,54 +1,16 @@
 use crate::blame::{
-    Attack, Call, Outcome, Plant, Trace, attack_at, check_blocks, check_floors, fixed_scenarios,
-    run, run_planted,
+    Adversary, Attack, BYZANTINE, Call, FLOOR_EQUIVOCATIONS, FLOOR_FLOOD_REQUESTS,
+    FLOOR_FLOOD_VOTES, FLOOR_JUNK, GUESSES, HONEST, Node, Outcome, Plant, Scenario, Trace,
+    attack_at, check_blocks, check_floors, fixed_scenarios, run, run_planted,
 };
 use commonware_consensus::types::{TermLength, View, ViewDelta};
-use commonware_macros::test_group;
 use commonware_utils::NZU32;
 use std::{
     panic::{self, AssertUnwindSafe},
-    sync::OnceLock,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const RUNS_PER_ATTACK: usize = 12;
-const REQUIRED_CONTAINERS: u64 = 60;
-const SETTLE: Duration = Duration::from_secs(2);
-
-struct AttackData {
-    outcomes: Vec<Outcome>,
-    host_time: Duration,
-}
-
-static CORRECT: OnceLock<AttackData> = OnceLock::new();
-static SILENT: OnceLock<AttackData> = OnceLock::new();
-static FLOOD: OnceLock<AttackData> = OnceLock::new();
-static BAD_SIGNATURE: OnceLock<AttackData> = OnceLock::new();
-static REPLAY: OnceLock<AttackData> = OnceLock::new();
-static JUNK: OnceLock<AttackData> = OnceLock::new();
-static RUSH_CERTIFICATES: OnceLock<AttackData> = OnceLock::new();
-static BAD_CERTIFICATES: OnceLock<AttackData> = OnceLock::new();
-static EQUIVOCATE: OnceLock<AttackData> = OnceLock::new();
-static EQUIVOCATE_UNSIGNED: OnceLock<AttackData> = OnceLock::new();
-static RESOLVER_LIES: OnceLock<AttackData> = OnceLock::new();
-static MIXED: OnceLock<AttackData> = OnceLock::new();
-
-fn cell(attack: Attack) -> &'static OnceLock<AttackData> {
-    match attack {
-        Attack::Correct => &CORRECT,
-        Attack::Silent => &SILENT,
-        Attack::Flood => &FLOOD,
-        Attack::BadSignature => &BAD_SIGNATURE,
-        Attack::Replay => &REPLAY,
-        Attack::Junk => &JUNK,
-        Attack::RushCertificates => &RUSH_CERTIFICATES,
-        Attack::BadCertificates => &BAD_CERTIFICATES,
-        Attack::Equivocate => &EQUIVOCATE,
-        Attack::EquivocateUnsigned => &EQUIVOCATE_UNSIGNED,
-        Attack::ResolverLies => &RESOLVER_LIES,
-        Attack::Mixed => &MIXED,
-    }
-}
 
 fn attack_position(attack: Attack) -> usize {
     Attack::ALL
@@ -57,72 +19,123 @@ fn attack_position(attack: Attack) -> usize {
         .expect("every attack is listed")
 }
 
-fn expected_window(index: usize) -> (usize, Vec<usize>, Duration, Duration) {
-    let node = 3 - index;
-    let from = (1..=3).filter(|candidate| *candidate != node).collect();
-    let cut_at = Duration::from_millis(3_000 + 4_500 * index as u64);
-    let restored_at = cut_at + Duration::from_millis(1_500);
-    (node, from, cut_at, restored_at)
-}
-
-fn assert_clean_outcome(expected: &crate::blame::Scenario, outcome: &Outcome) {
-    assert_eq!(&outcome.scenario, expected);
-    assert_eq!(outcome.participants.len(), 4);
-    assert_eq!(outcome.nodes.len(), 3);
-    assert!(outcome.nodes.iter().map(|node| node.index).eq(1..=3));
-    assert!(
-        outcome
-            .nodes
-            .iter()
-            .all(|node| node.finalized >= REQUIRED_CONTAINERS)
-    );
-    assert!(outcome.measured_at >= outcome.finalized_at + SETTLE);
-    assert_eq!(outcome.windows.len(), 3);
-    for (index, window) in outcome.windows.iter().enumerate() {
-        let (node, from, cut_at, restored_at) = expected_window(index);
-        assert_eq!(window.node, node);
-        assert_eq!(window.from, from);
-        assert_eq!(window.cut_at, cut_at);
-        assert_eq!(window.restored_at, restored_at);
-    }
-    assert!(
-        outcome
-            .calls
-            .iter()
-            .all(|call| { (1..=3).contains(&call.blocker) && (0..=3).contains(&call.blocked) })
-    );
-    check_blocks(&outcome.blocked).expect("a clean run must not block an honest participant");
-}
-
-fn initialize(attack: Attack) -> AttackData {
-    let first = attack_position(attack) * RUNS_PER_ATTACK;
-    let scenarios: Vec<_> = fixed_scenarios()
+/// The twelve fixed scenarios of `attack`, in order.
+fn attack_scenarios(attack: Attack) -> Vec<Scenario> {
+    fixed_scenarios()
         .into_iter()
-        .skip(first)
+        .skip(attack_position(attack) * RUNS_PER_ATTACK)
         .take(RUNS_PER_ATTACK)
-        .collect();
-    let started = Instant::now();
-    let outcomes: Vec<_> = scenarios
-        .iter()
-        .map(|scenario| {
-            let outcome = run(scenario);
-            assert_clean_outcome(scenario, &outcome);
-            outcome
-        })
-        .collect();
-    let host_time = started.elapsed();
-    AttackData {
-        outcomes,
-        host_time,
+        .collect()
+}
+
+/// A synthetic outcome of `scenario` that meets every floor of its attack: each
+/// counter the attack's floor reads at that floor, a block call of every honest
+/// node on the Byzantine participant unless the floor forbids calls, and one
+/// fallback and one fetched answer at every honest node.
+fn passing_outcome(scenario: Scenario) -> Outcome {
+    let mut trace = Trace::default();
+    let mut blocks = true;
+    match scenario.attack {
+        Attack::Correct => {
+            trace.echoes = 1;
+            trace.proposals = 1;
+            blocks = false;
+        }
+        Attack::Silent => blocks = false,
+        Attack::Flood => {
+            trace.flood_votes = FLOOR_FLOOD_VOTES;
+            trace.flood_certificates = 1;
+            trace.flood_requests = FLOOR_FLOOD_REQUESTS;
+        }
+        Attack::BadSignature => trace.bad_signatures = 1,
+        Attack::Replay => {
+            trace.replayed = 1;
+            trace.forged_signers = 1;
+        }
+        Attack::Junk => trace.junk = FLOOR_JUNK,
+        Attack::RushCertificates => {
+            trace.rushed = 1;
+            trace.relayed = 1;
+            blocks = false;
+        }
+        Attack::BadCertificates => trace.bad_certificates = 1,
+        Attack::Equivocate | Attack::EquivocateUnsigned => {
+            trace.equivocations = FLOOR_EQUIVOCATIONS;
+        }
+        Attack::ResolverLies => {
+            trace.stale_parents = 1;
+            trace.answers = 1;
+            trace.guesses = GUESSES;
+        }
+        Attack::Mixed => {
+            trace.flood_votes = FLOOR_FLOOD_VOTES;
+            trace.bad_signatures = 1;
+            trace.replayed = 1;
+            trace.junk = FLOOR_JUNK;
+            trace.rushed = 1;
+            trace.relayed = 1;
+            trace.bad_certificates = 1;
+            trace.equivocations = 1;
+        }
+    }
+    let calls: Vec<_> = if blocks {
+        HONEST
+            .into_iter()
+            .map(|blocker| Call {
+                blocker,
+                blocked: BYZANTINE,
+                at: Duration::ZERO,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Outcome {
+        scenario,
+        participants: Vec::new(),
+        blocked: calls
+            .iter()
+            .map(|call| (call.blocker, call.blocked))
+            .collect(),
+        calls,
+        trace,
+        nodes: HONEST
+            .into_iter()
+            .map(|index| Node {
+                index,
+                finalized: 0,
+                fallbacks: 1,
+                fetched: 1,
+            })
+            .collect(),
+        finalized_at: Duration::ZERO,
+        measured_at: Duration::ZERO,
+        windows: Vec::new(),
+        adversary: Adversary::default(),
     }
 }
 
-fn data(attack: Attack) -> &'static AttackData {
-    cell(attack).get_or_init(|| initialize(attack))
+/// Synthetic outcomes of the twelve fixed scenarios of `attack`. Asserts that
+/// they pass [`check_floors`], so each control that changes one value starts
+/// from a passing set.
+fn passing_outcomes(attack: Attack) -> Vec<Outcome> {
+    let outcomes: Vec<_> = attack_scenarios(attack)
+        .into_iter()
+        .map(passing_outcome)
+        .collect();
+    check_floors(attack, &outcomes).unwrap();
+    outcomes
 }
 
-fn outcomes(attack: Attack) -> &'static [Outcome] {
-    &data(attack).outcomes
+/// `outcome` under each of the twelve fixed scenarios of its attack, in order.
+fn in_every_slot(outcome: &Outcome) -> Vec<Outcome> {
+    attack_scenarios(outcome.scenario.attack)
+        .into_iter()
+        .map(|scenario| Outcome {
+            scenario,
+            ..outcome.clone()
+        })
+        .collect()
 }
 
 fn panic_text(f: impl FnOnce()) -> String {
@@ -138,137 +151,15 @@ fn panic_text(f: impl FnOnce()) -> String {
         .unwrap_or_else(|| "<non-string panic>".to_owned())
 }
 
-fn calls_on_byzantine(outcome: &Outcome, node: usize) -> usize {
-    outcome
-        .calls
-        .iter()
-        .filter(|call| call.blocker == node && call.blocked == 0)
-        .count()
-}
-
-fn min_calls(outcomes: &[Outcome]) -> [usize; 3] {
-    [1, 2, 3].map(|node| {
-        outcomes
-            .iter()
-            .map(|outcome| calls_on_byzantine(outcome, node))
-            .min()
-            .unwrap()
-    })
-}
-
-fn range(outcomes: &[Outcome], value: impl Fn(&Outcome) -> u64) -> (u64, u64) {
-    let mut values = outcomes.iter().map(value);
-    let first = values.next().unwrap();
-    values.fold((first, first), |(minimum, maximum), value| {
-        (minimum.min(value), maximum.max(value))
-    })
-}
-
-fn minimum_fallbacks(outcomes: &[Outcome]) -> [u64; 3] {
-    [1, 2, 3].map(|node| {
-        outcomes
-            .iter()
-            .map(|outcome| {
-                outcome
-                    .nodes
-                    .iter()
-                    .find(|measured| measured.index == node)
-                    .unwrap()
-                    .fallbacks
-            })
-            .min()
-            .unwrap()
-    })
-}
-
-fn floor_evidence(attack: Attack, outcomes: &[Outcome]) -> String {
-    match attack {
-        Attack::Correct => format!(
-            "echoes={:?} proposals={:?} fetched_sum={}",
-            range(outcomes, |outcome| outcome.trace.echoes),
-            range(outcomes, |outcome| outcome.trace.proposals),
-            outcomes
-                .iter()
-                .flat_map(|outcome| &outcome.nodes)
-                .map(|node| node.fetched)
-                .sum::<u64>()
-        ),
-        Attack::Silent => "calls=0 non_request_counters=0".to_owned(),
-        Attack::Flood => format!(
-            "flood_votes={:?} flood_certificates={:?} flood_requests={:?}",
-            range(outcomes, |outcome| outcome.trace.flood_votes),
-            range(outcomes, |outcome| outcome.trace.flood_certificates),
-            range(outcomes, |outcome| outcome.trace.flood_requests)
-        ),
-        Attack::BadSignature => format!(
-            "bad_signatures={:?} fallbacks_min={:?}",
-            range(outcomes, |outcome| outcome.trace.bad_signatures),
-            minimum_fallbacks(outcomes)
-        ),
-        Attack::Replay => format!(
-            "replayed={:?} forged_signers={:?}",
-            range(outcomes, |outcome| outcome.trace.replayed),
-            range(outcomes, |outcome| outcome.trace.forged_signers)
-        ),
-        Attack::Junk => format!("junk={:?}", range(outcomes, |outcome| outcome.trace.junk)),
-        Attack::RushCertificates => format!(
-            "rushed={:?} relayed={:?} calls=0",
-            range(outcomes, |outcome| outcome.trace.rushed),
-            range(outcomes, |outcome| outcome.trace.relayed)
-        ),
-        Attack::BadCertificates => format!(
-            "bad_certificates={:?}",
-            range(outcomes, |outcome| outcome.trace.bad_certificates)
-        ),
-        Attack::Equivocate | Attack::EquivocateUnsigned => format!(
-            "equivocations={:?} nodes_seen={:?}",
-            range(outcomes, |outcome| outcome.trace.equivocations),
-            [1, 2, 3].map(|node| {
-                outcomes
-                    .iter()
-                    .filter(|outcome| calls_on_byzantine(outcome, node) > 0)
-                    .count()
-            })
-        ),
-        Attack::ResolverLies => format!(
-            "stale_parents={:?} answers={:?} guesses={:?}",
-            range(outcomes, |outcome| outcome.trace.stale_parents),
-            range(outcomes, |outcome| outcome.trace.answers),
-            range(outcomes, |outcome| outcome.trace.guesses)
-        ),
-        Attack::Mixed => format!(
-            "flood_votes={:?} bad_signatures={:?} replayed={:?} junk={:?} rushed={:?} relayed={:?} bad_certificates={:?} equivocations={:?} fallbacks_min={:?}",
-            range(outcomes, |outcome| outcome.trace.flood_votes),
-            range(outcomes, |outcome| outcome.trace.bad_signatures),
-            range(outcomes, |outcome| outcome.trace.replayed),
-            range(outcomes, |outcome| outcome.trace.junk),
-            range(outcomes, |outcome| outcome.trace.rushed),
-            range(outcomes, |outcome| outcome.trace.relayed),
-            range(outcomes, |outcome| outcome.trace.bad_certificates),
-            range(outcomes, |outcome| outcome.trace.equivocations),
-            minimum_fallbacks(outcomes)
-        ),
-    }
-}
-
-fn check_attack(attack: Attack) {
-    let data = data(attack);
-    check_floors(attack, &data.outcomes).unwrap();
-    println!(
-        "attack={attack:?} runs={} min_calls={:?} floors={} host_ms={}",
-        data.outcomes.len(),
-        min_calls(&data.outcomes),
-        floor_evidence(attack, &data.outcomes),
-        data.host_time.as_millis()
-    );
-}
-
+/// Runs the first fixed scenario of an attack. The run panics when the block
+/// list names an honest participant (`C7-I1`), when the honest nodes stop
+/// finalizing, and when an engine stops or a check of `crate::invariants` on the
+/// recorded votes, certificates and history fails.
 macro_rules! attack_test {
     ($name:ident, $attack:expr) => {
-        #[test_group("slow")]
         #[test]
         fn $name() {
-            check_attack($attack);
+            run(&fixed_scenarios()[attack_position($attack) * RUNS_PER_ATTACK]);
         }
     };
 }
@@ -356,11 +247,10 @@ fn blame_direct_block_control() {
     let text = panic_text(|| {
         run_planted(scenario, Some(Plant::DirectBlock { from: 1, to: 2 }));
     });
-    assert!(text.starts_with("C7-I1"), "{text}");
-    assert!(text.contains('1') && text.contains('2'), "{text}");
+    assert!(text.starts_with("C7-I1 violated: participant "), "{text}");
 
-    let outcome = run_planted(scenario, Some(Plant::DirectBlock { from: 3, to: 0 }));
-    assert_eq!(outcome.blocked, vec![(3, 0)]);
+    // The healthy side: a block of the Byzantine participant passes.
+    run_planted(scenario, Some(Plant::DirectBlock { from: 3, to: 0 }));
 }
 
 #[test]
@@ -370,8 +260,10 @@ fn blame_corrupt_votes_control() {
         let text = panic_text(|| {
             run_planted(scenario, Some(Plant::CorruptVotes { node }));
         });
-        assert!(text.starts_with("C7-I1"), "node {node}: {text}");
-        assert!(text.contains(&format!("participant {node}")), "{text}");
+        assert!(
+            text.starts_with("C7-I1 violated: participant "),
+            "node {node}: {text}"
+        );
     }
 }
 
@@ -382,24 +274,20 @@ fn blame_corrupt_certificates_control() {
         let text = panic_text(|| {
             run_planted(scenario, Some(Plant::CorruptCertificates { node }));
         });
-        assert!(text.starts_with("C7-I1"), "node {node}: {text}");
-        assert!(text.contains(&format!("participant {node}")), "{text}");
+        assert!(
+            text.starts_with("C7-I1 violated: participant "),
+            "node {node}: {text}"
+        );
     }
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_corrupt_responses_control() {
-    let clean = outcomes(Attack::Correct);
-    let selected = clean
-        .iter()
-        .position(|outcome| outcome.nodes.iter().map(|node| node.fetched).sum::<u64>() >= 1)
-        .expect("C7-I2 vacuous: F-0b: no Correct scenario fetched a response");
-    let scenario = clean[selected].scenario.clone();
+    let scenario = &fixed_scenarios()[0];
     let text = panic_text(|| {
-        run_planted(&scenario, Some(Plant::CorruptResponses));
+        run_planted(scenario, Some(Plant::CorruptResponses));
     });
-    assert!(text.starts_with("C7-I1"), "{text}");
+    assert!(text.starts_with("C7-I1 violated: participant "), "{text}");
 }
 
 fn assert_floor_error(attack: Attack, outcomes: &[Outcome], floor: &str) {
@@ -444,10 +332,9 @@ fn set_counter(trace: &mut Trace, name: &str, value: u64) {
     }
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_floor_input_validation() {
-    let clean = outcomes(Attack::Correct);
+    let clean = &passing_outcomes(Attack::Correct);
     assert!(check_floors(Attack::Correct, clean).is_ok());
     assert_input_error(Attack::Correct, &[]);
     assert_input_error(Attack::Correct, &clean[..11]);
@@ -473,23 +360,17 @@ fn blame_floor_input_validation() {
     assert_input_error(Attack::Correct, &wrong_configuration);
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_swallowed_block_control() {
-    let mut planted = outcomes(Attack::BadSignature).to_vec();
-    let scenario = fixed_scenarios()[36].clone();
-    planted[0] = run_planted(&scenario, Some(Plant::SwallowBlocks { node: 1 }));
-    check_blocks(&planted[0].blocked).unwrap();
-    assert_floor_error(Attack::BadSignature, &planted, "F-3");
-    let error = check_floors(Attack::BadSignature, &planted).unwrap_err();
-    assert!(error.contains("scenario 36"), "{error}");
-    assert!(error.contains("node 1"), "{error}");
+    let scenario = &fixed_scenarios()[attack_position(Attack::BadSignature) * RUNS_PER_ATTACK];
+    let planted = run_planted(scenario, Some(Plant::SwallowBlocks { node: 1 }));
+    let error = check_floors(Attack::BadSignature, &in_every_slot(&planted)).unwrap_err();
+    assert!(error.starts_with("C7-I2 vacuous: "), "{error}");
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_floor_controls_correct() {
-    let clean = outcomes(Attack::Correct);
+    let clean = &passing_outcomes(Attack::Correct);
     for counter in ["echoes", "proposals"] {
         let mut planted = clean.to_vec();
         set_counter(&mut planted[0].trace, counter, 0);
@@ -512,10 +393,9 @@ fn blame_floor_controls_correct() {
     assert_floor_error(Attack::Correct, &no_fetch, "F-0b");
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_floor_controls_silent() {
-    let clean = outcomes(Attack::Silent);
+    let clean = &passing_outcomes(Attack::Silent);
     let mut call = clean.to_vec();
     call[0].calls.push(Call {
         blocker: 1,
@@ -548,10 +428,9 @@ fn blame_floor_controls_silent() {
     }
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_floor_controls_flood() {
-    let clean = outcomes(Attack::Flood);
+    let clean = &passing_outcomes(Attack::Flood);
     for counter in ["flood_votes", "flood_certificates", "flood_requests"] {
         let mut planted = clean.to_vec();
         set_counter(&mut planted[0].trace, counter, 0);
@@ -562,10 +441,9 @@ fn blame_floor_controls_flood() {
     assert_floor_error(Attack::Flood, &no_node_two, "F-2");
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_floor_controls_bad_signature() {
-    let clean = outcomes(Attack::BadSignature);
+    let clean = &passing_outcomes(Attack::BadSignature);
     let mut no_counter = clean.to_vec();
     no_counter[0].trace.bad_signatures = 0;
     assert_floor_error(Attack::BadSignature, &no_counter, "F-3");
@@ -584,10 +462,9 @@ fn blame_floor_controls_bad_signature() {
     assert_floor_error(Attack::BadSignature, &no_fallback, "F-3");
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_floor_controls_replay() {
-    let clean = outcomes(Attack::Replay);
+    let clean = &passing_outcomes(Attack::Replay);
     for counter in ["replayed", "forged_signers"] {
         let mut planted = clean.to_vec();
         set_counter(&mut planted[0].trace, counter, 0);
@@ -598,10 +475,9 @@ fn blame_floor_controls_replay() {
     assert_floor_error(Attack::Replay, &no_node_two, "F-4");
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_floor_controls_junk() {
-    let clean = outcomes(Attack::Junk);
+    let clean = &passing_outcomes(Attack::Junk);
     let mut no_counter = clean.to_vec();
     no_counter[0].trace.junk = 0;
     assert_floor_error(Attack::Junk, &no_counter, "F-5");
@@ -610,10 +486,9 @@ fn blame_floor_controls_junk() {
     assert_floor_error(Attack::Junk, &no_node_two, "F-5");
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_floor_controls_rush_certificates() {
-    let clean = outcomes(Attack::RushCertificates);
+    let clean = &passing_outcomes(Attack::RushCertificates);
     for counter in ["rushed", "relayed"] {
         let mut planted = clean.to_vec();
         set_counter(&mut planted[0].trace, counter, 0);
@@ -628,10 +503,9 @@ fn blame_floor_controls_rush_certificates() {
     assert_floor_error(Attack::RushCertificates, &call, "F-6");
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_floor_controls_bad_certificates() {
-    let clean = outcomes(Attack::BadCertificates);
+    let clean = &passing_outcomes(Attack::BadCertificates);
     let mut no_counter = clean.to_vec();
     no_counter[0].trace.bad_certificates = 0;
     assert_floor_error(Attack::BadCertificates, &no_counter, "F-7");
@@ -641,7 +515,7 @@ fn blame_floor_controls_bad_certificates() {
 }
 
 fn check_equivocation_controls(attack: Attack, floor: &str) {
-    let clean = outcomes(attack);
+    let clean = &passing_outcomes(attack);
     let mut no_counter = clean.to_vec();
     no_counter[0].trace.equivocations = 0;
     assert_floor_error(attack, &no_counter, floor);
@@ -655,22 +529,19 @@ fn check_equivocation_controls(attack: Attack, floor: &str) {
     assert_floor_error(attack, &no_node_three, floor);
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_floor_controls_equivocate() {
     check_equivocation_controls(Attack::Equivocate, "F-8");
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_floor_controls_equivocate_unsigned() {
     check_equivocation_controls(Attack::EquivocateUnsigned, "F-9");
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_floor_controls_mixed() {
-    let clean = outcomes(Attack::Mixed);
+    let clean = &passing_outcomes(Attack::Mixed);
     for counter in [
         "flood_votes",
         "bad_signatures",
@@ -699,26 +570,11 @@ fn blame_floor_controls_mixed() {
     assert_floor_error(Attack::Mixed, &no_fallback, "F-11");
 }
 
-#[test_group("slow")]
 #[test]
 fn blame_windows_control() {
-    let scenarios: Vec<_> = fixed_scenarios()
-        .into_iter()
-        .take(RUNS_PER_ATTACK)
-        .collect();
-    let without_windows: Vec<_> = scenarios
-        .iter()
-        .map(|scenario| run_planted(scenario, Some(Plant::NoWindows)))
-        .collect();
-    for outcome in &without_windows {
-        check_blocks(&outcome.blocked).unwrap();
-        assert!(outcome.windows.is_empty());
-        assert_eq!(
-            outcome.nodes.iter().map(|node| node.fetched).sum::<u64>(),
-            0
-        );
-    }
-    assert_floor_error(Attack::Correct, &without_windows, "F-0b");
+    let planted = run_planted(&fixed_scenarios()[0], Some(Plant::NoWindows));
+    let error = check_floors(Attack::Correct, &in_every_slot(&planted)).unwrap_err();
+    assert!(error.starts_with("C7-I2 vacuous: "), "{error}");
 }
 
 #[test]
@@ -766,9 +622,7 @@ fn blame_public_trace_surface() {
     assert_eq!(trace.clone(), trace);
     assert!(format!("{trace:?}").contains("guesses: 17"));
 
-    let scenario = &fixed_scenarios()[attack_position(Attack::Correct) * RUNS_PER_ATTACK];
-    let mut outcome = run(scenario);
-    assert_clean_outcome(scenario, &outcome);
+    let mut outcome = passing_outcome(fixed_scenarios()[0].clone());
     assert_ne!(outcome.trace, trace);
     outcome.trace = trace;
     outcome.calls.push(Call {

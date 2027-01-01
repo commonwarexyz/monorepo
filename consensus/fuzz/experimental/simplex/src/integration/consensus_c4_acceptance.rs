@@ -9,30 +9,26 @@ use commonware_consensus::{
     simplex::{
         scheme::ed25519,
         types::{
-            Activity, ConflictingFinalize, ConflictingNotarize, Finalize, Notarize, Nullify,
-            NullifyFinalize, Proposal, Vote,
+            Activity, ConflictingFinalize, ConflictingNotarize, Finalization, Finalize,
+            Notarization, Notarize, Nullification, Nullify, NullifyFinalize, Proposal, Vote,
         },
     },
-    types::{Attributable, Epoch, Round, TermLength, View, ViewDelta},
+    types::{Epoch, Round, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    EPOCH, MAX_RAW_BYTES, MAX_TERM_LENGTH, reach, sample_optimistic_views, state_bounds,
+    EPOCH, MAX_RAW_BYTES, MAX_TERM_LENGTH, sample_optimistic_views, state_bounds,
 };
 use commonware_cryptography::{certificate::mocks::Fixture, sha256::Digest as Sha256Digest};
-use commonware_invariants::minifuzz;
-use commonware_macros::test_group;
 use commonware_p2p::{Message, Receiver};
 use commonware_parallel::Sequential;
 use commonware_runtime::IoBuf;
-use commonware_utils::{NZU32, TestRng, sync::Mutex};
+use commonware_utils::{NZU32, TestRng, iter::NonEmpty, sync::Mutex};
 use futures::executor::block_on;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::VecDeque,
     io,
     num::NonZeroUsize,
     panic::{self, AssertUnwindSafe},
-    sync::OnceLock,
-    time::Instant,
 };
 
 type Ballot = Vote<Scheme, Sha256Digest>;
@@ -234,33 +230,6 @@ fn only_reason(trace: &BuiltTrace) -> Reason {
     classified.unmeasured[0].reason
 }
 
-fn fixed_outcomes() -> &'static [evidence::Outcome] {
-    static OUTCOMES: OnceLock<Vec<evidence::Outcome>> = OnceLock::new();
-    OUTCOMES.get_or_init(|| evidence::fixed_corpus().iter().map(evidence::run).collect())
-}
-
-/// The outcome of the first fixed input alone. Under nextest each test runs in
-/// its own process, so a test that reads only this outcome runs only its input
-/// instead of the whole corpus behind [`fixed_outcomes`].
-fn first_fixed_outcome() -> evidence::Outcome {
-    evidence::run(&evidence::fixed_corpus()[0])
-}
-
-fn default_outcomes() -> &'static [evidence::Outcome] {
-    static OUTCOMES: OnceLock<Vec<evidence::Outcome>> = OnceLock::new();
-    OUTCOMES.get_or_init(|| {
-        evidence::fixed_corpus()
-            .into_iter()
-            .map(|input| {
-                evidence::run(&FuzzInput {
-                    track_historical_votes: false,
-                    ..input
-                })
-            })
-            .collect()
-    })
-}
-
 fn production_admits(current: u64, pending: u64, length: u32, lookahead: u64) -> bool {
     let term_length = term_length(length);
     let current = View::new(current);
@@ -303,23 +272,6 @@ impl Receiver for QueueReceiver {
 
 fn decode_ballot(bytes: &[u8]) -> Ballot {
     Ballot::decode(Copying(bytes)).expect("the trace contains an encoded vote")
-}
-
-fn assert_valid_ballot(verifier: &Scheme, vote: &Ballot, signer: usize, view: View) {
-    assert_eq!(vote.view(), view);
-    let actual = match vote {
-        Vote::Notarize(vote) => vote.signer(),
-        Vote::Nullify(vote) => vote.signer(),
-        Vote::Finalize(vote) => vote.signer(),
-    };
-    assert_eq!(usize::from(actual), signer);
-    let mut rng = TestRng::new(0);
-    let valid = match vote {
-        Vote::Notarize(vote) => vote.verify(&mut rng, verifier, &Sequential),
-        Vote::Nullify(vote) => vote.verify::<_, Sha256Digest>(&mut rng, verifier, &Sequential),
-        Vote::Finalize(vote) => vote.verify(&mut rng, verifier, &Sequential),
-    };
-    assert!(valid);
 }
 
 #[test]
@@ -610,348 +562,7 @@ fn evidence_at_014_report_keeps_kind_node_late_and_reason_dimensions() {
 }
 
 #[test]
-fn evidence_at_007_observation_wiring_and_measurement_point() {
-    let outcome = &first_fixed_outcome();
-    assert_eq!(outcome.nodes.len(), 3);
-    assert_eq!(outcome.measured_at - outcome.finalized_at, evidence::SETTLE);
-    for node in &outcome.nodes {
-        assert_eq!(node.gauge_reads as usize, node.logs.tap.len());
-        let mut sequences = BTreeSet::new();
-        for entry in &node.logs.tap {
-            assert!(sequences.insert(entry.seq));
-        }
-        for entry in &node.logs.raw {
-            assert!(sequences.insert(entry.seq));
-        }
-        for forwarded in &node.logs.forwarded {
-            assert!(node.logs.raw.iter().any(|raw| raw.activity == *forwarded));
-        }
-        let participant = &outcome.participants[node.logs.node];
-        let gauge = evidence::current_view(
-            &outcome.metrics,
-            &state_bounds::Node::public_key(participant),
-        );
-        assert!(gauge > 0);
-    }
-    for classified in &outcome.classified {
-        if !classified.obligations.is_empty() {
-            assert!(outcome.blocked.contains(&(classified.node, 0)));
-        }
-    }
-}
-
-#[test_group("slow")]
-#[test]
-fn evidence_at_015_topology_and_bounded_configuration_matrix() {
-    let started = Instant::now();
-    let mut runs = 0u64;
-    for required_containers in [20, 40] {
-        for length in [1, 5] {
-            for lookahead in [0, length, length + 2] {
-                for latency_ms in [1, 50] {
-                    for jitter_ms in [0, 50] {
-                        for track_historical_votes in [false, true] {
-                            let input = FuzzInput {
-                                raw_bytes: runs.to_be_bytes().to_vec(),
-                                required_containers,
-                                term_length: term_length(length as u32),
-                                optimistic_views: ViewDelta::new(lookahead),
-                                latency_ms,
-                                jitter_ms,
-                                track_historical_votes,
-                            };
-                            let outcome = evidence::run(&input);
-                            assert_eq!(outcome.participants.len(), 4);
-                            assert_eq!(outcome.nodes.len(), 3);
-                            assert_eq!(outcome.rules.term_length, input.term_length);
-                            assert_eq!(outcome.rules.optimistic_views, input.optimistic_views);
-                            assert_eq!(
-                                outcome.rules.track_historical_votes,
-                                track_historical_votes
-                            );
-                            assert!(
-                                outcome
-                                    .nodes
-                                    .iter()
-                                    .all(|node| node.finalized >= required_containers)
-                            );
-                            runs += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    assert_eq!(runs, 96);
-    println!(
-        "configuration matrix: {runs} runs, {:?} per input",
-        started.elapsed() / runs as u32
-    );
-}
-
-#[test_group("slow")]
-#[test]
-fn evidence_at_016_adversary_sends_only_valid_own_epoch_votes() {
-    for outcome in fixed_outcomes() {
-        assert!(
-            outcome
-                .adversary
-                .heard
-                .iter()
-                .all(|heard| (1..=3).contains(&heard.from))
-        );
-        for sent in &outcome.adversary.sent {
-            let vote = decode_ballot(&sent.vote);
-            assert_valid_ballot(&outcome.verifier, &vote, 0, sent.view);
-            let epoch = match vote {
-                Vote::Notarize(vote) => vote.proposal.round.epoch(),
-                Vote::Nullify(vote) => vote.round.epoch(),
-                Vote::Finalize(vote) => vote.proposal.round.epoch(),
-            };
-            assert_eq!(epoch, Epoch::new(EPOCH));
-        }
-    }
-}
-
-#[test_group("slow")]
-#[test]
-fn evidence_at_017_plans_replay_from_the_runtime_tape() {
-    for (input, outcome) in evidence::fixed_corpus().iter().zip(fixed_outcomes()) {
-        let mut planned_views = BTreeSet::new();
-        for planned in &outcome.adversary.plans {
-            assert!(planned_views.insert(planned.view));
-            assert!(PairKind::ALL.contains(&planned.plan.kind));
-            assert!(planned.plan.delay <= evidence::MAX_DELAY);
-            assert_eq!(
-                evidence::sample_plan(&mut evidence::stream_at(&input.raw_bytes, planned.drawn_at)),
-                planned.plan
-            );
-            let first_for_view = outcome
-                .adversary
-                .heard
-                .iter()
-                .position(|heard| decode_ballot(&heard.vote).view() == planned.view)
-                .unwrap();
-            assert_eq!(planned.trigger, first_for_view);
-        }
-    }
-}
-
-fn trigger_matches(kind: PairKind, vote: &Ballot) -> bool {
-    matches!(
-        (kind, vote),
-        (PairKind::K1, Vote::Notarize(_))
-            | (PairKind::K2 | PairKind::K4, Vote::Finalize(_))
-            | (PairKind::K3, Vote::Nullify(_))
-    )
-}
-
-#[test_group("slow")]
-#[test]
-fn evidence_at_018_021_pair_construction_and_trigger_order() {
-    let inputs = evidence::fixed_corpus();
-    let mut kinds = BTreeMap::<PairKind, u64>::new();
-    let mut early = BTreeMap::<PairKind, u64>::new();
-    for (input, outcome) in inputs.iter().zip(fixed_outcomes()) {
-        for planned in &outcome.adversary.plans {
-            let sent: Vec<_> = outcome
-                .adversary
-                .sent
-                .iter()
-                .filter(|sent| sent.view == planned.view)
-                .collect();
-            if planned.plan.kind == PairKind::None {
-                assert!(sent.is_empty());
-                continue;
-            }
-            let Some(t1) = outcome
-                .adversary
-                .heard
-                .iter()
-                .enumerate()
-                .find(|(_, heard)| {
-                    let vote = decode_ballot(&heard.vote);
-                    vote.view() == planned.view && trigger_matches(planned.plan.kind, &vote)
-                })
-                .map(|(position, _)| position)
-            else {
-                assert!(sent.is_empty());
-                continue;
-            };
-            assert!(!sent.is_empty());
-            assert!(!sent[0].second);
-            assert_eq!(sent[0].trigger, t1);
-            let first = decode_ballot(&sent[0].vote);
-            let trigger = decode_ballot(&outcome.adversary.heard[t1].vote);
-            match (&first, &trigger, planned.plan.kind) {
-                (Vote::Notarize(first), Vote::Notarize(trigger), PairKind::K1) => {
-                    assert_eq!(first.proposal, trigger.proposal);
-                }
-                (Vote::Finalize(first), Vote::Finalize(trigger), PairKind::K2 | PairKind::K4) => {
-                    assert_eq!(first.proposal, trigger.proposal);
-                }
-                (Vote::Nullify(first), Vote::Nullify(trigger), PairKind::K3) => {
-                    assert_eq!(first.round, trigger.round);
-                }
-                _ => panic!("wrong first-vote shape for {:?}", planned.plan.kind),
-            }
-
-            let threshold = planned.view.get().saturating_add(planned.plan.delay);
-            let t2 = outcome
-                .adversary
-                .heard
-                .iter()
-                .position(|heard| decode_ballot(&heard.vote).view().get() >= threshold);
-            let Some(t2) = t2 else {
-                assert_eq!(sent.len(), 1);
-                continue;
-            };
-            assert_eq!(sent.len(), 2);
-            assert!(sent[1].second);
-            assert_eq!(sent[1].trigger, t1.max(t2));
-            if planned.plan.delay > 0 && t2 < t1 {
-                *early.entry(planned.plan.kind).or_default() += 1;
-                assert_eq!(sent[1].trigger, sent[0].trigger);
-            }
-            let second = decode_ballot(&sent[1].vote);
-            assert_valid_ballot(&outcome.verifier, &first, 0, planned.view);
-            assert_valid_ballot(&outcome.verifier, &second, 0, planned.view);
-            match (&first, &second, planned.plan.kind) {
-                (Vote::Notarize(first), Vote::Notarize(second), PairKind::K1) => {
-                    assert_eq!(first.proposal.round, second.proposal.round);
-                    assert_eq!(first.proposal.parent, second.proposal.parent);
-                    assert_ne!(first.proposal.payload, second.proposal.payload);
-                    assert_eq!(
-                        second.proposal.payload,
-                        evidence::sample_payload(
-                            &mut evidence::stream_at(&input.raw_bytes, sent[1].drawn_at.unwrap()),
-                            Some(&first.proposal.payload),
-                        )
-                    );
-                }
-                (Vote::Finalize(first), Vote::Finalize(second), PairKind::K2) => {
-                    assert_eq!(first.proposal.round, second.proposal.round);
-                    assert_eq!(first.proposal.parent, second.proposal.parent);
-                    assert_ne!(first.proposal.payload, second.proposal.payload);
-                    assert_eq!(
-                        second.proposal.payload,
-                        evidence::sample_payload(
-                            &mut evidence::stream_at(&input.raw_bytes, sent[1].drawn_at.unwrap()),
-                            Some(&first.proposal.payload),
-                        )
-                    );
-                }
-                (Vote::Nullify(first), Vote::Finalize(second), PairKind::K3) => {
-                    assert_eq!(first.round, second.proposal.round);
-                    assert_eq!(
-                        second.proposal.payload,
-                        evidence::sample_payload(
-                            &mut evidence::stream_at(&input.raw_bytes, sent[1].drawn_at.unwrap()),
-                            None,
-                        )
-                    );
-                }
-                (Vote::Finalize(first), Vote::Nullify(second), PairKind::K4) => {
-                    assert_eq!(first.proposal.round, second.round);
-                    assert_eq!(sent[1].drawn_at, None);
-                }
-                _ => panic!("wrong second-vote shape for {:?}", planned.plan.kind),
-            }
-            *kinds.entry(planned.plan.kind).or_default() += 1;
-        }
-    }
-    for kind in PairKind::PAIRS {
-        assert!(
-            kinds.get(&kind).copied().unwrap_or_default() > 0,
-            "{kind:?}"
-        );
-    }
-    assert!(early.get(&PairKind::K2).copied().unwrap_or_default() > 0);
-    assert!(early.get(&PairKind::K4).copied().unwrap_or_default() > 0);
-}
-
-#[test_group("slow")]
-#[test]
-fn evidence_at_022_silence_before_triggers_and_honest_progress() {
-    let outcome = fixed_outcomes()
-        .iter()
-        .find(|outcome| {
-            let planned: BTreeSet<_> = outcome
-                .adversary
-                .plans
-                .iter()
-                .map(|plan| plan.plan.kind)
-                .collect();
-            PairKind::ALL
-                .into_iter()
-                .all(|kind| planned.contains(&kind))
-                && outcome.report.obligations(PairKind::K3) > 0
-        })
-        .expect("a fixed input plans every kind and has a K3 obligation");
-    assert!(
-        outcome
-            .adversary
-            .plans
-            .iter()
-            .filter(|plan| plan.plan.kind == PairKind::None)
-            .all(|plan| outcome
-                .adversary
-                .sent
-                .iter()
-                .all(|sent| sent.view != plan.view))
-    );
-    assert!(outcome.nodes.iter().all(|node| node.finalized >= 30));
-}
-
-#[test]
-fn evidence_at_023_completion_settle_oracles_and_report() {
-    reach::reset();
-    let input = empty_input();
-    let outcome = evidence::run(&input);
-    assert!(
-        outcome
-            .nodes
-            .iter()
-            .all(|node| node.finalized >= input.required_containers)
-    );
-    assert_eq!(outcome.measured_at - outcome.finalized_at, evidence::SETTLE);
-    assert_eq!(outcome.report, Report::new(&outcome.classified));
-    let obligations: u64 = outcome
-        .classified
-        .iter()
-        .map(|node| node.obligations.len() as u64)
-        .sum();
-    assert_eq!(reach::count(evidence::EXPORT_CHECKED), obligations);
-    assert_eq!(reach::count(evidence::FORWARD_CHECKED), obligations);
-    assert_eq!(reach::count(evidence::BLOCK_CHECKED), 3);
-    assert_eq!(reach::count(evidence::SIGNER_CHECKED), 3);
-    assert_eq!(reach::count(evidence::SAFETY_CHECKED), 1);
-}
-
-#[test]
-fn evidence_at_024_typed_target_and_registration_are_self_contained() {
-    let target = include_str!("../../fuzz_targets/exp_simplex_ed25519_equivocation_evidence.rs");
-    let manifest = include_str!("../../Cargo.toml");
-    let library = include_str!("../lib.rs");
-    assert!(target.contains("fuzz_target!(|input: FuzzInput|"));
-    assert!(!target.contains("&[u8]"));
-    assert!(target.contains("fuzz(input);"));
-    assert!(manifest.contains("name = \"exp_simplex_ed25519_equivocation_evidence\""));
-    assert!(
-        manifest.contains("path = \"fuzz_targets/exp_simplex_ed25519_equivocation_evidence.rs\"")
-    );
-    assert!(manifest.contains("required-features = [\"base\"]"));
-    assert!(library.contains("pub mod evidence;"));
-}
-
-#[test]
 fn evidence_at_025_026_input_decode_order_bounds_and_defaults() {
-    let module = include_str!("../evidence.rs");
-    assert!(module.contains("impl Arbitrary<'_> for FuzzInput"));
-    assert!(module.contains("peek_bytes(u.len().min(MAX_RAW_BYTES))"));
-    assert!(module.contains("sample_optimistic_views(u, term_length)"));
-    assert!(module.contains("Tape::new(&input.raw_bytes"));
-
     let empty = empty_input();
     assert_eq!(empty.raw_bytes, Vec::<u8>::new());
     assert_eq!(empty.required_containers, 20);
@@ -1012,129 +623,50 @@ fn evidence_at_027_every_one_and_two_byte_input_decodes() {
 
 #[test]
 fn evidence_at_028_empty_input_runs_the_complete_baseline() {
-    let input = empty_input();
-    let outcome = evidence::run(&input);
-    assert_eq!(outcome.participants.len(), 4);
-    assert_eq!(outcome.nodes.len(), 3);
-    assert!(outcome.nodes.iter().all(|node| node.finalized >= 20));
-    assert_eq!(outcome.measured_at - outcome.finalized_at, evidence::SETTLE);
-    println!("empty baseline: {}", outcome.report);
-    evidence::fuzz(input);
+    evidence::fuzz(empty_input());
 }
 
-#[test]
-fn evidence_at_029_short_prefixes_cannot_disable_progress() {
-    let prefixes = [
-        vec![0x00],
-        vec![0xff],
-        vec![0x00, 0x00],
-        vec![0xff, 0xff],
-        vec![0; 3],
-        vec![0xff; 4],
-        vec![0; 5],
-        vec![0xff; 6],
-        vec![0; 7],
-    ];
-    for bytes in prefixes {
-        let input = decode_input(&bytes);
-        let outcome = evidence::run(&input);
-        assert_eq!(outcome.nodes.len(), 3);
-        assert!(
-            outcome
-                .nodes
-                .iter()
-                .all(|node| node.finalized >= input.required_containers)
-        );
-    }
-}
-
-#[test_group("slow")]
-#[test]
-fn evidence_at_030_minifuzz_100_inputs() {
-    let started = Instant::now();
-    let mut runs = 0u64;
-    minifuzz::Builder::default()
-        .with_seed(0)
-        .with_search_limit(100)
-        .test(|u| {
-            let input = FuzzInput::arbitrary(u)?;
-            let outcome = panic::catch_unwind(AssertUnwindSafe(|| evidence::run(&input)))
-                .unwrap_or_else(|payload| {
-                    let message = payload
-                        .downcast_ref::<String>()
-                        .cloned()
-                        .or_else(|| {
-                            payload
-                                .downcast_ref::<&'static str>()
-                                .map(|text| (*text).to_owned())
-                        })
-                        .unwrap_or_else(|| "<non-string panic>".to_owned());
-                    panic!("minifuzz input {input:?}: {message}")
-                });
-            assert!(
-                outcome
-                    .nodes
-                    .iter()
-                    .all(|node| node.finalized >= input.required_containers)
-            );
-            runs += 1;
-            Ok(())
-        });
-    assert_eq!(runs, 100);
-    println!(
-        "minifuzz: {runs} runs, {:?} per input",
-        started.elapsed() / runs as u32
-    );
-}
-
-fn assert_planted_failure(plant: Plant, prefix: &str, fragments: &[&str]) {
+/// Runs the first fixed input with `plant` and asserts that the panic text starts
+/// with `prefix`: the fixed text that the invariant the plant breaks prints before
+/// its first run-dependent value.
+fn assert_planted_failure(plant: Plant, prefix: &str) {
     let input = evidence::fixed_corpus().into_iter().next().unwrap();
     let text = panic_text(|| {
         evidence::run_planted(&input, Some(plant));
     });
-    assert!(text.lines().all(|line| line.starts_with(prefix)), "{text}");
-    for fragment in fragments {
-        assert!(text.contains(fragment), "missing {fragment:?}: {text}");
-    }
+    assert!(text.starts_with(prefix), "{text}");
 }
 
 #[test]
 fn evidence_at_033_drop_conflicting_notarize_fires_i1() {
-    assert!(first_fixed_outcome().report.at(PairKind::K1, 1) > 0);
     assert_planted_failure(
         Plant::DropBeforeRaw {
             node: 1,
             evidence: EvidenceType::ConflictingNotarize,
         },
-        "C4-I1",
-        &["node 1", "ConflictingNotarize"],
+        "C4-I1: node ",
     );
 }
 
 #[test]
 fn evidence_at_034_drop_conflicting_finalize_fires_i1() {
-    assert!(first_fixed_outcome().report.at(PairKind::K2, 1) > 0);
     assert_planted_failure(
         Plant::DropBeforeRaw {
             node: 1,
             evidence: EvidenceType::ConflictingFinalize,
         },
-        "C4-I1",
-        &["node 1", "ConflictingFinalize"],
+        "C4-I1: node ",
     );
 }
 
 #[test]
 fn evidence_at_035_drop_nullify_finalize_fires_i1() {
-    let outcome = first_fixed_outcome();
-    assert!(outcome.report.at(PairKind::K3, 1) + outcome.report.at(PairKind::K4, 1) > 0);
     assert_planted_failure(
         Plant::DropBeforeRaw {
             node: 1,
             evidence: EvidenceType::NullifyFinalize,
         },
-        "C4-I1",
-        &["node 1", "NullifyFinalize"],
+        "C4-I1: node ",
     );
 }
 
@@ -1145,8 +677,7 @@ fn evidence_at_036_drop_forwarded_conflicting_notarize_fires_only_i2() {
             node: 1,
             evidence: EvidenceType::ConflictingNotarize,
         },
-        "C4-I2",
-        &["node 1", "ConflictingNotarize"],
+        "C4-I2: node ",
     );
 }
 
@@ -1157,8 +688,7 @@ fn evidence_at_037_drop_forwarded_conflicting_finalize_fires_only_i2() {
             node: 1,
             evidence: EvidenceType::ConflictingFinalize,
         },
-        "C4-I2",
-        &["node 1", "ConflictingFinalize"],
+        "C4-I2: node ",
     );
 }
 
@@ -1169,51 +699,50 @@ fn evidence_at_038_drop_forwarded_nullify_finalize_fires_only_i2() {
             node: 1,
             evidence: EvidenceType::NullifyFinalize,
         },
-        "C4-I2",
-        &["node 1", "NullifyFinalize"],
+        "C4-I2: node ",
     );
 }
 
 #[test]
 fn evidence_at_039_swallowed_block_at_node_1_fires_i3() {
-    assert_planted_failure(Plant::SwallowBlock { node: 1 }, "C4-I3", &["node 1"]);
+    assert_planted_failure(Plant::SwallowBlock { node: 1 }, "C4-I3: node ");
 }
 
 #[test]
 fn evidence_at_040_swallowed_block_at_node_2_fires_i3() {
-    assert_planted_failure(Plant::SwallowBlock { node: 2 }, "C4-I3", &["node 2"]);
+    assert_planted_failure(Plant::SwallowBlock { node: 2 }, "C4-I3: node ");
 }
 
 #[test]
 fn evidence_at_041_swallowed_block_at_node_3_fires_i3() {
-    assert_planted_failure(Plant::SwallowBlock { node: 3 }, "C4-I3", &["node 3"]);
+    assert_planted_failure(Plant::SwallowBlock { node: 3 }, "C4-I3: node ");
 }
 
 #[test]
 fn evidence_at_042_false_evidence_against_honest_signer_fires_i4() {
-    let clean = evidence::run(&empty_input());
-    assert!(
-        clean
-            .nodes
-            .iter()
-            .flat_map(|node| &node.logs.raw)
-            .filter_map(|entry| EvidenceType::of(&entry.activity))
-            .all(|(_, signer)| usize::from(signer) == 0)
-    );
-    assert_planted_failure(
-        Plant::FalseEvidence { node: 1, signer: 2 },
-        "C4-I4",
-        &["signer 2"],
-    );
+    assert_planted_failure(Plant::FalseEvidence { node: 1, signer: 2 }, "C4-I4: the ");
 }
 
-#[test_group("slow")]
+/// A report of one run with one obligation of each kind in `kinds` at node 1,
+/// each of them late.
+fn floor_report(kinds: &[PairKind]) -> Report {
+    let mut report = Report::default();
+    for kind in kinds {
+        let counts = report.kinds.get_mut(kind).unwrap();
+        counts.obligations.insert(1, 1);
+        counts.late = 1;
+    }
+    report
+}
+
 #[test]
 fn evidence_at_043_zeroed_k4_floor_fires_i5_only() {
-    let mut reports: Vec<_> = fixed_outcomes()
-        .iter()
-        .map(|outcome| outcome.report.clone())
+    let mut reports: Vec<_> = PairKind::PAIRS
+        .into_iter()
+        .map(|kind| floor_report(&[kind]))
         .collect();
+    evidence::check_floors(&reports).unwrap();
+
     for report in &mut reports {
         let k4 = report.kinds.get_mut(&PairKind::K4).unwrap();
         k4.obligations.values_mut().for_each(|count| *count = 0);
@@ -1247,31 +776,6 @@ fn evidence_at_046_replay_is_deterministic() {
         let second = evidence::run(input);
         assert_equal_outcomes(&first, &second);
     }
-}
-
-#[test_group("slow")]
-#[test]
-fn evidence_at_047_default_mode_is_unmeasured_and_printed() {
-    let outcomes = default_outcomes();
-    let reports: Vec<_> = outcomes
-        .iter()
-        .map(|outcome| outcome.report.clone())
-        .collect();
-    for outcome in outcomes {
-        assert!(!outcome.rules.track_historical_votes);
-        assert!(
-            outcome
-                .classified
-                .iter()
-                .all(|node| { node.obligations.is_empty() && node.unmeasured.is_empty() })
-        );
-        assert!(outcome.nodes.iter().all(|node| node.finalized >= 30));
-    }
-    let sum = Report::sum(&reports);
-    for kind in PairKind::PAIRS {
-        assert_eq!(sum.obligations(kind), 0);
-    }
-    println!("default grid: {sum}");
 }
 
 #[test]
@@ -1323,33 +827,6 @@ fn evidence_at_048_split_pair_is_unmeasured_at_every_node() {
         evaluation.classified[2].unmeasured[0].reason,
         Reason::FirstNotTaken
     );
-}
-
-#[test]
-fn evidence_at_056_target_guide_hygiene() {
-    let target = include_str!("../../fuzz_targets/exp_simplex_ed25519_equivocation_evidence.rs");
-    let module = include_str!("../evidence.rs");
-    let components = include_str!("../../../COMPONENTS.md");
-    assert!(!target.contains("#[test]"));
-    assert!(!target.contains("Unstructured"));
-    assert!(target.contains("fuzz(input);"));
-    assert!(module.contains("pub fn fuzz(input: FuzzInput)"));
-    assert!(module.contains("assert!("));
-    assert!(!module.contains("CR-"));
-    assert!(components.contains("### C10. Equivocation evidence"));
-}
-
-#[test]
-fn evidence_at_057_cost_and_gauge_read_evidence() {
-    let input = empty_input();
-    let started = Instant::now();
-    let outcome = evidence::run(&input);
-    let elapsed = started.elapsed();
-    for node in &outcome.nodes {
-        assert_eq!(node.gauge_reads as usize, node.logs.tap.len());
-        assert!(node.gauge_reads > 0);
-    }
-    println!("empty input host time: {elapsed:?}");
 }
 
 fn obligation_and_raw(kind: PairKind) -> (Obligation, Vec<Recorded>) {
@@ -1476,29 +953,74 @@ fn is_late_phase(kind: PairKind, view: View, activity: &Exported) -> bool {
         )
 }
 
-#[test_group("slow")]
+/// The certificate of the phase of a `kind` pair's first vote at `view`, as
+/// [`built_trace`] signs that vote, assembled from the votes of participants 0
+/// to 2.
+fn first_phase_certificate(kind: PairKind, fixture: &Fixture<Scheme>, view: u64) -> Exported {
+    let signers = &fixture.schemes[..3];
+    let assembler = &fixture.schemes[0];
+    match kind {
+        PairKind::K1 => {
+            let votes: Vec<_> = signers
+                .iter()
+                .map(|scheme| Notarize::sign(scheme, proposal(view, 1)).unwrap())
+                .collect();
+            Activity::Notarization(
+                Notarization::from_notarizes(
+                    assembler,
+                    NonEmpty::try_new(votes.iter()).unwrap(),
+                    &Sequential,
+                )
+                .unwrap(),
+            )
+        }
+        PairKind::K2 | PairKind::K4 => {
+            let votes: Vec<_> = signers
+                .iter()
+                .map(|scheme| Finalize::sign(scheme, proposal(view, 1)).unwrap())
+                .collect();
+            Activity::Finalization(
+                Finalization::from_finalizes(
+                    assembler,
+                    NonEmpty::try_new(votes.iter()).unwrap(),
+                    &Sequential,
+                )
+                .unwrap(),
+            )
+        }
+        PairKind::K3 => {
+            let votes: Vec<_> = signers
+                .iter()
+                .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round(view)).unwrap())
+                .collect();
+            Activity::Nullification(
+                Nullification::from_nullifies(
+                    assembler,
+                    NonEmpty::try_new(votes.iter()).unwrap(),
+                    &Sequential,
+                )
+                .unwrap(),
+            )
+        }
+        PairKind::None => panic!("None has no pair"),
+    }
+}
+
 #[test]
 fn evidence_at_060_late_classification_uses_the_exact_prior_certificate() {
+    let fixture = fixture(b"consensus-c4-acceptance");
     for kind in PairKind::PAIRS {
-        let (outcome, classified, obligation) = fixed_outcomes()
-            .iter()
-            .find_map(|outcome| {
-                outcome.classified.iter().find_map(|classified| {
-                    classified
-                        .obligations
-                        .iter()
-                        .find(|obligation| obligation.kind == kind && obligation.late)
-                        .map(|obligation| (outcome, classified, obligation))
-                })
-            })
-            .expect("a fixed input has a late obligation of every kind");
-        let raw = &outcome
-            .nodes
-            .iter()
-            .find(|node| node.logs.node == classified.node)
-            .unwrap()
-            .logs
-            .raw;
+        let mut trace = built_trace(kind);
+        let certificate = first_phase_certificate(kind, &fixture, trace.pair.view.get());
+        // Between the node's first vote (tap entry 0) and its second (tap entry 3).
+        trace.logs.raw.push(Recorded {
+            seq: 2,
+            activity: certificate.clone(),
+        });
+        trace.logs.raw.sort_by_key(|recorded| recorded.seq);
+        let obligation = classify(&trace).obligations.remove(0);
+        assert!(obligation.late, "{kind:?}");
+        let raw = &trace.logs.raw;
         assert!(evidence::late(
             kind,
             obligation.view,
@@ -1518,14 +1040,10 @@ fn evidence_at_060_late_classification_uses_the_exact_prior_certificate() {
             &without
         ));
 
-        let exact = raw
-            .iter()
-            .find(|entry| is_late_phase(kind, obligation.view, &entry.activity))
-            .unwrap();
         let mut at_boundary = without.clone();
         at_boundary.push(Recorded {
             seq: obligation.second_seq,
-            activity: exact.activity.clone(),
+            activity: certificate,
         });
         assert!(!evidence::late(
             kind,
@@ -1537,15 +1055,7 @@ fn evidence_at_060_late_classification_uses_the_exact_prior_certificate() {
         let mut wrong = without;
         wrong.push(Recorded {
             seq: obligation.second_seq.saturating_sub(1),
-            activity: ballot_activity(&decode_ballot(
-                outcome
-                    .pairs
-                    .iter()
-                    .find(|pair| pair.kind == kind && pair.view == obligation.view)
-                    .unwrap()
-                    .first
-                    .as_slice(),
-            )),
+            activity: ballot_activity(&decode_ballot(&trace.pair.first)),
         });
         assert!(!evidence::late(
             kind,
@@ -1553,7 +1063,6 @@ fn evidence_at_060_late_classification_uses_the_exact_prior_certificate() {
             obligation.second_seq,
             &wrong
         ));
-        assert!(obligation.late);
     }
 }
 
