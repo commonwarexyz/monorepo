@@ -1,11 +1,12 @@
 //! Composable library-first validator builder (`EvmNode::builder(...)`) wiring Simplex,
-//! `marshal::coding`, `glue::stateful`, 3-QMDB, `StakingPolicy`, `FeePolicy`, and the non-blocking
+//! `marshal::coding`, `glue::stateful`, 3-QMDB, `StakingPolicy`, fork rules, and the non-blocking
 //! local outbox.
 
 use crate::{
+    Forks,
     consensus::{
-        DynamicProvider, EvmApplication, FinalizedHeightTracker, OrchestratorConfig, PeerUpdates,
-        SchemeBuilder, ValidatorNetwork,
+        Committee, DynamicProvider, EvmApplication, FinalizedHeightTracker, OrchestratorConfig,
+        PeerUpdates, SchemeBuilder, ValidatorNetwork,
         orchestrator::{max_p2p_message_size, start_coded, start_validator},
     },
     mempool::{Mempool, MempoolConfig, MempoolHandle},
@@ -16,26 +17,22 @@ use crate::{
         QmdbStateSnapshot, build_genesis_alloc, db_configs,
     },
     types::{
-        BlockLimits, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_TERM_LENGTH, EvmError,
+        BlockLimits, EvmError,
         block::{BlockFormat, Coded, Whole},
     },
 };
 use alloy_primitives::{Address, B256};
+use bytes::Bytes;
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::certificate::Provider as _;
 use commonware_evm_rules::{
-    DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, FeePolicy, PEER_HISTORY,
-    PolicyError, StakingPolicy, StateSnapshot,
+    DEFAULT_CHAIN_ID, PEER_HISTORY, PolicyError, StakingPolicy, StateSnapshot,
 };
 use commonware_p2p::{Blocker, Provider, Receiver, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, Supervisor, buffer::paged::CacheRef};
 use commonware_storage::Context as StorageContext;
-use commonware_utils::{
-    Array,
-    ordered::{Map, Set},
-    sync::Mutex,
-};
+use commonware_utils::{Array, channel::ring, ordered::Map, sync::Mutex};
 use rand_core::CryptoRng;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -44,22 +41,12 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 pub struct EvmConfig {
     /// EVM chain ID.
     pub chain_id: u64,
-    /// State creation charge in gas per byte. Zero keeps Osaka pricing.
-    pub state_gas_per_byte: u16,
-    /// Block gas limit.
-    pub block_gas_limit: u64,
-    /// Minimum EIP-1559 base fee (wei).
-    pub min_base_fee: u64,
-    /// Fee recipient / coinbase address.
+    /// Installed and scheduled chain rules.
+    pub forks: Forks,
+    /// Coinbase address for blocks proposed by this validator.
     pub beneficiary: Address,
-    /// Consensus blocks per epoch.
-    pub blocks_per_epoch: u64,
-    /// Leader term length (views per leader; `1` = rotating leader).
-    pub term_length: u64,
     /// Genesis block timestamp (Unix seconds).
     pub genesis_timestamp: u64,
-    /// Maximum allowed forward timestamp drift (seconds) for candidate blocks in consensus.
-    pub max_timestamp_drift_secs: u64,
     /// Genesis account allocations (prefunded wallets, deployed contracts).
     pub genesis_alloc: BTreeMap<Address, GenesisAccount>,
     /// Maximum key and value bytes retained in a decoded parent view.
@@ -78,14 +65,9 @@ impl Default for EvmConfig {
     fn default() -> Self {
         Self {
             chain_id: DEFAULT_CHAIN_ID,
-            state_gas_per_byte: 0,
-            block_gas_limit: DEFAULT_BLOCK_GAS_LIMIT,
-            min_base_fee: DEFAULT_BASE_FEE,
+            forks: Forks::default(),
             beneficiary: Address::ZERO,
-            blocks_per_epoch: DEFAULT_BLOCKS_PER_EPOCH,
-            term_length: DEFAULT_TERM_LENGTH,
             genesis_timestamp: 1_700_000_000,
-            max_timestamp_drift_secs: 2,
             genesis_alloc: BTreeMap::new(),
             state_cache_bytes: 256 << 20,
             empty_block_wait: Duration::ZERO,
@@ -167,12 +149,12 @@ where
     config: EvmConfig,
     scheme_builder: SB,
     staking: Staking,
-    fee_policy: FeePolicy,
     sink: Sink,
+    certificates: Option<ring::Sender<Bytes>>,
     strategy: S,
     execution: Option<S>,
     bootstrap: Option<Bootstrap<SB::Name, Staking::Peer>>,
-    trusted_committees: Vec<(Epoch, Set<SB::Name>)>,
+    trusted_committees: Vec<(Epoch, Map<SB::Name, Staking::Peer>)>,
 }
 
 /// Entrypoint for building a composable `commonware-evm` validator node.
@@ -196,8 +178,8 @@ impl EvmNode {
             config,
             scheme_builder,
             staking,
-            fee_policy: FeePolicy::Eip1559CoinbaseEndOfBlock,
             sink: NoopSink,
+            certificates: None,
             strategy,
             execution: None,
             bootstrap: None,
@@ -213,12 +195,6 @@ where
     Sink: FinalizedBlockSink,
     S: Strategy,
 {
-    /// Sets the fee settlement policy (default: [`FeePolicy::Eip1559CoinbaseEndOfBlock`]).
-    pub const fn with_fee_policy(mut self, fee_policy: FeePolicy) -> Self {
-        self.fee_policy = fee_policy;
-        self
-    }
-
     /// Use a separate strategy for transaction selection, execution and
     /// preparing state changes. Consensus, signature verification and QMDB
     /// share the original strategy. By default all use the same resources.
@@ -235,8 +211,19 @@ where
     }
 
     /// Trust an additional voting roster for finalizations newer than the bootstrap epoch.
-    pub fn with_trusted_committee(mut self, epoch: Epoch, committee: Set<SB::Name>) -> Self {
+    pub fn with_trusted_committee(
+        mut self,
+        epoch: Epoch,
+        committee: Map<SB::Name, Staking::Peer>,
+    ) -> Self {
         self.trusted_committees.push((epoch, committee));
+        self
+    }
+
+    /// Stream encoded Simplex certificates to a tip follower. A slow receiver
+    /// loses the oldest proofs. Finalized blocks still go to the block sink.
+    pub fn with_certificates(mut self, certificates: ring::Sender<Bytes>) -> Self {
+        self.certificates = Some(certificates);
         self
     }
 
@@ -250,8 +237,8 @@ where
             config: self.config,
             scheme_builder: self.scheme_builder,
             staking: self.staking,
-            fee_policy: self.fee_policy,
             sink,
+            certificates: self.certificates,
             strategy: self.strategy,
             execution: self.execution,
             bootstrap: self.bootstrap,
@@ -295,9 +282,6 @@ where
 
     async fn genesis(&self) -> Result<Genesis<SB::Name, Staking::Peer>, EvmError> {
         // Preserve storage only on accounts that survive EIP-161 clearing.
-        if self.config.blocks_per_epoch == 0 {
-            return Err(EvmError::Config("empty epoch".into()));
-        }
         let system = self.staking.system_accounts();
         for (&addr, acc) in &self.config.genesis_alloc {
             if !acc.storage.is_empty() && system.contains(&addr) {
@@ -332,7 +316,7 @@ where
         SB::Scheme: commonware_cryptography::certificate::UnboundedCodec,
     {
         // Size the codec from the chain configuration before spawning any actors.
-        let limits = BlockLimits::new(self.config.block_gas_limit)?;
+        let limits = self.config.forks.limits();
         if !F::supports(genesis.validators.len())
             || self
                 .bootstrap
@@ -351,12 +335,18 @@ where
 
         // The genesis verifier always comes from the policy. Later verifiers
         // can be provisioned to authenticate replies newer than the peer set.
-        let voting_commitments = self
-            .scheme_builder
-            .voting_commitments(self.config.blocks_per_epoch)?;
+        let voting = SB::voting();
+        if self.staking.voting_profile() != voting.map(|(profile, _)| profile) {
+            return Err(EvmError::Config(
+                "validator registry and voting scheme disagree on registration rules".into(),
+            ));
+        }
+        let committee = |epoch, peers: &Map<SB::Name, Staking::Peer>| {
+            Committee::from_peers::<Staking>(self.config.chain_id, epoch, peers)
+        };
         let initial_scheme = self
             .scheme_builder
-            .build(Epoch::zero(), genesis.validators.keys().clone())?;
+            .verifier(&committee(Epoch::zero(), &genesis.validators))?;
         let unbounded_cfg =
             <SB::Scheme as commonware_cryptography::certificate::UnboundedCodec>::certificate_codec_config_unbounded();
         let provider = DynamicProvider::new(Epoch::zero(), initial_scheme, unbounded_cfg);
@@ -368,15 +358,13 @@ where
             for (epoch, peers) in bootstrap.sets() {
                 let known = (epoch == Epoch::zero()).then_some(&genesis.validators);
                 self.staking.validate_bootstrap(peers, known)?;
-            }
-            if bootstrap.epoch != Epoch::zero() {
-                let scheme = self
-                    .scheme_builder
-                    .build(bootstrap.epoch, bootstrap.validators.keys().clone())?;
-                provider.register(bootstrap.epoch, scheme);
+                if epoch != Epoch::zero() {
+                    let scheme = self.scheme_builder.verifier(&committee(epoch, peers))?;
+                    provider.register(epoch, scheme);
+                }
             }
         }
-        for (epoch, committee) in self.trusted_committees {
+        for (epoch, peers) in self.trusted_committees {
             if self.bootstrap.as_ref().is_none_or(|b| epoch <= b.epoch)
                 || provider.verifier(epoch).is_some()
             {
@@ -384,24 +372,27 @@ where
                     "expected a distinct verifier after the bootstrap epoch".into(),
                 ));
             }
-            provider.register(epoch, self.scheme_builder.build(epoch, committee)?);
+            self.staking.validate_bootstrap(&peers, None)?;
+            provider.register(
+                epoch,
+                self.scheme_builder.verifier(&committee(epoch, &peers))?,
+            );
         }
 
-        // Construct the pool and application with the validated budget.
-        let mut mempool_cfg = self.config.mempool.clone();
-        mempool_cfg.chain_id = self.config.chain_id;
-        mempool_cfg.state_gas_per_byte = self.config.state_gas_per_byte;
-        mempool_cfg.max_tx_gas_limit = mempool_cfg
-            .max_tx_gas_limit
-            .min(self.config.block_gas_limit);
-        let mempool = Arc::new(Mempool::new(mempool_cfg));
-        mempool.set_base_fee(self.config.min_base_fee);
+        // Admission uses the same fork schedule and precompiles as execution.
+        let mempool = Arc::new(Mempool::with_forks(
+            self.config.mempool.clone(),
+            self.config.chain_id,
+            self.config.forks.clone(),
+            self.staking.precompiles(),
+        ));
         let mempool_handle = MempoolHandle::new(Arc::clone(&mempool));
 
         let metrics = EvmMetrics::register(&context.child("evm"));
         let finalized_height = FinalizedHeightTracker::new(
             PreloadedDb::from_genesis_alloc(&genesis.alloc, Default::default()),
             self.config.genesis_timestamp,
+            self.config.forks.genesis(),
         );
         let (outbox_sender, outbox_handle) = spawn_outbox(context.child("outbox"), self.sink);
 
@@ -414,10 +405,9 @@ where
         let application = EvmApplication::new(
             context.child("builder"),
             self.config,
-            voting_commitments,
+            voting.map(|(_, checkpoint)| checkpoint),
             genesis,
             self.staking,
-            self.fee_policy,
             mempool,
             outbox_sender.clone(),
             finalized_height.clone(),
@@ -428,6 +418,7 @@ where
 
         Ok(BuiltEvmNode {
             bootstrap: self.bootstrap,
+            certificates: self.certificates,
             limits,
             application,
             db_config,
@@ -508,6 +499,8 @@ where
 {
     /// Peer and voting information used only during state sync.
     pub bootstrap: Option<Bootstrap<SB::Name, Staking::Peer>>,
+    /// Optional bounded feed of Simplex certificates for live routing.
+    pub certificates: Option<ring::Sender<Bytes>>,
     /// Block codec configuration shared by storage, broadcast and sync.
     pub limits: BlockLimits,
     /// `glue::stateful::Application<E>` implementation.

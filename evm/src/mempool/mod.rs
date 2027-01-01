@@ -3,18 +3,19 @@
 
 mod admission;
 pub(crate) use admission::decode;
-mod payment;
+mod pending;
 
-use self::payment::{Change, PaymentPlan};
 use crate::{
-    BlockLimits, consensus::application::CachedOutcome, state::PreloadedDb, types::MAX_TX_BYTES,
+    BlockLimits, Fork, Forks, consensus::application::CachedOutcome, state::PreloadedDb,
+    types::MAX_TX_BYTES,
 };
 use ahash::{AHashMap, AHashSet};
-use alloy_consensus::transaction::Recovered;
+use alloy_consensus::{Header, Transaction as _, transaction::Recovered};
+use alloy_eips::eip2718::Typed2718 as _;
 use alloy_primitives::{Address, B256, Bytes, U256, U512};
 use commonware_evm_rules::{
-    CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, aa::verification::Verified,
-    eip1559_effective_gas_price,
+    AaAuthMode, CwEvmTypes, CwTxEnvelope, DEFAULT_CHAIN_ID, SigningKey, aa::verification::Verified,
+    eip1559_effective_gas_price, tx::custom_type,
 };
 use commonware_macros::select;
 use commonware_parallel::{Sequential, Strategy};
@@ -23,6 +24,7 @@ use commonware_utils::{
     channel::ring,
     sync::{Mutex, Notify},
 };
+use evm2::precompiles::Precompile;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap},
@@ -40,13 +42,9 @@ pub const MEMPOOL_SHARDS: usize = 64;
 /// Osaka EIP-7825 per-transaction gas limit cap (`2^24 = 16,777,216`).
 pub const EIP7825_MAX_TX_GAS_LIMIT: u64 = commonware_evm_rules::evm::TX_GAS_CAP;
 
-/// Configuration for [`Mempool`].
+/// Local admission limits for [`Mempool`].
 #[derive(Clone, Debug)]
 pub struct MempoolConfig {
-    /// Expected chain ID.
-    pub chain_id: u64,
-    /// State creation charge in gas per byte. Zero keeps Osaka pricing.
-    pub state_gas_per_byte: u16,
     /// Maximum total queued transactions across all shards.
     pub max_txs: usize,
     /// Maximum queued transactions per `(sender, nonce_key)`.
@@ -64,8 +62,6 @@ pub struct MempoolConfig {
 impl Default for MempoolConfig {
     fn default() -> Self {
         Self {
-            chain_id: DEFAULT_CHAIN_ID,
-            state_gas_per_byte: 0,
             max_txs: 262_144,
             max_txs_per_sender: 4_096,
             max_bytes: 256 * 1024 * 1024,
@@ -79,18 +75,19 @@ impl Default for MempoolConfig {
 /// Errors rejected during mempool ingress.
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum MempoolError {
+    /// The parent selected a revision this node cannot execute.
+    #[error("install the rules selected by the parent: {0}")]
+    MissingRules(String),
+    /// The selected revision changed while admission decoded the batch.
+    #[error("the active fork changed during admission. Resubmit the transaction")]
+    ForkChanged,
+    /// A scheduled pool requires the node to choose the authorization snapshot.
+    #[error("submit through the node to use the active fork and its state")]
+    NodeAdmissionRequired,
     /// Raw transaction failed EIP-2718 decoding or uses an unsupported tx type (e.g., EIP-4844).
     #[error("invalid transaction encoding: {0}")]
     InvalidEncoding(String),
-    /// Chain ID mismatch.
-    #[error("wrong chain id: expected {expected}, got {got:?}")]
-    WrongChainId {
-        /// Configured chain ID.
-        expected: u64,
-        /// Transaction chain ID.
-        got: Option<u64>,
-    },
-    /// Signature recovery or AA verification failed.
+    /// Account signature verification failed.
     #[error("invalid transaction signature: {0}")]
     InvalidSignature(String),
     /// A required account, slot or public key is missing from the snapshot.
@@ -129,11 +126,8 @@ pub struct PoolTx {
     pub raw: Bytes,
     /// Canonical `keccak256(raw)`.
     pub hash: B256,
-    /// Account to charge for this transaction.
+    /// Account to charge, or the identifier of a validator publishing its roots.
     pub sender: Address,
-    /// A relayer supplied the Ethereum sender. Recover it before proposing.
-    /// Native transactions always check their witnesses during execution.
-    pub relayed_sender: bool,
     /// Zero for the account nonce or the slot number for a session.
     pub nonce_key: u16,
     /// Transaction nonce on `nonce_key`.
@@ -148,9 +142,9 @@ pub struct PoolTx {
     pub max_priority_fee_per_gas: u128,
     /// EIP-2718 type byte.
     pub tx_type: u8,
-    /// Optional hint for preloading a WOTS+C payment. The parent state
-    /// determines which key actually authorizes the transaction.
-    pub wots_key_id: Option<B256>,
+    /// Optional hint for preloading authorization state. The selected parent
+    /// determines which credential actually authorizes the transaction.
+    pub authorization_hint: Option<B256>,
 }
 
 impl PoolTx {
@@ -167,22 +161,68 @@ impl PoolTx {
             base_fee,
         )
     }
+
+    /// A fresh decode must match the lane and resource budget used for selection.
+    pub(crate) fn matches_decoded(&self, recovered: &Recovered<CwTxEnvelope>) -> bool {
+        let tx = recovered.inner();
+        self.sender == recovered.signer()
+            && self.nonce == tx.nonce()
+            && self.nonce_key == tx.nonce_key()
+            && self.value == tx.value()
+            && self.gas_limit == tx.gas_limit()
+            && self.max_fee_per_gas == tx.max_fee_per_gas()
+            && self.max_priority_fee_per_gas == tx.priority_fee_or_price()
+            && self.tx_type == tx.ty()
+    }
 }
 
 type QueueKey = (Address, u16);
 
+fn registration(tx: &CwTxEnvelope) -> bool {
+    tx.as_aa_native()
+        .is_some_and(|tx| tx.auth_mode == AaAuthMode::VoteKeys as u8)
+}
+
 pub(crate) struct Queued {
     pub(crate) tx: Arc<PoolTx>,
-    /// Only local decoding can supply this entry. A relayed Ethereum
-    /// sender and a trusted host insertion still need recovery.
-    pub(crate) recovered: Option<Arc<Recovered<CwTxEnvelope>>>,
-    pub(crate) verified: Option<Arc<[Verified]>>,
-    changes: Box<[Change]>,
+    /// The rules that decoded the envelope and authorized it for admission.
+    fork: Option<B256>,
+    /// Standalone host insertions have no locally decoded envelope.
+    recovered: Option<Arc<Recovered<CwTxEnvelope>>>,
+    verified: Option<Arc<[Verified]>>,
+    keys: Box<[SigningKey]>,
 }
 
 impl Queued {
-    fn change(&self, slot: u16) -> Option<Change> {
-        self.changes.iter().find(|c| c.slot == slot).copied()
+    /// Reuse the locally checked envelope and witnesses under the same rules.
+    pub(crate) fn decoded(
+        &self,
+        fork: B256,
+    ) -> Option<(Arc<Recovered<CwTxEnvelope>>, Option<Arc<[Verified]>>)> {
+        if self.fork != Some(fork) {
+            return None;
+        }
+        Some((Arc::clone(self.recovered.as_ref()?), self.verified.clone()))
+    }
+
+    fn registration(&self) -> bool {
+        self.recovered
+            .as_ref()
+            .is_some_and(|r| registration(r.inner()))
+    }
+
+    fn bid(&self) -> (bool, u128) {
+        (self.registration(), self.tx.max_fee_per_gas)
+    }
+
+    fn changes_key(&self) -> bool {
+        self.keys.iter().any(|key| key.before != key.after)
+    }
+
+    fn signing_key(&self, key: &SigningKey) -> Option<&SigningKey> {
+        self.keys
+            .iter()
+            .find(|k| k.address == key.address && k.slot == key.slot)
     }
 }
 
@@ -211,6 +251,7 @@ pub(crate) struct Ancestors {
 // still holds for sibling proposals. Applied state has no such overlap.
 pub(crate) enum Branch {
     Applied,
+    Retained,
     Pending {
         covered: BTreeMap<QueueKey, u64>,
         path: Vec<Weak<CachedOutcome>>,
@@ -251,11 +292,13 @@ impl Branch {
 
 // A raw submission must extend the nonce sequence of its chosen parent.
 struct Position {
+    fork: B256,
     recovered: Arc<Recovered<CwTxEnvelope>>,
     floor: u64,
     balance: U256,
     allowance: U256,
-    payments: Vec<PaymentPlan>,
+    prefix: Vec<Arc<Queued>>,
+    keys: Vec<SigningKey>,
     verified: Option<Arc<[Verified]>>,
 }
 
@@ -266,7 +309,7 @@ struct ShardState {
     // All lanes of an address spend the same balance under this shard's lock.
     reserved: AHashMap<Address, U512>,
     // A higher bid can displace only the tail of another lane.
-    tails: BTreeSet<(u128, QueueKey)>,
+    tails: BTreeSet<((bool, u128), QueueKey)>,
 }
 
 impl ShardState {
@@ -276,7 +319,7 @@ impl ShardState {
         let total = self.reserved.entry(key.0).or_default();
         *total -= queue.reserved;
         if let Some((_, tail)) = queue.entries.last_key_value() {
-            self.tails.remove(&(tail.tx.max_fee_per_gas, key));
+            self.tails.remove(&(tail.bid(), key));
         }
         let result = change(queue);
         *total += queue.reserved;
@@ -284,7 +327,7 @@ impl ShardState {
             self.reserved.remove(&key.0);
         }
         if let Some((_, tail)) = queue.entries.last_key_value() {
-            self.tails.insert((tail.tx.max_fee_per_gas, key));
+            self.tails.insert((tail.bid(), key));
         } else {
             self.by_sender.remove(&key);
         }
@@ -309,12 +352,13 @@ impl ShardState {
                 queue.remove(old.nonce);
             }
             queue.reserved += tx.max_cost();
-            let (changes, verified, recovered) = position
+            let (keys, verified, recovered, fork) = position
                 .map(|p| {
                     (
-                        p.payments.into_iter().map(|p| p.change).collect(),
+                        p.keys.into_boxed_slice(),
                         p.verified,
-                        (!tx.relayed_sender).then_some(p.recovered),
+                        Some(p.recovered),
+                        Some(p.fork),
                     )
                 })
                 .unwrap_or_default();
@@ -322,7 +366,8 @@ impl ShardState {
                 tx.nonce,
                 Arc::new(Queued {
                     tx: Arc::new(tx),
-                    changes,
+                    fork,
+                    keys,
                     verified,
                     recovered,
                 }),
@@ -331,9 +376,17 @@ impl ShardState {
     }
 }
 
+enum Rules {
+    Static(Fork),
+    Scheduled(Forks),
+}
+
 /// Sharded, runtime-agnostic EVM transaction mempool.
 pub struct Mempool {
     config: MempoolConfig,
+    chain_id: u64,
+    rules: Rules,
+    precompiles: Vec<Precompile<CwEvmTypes>>,
     shards: Box<[Mutex<ShardState>; MEMPOOL_SHARDS]>,
     total_txs: AtomicUsize,
     total_bytes: AtomicUsize,
@@ -343,8 +396,31 @@ pub struct Mempool {
 }
 
 impl Mempool {
-    /// Creates a new sharded mempool.
+    /// Creates a standalone pool using the default chain and fork rules.
     pub fn new(config: MempoolConfig) -> Self {
+        Self::with_rules(config, DEFAULT_CHAIN_ID, Fork::default())
+    }
+
+    /// Creates a standalone pool for state supplied by the host.
+    pub fn with_rules(config: MempoolConfig, chain_id: u64, rules: Fork) -> Self {
+        Self::build(config, chain_id, Rules::Static(rules), Vec::new())
+    }
+
+    pub(crate) fn with_forks(
+        config: MempoolConfig,
+        chain_id: u64,
+        forks: Forks,
+        precompiles: Vec<Precompile<CwEvmTypes>>,
+    ) -> Self {
+        Self::build(config, chain_id, Rules::Scheduled(forks), precompiles)
+    }
+
+    fn build(
+        config: MempoolConfig,
+        chain_id: u64,
+        rules: Rules,
+        precompiles: Vec<Precompile<CwEvmTypes>>,
+    ) -> Self {
         let shards: Vec<Mutex<ShardState>> = (0..MEMPOOL_SHARDS)
             .map(|_| Mutex::new(ShardState::default()))
             .collect();
@@ -352,12 +428,19 @@ impl Mempool {
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| unreachable!());
+        let base_fee = match &rules {
+            Rules::Static(rules) => rules.min_base_fee,
+            Rules::Scheduled(forks) => forks.genesis().min_base_fee,
+        };
         Self {
             config,
+            chain_id,
+            rules,
+            precompiles,
             shards,
             total_txs: AtomicUsize::new(0),
             total_bytes: AtomicUsize::new(0),
-            base_fee: AtomicU64::new(DEFAULT_BASE_FEE),
+            base_fee: AtomicU64::new(base_fee),
             pending_subscribers: Mutex::new(Vec::new()),
             ready: Notify::new(),
         }
@@ -368,7 +451,7 @@ impl Mempool {
         ((b[0] as usize) ^ (b[19] as usize)) & (MEMPOOL_SHARDS - 1)
     }
 
-    /// Updates the current chain base fee used for block selection ordering.
+    /// Updates the tracked base fee used by standalone admission.
     pub fn set_base_fee(&self, base_fee: u64) {
         self.base_fee.store(base_fee, Ordering::Relaxed);
     }
@@ -450,6 +533,14 @@ impl Mempool {
     /// Only for trusted hosts that have already checked the bytes, authorization,
     /// funding and nonce sequence. Use [`Self::submit_raw_tx_with_db`] for untrusted input.
     pub fn insert_validated(&self, tx: PoolTx) -> Result<B256, MempoolError> {
+        if matches!(self.rules, Rules::Scheduled(_)) {
+            return Err(MempoolError::NodeAdmissionRequired);
+        }
+        if !custom_type(tx.tx_type) || tx.raw.first() != Some(&tx.tx_type) {
+            return Err(MempoolError::InvalidEncoding(
+                "invalid custom transaction type".into(),
+            ));
+        }
         self.insert(tx, None, &Branch::Applied)
     }
 
@@ -471,7 +562,8 @@ impl Mempool {
 
         // A higher bid cannot authorize a different use of the same one-time key.
         if let Some(previous) = old {
-            if !self.outbids(tx, &previous.tx) || !previous.changes.is_empty() {
+            if previous.registration() || !self.outbids(tx, &previous.tx) || previous.changes_key()
+            {
                 return Err(MempoolError::ReplacementUnderpriced);
             }
         } else if entries.map_or(0, BTreeMap::len) >= self.config.max_txs_per_sender {
@@ -483,16 +575,7 @@ impl Mempool {
         let (spent, lane_spent) = branch.spent(shard, (tx.sender, tx.nonce_key));
         let released = old.map_or(U512::ZERO, |previous| previous.tx.max_cost());
         let balance = if let Some(position) = position {
-            let floor = position.floor;
-            if tx.nonce > floor {
-                let prefix = queue.ok_or(MempoolError::InvalidNonce)?;
-                if prefix.entries.range(floor..tx.nonce).count() as u64 != tx.nonce - floor {
-                    return Err(MempoolError::InvalidNonce);
-                }
-                for payment in &position.payments {
-                    payment.check_prefix(prefix, floor, tx.nonce)?;
-                }
-            }
+            position.check_queue(queue, tx.nonce)?;
             let pending = queue.map_or(U512::ZERO, |q| q.reserved) - lane_spent - released;
             if pending + cost > U512::from(position.allowance) {
                 return Err(MempoolError::InsufficientFunds);
@@ -543,9 +626,9 @@ impl Mempool {
 
         if let Some(position) = &position
             && tx.nonce == position.floor
-            && !position.payments.is_empty()
+            && !position.keys.is_empty()
         {
-            self.retire_payments(&mut shard, (tx.sender, tx.nonce_key), position, branch);
+            self.retire_keys(&mut shard, (tx.sender, tx.nonce_key), position, branch);
         }
 
         // The slow path drops the sender lock before acquiring all shards in order.
@@ -595,28 +678,34 @@ impl Mempool {
         // Merge the sorted tails. A planned removal also exposes its predecessor.
         // Never evict a prerequisite of the incoming transaction.
         let key = (tx.sender, tx.nonce_key);
+        let bid = (
+            position
+                .as_ref()
+                .is_some_and(|pos| registration(pos.recovered.inner())),
+            tx.max_fee_per_gas,
+        );
         let mut tails = shards
             .iter()
             .map(|s| s.tails.iter().filter(|(_, k)| *k != key))
             .collect::<Vec<_>>();
         let mut bids = BinaryHeap::new();
         for (i, it) in tails.iter_mut().enumerate() {
-            if let Some(&(fee, lane)) = it.next() {
-                bids.push(Reverse((fee, lane, i, None)));
+            if let Some(&(bid, lane)) = it.next() {
+                bids.push(Reverse((bid, lane, i, None)));
             }
         }
         let mut victims = Vec::new();
         while count >= self.config.max_txs || bytes > self.config.max_bytes - tx.raw.len() {
-            let Some(Reverse((fee, lane, i, cursor))) = bids.pop() else {
+            let Some(Reverse((lowest_bid, lane, i, cursor))) = bids.pop() else {
                 return Err(MempoolError::Full);
             };
-            if fee >= tx.max_fee_per_gas {
+            if lowest_bid >= bid {
                 return Err(MempoolError::Full);
             }
             let queue = &shards[i].by_sender[&lane].entries;
             let nonce = cursor.unwrap_or_else(|| {
-                if let Some(&(fee, next)) = tails[i].next() {
-                    bids.push(Reverse((fee, next, i, None)));
+                if let Some(&(bid, next)) = tails[i].next() {
+                    bids.push(Reverse((bid, next, i, None)));
                 }
                 *queue.last_key_value().expect("indexed tail").0
             });
@@ -624,7 +713,7 @@ impl Mempool {
             count -= 1;
             bytes -= queue[&nonce].tx.raw.len();
             if let Some((&n, previous)) = queue.range(..nonce).next_back() {
-                bids.push(Reverse((previous.tx.max_fee_per_gas, lane, i, Some(n))));
+                bids.push(Reverse((previous.bid(), lane, i, Some(n))));
             }
         }
 
@@ -665,35 +754,42 @@ impl Mempool {
     /// Selects contiguous nonce prefixes in fee order within the block limits.
     pub fn select_for_block(&self, limits: BlockLimits, base_fee: u64) -> Vec<Arc<PoolTx>> {
         self.select_after(&Sequential, &Ancestors::default(), limits, base_fee)
+            .0
             .into_iter()
             .map(|entry| Arc::clone(&entry.tx))
             .collect()
     }
 
-    /// Apply a parent's consumed nonces and rejections only to its descendants.
-    /// Finalization owns removal from the shared pool.
+    /// Select from the parent's nonce prefixes. Report heads that exceed the
+    /// entire budget so finalization can release their reservations.
     pub(crate) fn select_after(
         &self,
         strategy: &impl Strategy,
         ancestors: &Ancestors,
         limits: BlockLimits,
         base_fee: u64,
-    ) -> Vec<Arc<Queued>> {
+    ) -> (Vec<Arc<Queued>>, Vec<B256>) {
         // Snapshot each shard under its own lock. A single flat buffer holds
         // all its contiguous lane prefixes, including single-payment lanes.
         let shards = strategy.map_collect_vec(self.shards.as_slice(), |shard| {
             let guard = shard.lock();
             let mut entries = Vec::with_capacity(guard.by_sender.len());
             let mut ranges = Vec::with_capacity(guard.by_sender.len());
+            let mut oversized = Vec::new();
             for (key, txs) in &guard.by_sender {
                 let start = entries.len();
                 let mut expected = ancestors.consumed.get(key).copied();
                 for (&nonce, entry) in txs.entries.range(expected.unwrap_or_default()..) {
                     let tx = &entry.tx;
-                    if expected.is_some_and(|n| nonce != n)
-                        || tx.max_fee_per_gas < u128::from(base_fee)
-                        || ancestors.rejected.contains(&tx.hash)
+                    if expected.is_some_and(|n| nonce != n) || ancestors.rejected.contains(&tx.hash)
                     {
+                        break;
+                    }
+                    if tx.gas_limit > limits.gas() || tx.raw.len() > limits.body() {
+                        oversized.push(tx.hash);
+                        break;
+                    }
+                    if tx.max_fee_per_gas < u128::from(base_fee) && !entry.registration() {
                         break;
                     }
                     entries.push(Arc::clone(entry));
@@ -703,17 +799,22 @@ impl Mempool {
                     ranges.push(start..entries.len());
                 }
             }
-            (entries, ranges)
+            (entries, ranges, oversized)
         });
 
-        // Cache each sort key once. The head hash breaks fee ties across shards.
+        // Give the bounded, once-per-epoch registrations room even when
+        // ordinary bids fill the block. They reserve the same gas and bytes.
         let mut lanes = shards
             .iter()
-            .flat_map(|(entries, ranges)| {
+            .flat_map(|(entries, ranges, _)| {
                 ranges.iter().map(|range| {
                     let queue = &entries[range.clone()];
                     let head = &queue[0].tx;
-                    (head.effective_gas_price(base_fee), head.hash, queue)
+                    (
+                        (queue[0].registration(), head.effective_gas_price(base_fee)),
+                        head.hash,
+                        queue,
+                    )
                 })
             })
             .collect::<Vec<_>>();
@@ -741,7 +842,11 @@ impl Mempool {
                 !rest.is_empty()
             });
         }
-        selected
+        let oversized = shards
+            .into_iter()
+            .flat_map(|(_, _, hashes)| hashes)
+            .collect();
+        (selected, oversized)
     }
 
     /// Removes all transactions with `nonce < committed_next_nonce` for each `(sender, nonce_key)`.
@@ -802,7 +907,7 @@ impl Mempool {
             for hash in hashes {
                 if let Some(&(address, lane, nonce)) = shard.by_hash.get(hash) {
                     let key = (address, lane);
-                    if shard.by_sender[&key].entries[&nonce].changes.is_empty() {
+                    if !shard.by_sender[&key].entries[&nonce].changes_key() {
                         self.discard(&mut shard, key, nonce);
                     } else {
                         self.discard_suffix(&mut shard, key, nonce);
@@ -832,7 +937,7 @@ impl MempoolHandle {
         Self { inner }
     }
 
-    /// Validates a raw transaction against committed state before admission.
+    /// Validates a raw transaction against a standalone pool's snapshot.
     pub fn submit_raw_tx_with_db(
         &self,
         raw: Bytes,
@@ -855,12 +960,34 @@ impl MempoolHandle {
             .submit_batch_with_db(raws, state, timestamp, strategy)
     }
 
-    #[cfg(feature = "submission")]
-    pub(crate) fn chain_id(&self) -> u64 {
-        self.inner.config.chain_id
+    /// Validates a transaction using a retained committed snapshot.
+    /// See [`Mempool::submit_batch_with_db_at`] for the snapshot contract.
+    pub fn submit_raw_tx_with_db_at(
+        &self,
+        raw: Bytes,
+        state: &PreloadedDb,
+        parent: &Header,
+        next_fork: B256,
+    ) -> Result<B256, MempoolError> {
+        self.inner
+            .submit_raw_tx_with_db_at(raw, state, parent, next_fork)
     }
 
-    /// Inserts an already-validated [`PoolTx`] (used for custom state-verified `0x7a` ingress).
+    /// Validates a batch using a retained committed snapshot.
+    /// See [`Mempool::submit_batch_with_db_at`] for the snapshot contract.
+    pub fn submit_batch_with_db_at(
+        &self,
+        raws: &[Bytes],
+        state: &PreloadedDb,
+        parent: &Header,
+        next_fork: B256,
+        strategy: &impl Strategy,
+    ) -> Vec<Result<B256, MempoolError>> {
+        self.inner
+            .submit_batch_with_db_at(raws, state, parent, next_fork, strategy)
+    }
+
+    /// Inserts a transaction checked by the host of a standalone pool.
     pub fn insert_validated(&self, tx: PoolTx) -> Result<B256, MempoolError> {
         self.inner.insert_validated(tx)
     }
@@ -889,7 +1016,7 @@ impl MempoolHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_evm_rules::tx::TX_AA_NATIVE_TYPE;
+    use commonware_evm_rules::{DEFAULT_BASE_FEE, tx::TX_AA_NATIVE_TYPE};
     use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
     use commonware_runtime::{Runner as _, deterministic};
     use commonware_utils::NZUsize;
@@ -912,10 +1039,9 @@ mod tests {
 
             // A published entry wakes the waiter before any clock advance.
             let tx = PoolTx {
-                raw: Bytes::from_static(&[1]),
+                raw: Bytes::from_static(&[TX_AA_NATIVE_TYPE]),
                 hash: B256::repeat_byte(1),
                 sender: Address::ZERO,
-                relayed_sender: false,
                 nonce_key: 0,
                 nonce: 0,
                 value: U256::ZERO,
@@ -923,7 +1049,7 @@ mod tests {
                 max_fee_per_gas: 1,
                 max_priority_fee_per_gas: 0,
                 tx_type: TX_AA_NATIVE_TYPE,
-                wots_key_id: None,
+                authorization_hint: None,
             };
             let hash = pool.insert_validated(tx).unwrap();
             assert!(next.now_or_never().is_some());
@@ -962,7 +1088,7 @@ mod tests {
             (4, 1, 8, 99, 1),
         ] {
             pool.insert_validated(PoolTx {
-                raw: Bytes::from(vec![id; bytes]),
+                raw: Bytes::from(vec![TX_AA_NATIVE_TYPE; bytes]),
                 hash: B256::repeat_byte(id),
                 sender: Address::with_last_byte(lane),
                 nonce_key: 0,
@@ -972,8 +1098,7 @@ mod tests {
                 max_fee_per_gas: fee,
                 max_priority_fee_per_gas: fee,
                 tx_type: TX_AA_NATIVE_TYPE,
-                relayed_sender: false,
-                wots_key_id: None,
+                authorization_hint: None,
             })
             .unwrap();
         }
@@ -987,8 +1112,9 @@ mod tests {
                 BlockLimits::new(gas).unwrap(),
                 10,
             )
+            .0
             .into_iter()
-            .map(|entry| entry.tx.raw[0])
+            .map(|entry| entry.tx.hash[0])
             .collect::<Vec<_>>()
         };
         assert_eq!(select(210_000), [1, 2, 3, 5, 4]);
@@ -1003,7 +1129,7 @@ mod tests {
         let sender = Address::repeat_byte(42);
         for (lane, nonce, id) in [(1, 0, 1), (1, 1, 2), (2, 0, 3)] {
             pool.insert_validated(PoolTx {
-                raw: Bytes::from(vec![id]),
+                raw: Bytes::from_static(&[TX_AA_NATIVE_TYPE]),
                 hash: B256::repeat_byte(id),
                 sender,
                 nonce_key: lane,
@@ -1013,8 +1139,7 @@ mod tests {
                 max_fee_per_gas: u128::from(DEFAULT_BASE_FEE),
                 max_priority_fee_per_gas: 0,
                 tx_type: TX_AA_NATIVE_TYPE,
-                relayed_sender: false,
-                wots_key_id: None,
+                authorization_hint: None,
             })
             .unwrap();
         }
@@ -1022,12 +1147,12 @@ mod tests {
         // A different parent still sees the original head until it finalizes.
         let consumed = [((sender, 1), 1)];
         let ids =
-            |entries: Vec<Arc<Queued>>| entries.iter().map(|e| e.tx.raw[0]).collect::<Vec<_>>();
+            |entries: Vec<Arc<Queued>>| entries.iter().map(|e| e.tx.hash[0]).collect::<Vec<_>>();
         let mut ancestors = Ancestors {
             consumed: consumed.into_iter().collect(),
             ..Default::default()
         };
-        let after = pool.select_after(
+        let (after, _) = pool.select_after(
             &Sequential,
             &ancestors,
             BlockLimits::new(42_000).unwrap(),
@@ -1035,7 +1160,7 @@ mod tests {
         );
         assert_eq!(ids(after), [2, 3]);
         ancestors.rejected.insert(B256::repeat_byte(2));
-        let eligible = pool.select_after(
+        let (eligible, _) = pool.select_after(
             &Sequential,
             &ancestors,
             BlockLimits::new(42_000).unwrap(),
@@ -1043,23 +1168,68 @@ mod tests {
         );
         assert_eq!(ids(eligible), [3]);
         assert_eq!(
-            ids(pool.select_after(
-                &Sequential,
-                &Ancestors::default(),
-                BlockLimits::new(42_000).unwrap(),
-                DEFAULT_BASE_FEE
-            )),
+            ids(pool
+                .select_after(
+                    &Sequential,
+                    &Ancestors::default(),
+                    BlockLimits::new(42_000).unwrap(),
+                    DEFAULT_BASE_FEE
+                )
+                .0),
             [1, 3]
         );
         pool.prune_nonces(&consumed);
         assert_eq!(
-            ids(pool.select_after(
-                &Sequential,
-                &Ancestors::default(),
-                BlockLimits::new(42_000).unwrap(),
-                DEFAULT_BASE_FEE
-            )),
+            ids(pool
+                .select_after(
+                    &Sequential,
+                    &Ancestors::default(),
+                    BlockLimits::new(42_000).unwrap(),
+                    DEFAULT_BASE_FEE
+                )
+                .0),
             [2, 3]
         );
+    }
+
+    #[test]
+    fn smaller_fork_reports_oversized_heads_without_removing_them() {
+        let pool = Mempool::new(MempoolConfig::default());
+        let sender = Address::repeat_byte(9);
+        for (nonce, gas_limit) in [(0, 65_000), (1, 21_000)] {
+            let hash = B256::with_last_byte(nonce as u8 + 1);
+            pool.insert_validated(PoolTx {
+                raw: Bytes::from_static(&[TX_AA_NATIVE_TYPE]),
+                hash,
+                sender,
+                nonce_key: 0,
+                nonce,
+                value: U256::ZERO,
+                gas_limit,
+                max_fee_per_gas: u128::from(DEFAULT_BASE_FEE),
+                max_priority_fee_per_gas: 0,
+                tx_type: TX_AA_NATIVE_TYPE,
+                authorization_hint: None,
+            })
+            .unwrap();
+        }
+        let ancestors = Ancestors::default();
+        let (small, oversized) = pool.select_after(
+            &Sequential,
+            &ancestors,
+            BlockLimits::new(50_000).unwrap(),
+            DEFAULT_BASE_FEE,
+        );
+        assert!(small.is_empty());
+        assert_eq!(oversized, [B256::with_last_byte(1)]);
+
+        let (large, oversized) = pool.select_after(
+            &Sequential,
+            &ancestors,
+            BlockLimits::new(90_000).unwrap(),
+            DEFAULT_BASE_FEE,
+        );
+        assert_eq!(large.iter().map(|e| e.tx.nonce).collect::<Vec<_>>(), [0, 1]);
+        assert!(oversized.is_empty());
     }
 }

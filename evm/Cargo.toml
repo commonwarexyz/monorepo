@@ -41,7 +41,6 @@ commonware-cryptography-fn-dsa = { workspace = true, features = ["std"] }
 commonware-cryptography-keccak = { workspace = true, features = ["std"] }
 commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
 commonware-cryptography-ml-kem = { workspace = true, features = ["std"] }
-commonware-cryptography-slh-dsa = { workspace = true, features = ["std"] }
 commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
 commonware-evm-rules.workspace = true
 commonware-glue.workspace = true
@@ -64,5 +63,7 @@ tracing.workspace = true
 [dev-dependencies]
 alloy-sol-types.workspace = true
 commonware-glue = { workspace = true, features = ["test-utils"] }
+commonware-macros = { workspace = true, features = ["test-utils"] }
+commonware-math.workspace = true
 k256 = { workspace = true, features = ["ecdsa", "std"] }
 tower-service = "0.3.3"

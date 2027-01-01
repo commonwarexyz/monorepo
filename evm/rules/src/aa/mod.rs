@@ -1,10 +1,9 @@
 //! Native account abstraction.
 //!
-//! An Ethereum account starts with its recovered signer in slot zero.
-//! A new PQ account starts with exactly the keys in its [`BootstrapSpec`].
+//! An account has no signing authority until its [`BootstrapSpec`] is verified.
 
 pub mod crypto;
-pub mod eip7702;
+mod extension;
 pub mod precompile;
 pub mod storage;
 pub mod tx;
@@ -16,8 +15,9 @@ pub use crypto::{
     KEY_BLOB_DEPOSIT_GAS_PER_BYTE, KEY_BLOB_LOAD_GAS, KEY_BLOB_PREFIX, KeyType, decode_key_blob,
     eip1271_digest, encode_key_blob, key_blob_id, pop_digest, verify_signature,
 };
+pub use extension::NATIVE_AA;
 pub use precompile::{
-    ECRECOVER_ADDRESS, EIP1271_INVALID, EIP1271_MAGIC, FNDSA512_VERIFY_ADDRESS, IAccountManager,
+    EIP1271_INVALID, EIP1271_MAGIC, FNDSA512_VERIFY_ADDRESS, IAccountManager,
     MLDSA65_VERIFY_ADDRESS, aa_precompiles,
 };
 pub use storage::{

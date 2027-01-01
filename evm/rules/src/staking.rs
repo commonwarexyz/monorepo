@@ -1,14 +1,18 @@
 //! Validator names, epoch keys and live peer addresses at `0x0200`.
 
 use crate::{CwEvmTypes, VALIDATOR_PRECOMPILE_ADDRESS};
-use alloy_primitives::{Address, Bytes, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_sol_types::sol;
-use commonware_codec::{Copying, DecodeExt as _};
+use commonware_codec::{Copying, DecodeExt as _, FixedSize};
+use commonware_cryptography_wots_c::{
+    WotsCKeccakW512,
+    consensus::{EpochConfig, EpochRoots},
+};
 use commonware_utils::{
     Array,
     ordered::{Map, Set},
 };
-use evm2::precompiles::{Precompile, PrecompileId};
+use evm2::precompiles::{Precompile, PrecompileFn, PrecompileId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -17,7 +21,9 @@ use std::{
 };
 
 mod manager;
+pub mod signals;
 mod submission;
+pub mod voting;
 
 pub use submission::Submission;
 
@@ -37,7 +43,21 @@ const MAX_KEY_BYTES: usize = ((VALIDATOR_KEY_WORDS - 1) * 32) as usize;
 const SLOT_ADMIN: U256 = U256::from_limbs([0, 0, 0, 0]);
 const SLOT_COUNT: U256 = U256::from_limbs([1, 0, 0, 0]);
 const SLOT_REGISTRY_COUNT: U256 = U256::from_limbs([4, 0, 0, 0]);
+const SLOT_VOTING_LAYOUT: U256 = U256::from_limbs([6, 0, 0, 0]);
 const SLOT_MIN_COUNT: U256 = U256::from_limbs([5, 0, 0, 0]);
+const SLOT_UPGRADE_COUNT: U256 = U256::from_limbs([7, 0, 0, 0]);
+const SLOT_UPGRADE_SIGNALS: U256 = U256::from_limbs([8, 0, 0, 0]);
+
+// An upgrade can be pending while all retained epochs use distinct rules.
+// Store one entry per decision so long gaps never erase an active revision.
+//
+//   slot 7    8        9..10       11..12     ...   17..18
+//        count signals (epoch, ID) (epoch, ID) ...   (epoch, ID)
+const UPGRADE_HISTORY: u64 = PEER_HISTORY as u64 + 1;
+
+fn upgrade_slot(index: u64) -> U256 {
+    U256::from(9 + 2 * (index % UPGRADE_HISTORY))
+}
 
 const CURRENT_IDS_BASE: u64 = 0x1000;
 
@@ -84,6 +104,19 @@ sol! {
             bytes16 egress;
         }
 
+        /// A relayer can submit a record signed by the validator for the next epoch.
+        function registerVoteKeys(uint16 index, bytes name, bytes registration) external;
+        function getVoteKeys(bytes name, uint64 epoch) external view returns (bytes);
+        /// Submit one authenticated endorsement per active validator per epoch.
+        function signalUpgrade(uint16 index, bytes name, uint64 epoch, bytes32 rules, bytes signature) external;
+        /// Rules endorsed at this index in the active roster, or zero if absent.
+        function getUpgradeSignal(uint16 index) external view returns (bytes32 rules);
+        function getActiveValidatorCount() external view returns (uint256);
+        function getActiveValidator(uint16 index) external view returns (bytes);
+        /// Select installed rules at a future epoch. Only the admin may schedule.
+        function scheduleUpgrade(uint64 epoch, bytes32 rules) external;
+        /// Most recently scheduled activation, or two zeros before the first.
+        function getUpgrade() external view returns (uint64 epoch, bytes32 rules);
         function getAdmin() external view returns (address);
         function getValidatorCount() external view returns (uint256);
         function getValidator(uint256 index) external view returns (bytes);
@@ -114,6 +147,9 @@ pub struct ValidatorPeer<K> {
     pub egress: IpAddr,
     /// Optional public relay. Its address never authorizes a P2P connection.
     pub submission: Option<Submission>,
+    /// Encoded voting roots for this exact epoch. A missing set leaves the
+    /// stable identity eligible to vote with its stateless key.
+    pub voting_roots: Option<Bytes>,
 }
 
 impl<K: Array> ValidatorPeer<K> {
@@ -124,6 +160,7 @@ impl<K: Array> ValidatorPeer<K> {
             ingress,
             egress: ingress.ip(),
             submission: None,
+            voting_roots: None,
         }
     }
 
@@ -168,6 +205,7 @@ impl<K: Array> ValidatorPeer<K> {
             ingress,
             egress,
             submission,
+            voting_roots: None,
         })
     }
 }
@@ -285,6 +323,9 @@ pub enum PolicyError {
     /// Storage read failed.
     #[error("state read failed: {0}")]
     State(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// A speculative parent was displaced while reading the committee.
+    #[error("stale committee snapshot")]
+    Stale,
     /// The state owner shut down while resolving the committee.
     #[error("state reader closed")]
     Closed,
@@ -332,17 +373,48 @@ pub trait StakingPolicy<P: Array>: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Map<P, Self::Peer>, PolicyError>> + Send;
 
     /// Check trusted input before connecting, and again against the synced roster.
+    /// Policies with separate handshake keys must also compare those keys.
     fn validate_bootstrap(
         &self,
         trusted: &Map<P, Self::Peer>,
         active: Option<&Map<P, Self::Peer>>,
     ) -> Result<(), PolicyError> {
-        if active.is_some_and(|peers| peers.keys() != trusted.keys()) {
+        if let Some(peers) = active
+            && (peers.keys() != trusted.keys()
+                || peers
+                    .values()
+                    .iter()
+                    .zip(trusted.values())
+                    .any(|(a, b)| Self::voting_key(a) != Self::voting_key(b)))
+        {
             return Err(PolicyError::InvalidCommittee(
                 "bootstrap roster mismatch".into(),
             ));
         }
         Ok(())
+    }
+
+    /// Latest on-chain decision effective for this epoch. A policy using
+    /// it to select voting keys must cover all retained rosters at startup.
+    /// Policies without governance use the host schedule.
+    fn activation(
+        &self,
+        _epoch: u64,
+        _state: &impl StateSnapshot,
+    ) -> impl Future<Output = Result<Option<(u64, B256)>, PolicyError>> + Send {
+        async { Ok(None) }
+    }
+
+    /// Identifier for any registration rules the voting scheme must share.
+    /// A policy that uses permanent identities needs no additional configuration.
+    fn voting_profile(&self) -> Option<B256> {
+        None
+    }
+
+    /// Public voting material for this epoch, in the host's chosen encoding.
+    /// The voting scheme decides how to authenticate a peer without a record.
+    fn voting_key(_peer: &Self::Peer) -> Option<Bytes> {
+        None
     }
 
     /// Public transaction relay for this peer, if the chain supports submission.
@@ -399,11 +471,20 @@ impl<P: Array> StakingPolicy<P> for StaticCommitteePolicy<P> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Registration {
+    profile: B256,
+    width: usize,
+    handler: PrecompileFn<CwEvmTypes>,
+}
+
 /// On-chain registry with an independent name type `P` and handshake key type `K`.
 #[derive(Clone, Debug)]
 pub struct AdminValidatorPolicy<P: Array, K: Array = P> {
     admin: Address,
     genesis: Arc<Map<P, ValidatorPeer<K>>>,
+    voting: Option<Registration>,
+    signals: Option<PrecompileFn<CwEvmTypes>>,
 }
 
 impl<P: Array, K: Array> AdminValidatorPolicy<P, K> {
@@ -412,6 +493,8 @@ impl<P: Array, K: Array> AdminValidatorPolicy<P, K> {
         Self {
             admin,
             genesis: Arc::new(validators),
+            voting: None,
+            signals: None,
         }
     }
 
@@ -423,9 +506,47 @@ impl<P: Array, K: Array> AdminValidatorPolicy<P, K> {
         Self::new(spec.compute_address(), validators)
     }
 
+    fn validate_voting_keys(&self, peers: &Map<P, ValidatorPeer<K>>) -> Result<(), PolicyError> {
+        let width = self.voting.map(|registration| registration.width);
+        if width.is_some_and(|len| len > MAX_KEY_BYTES)
+            || peers
+                .values()
+                .iter()
+                .filter_map(|p| p.voting_roots.as_ref())
+                .any(|r| Some(r.len()) != width)
+        {
+            return Err(PolicyError::InvalidCommittee(
+                "unexpected voting root width".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Address authorized to edit the registry at genesis.
     pub const fn admin(&self) -> Address {
         self.admin
+    }
+}
+
+impl<P: commonware_cryptography::PublicKey, K: Array> AdminValidatorPolicy<P, K> {
+    /// Allow validators to endorse rules using their registered identity keys.
+    /// Use the same verifier on every node executing this policy.
+    pub fn with_upgrade_signals(mut self) -> Self {
+        self.signals = Some(manager::with_signals::<P, K>);
+        self
+    }
+}
+
+impl<K: Array> AdminValidatorPolicy<voting::Identity, K> {
+    /// Enable WOTS+C renewals signed by the validator's SLH-DSA key.
+    /// The identity key can also endorse upgrades.
+    pub fn with_wots<E: EpochConfig>(mut self) -> Self {
+        self.voting = Some(Registration {
+            profile: voting::profile::<E>(),
+            width: EpochRoots::<WotsCKeccakW512, E>::SIZE,
+            handler: manager::with_voting::<K, E>,
+        });
+        self
     }
 }
 
@@ -478,11 +599,18 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
     type Peer = ValidatorPeer<K>;
 
     fn precompiles(&self) -> Vec<Precompile<CwEvmTypes>> {
-        vec![Precompile::new(
-            VALIDATOR_PRECOMPILE_ADDRESS,
-            PrecompileId::custom("VALIDATOR_MANAGER"),
-            manager::validator_manager_precompile::<P, K>,
-        )]
+        let (id, handler): (PrecompileId, PrecompileFn<CwEvmTypes>) =
+            if let Some(registration) = self.voting {
+                (voting::REGISTRY, registration.handler)
+            } else if let Some(handler) = self.signals {
+                (signals::REGISTRY, handler)
+            } else {
+                (
+                    PrecompileId::custom("VALIDATOR_MANAGER"),
+                    manager::validator_manager_precompile::<P, K>,
+                )
+            };
+        vec![Precompile::new(VALIDATOR_PRECOMPILE_ADDRESS, id, handler)]
     }
 
     fn system_accounts(&self) -> Vec<Address> {
@@ -493,6 +621,7 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
         // The transport format is fixed at genesis. A coded chain must retain
         // enough members to reconstruct a block after any committee change.
         validate_keys(&self.genesis)?;
+        self.validate_voting_keys(&self.genesis)?;
         let count = self.genesis.len();
         let minimum = if count >= MIN_CODED_VALIDATORS {
             MIN_CODED_VALIDATORS
@@ -504,6 +633,14 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
             (SLOT_ADMIN, U256::from_be_bytes(self.admin.into_word().0)),
             (SLOT_COUNT, U256::from(count)),
         ];
+
+        if let Some(profile) = self.voting_profile() {
+            slots.push((SLOT_VOTING_LAYOUT, U256::from_be_bytes(profile.0)));
+        } else if self.signals.is_some() {
+            // The WOTS+C profile already enables endorsements. Stateless
+            // committees commit their choice separately in genesis.
+            slots.push((SLOT_UPGRADE_SIGNALS, U256::ONE));
+        }
 
         // Names and handshake keys share the immutable key dictionary.
         let mut keys = BTreeMap::new();
@@ -525,6 +662,9 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
                 key: intern(&peer.network_key.encode())?,
             };
             slots.push((member_id_slot(CURRENT_IDS_BASE, index), member.pack()));
+            if let Some(roots) = &peer.voting_roots {
+                slots.extend(voting::words(&name.encode(), 0, roots)?);
+            }
             slots.extend(
                 endpoint_slots(member.name)
                     .into_iter()
@@ -550,19 +690,56 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
         active: Option<&Map<P, Self::Peer>>,
     ) -> Result<(), PolicyError> {
         validate_keys(trusted)?;
+        self.validate_voting_keys(trusted)?;
         if let Some(active) = active
             && (active.keys() != trusted.keys()
-                || active
-                    .values()
-                    .iter()
-                    .zip(trusted.values())
-                    .any(|(a, b)| a.network_key != b.network_key))
+                || active.values().iter().zip(trusted.values()).any(|(a, b)| {
+                    a.network_key != b.network_key || a.voting_roots != b.voting_roots
+                }))
         {
             return Err(PolicyError::InvalidCommittee(
                 "bootstrap names or keys differ from registry".into(),
             ));
         }
         Ok(())
+    }
+
+    async fn activation(
+        &self,
+        epoch: u64,
+        state: &impl StateSnapshot,
+    ) -> Result<Option<(u64, B256)>, PolicyError> {
+        // A restart reconstructs all retained verifiers from one snapshot.
+        let count = u64::try_from(
+            state
+                .storage(VALIDATOR_PRECOMPILE_ADDRESS, SLOT_UPGRADE_COUNT)
+                .await?,
+        )
+        .map_err(|_| PolicyError::InvalidCommittee("invalid upgrade count".into()))?;
+        for back in 1..=UPGRADE_HISTORY {
+            let Some(index) = count.checked_sub(back) else {
+                return Ok(None);
+            };
+            let slot = upgrade_slot(index);
+            let at = state.storage(VALIDATOR_PRECOMPILE_ADDRESS, slot).await?;
+            if at <= U256::from(epoch) {
+                let id = state
+                    .storage(VALIDATOR_PRECOMPILE_ADDRESS, slot + U256::ONE)
+                    .await?;
+                return Ok(Some((at.to(), B256::from(id))));
+            }
+        }
+        Err(PolicyError::InvalidCommittee(
+            "snapshot is newer than the requested rules".into(),
+        ))
+    }
+
+    fn voting_profile(&self) -> Option<B256> {
+        self.voting.map(|registration| registration.profile)
+    }
+
+    fn voting_key(peer: &Self::Peer) -> Option<Bytes> {
+        peer.voting_roots.clone()
     }
 
     fn submission(peer: &Self::Peer) -> Option<&Submission> {
@@ -579,9 +756,18 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
         epoch: u64,
         state: &R,
     ) -> Result<Map<P, Self::Peer>, PolicyError> {
+        // The same root width can describe trees of different heights.
+        let read = |slot| state.storage(VALIDATOR_PRECOMPILE_ADDRESS, slot);
+        if let Some(profile) = self.voting_profile()
+            && read(SLOT_VOTING_LAYOUT).await? != U256::from_be_bytes(profile.0)
+        {
+            return Err(PolicyError::InvalidCommittee(
+                "unexpected voting layout".into(),
+            ));
+        }
+
         // The first edit at or after the requested epoch saved its roster.
         // A newer tag in the same bucket means that history was overwritten.
-        let read = |slot| state.storage(VALIDATOR_PRECOMPILE_ADDRESS, slot);
         let mut base = CURRENT_IDS_BASE;
         let mut count_slot = SLOT_COUNT;
         for e in epoch..=epoch.saturating_add(PEER_HISTORY as u64 - 1) {
@@ -636,10 +822,13 @@ impl<P: Array, K: Array> StakingPolicy<P> for AdminValidatorPolicy<P, K> {
                     words.push(read(submission::slot(member.name, w)).await?);
                 }
             }
-            peers.push((
-                name,
-                ValidatorPeer::from_endpoint(key, &endpoint, submission::decode(&words)?)?,
-            ));
+            let mut peer =
+                ValidatorPeer::from_endpoint(key, &endpoint, submission::decode(&words)?)?;
+            if let Some(registration) = self.voting {
+                peer.voting_roots =
+                    voting::read(state, &name.encode(), epoch, registration.width).await?;
+            }
+            peers.push((name, peer));
         }
         let peers = Map::try_from(peers)
             .map_err(|e| PolicyError::InvalidCommittee(format!("duplicate name: {e}")))?;

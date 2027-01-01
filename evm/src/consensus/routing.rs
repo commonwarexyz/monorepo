@@ -3,22 +3,30 @@
 //! The epoch driver owns the active roster. Certificates can advance its view,
 //! but cannot add a validator or replace an endpoint.
 
+mod verifier;
+pub use verifier::RouteVerifier;
+
+#[cfg(test)]
+mod verification_tests;
+
 use alloy_primitives::B256;
+use bytes::Bytes;
 use commonware_actor::Feedback;
+use commonware_codec::Encode;
 use commonware_consensus::{
     Epochable as _, Reporter, Viewable as _,
     simplex::{
         elector::{Elector, Scheduled},
-        types::Activity,
+        types::{Activity, Certificate},
     },
-    types::{Epoch, Height, Round, View},
+    types::{Epoch, Height, Round, TermLength, View},
 };
 use commonware_cryptography::{
     Digest,
     certificate::{Attester, Roster},
 };
 use commonware_evm_rules::StakingPolicy;
-use commonware_utils::{Array, ordered::Map, sync::Mutex};
+use commonware_utils::{Array, channel::ring, ordered::Map, sync::Mutex};
 use std::sync::{Arc, Weak};
 
 /// The next proposal view and the active roster in unshuffled election order.
@@ -34,7 +42,7 @@ pub struct Routes {
     pub height: u64,
     /// Active voting epoch.
     pub epoch: u64,
-    /// Next proposal view inferred from the highest verified certificate.
+    /// Predicted proposal view. A notarization need not be locally certified yet.
     pub view: u64,
     /// Position selected by the validator's Simplex elector for this view.
     pub leader: u32,
@@ -71,12 +79,39 @@ impl Routes {
     }
 }
 
+/// Encode a new certificate reported by Simplex. Votes, faults and the local
+/// certification of an already reported notarization carry no new certificate.
+pub fn encode_certificate<S: Attester, D: Digest>(activity: &Activity<S, D>) -> Option<Bytes> {
+    let certificate: Certificate<S, D> = match activity {
+        Activity::Notarization(n) => Certificate::Notarization(n.clone()),
+        Activity::Nullification(n) => Certificate::Nullification(n.clone()),
+        Activity::Finalization(f) => Certificate::Finalization(f.clone()),
+        _ => return None,
+    };
+    Some(certificate.encode())
+}
+
+// A nullification skips the rest of its term. Even a decoded round may
+// have no representable successor.
+fn next_view(view: View, nullified: bool, length: TermLength) -> Option<View> {
+    if view.is_zero() {
+        return None;
+    }
+    let next = if nullified {
+        view.term_start(length).get().checked_add(length.get())?
+    } else {
+        view.get().checked_add(1)?
+    };
+    Some(View::new(next))
+}
+
 /// The driver owns the only strong reference. Its exit withdraws the routes
 /// even when a host keeps serving HTTP.
 #[derive(Clone)]
 pub(super) struct Observer<R, L> {
     pub elector: L,
     pub application: R,
+    pub certificates: Option<ring::Sender<Bytes>>,
     pub routes: Weak<Mutex<Option<Routes>>>,
 }
 
@@ -90,19 +125,25 @@ where
     type Activity = R::Activity;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        // One vote cannot move submission traffic. A nullification skips
-        // the rest of the term even if no new block has finalized.
+        // Elect locally without waiting for a remote observer.
         if activity.verified()
+            && let Some(next) = next_view(
+                activity.view(),
+                matches!(activity, Activity::Nullification(_)),
+                self.elector.terms().length(),
+            )
             && let Some(live) = self.routes.upgrade()
             && let Some(routes) = live.lock().as_mut()
         {
-            let view = activity.view();
-            let next = if matches!(activity, Activity::Nullification(_)) {
-                view.next_term_start(self.elector.terms().length())
-            } else {
-                view.next()
-            };
             routes.advance(activity.epoch(), next, &self.elector);
+        }
+
+        // Only the application controls consensus backpressure.
+        if let Some(sender) = &self.certificates
+            && !sender.is_closed()
+            && let Some(raw) = encode_certificate(&activity)
+        {
+            sender.send_lossy(raw);
         }
         self.application.report(activity)
     }
@@ -111,18 +152,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Ed25519Preset, SchemeBuilder};
+    use crate::{Ed25519Preset, SchemeBuilder, consensus::Committee};
     use commonware_consensus::{
         simplex::{
             elector::{Config as _, RoundRobin, RoundRobinElector},
             types::{Nullification, Nullify},
         },
-        types::{TermLength, ViewDelta},
+        types::ViewDelta,
     };
     use commonware_cryptography::{Signer as _, ed25519, keccak256};
     use commonware_cryptography_keccak::Keccak256;
     use commonware_parallel::Sequential;
-    use commonware_utils::{NZDuration, NZU32, non_empty, ordered::Set};
+    use commonware_utils::{NZDuration, NZU32, NZUsize, non_empty, ordered::Set};
     use std::time::Duration;
 
     type Scheme = <Ed25519Preset as SchemeBuilder>::Scheme;
@@ -169,9 +210,18 @@ mod tests {
         assert_eq!((routes.view, routes.leader), (3, 0));
 
         // Only the assembled certificate can move the route to the next term.
+        let committee = Committee {
+            chain_id: 1,
+            epoch,
+            members: commonware_utils::ordered::Map::from_parts(
+                names.clone(),
+                vec![None; names.len()],
+            )
+            .unwrap(),
+        };
         let schemes: Vec<_> = presets
             .iter()
-            .map(|p| p.build(epoch, names.clone()).unwrap())
+            .map(|p| p.build(&committee).unwrap())
             .collect();
         let votes: Vec<_> = schemes
             .iter()
@@ -181,8 +231,10 @@ mod tests {
             Nullification::from_nullifies(&schemes[0], non_empty![@votes.iter()], &Sequential)
                 .unwrap();
         let live = Arc::new(Mutex::new(Some(routes)));
+        let (sender, mut receiver) = ring::channel(NZUsize!(2));
         let mut observer = Observer {
             application: ReporterStub,
+            certificates: Some(sender),
             elector: elector.clone(),
             routes: Arc::downgrade(&live),
         };
@@ -191,10 +243,14 @@ mod tests {
             Feedback::Backoff
         );
         assert_eq!(live.lock().as_ref().unwrap().view, 3);
+        assert!(receiver.try_recv().is_err());
+        let expected = Certificate::<Scheme, keccak256::Digest>::Nullification(certificate.clone());
         assert_eq!(
             observer.report(Activity::Nullification(certificate)),
             Feedback::Backoff
         );
+        assert_eq!(receiver.try_recv().unwrap(), expected.encode());
+        assert!(receiver.try_recv().is_err());
         let mut routes = live.lock().take().unwrap();
         assert_eq!((routes.view, routes.leader), (17, 1));
 

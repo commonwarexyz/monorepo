@@ -557,14 +557,16 @@ mod tests {
     use crate::{
         GenesisAccount,
         parallel::{Prepared, block::execute_groups, execute_sequential},
+        wallet::{payment, wallet},
     };
     use alloy_consensus::{TxEip1559, transaction::Recovered};
     use alloy_eips::eip2930::{AccessList, AccessListItem};
     use alloy_primitives::{Bytes, TxKind};
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_evm_rules::{
-        CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
-        EIP2935_HISTORY_BYTECODE, FeePolicy, StakingPolicy as _, StaticCommitteePolicy,
+        ACCOUNT_MANAGER_ADDRESS, CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_CHAIN_ID, EIP2935_HISTORY_BYTECODE, FeePolicy, NATIVE_AA, StakingPolicy as _,
+        StaticCommitteePolicy, aa::wots::wallet::Wallet,
     };
     use commonware_glue::stateful::ExecutionError;
     use commonware_parallel::Sequential;
@@ -587,7 +589,7 @@ mod tests {
                 hint: None,
                 verified: None,
                 tx: Arc::new(Recovered::new_unchecked(
-                    CwTxEnvelope::Ethereum(TxEnvelope::Eip1559(tx)),
+                    CwTxEnvelope::from(TxEnvelope::Eip1559(tx)),
                     Address::repeat_byte(trader),
                 )),
             }
@@ -656,13 +658,12 @@ mod tests {
     fn independent_calls_match_ordered_execution_and_conflicts_retry() {
         // Nonempty calldata stores one. Empty calldata reads slots one and
         // zero, then succeeds only when slot zero is unset.
-        let a = Address::repeat_byte(10);
-        let b = Address::repeat_byte(11);
+        let [a, b, reader, observer, writer] = [10, 11, 12, 13, 14].map(wallet);
         let contract = Address::repeat_byte(12);
         let mut alloc = BTreeMap::new();
-        for sender in [a, b] {
+        for signer in [&a, &b, &reader, &observer, &writer] {
             alloc.insert(
-                sender,
+                signer.address(),
                 GenesisAccount {
                     balance: U256::from(10u128.pow(20)),
                     ..Default::default()
@@ -670,6 +671,7 @@ mod tests {
             );
         }
         for (addr, code) in [
+            (ACCOUNT_MANAGER_ADDRESS, Bytes::new()),
             (EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE),
             (
                 contract,
@@ -695,22 +697,28 @@ mod tests {
         let signer = ed25519::PrivateKey::from_seed(19).public_key();
         let staking = StaticCommitteePolicy::new(Set::try_from(vec![signer]).unwrap());
 
-        // Exercise the same handlers on already recovered messages in both paths.
-        let decode = |raw: &Bytes, sender| {
+        // Each opening has its own one-time key. Reuse only the signed bytes across replays.
+        let call = |signer: &Wallet, nonce, target, write| {
             let tx = TxEip1559 {
                 chain_id: DEFAULT_CHAIN_ID,
-                nonce: u64::from(raw[0]),
-                to: TxKind::Call(Address::repeat_byte(raw[1])),
-                input: raw.slice(2..),
-                gas_limit: 150_000,
+                nonce,
+                to: TxKind::Call(Address::repeat_byte(target)),
+                input: if write {
+                    Bytes::from_static(&[1])
+                } else {
+                    Bytes::new()
+                },
+                gas_limit: 500_000,
                 max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1,
                 max_priority_fee_per_gas: 1,
                 ..Default::default()
             };
-            Ok(Recovered::new_unchecked(
-                CwTxEnvelope::Ethereum(TxEnvelope::Eip1559(tx)),
-                sender,
-            ))
+            (payment(signer, tx).encode_2718(), signer.address())
+        };
+        let decode = |raw: &Bytes, sender| {
+            let (tx, owner) = NATIVE_AA.decode_custom(raw, DEFAULT_CHAIN_ID).unwrap();
+            assert_eq!(sender, owner);
+            Ok(Recovered::new_unchecked(tx, owner))
         };
         let ordered = |txs: &[(Bytes, Address)]| {
             execute_sequential(
@@ -774,9 +782,10 @@ mod tests {
         };
         let mut cold = db.clone_isolated();
         cold.complete = false;
+        cold.cleared_storage.insert(ACCOUNT_MANAGER_ADDRESS);
         cold.insert_storage(contract, U256::ONE, U256::ZERO);
         let mut cold = Arc::new(cold);
-        let read = [(Bytes::from_static(&[0, 12]), a)];
+        let read = [call(&reader, 0, 12, false)];
         let Err(keys) = Prepared::run(
             DEFAULT_CHAIN_ID,
             &staking,
@@ -812,9 +821,9 @@ mod tests {
 
         // A observes its own write despite the interleaved call from B.
         let mut txs = [
-            (Bytes::from_static(&[0, 12, 1]), a),
-            (Bytes::from_static(&[0, 13]), b),
-            (Bytes::from_static(&[1, 12]), a),
+            call(&a, 0, 12, true),
+            call(&b, 0, 13, false),
+            call(&a, 1, 12, false),
         ];
         let serial = ordered(&txs);
         let concurrent = proposal(&txs).unwrap();
@@ -854,12 +863,8 @@ mod tests {
 
         // Undeclared reads and writes are safe only when they actually
         // observe block order. B's read now reverts on the newly written slot.
-        for raw in [
-            Bytes::from_static(&[0, 12]),
-            Bytes::from_static(&[0, 12, 1]),
-        ] {
-            let writes = raw.len() > 2;
-            txs[1].0 = raw;
+        for (signer, writes) in [(&observer, false), (&writer, true)] {
+            txs[1] = call(signer, 0, 12, writes);
             let serial = ordered(&txs);
             assert_eq!(serial.receipts[1].status, writes);
             let (outcomes, _, checks) = across_batches(&txs, true).unwrap().finish();

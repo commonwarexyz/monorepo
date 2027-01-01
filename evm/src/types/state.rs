@@ -231,7 +231,8 @@ pub struct StateDiff {
     pub accounts: Vec<AccountDiff>,
     /// Modified or cleared storage slots.
     pub storage: Vec<StorageDiff>,
-    /// Newly deployed bytecodes or key blobs.
+    /// One entry per bytecode or key blob hash produced by this block.
+    /// Redeployment publishes the bytes without appending the blob to QMDB again.
     pub code: Vec<CodeDiff>,
     /// Addresses whose pre-existing storage was wiped during this block (e.g. `SELFDESTRUCT`).
     pub cleared_storage: Vec<Address>,

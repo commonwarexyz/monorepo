@@ -9,7 +9,7 @@ mod peers;
 pub mod presets;
 pub mod provider;
 pub(crate) mod routing;
-pub use routing::Routes;
+pub use routing::{RouteVerifier, Routes, encode_certificate};
 pub mod wots;
 pub use application::EvmApplication;
 pub use orchestrator::{
@@ -17,6 +17,8 @@ pub use orchestrator::{
     start_validator,
 };
 pub use peers::{PeerUpdates, lookup_peers};
-pub use presets::{Ed25519Preset, FnDsa512Preset, MlDsa65Preset, PqTransportPair, SchemeBuilder};
+pub use presets::{
+    Committee, Ed25519Preset, FnDsa512Preset, MlDsa65Preset, PqTransportPair, SchemeBuilder,
+};
 pub use provider::{DynamicProvider, FinalizedHeightTracker};
 pub use wots::WotsCPreset;

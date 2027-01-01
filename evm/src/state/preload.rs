@@ -2,7 +2,6 @@
 //!
 //! ```text
 //!   sender -----> policy, balance, nonce
-//!   recovered --> active slot -----> permission
 //!   witness ----> slot ID ---------> public key or WOTS+C spending key
 //! ```
 
@@ -15,9 +14,7 @@ use commonware_evm_rules::{
     aa::{
         KeySlotMeta, encode_key_blob, key_blob_id, slot_account_meta, slot_active_key_id,
         slot_key_blob_registered, slot_key_escrow, slot_key_id, slot_key_meta, slot_key_selectors,
-        slot_key_target, slot_nonce_2d,
-        storage::{active_slot, slot_ethereum_signer},
-        wots,
+        slot_key_target, slot_nonce_2d, wots,
     },
 };
 use commonware_glue::stateful::ExecutionError;
@@ -30,13 +27,10 @@ fn payment_slots(owner: Address, id: B256) -> [U256; 2] {
     [wots::slot_label(owner, id), wots::slot_head(owner, id)]
 }
 
-enum Signer {
-    Ethereum(U256),
-    Registered {
-        id: U256,
-        meta: U256,
-        hint: Option<B256>,
-    },
+struct Signer {
+    id: U256,
+    meta: U256,
+    hint: Option<B256>,
 }
 
 #[derive(Default)]
@@ -49,28 +43,20 @@ impl Additional {
     // A rotation can change both the algorithm and the key between
     // admission and execution. Only a matching live ID validates a hint.
     fn resolve(mut self, db: &PreloadedDb, owner: Address, signer: Signer) -> Self {
-        match signer {
-            Signer::Ethereum(reverse) => {
-                if let Some(slot) = active_slot(db.storage[&(MANAGER, reverse)]) {
-                    self.slots.push(slot_key_meta(owner, slot));
-                }
+        let Signer { id, meta, hint } = signer;
+        let word = db.storage[&(MANAGER, id)];
+        if word.is_zero() {
+            return self;
+        }
+        let id = B256::from(word.to_be_bytes::<32>());
+        if KeySlotMeta::decode_word(db.storage[&(MANAGER, meta)])
+            .is_some_and(|key| key.key_type == KeyType::WotsC)
+        {
+            if hint != Some(id) {
+                self.slots.extend(payment_slots(owner, id));
             }
-            Signer::Registered { id, meta, hint } => {
-                let word = db.storage[&(MANAGER, id)];
-                if word.is_zero() {
-                    return self;
-                }
-                let id = B256::from(word.to_be_bytes::<32>());
-                if KeySlotMeta::decode_word(db.storage[&(MANAGER, meta)])
-                    .is_some_and(|key| key.key_type == KeyType::WotsC)
-                {
-                    if hint != Some(id) {
-                        self.slots.extend(payment_slots(owner, id));
-                    }
-                } else {
-                    self.codes.push(id);
-                }
-            }
+        } else {
+            self.codes.push(id);
         }
         self
     }
@@ -97,8 +83,7 @@ impl Preload {
         if let Some(hint) = hint {
             self.words(payment_slots(owner, hint));
         }
-        self.signers
-            .push((owner, Signer::Registered { id, meta, hint }));
+        self.signers.push((owner, Signer { id, meta, hint }));
     }
 
     fn words(&mut self, slots: impl IntoIterator<Item = U256>) {
@@ -113,14 +98,16 @@ impl Preload {
         hint: Option<B256>,
     ) {
         self.accounts.push(owner);
-        self.words([slot_account_meta(owner)]);
-        let Some(tx) = native.filter(|tx| tx.auth_mode != AaAuthMode::ImplicitSecp256k1 as u8)
-        else {
-            let reverse = slot_ethereum_signer(owner);
-            self.words([reverse]);
-            self.signers.push((owner, Signer::Ethereum(reverse)));
+        if let Some(tx) = native.filter(|tx| tx.auth_mode == AaAuthMode::VoteKeys as u8) {
+            // The registry check needs exactly the canonical slots validated
+            // by the decoder. There is no wallet or account-manager state.
+            self.access_list(&tx.access_list);
+            return;
+        }
+        let Some(tx) = native else {
             return;
         };
+        self.words([slot_account_meta(owner)]);
 
         // Activation installs every slot, including owners outside the signing quorum.
         if !tx.bootstrap_spec.is_empty()
@@ -165,13 +152,54 @@ impl Preload {
         }
     }
 
+    /// Only load the words the decoder needs to authenticate a custom call.
+    /// Native keys can name a second read through the live key directory.
+    pub(crate) fn custom(
+        &mut self,
+        recovered: &Recovered<CwTxEnvelope>,
+        hint: Option<B256>,
+    ) -> bool {
+        let tx = recovered.inner();
+        let Some(custom) = tx.custom().filter(|_| tx.as_aa_native().is_none()) else {
+            return false;
+        };
+        self.accounts.push(recovered.signer());
+        let mut read = |address, slot| {
+            self.accounts.push(address);
+            self.storage.push((address, slot));
+        };
+        if let Some(slot) = tx.nonce_slot() {
+            read(slot.address, slot.nonce);
+            if let Some(allowance) = slot.allowance {
+                read(slot.address, allowance);
+            }
+        }
+        custom.authorization(recovered.signer(), hint, &mut read);
+        true
+    }
+
     /// Execution also reads the destination and declared contract dependencies.
     pub(crate) fn add(&mut self, tx: &Recovered<CwTxEnvelope>, hint: Option<B256>) {
-        self.authorize(tx.signer(), tx.inner().as_aa_native(), hint);
+        if !self.custom(tx, hint) {
+            self.authorize(tx.signer(), tx.inner().as_aa_native(), hint);
+        }
+        if tx
+            .inner()
+            .as_aa_native()
+            .is_some_and(|tx| tx.auth_mode == AaAuthMode::VoteKeys as u8)
+        {
+            return;
+        }
         if let TxKind::Call(to) = tx.inner().kind() {
             self.accounts.push(to);
         }
-        for item in tx.inner().access_list().into_iter().flat_map(|l| l.iter()) {
+        if let Some(list) = tx.inner().access_list() {
+            self.access_list(list);
+        }
+    }
+
+    fn access_list(&mut self, list: &alloy_eips::eip2930::AccessList) {
+        for item in list.iter() {
             self.accounts.push(item.address);
             self.storage.extend(
                 item.storage_keys

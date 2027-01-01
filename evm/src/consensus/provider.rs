@@ -8,7 +8,8 @@ use commonware_cryptography::{
     certificate::{Provider, Scoped, UnboundedCodec},
     keccak256,
 };
-use commonware_utils::sync::{AsyncMutex, Mutex, RwLock};
+use commonware_evm_rules::PEER_HISTORY;
+use commonware_utils::sync::{AsyncRwLock, Mutex, RwLock};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -37,6 +38,15 @@ impl<V: UnboundedCodec> DynamicProvider<V> {
             schemes: Arc::new(RwLock::new(map)),
             unbounded_cfg,
         }
+    }
+
+    // The same window can be rebuilt from the registry after restart. Keep
+    // explicitly supplied future verifiers until their epochs arrive.
+    pub(super) fn activate(&self, epoch: Epoch, scheme: V) {
+        let first = epoch.get().saturating_sub(PEER_HISTORY as u64 - 1);
+        let mut schemes = self.schemes.write();
+        schemes.retain(|e, _| e.get() >= first);
+        schemes.insert(epoch, Arc::new(scheme));
     }
 
     /// Registers the verifier for `epoch`.
@@ -68,6 +78,9 @@ impl<V: UnboundedCodec> Provider for DynamicProvider<V> {
 
 /// Admission reads the allocation until block one installs it in QMDB.
 pub(crate) struct Applied {
+    pub height: u64,
+    pub next_fork: alloy_primitives::B256,
+    pub base_fee: u64,
     pub digest: Option<keccak256::Digest>,
     pub timestamp: u64,
     pub genesis: Option<Arc<PreloadedDb>>,
@@ -78,15 +91,18 @@ pub(crate) struct Applied {
 pub struct FinalizedHeightTracker<B> {
     pub(crate) executed: Arc<Mutex<AHashMap<keccak256::Digest, Executed<B>>>>,
     height: Arc<AtomicU64>,
-    pub(crate) view: Arc<AsyncMutex<Option<Applied>>>,
+    pub(crate) view: Arc<AsyncRwLock<Option<Applied>>>,
 }
 
 impl<B> FinalizedHeightTracker<B> {
-    pub(crate) fn new(genesis: PreloadedDb, timestamp: u64) -> Self {
+    pub(crate) fn new(genesis: PreloadedDb, timestamp: u64, genesis_fork: crate::Fork) -> Self {
         Self {
             height: Arc::new(AtomicU64::new(0)),
             executed: Arc::default(),
-            view: Arc::new(AsyncMutex::new(Some(Applied {
+            view: Arc::new(AsyncRwLock::new(Some(Applied {
+                height: 0,
+                next_fork: genesis_fork.id(),
+                base_fee: genesis_fork.min_base_fee,
                 digest: None,
                 timestamp,
                 genesis: Some(Arc::new(genesis)),

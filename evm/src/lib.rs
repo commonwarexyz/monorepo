@@ -4,8 +4,14 @@
     html_favicon_url = "https://commonware.xyz/favicon.ico"
 )]
 
+#[cfg(test)]
+#[path = "../tests/support/wallet.rs"]
+mod wallet;
+
 commonware_macros::stability_scope!(ALPHA {
     pub mod consensus;
+    pub mod fork;
+    pub use fork::{Fork, Forks};
     pub mod mempool;
     pub mod metrics;
     pub mod node;

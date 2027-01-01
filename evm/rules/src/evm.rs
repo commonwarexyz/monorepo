@@ -1,15 +1,15 @@
 //! Pure `evm2` execution wiring: `TxRegistry`, `TxHandlerHooks`, `Precompiles`, and EIP-2935
 //! system call helper.
 
+pub(crate) mod access;
+mod extension;
+
+pub use self::{
+    access::{handler as prepaid_handler, with_list, with_paid_list},
+    extension::ExtensionRegistry,
+};
 use crate::{
     ACTIVE_SPEC, CwEvmExt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, KEY_BLOB_TSTORE_ADDR,
-    aa::{
-        AaError, aa_precompiles,
-        eip7702::{execute_eip7702, prepare_eip7702},
-        storage::ethereum_signer,
-        tx::{execute_aa_native, prepare_aa_native},
-    },
-    tx::TX_AA_NATIVE_TYPE,
 };
 use alloy_consensus::Transaction as _;
 use alloy_primitives::{Address, B256, Bytes, U256};
@@ -17,15 +17,16 @@ use alloy_rlp::Encodable as _;
 use evm2::{
     Evm, ExecutionConfig, SpecId,
     env::BlockEnv,
-    ethereum::{self, eip1559, eip2930, legacy},
+    ethereum,
     evm::{
         DynDatabase, SystemTx, TxResult,
         handler::{GasSettlement, TxHandlerHooks},
     },
     precompiles::{Precompile, Precompiles},
-    registry::{HandlerResult, TxRegistry, handler},
+    registry::{HandlerResult, TxRegistry},
     version::{EvmFeatures, GasId, Version},
 };
+use std::borrow::Cow;
 
 /// Minimum charged gas for an Osaka transaction, including after refunds.
 pub const BASE_GAS: u64 = Version::base(ACTIVE_SPEC)
@@ -38,24 +39,34 @@ pub const DATA_FLOOR_PER_BYTE: u64 = 64;
 /// Osaka's upper bound on a single transaction's gas limit.
 pub const TX_GAS_CAP: u64 = Version::base(ACTIVE_SPEC).tx_gas_limit_cap;
 
+/// Largest serialized transaction that can pay the byte floor.
+pub const MAX_TX_BYTES: usize = (TX_GAS_CAP / DATA_FLOOR_PER_BYTE) as usize;
+
 /// Chain-specific data floor, account authorization, fees and key publication.
 pub struct CwHooks;
 
 impl TxHandlerHooks<CwEvmTypes> for CwHooks {
     fn adjust_intrinsic_gas(
-        _host: &mut Evm<'_, CwEvmTypes>,
+        host: &mut Evm<'_, CwEvmTypes>,
         tx: &CwTxEnvelope,
         _intrinsic: &mut u64,
         _initial_state_gas: &mut u64,
         floor: &mut u64,
     ) -> HandlerResult<()> {
+        if host.block().ext.require_access_lists && tx.access_list().is_none() {
+            return Err(evm2::registry::HandlerError::external(access::MissingList));
+        }
+        if let CwTxEnvelope::Custom(custom) = tx {
+            *floor = (*floor).max(custom.gas_floor());
+            if tx.as_aa_native().is_none() {
+                return Ok(());
+            }
+        }
+
         // Price the encoded lists, including repeated entries and their RLP framing.
         let mut bytes = tx.input().len();
         if let Some(list) = tx.access_list().filter(|a| !a.is_empty()) {
             bytes += list.length();
-        }
-        if let Some(auths) = tx.authorization_list().filter(|a| !a.is_empty()) {
-            bytes += alloy_rlp::list_length::<_, alloy_eips::eip7702::SignedAuthorization>(auths);
         }
         if let Some(aa) = tx.as_aa_native() {
             bytes += aa.bootstrap_spec.len() + aa.signers.length();
@@ -68,30 +79,14 @@ impl TxHandlerHooks<CwEvmTypes> for CwHooks {
         Ok(())
     }
 
-    fn before_execution(
-        host: &mut Evm<'_, CwEvmTypes>,
-        envelope: &CwTxEnvelope,
-        caller: Address,
-        upfront_fee: U256,
-    ) -> HandlerResult<()> {
-        // `0x7a` BootstrapPq stages key blobs during `prepare_aa_native` (which already cleared
-        // `staged_key_blobs` at entry); clear unconditionally for all classical transactions so
-        // no stale staged entries can ever survive a failed handler.
-        if matches!(envelope, CwTxEnvelope::Ethereum(_)) {
-            host.ext_mut().staged_key_blobs.clear();
-            if ethereum_signer(host, caller)?.is_none() {
-                return Err(AaError::EthereumSignerUnauthorized.into_handler_err());
-            }
-        }
-        ethereum::charge_upfront(host, caller, upfront_fee)?;
-        Ok(())
-    }
-
     fn settle_transaction(
         host: &mut Evm<'_, CwEvmTypes>,
-        _envelope: &CwTxEnvelope,
-        settlement: GasSettlement<CwEvmTypes>,
+        envelope: &CwTxEnvelope,
+        mut settlement: GasSettlement<CwEvmTypes>,
     ) -> HandlerResult<TxResult<CwEvmTypes>> {
+        if let CwTxEnvelope::Custom(custom) = envelope {
+            settlement.floor_gas = settlement.floor_gas.max(custom.gas_floor());
+        }
         let caller = settlement.caller;
         let gas_price = settlement.gas_price;
         let gas_limit = settlement.gas_limit;
@@ -143,62 +138,30 @@ impl TxHandlerHooks<CwEvmTypes> for CwHooks {
     }
 }
 
-/// Builds the standard `CwEvmTypes` transaction registry.
-pub fn cw_tx_registry() -> TxRegistry<CwEvmTypes, TxResult<CwEvmTypes>> {
-    let mut reg = TxRegistry::<CwEvmTypes, TxResult<CwEvmTypes>>::new();
-    reg.register(
-        0,
-        CwTxEnvelope::as_legacy,
-        handler(
-            legacy::prepare_with_hooks::<CwEvmTypes, CwHooks>,
-            legacy::execute_prepared::<CwEvmTypes, CwHooks>,
-        ),
-    );
-    reg.register(
-        1,
-        CwTxEnvelope::as_eip2930,
-        handler(
-            eip2930::prepare_with_hooks::<CwEvmTypes, CwHooks>,
-            eip2930::execute_prepared::<CwEvmTypes, CwHooks>,
-        ),
-    );
-    reg.register(
-        2,
-        CwTxEnvelope::as_eip1559,
-        handler(
-            eip1559::prepare_with_hooks::<CwEvmTypes, CwHooks>,
-            eip1559::execute_prepared::<CwEvmTypes, CwHooks>,
-        ),
-    );
-    reg.register(
-        4,
-        CwTxEnvelope::as_eip7702,
-        handler(prepare_eip7702, execute_eip7702),
-    );
-    reg.register(
-        TX_AA_NATIVE_TYPE,
-        CwTxEnvelope::as_aa_envelope,
-        handler(prepare_aa_native, execute_aa_native),
-    );
-    reg
+/// Install only the transaction types selected for this block.
+/// No handler accepts a recovered Ethereum sender as authorization.
+pub fn cw_tx_registry(
+    extension: Option<crate::Extension>,
+    precompiles: &mut Precompiles<CwEvmTypes>,
+) -> TxRegistry<CwEvmTypes, TxResult<CwEvmTypes>> {
+    let mut registry = TxRegistry::new();
+    if let Some(extension) = extension {
+        (extension.configure)(&mut ExtensionRegistry(&mut registry), precompiles);
+    }
+    registry
 }
 
-/// Builds the precompile table combining Osaka base precompiles, Native AA & PQ precompiles
-/// (`0x01` signer-aware `ECRECOVER`, `0x201` `IAccountManager`, `0x0202` `FNDSA512_VERIFY`,
-/// `0x0203` `MLDSA65_VERIFY`), and `extra` custom precompiles.
+/// Keep SHA-256, RIPEMD-160, identity, modular exponentiation and BLAKE2f.
+/// The selected hard fork determines their availability and gas schedules.
 pub fn cw_precompiles(
     spec_id: SpecId,
     extra: impl IntoIterator<Item = Precompile<CwEvmTypes>>,
 ) -> Precompiles<CwEvmTypes> {
-    let mut precompiles = Precompiles::<CwEvmTypes>::base(spec_id);
-    let map = precompiles.as_map_mut();
-    for precompile in aa_precompiles() {
-        map.insert(precompile);
-    }
-    for precompile in extra {
-        map.insert(precompile);
-    }
-    precompiles
+    let base = Precompiles::base(spec_id);
+    let standard = [2, 3, 4, 5, 9]
+        .into_iter()
+        .filter_map(|n| base.as_map().get(&Address::with_last_byte(n)));
+    Precompiles::new(Cow::Owned(Precompiles::map(standard.chain(extra))))
 }
 
 /// Reference price from EIP-8037 in gas per state byte.
@@ -206,16 +169,17 @@ pub const STATE_GAS_PER_BYTE: u16 = 1_530;
 
 /// Price new state through evm2's frame-aware state gas meter. The chain
 /// keeps its Osaka instruction set, total transaction cap and single block
-/// gas budget. EIP-2780 meters recipients and authorizations at execution.
+/// gas budget. EIP-2780 meters recipients at execution.
 pub fn version(chain_id: u64, state_gas_per_byte: u16) -> Version {
     let mut version = Version::new(ACTIVE_SPEC);
     version.chain_id = chain_id;
+    version.features.remove(EvmFeatures::EIP7702);
     if state_gas_per_byte == 0 {
         return version;
     }
 
     // The intrinsic part covers fixed work. Runtime charges depend on
-    // whether an account or delegation already exists.
+    // whether a recipient account already exists.
     version
         .features
         .insert(EvmFeatures::EIP8037 | EvmFeatures::EIP2780);
@@ -226,8 +190,6 @@ pub fn version(chain_id: u64, state_gas_per_byte: u16) -> Version {
         GasId::TxBaseStipend,
         GasId::TxCreateAccessCost,
         GasId::TxValueCost,
-        GasId::TxEip7702PerEmptyAccountCost,
-        GasId::TxEip7702AuthRefund,
     ] {
         params[id] = runtime[id];
     }
@@ -237,12 +199,11 @@ pub fn version(chain_id: u64, state_gas_per_byte: u16) -> Version {
     params[GasId::NewAccountState] = 120 * price;
     params[GasId::CreateState] = 120 * price;
     params[GasId::SstoreSetState] = 64 * price;
-    params[GasId::TxEip7702PerAuthState] = 23 * price;
     params[GasId::CodeDepositState] = price;
     version
 }
 
-/// Constructs the Osaka EVM with the account manager and chain precompiles.
+/// Construct the Osaka EVM and install the extension selected for this block.
 pub fn build_evm<'a>(
     chain_id: u64,
     block_env: BlockEnv<CwEvmTypes>,
@@ -251,13 +212,15 @@ pub fn build_evm<'a>(
 ) -> Evm<'a, CwEvmTypes> {
     let version = version(chain_id, block_env.ext.state_gas_per_byte);
     let config = ExecutionConfig::for_spec_and_version(ACTIVE_SPEC, version);
+    let mut precompiles = cw_precompiles(ACTIVE_SPEC, extra_precompiles);
+    let registry = cw_tx_registry(block_env.ext.extension, &mut precompiles);
     Evm::new_with_execution_config_and_ext(
         config,
         ACTIVE_SPEC,
         block_env,
-        cw_tx_registry(),
+        registry,
         db,
-        cw_precompiles(ACTIVE_SPEC, extra_precompiles),
+        precompiles,
         CwEvmExt::default(),
     )
 }
@@ -283,22 +246,167 @@ pub fn run_eip2935_system_call(
 mod tests {
     use super::*;
     use crate::{
-        CwBlockEnv, DEFAULT_CHAIN_ID, EIP2935_HISTORY_BYTECODE,
+        AA_CRYPTO_NAMESPACE, ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness, CwBlockEnv,
+        DEFAULT_CHAIN_ID, EIP2935_HISTORY_BYTECODE, KeyType, TxAaNative, TxAuthRole,
+        aa::{self, AccountMeta, KeySlotMeta},
         staking::{
             AdminValidatorPolicy, IValidatorManager as Manager, StakingPolicy as _, Submission,
             ValidatorPeer,
         },
     };
-    use alloy_consensus::{TxEip1559, transaction::Recovered};
+    use alloy_consensus::{TxEip1559, TxEip4844, TxEip7702, transaction::Recovered};
     use alloy_primitives::{TxKind, bytes, keccak256};
     use alloy_sol_types::SolCall as _;
+    use commonware_codec::Encode as _;
     use commonware_cryptography::{Signer as _, ed25519};
+    use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey};
     use commonware_utils::ordered::Map;
     use evm2::{
         bytecode::Bytecode,
         ethereum::TxEnvelope,
         evm::{AccountInfo, InMemoryDB},
+        registry::HandlerError,
     };
+
+    // The parent has already published the owner's key. Only the user call
+    // can incur new state charges in the transaction under test.
+    pub(super) fn registered(
+        db: &mut InMemoryDB,
+        sender: Address,
+    ) -> impl Fn(TxEip1559) -> Recovered<CwTxEnvelope> + use<> {
+        let key = PrivateKey::<FnDsa512>::from_seed(41);
+        let blob = aa::encode_key_blob(KeyType::FnDsa512Draft, &key.public_key().encode()).unwrap();
+        let id = aa::key_blob_id(&blob);
+        db.cache.contracts.insert(id, Bytecode::new_legacy(blob));
+        let meta = AccountMeta {
+            aa_enabled: true,
+            threshold: 1,
+            active_full_count: 1,
+            active_full_weight: 1,
+            unrestricted_weight: 1,
+            next_slot: 2,
+        };
+        let owner = KeySlotMeta {
+            active: true,
+            role: TxAuthRole::FullAccess,
+            key_type: KeyType::FnDsa512Draft,
+            weight: 1,
+            valid_after: 0,
+            valid_until: 0,
+            selector_count: 0,
+        };
+        db.insert_account_info(
+            &ACCOUNT_MANAGER_ADDRESS,
+            AccountInfo::default().with_nonce(1),
+        );
+        for (slot, value) in [
+            (aa::slot_account_meta(sender), meta.encode_word()),
+            (aa::slot_key_meta(sender, 1), owner.encode_word()),
+            (aa::slot_key_id(sender, 1), U256::from_be_bytes(id.0)),
+            (aa::slot_active_key_id(sender, id), U256::ONE),
+            (aa::slot_key_blob_registered(id), U256::ONE),
+        ] {
+            db.insert_account_storage(&ACCOUNT_MANAGER_ADDRESS, &slot, &value);
+        }
+
+        // Sign the full call, including the nonce, gas limit and declared reads.
+        move |call| {
+            let mut tx = TxAaNative {
+                chain_id: call.chain_id,
+                sender,
+                auth_mode: AaAuthMode::Registered as u8,
+                nonce_key: 0,
+                nonce: call.nonce,
+                max_priority_fee_per_gas: call.max_priority_fee_per_gas,
+                max_fee_per_gas: call.max_fee_per_gas,
+                gas_limit: call.gas_limit,
+                to: call.to,
+                value: call.value,
+                data: call.input,
+                access_list: call.access_list,
+                access_mode: 0,
+                bootstrap_spec: Bytes::new(),
+                signers: vec![AaSignerWitness {
+                    key_slot: 1,
+                    signature: Bytes::new(),
+                }],
+            };
+            let sig = key.sign(AA_CRYPTO_NAMESPACE, tx.signing_digest().as_slice());
+            tx.signers[0].signature = Bytes::copy_from_slice(&sig.encode());
+            Recovered::new_unchecked(tx.into(), sender)
+        }
+    }
+
+    #[test]
+    fn recovered_ethereum_senders_cannot_authorize_transactions() {
+        let mut evm = build_evm(
+            DEFAULT_CHAIN_ID,
+            BlockEnv::<CwEvmTypes>::default(),
+            InMemoryDB::default(),
+            [],
+        );
+
+        // A sender supplied outside the decoder still needs a registered handler.
+        let envelopes = [
+            TxEnvelope::Legacy(Default::default()),
+            TxEnvelope::Eip2930(Default::default()),
+            TxEnvelope::Eip1559(Default::default()),
+            TxEnvelope::Eip4844(TxEip4844::default().into()),
+            TxEnvelope::from(TxEip7702::default()),
+        ];
+        for (ty, envelope) in (0..=4).zip(envelopes) {
+            let tx = Recovered::new_unchecked(envelope.into(), Address::repeat_byte(9));
+            assert!(!evm.registry().contains(ty));
+            assert!(matches!(
+                evm.validate_tx(&tx),
+                Err(HandlerError::UnsupportedTransactionType(id)) if id == ty
+            ));
+            assert!(matches!(
+                evm.transact(&tx),
+                Err(HandlerError::UnsupportedTransactionType(id)) if id == ty
+            ));
+        }
+    }
+
+    #[test]
+    fn standard_precompiles_exclude_curve_operations() {
+        for extension in [None, Some(crate::NATIVE_AA)] {
+            for price in [0, STATE_GAS_PER_BYTE] {
+                let block = BlockEnv::<CwEvmTypes> {
+                    ext: CwBlockEnv {
+                        state_gas_per_byte: price,
+                        extension,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut evm = build_evm(DEFAULT_CHAIN_ID, block, InMemoryDB::default(), []);
+                assert!(!evm.feature(EvmFeatures::EIP7702));
+
+                // Account for every installed address, including those above 0xff.
+                let mut allowed = [2, 3, 4, 5, 9].map(Address::with_last_byte).to_vec();
+                if extension.is_some() {
+                    allowed.extend([
+                        ACCOUNT_MANAGER_ADDRESS,
+                        crate::FNDSA512_VERIFY_ADDRESS,
+                        crate::MLDSA65_VERIFY_ADDRESS,
+                    ]);
+                }
+                let mut actual = evm.precompiles().addresses();
+                actual.sort_unstable();
+                assert_eq!(actual, allowed);
+
+                // Empty input would return one from the BN254 pairing check.
+                // Calling the vacant address returns no data. Identity still echoes.
+                for (id, data) in [(8, Bytes::new()), (4, bytes!("010203"))] {
+                    let tx = SystemTx::new(Address::with_last_byte(id), data.clone());
+                    let result = evm.system_call(tx).unwrap().commit();
+                    assert!(result.is_success());
+                    assert_eq!(result.output, data);
+                }
+            }
+        }
+    }
 
     #[test]
     fn state_pricing_charges_growth_and_rolls_back_reverted_slots() {
@@ -329,12 +437,13 @@ mod tests {
             }
             let block = BlockEnv::<CwEvmTypes> {
                 ext: CwBlockEnv {
-                    epoch: 0,
                     state_gas_per_byte: price,
+                    ..Default::default()
                 },
                 gas_limit: U256::from(30_000_000),
                 ..Default::default()
             };
+            let sign = registered(&mut db, owner);
             let mut evm = build_evm(DEFAULT_CHAIN_ID, block, db, []);
             let mut run = |nonce, to, value, input, gas_limit| {
                 let tx = TxEip1559 {
@@ -347,11 +456,7 @@ mod tests {
                     max_fee_per_gas: 2_000_000_000,
                     ..Default::default()
                 };
-                let tx = Recovered::new_unchecked(
-                    CwTxEnvelope::Ethereum(TxEnvelope::Eip1559(tx)),
-                    owner,
-                );
-                evm.transact(&tx).unwrap().commit()
+                evm.transact(&sign(tx)).unwrap().commit()
             };
 
             // An existing account or slot incurs no second creation charge.
@@ -384,7 +489,7 @@ mod tests {
 
             // A valid transfer can run out of gas before it creates a recipient.
             let target = Address::repeat_byte(45);
-            let low = run(6, TxKind::Call(target), U256::ONE, Bytes::new(), BASE_GAS);
+            let low = run(6, TxKind::Call(target), U256::ONE, Bytes::new(), 80_000);
             assert_eq!(low.is_success(), price == 0);
             assert_eq!(
                 evm.read_account_info(&target).unwrap().is_some(),

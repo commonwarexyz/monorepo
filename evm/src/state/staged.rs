@@ -359,9 +359,12 @@ fn writes<K: Hash + Eq, V, D>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{EvmDatabases, db_configs};
+    use crate::state::{EvmDatabases, GenesisAccount, db_configs, merge_genesis_and_diff};
+    use alloy_primitives::{bytes, keccak256};
     use commonware_glue::stateful::db::{DatabaseSet, Merkleized as _};
-    use commonware_runtime::{Runner as _, buffer::paged::CacheRef, deterministic};
+    use commonware_runtime::{
+        Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    };
     use commonware_utils::{NZU16, NZUsize};
     use evm2::evm::DatabaseRef as _;
 
@@ -378,6 +381,124 @@ mod tests {
             .map(|(address, slot)| storage_db_key(address, slot))
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn identical_code_is_stored_once_per_branch_across_restart() {
+        deterministic::Runner::default().start(|context| async move {
+            let config = || {
+                let cache = CacheRef::new(NZU16!(4096), NZUsize!(64));
+                db_configs::<deterministic::Context, _>("code", cache, Sequential)
+            };
+            let commit = |batch: Commit<deterministic::Context, Sequential>, diff| async move {
+                Box::pin(batch.commit(diff, &Sequential)).await.unwrap()
+            };
+            let db = Databases::init(context.child("initial"), config(), None).await;
+            let [a, b, c, d, e, f] = [1, 2, 3, 4, 5, 6].map(Address::repeat_byte);
+            let runtime = bytes!("602a5f5260205ff3");
+            let hash = keccak256(&runtime);
+            let record = AccountRecord {
+                nonce: 1,
+                code_hash: hash,
+                ..Default::default()
+            };
+            let deploy = |address| {
+                StateDiff::from_maps(
+                    [(address, Some(record))].into(),
+                    Default::default(),
+                    [(hash, runtime.clone())].into(),
+                    Default::default(),
+                )
+            };
+
+            // Two genesis contracts and the first deployment share one Set.
+            //
+            //   initial --+-- A, B, C --> empty --> D
+            //             +-- D
+            let genesis = GenesisAccount {
+                nonce: 1,
+                code: runtime.clone(),
+                ..Default::default()
+            };
+            let diff =
+                merge_genesis_and_diff(&[(a, genesis.clone()), (b, genesis)].into(), &deploy(c));
+            assert_eq!(diff.code.len(), 1);
+            let initial = db.committed_targets().await.2;
+            let batches = Databases::new_batches(&db.readers()).await.unwrap();
+            let (first, _) = commit(Commit::Changed(batches), diff).await;
+            assert_eq!(first.2.target().range.end(), initial.range.end() + 2);
+
+            // A sibling with no copy in its ancestry needs its own Set.
+            let sibling = Databases::new_batches(&db.readers()).await.unwrap();
+            let (sibling, _) = commit(Commit::Changed(sibling), deploy(d)).await;
+            assert_eq!(sibling.2.target(), first.2.target());
+            drop(sibling);
+
+            // An unapplied grandparent supplies the shared code. The next
+            // account still appears in the diff, but only the Commit is added.
+            let gap = Commit::Changed(Databases::fork_batches(&first));
+            let (gap, _) = commit(gap, StateDiff::default()).await;
+            let empty = Databases::fork_batches(&gap)
+                .2
+                .merkleize()
+                .await
+                .unwrap()
+                .target();
+            let staged = StagedState::stage(
+                Databases::fork_batches(&gap),
+                vec![a, b, c, d],
+                vec![],
+                PreloadedDb::default(),
+                &Sequential,
+            )
+            .await
+            .unwrap();
+            for address in [a, b, c] {
+                assert_eq!(staged.snapshot().accounts[&address], Some(record));
+            }
+            assert_eq!(staged.snapshot().codes.len(), 1);
+            let (again, exported) = commit(Commit::Loaded(staged), deploy(d)).await;
+            assert_eq!(again.2.target(), empty);
+            assert_eq!(exported, deploy(d));
+
+            // Rebuild the index from the durable target with an empty page cache.
+            let db = db.apply(first).await.apply(gap).await.apply(again).await;
+            let targets = db.committed_targets().await;
+            let (db, snapshots, sync) = db.finalize().await;
+            assert!(sync.durable().await);
+            drop((db, snapshots));
+            let db = Databases::init(context.child("reopen"), config(), Some(targets)).await;
+            let batches = Databases::new_batches(&db.readers()).await.unwrap();
+            assert_eq!(batches.0.get(&account_key(d)).await.unwrap(), Some(record));
+            let code = batches.2.get(&code_hash_key(hash)).await.unwrap().unwrap();
+            assert_eq!(code.0, runtime);
+
+            // A mixed batch adds only the new runtime and the block's Commit.
+            let other = bytes!("602b5f5260205ff3");
+            let new_hash = keccak256(&other);
+            let fresh = AccountRecord {
+                code_hash: new_hash,
+                ..record
+            };
+            let diff = StateDiff::from_maps(
+                [(e, Some(record)), (f, Some(fresh))].into(),
+                Default::default(),
+                [(hash, runtime), (new_hash, other.clone())].into(),
+                Default::default(),
+            );
+            let reference = Databases::new_batches(&db.readers())
+                .await
+                .unwrap()
+                .2
+                .set(code_hash_key(new_hash), CodeBytes::new(other).unwrap())
+                .merkleize()
+                .await
+                .unwrap();
+            let (mixed, exported) = commit(Commit::Changed(batches), diff).await;
+            assert_eq!(mixed.2.target(), reference.target());
+            assert_eq!(mixed.2.target().range.end(), empty.range.end() + 2);
+            assert_eq!(exported.code.len(), 2);
+        });
     }
 
     #[test]

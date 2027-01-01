@@ -8,7 +8,7 @@
 
 use crate::{
     ACCOUNT_MANAGER_ADDRESS, CwEvmTypes, KEY_BLOB_TSTORE_ADDR, TxAuthRole,
-    aa::crypto::{KeyType, encode_key_blob, key_blob_id},
+    aa::crypto::{KeyType, key_blob_id},
 };
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use evm2::{
@@ -23,19 +23,15 @@ pub const MAX_FUNCTION_CALL_SELECTORS: usize = 8;
 /// Largest slot index representable by the account manager ABI.
 pub const MAX_KEY_SLOT: u16 = u16::MAX;
 
-/// An untouched Ethereum account has one owner at slot zero. Its first
-/// edit stores the signer set. A PQ bootstrap installs its own set instead.
+/// Bootstrap installs the first signer set. A zero word denotes an unopened account.
 ///
 /// ```text
 /// bits   0..15      16..31       32..47        48..63      64..79
 ///        threshold  owner count  total weight  next slot   unrestricted weight
 /// ```
-///
-/// A zero word denotes the implicit Ethereum signer. Every stored set has
-/// a positive threshold, even after replacing or revoking slot zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccountMeta {
-    /// Whether the owner set is explicit.
+    /// Whether bootstrap has installed the owner set.
     pub aa_enabled: bool,
     /// Minimum weight required for full access.
     pub threshold: u16,
@@ -45,7 +41,7 @@ pub struct AccountMeta {
     pub active_full_weight: u16,
     /// Full-access weight available without a time restriction.
     pub unrestricted_weight: u16,
-    /// Next unused slot. Slot zero starts with the original Ethereum owner.
+    /// Next unused signing slot. Allocation starts at one.
     pub next_slot: u16,
 }
 
@@ -53,10 +49,10 @@ impl Default for AccountMeta {
     fn default() -> Self {
         Self {
             aa_enabled: false,
-            threshold: 1,
-            active_full_count: 1,
-            active_full_weight: 1,
-            unrestricted_weight: 1,
+            threshold: 0,
+            active_full_count: 0,
+            active_full_weight: 0,
+            unrestricted_weight: 0,
             next_slot: 1,
         }
     }
@@ -75,7 +71,7 @@ impl AccountMeta {
         U256::from_limbs([lo, u64::from(self.unrestricted_weight), 0, 0])
     }
 
-    /// Reads the stored signer set or the implicit Ethereum default.
+    /// Reads the stored signer set or the unopened configuration.
     pub fn decode_word(word: U256) -> Self {
         if word.is_zero() {
             return Self::default();
@@ -100,6 +96,8 @@ impl AccountMeta {
 }
 
 /// Per-slot key metadata packed into a single 256-bit storage word.
+///
+/// The zero word denotes an empty slot. Algorithm tag zero denotes FN-DSA-512.
 ///
 /// Layout (LSB -> MSB):
 /// - bit `0`: `active`
@@ -128,16 +126,6 @@ pub struct KeySlotMeta {
 }
 
 impl KeySlotMeta {
-    pub(super) const DEFAULT_OWNER: Self = Self {
-        active: true,
-        role: TxAuthRole::FullAccess,
-        key_type: KeyType::Secp256k1,
-        weight: 1,
-        valid_after: 0,
-        valid_until: 0,
-        selector_count: 0,
-    };
-
     /// Packs into a single 256-bit storage word.
     pub fn encode_word(self) -> U256 {
         let mut lo: u128 = 0;
@@ -276,7 +264,7 @@ pub fn slot_nonce_2d(account: Address, nonce_key: u16) -> U256 {
     slot_hash(b"aa:n2d", account, nonce_key)
 }
 
-/// Reverse index from a key to its unique live slot plus one. Zero means absent.
+/// Storage location of the key's signing slot. Zero means the key is inactive.
 pub fn slot_active_key_id(account: Address, key_id: B256) -> U256 {
     let mut buf = Vec::with_capacity(7 + 20 + 32);
     buf.extend_from_slice(b"aa:kact");
@@ -338,50 +326,9 @@ pub fn write_account_meta(
     put(evm, slot, meta.encode_word())
 }
 
-/// Ethereum signatures identify the signer by its recovered address.
-pub(super) fn ethereum_key(account: Address) -> Bytes {
-    encode_key_blob(KeyType::Secp256k1, account.as_slice())
-        .expect("an Ethereum address is a canonical secp256k1 key")
-}
-
-/// Reverse lookup word for an Ethereum signer, including a re-enrolled owner.
-pub fn slot_ethereum_signer(account: Address) -> U256 {
-    slot_active_key_id(account, key_blob_id(&ethereum_key(account)))
-}
-
-/// Zero is absent. Each live reverse lookup stores the slot plus one.
+/// Returns the signing slot for a nonzero, 16-bit reverse index entry.
 pub fn active_slot(word: U256) -> Option<u16> {
-    word.checked_sub(U256::ONE)
-        .and_then(|index| u16::try_from(index).ok())
-}
-
-/// Returns the recovered signer's permissions only if it can act alone.
-/// The owner may add the key back in any slot after revoking it.
-pub(crate) fn ethereum_signer(
-    evm: &mut Evm<'_, CwEvmTypes>,
-    account: Address,
-) -> DbResult<Option<KeySlotMeta>> {
-    let meta = read_account_meta(evm, account)?;
-    if !meta.aa_enabled {
-        return Ok(Some(KeySlotMeta::DEFAULT_OWNER));
-    }
-
-    let id = key_blob_id(&ethereum_key(account));
-    let Some(slot) = read_active_slot(evm, account, id)? else {
-        return Ok(None);
-    };
-    let time = evm.block().timestamp.to::<u64>();
-    Ok(read_key_meta(evm, account, slot)?.filter(|key| {
-        key.role == TxAuthRole::FullAccess
-            && key.key_type == KeyType::Secp256k1
-            && key.weight >= meta.threshold
-            && key.is_valid_at(time)
-    }))
-}
-
-/// A temporary signing permission cannot create a lasting delegation.
-pub(super) fn can_delegate(evm: &mut Evm<'_, CwEvmTypes>, account: Address) -> DbResult<bool> {
-    Ok(ethereum_signer(evm, account)?.is_some_and(|key| key.valid_until == 0))
+    u16::try_from(word).ok().filter(|&slot| slot != 0)
 }
 
 pub(super) fn read_active_slot(
@@ -404,11 +351,7 @@ pub(super) fn write_active_slot(
     index: Option<u16>,
 ) -> DbResult<()> {
     let slot = slot_active_key_id(account, key_id);
-    put(
-        evm,
-        slot,
-        index.map_or(U256::ZERO, |i| U256::from(i) + U256::ONE),
-    )
+    put(evm, slot, index.map_or(U256::ZERO, U256::from))
 }
 
 /// Keep the slot and its reverse lookup together on every enrollment.
@@ -424,12 +367,15 @@ pub(super) fn install_key(
     write_active_slot(evm, account, id, Some(slot))
 }
 
-/// Reads [`KeySlotMeta`] for `(account, slot)` from `0x201` storage.
+/// Reads [`KeySlotMeta`] for a signing slot in `0x201` storage.
 pub fn read_key_meta(
     evm: &mut Evm<'_, CwEvmTypes>,
     account: Address,
     slot: u16,
 ) -> DbResult<Option<KeySlotMeta>> {
+    if slot == 0 {
+        return Ok(None);
+    }
     key_meta_at(evm, slot_key_meta(account, slot))
 }
 
@@ -641,6 +587,17 @@ mod tests {
 
     #[test]
     fn account_meta_word_roundtrip() {
+        let unopened = AccountMeta {
+            aa_enabled: false,
+            threshold: 0,
+            active_full_count: 0,
+            active_full_weight: 0,
+            unrestricted_weight: 0,
+            next_slot: 1,
+        };
+        assert_eq!(AccountMeta::decode_word(U256::ZERO), unopened);
+        assert_eq!(unopened.encode_word(), U256::ZERO);
+
         let meta = AccountMeta {
             aa_enabled: true,
             threshold: 2,
@@ -649,9 +606,40 @@ mod tests {
             unrestricted_weight: 5,
             next_slot: 7,
         };
-        assert_eq!(AccountMeta::decode_word(U256::ZERO), AccountMeta::default());
-        assert_eq!(AccountMeta::default().encode_word(), U256::ZERO);
         assert_eq!(AccountMeta::decode_word(meta.encode_word()), meta);
+    }
+
+    #[test]
+    fn reverse_index_uses_the_signing_slot() {
+        assert_eq!(active_slot(U256::ZERO), None);
+        assert_eq!(active_slot(U256::ONE), Some(1));
+        assert_eq!(active_slot(U256::from(u16::MAX)), Some(u16::MAX));
+        assert_eq!(active_slot(U256::from(u16::MAX) + U256::ONE), None);
+    }
+
+    #[test]
+    fn zero_key_type_tag_is_distinct_from_empty_slot() {
+        let revoked = KeySlotMeta {
+            active: false,
+            role: TxAuthRole::FullAccess,
+            key_type: KeyType::FnDsa512Draft,
+            weight: 1,
+            valid_after: 0,
+            valid_until: 0,
+            selector_count: 0,
+        };
+        let active = KeySlotMeta {
+            active: true,
+            ..revoked
+        };
+        let revoked_word = U256::from(1u64 << 16);
+        let active_word = revoked_word | U256::ONE;
+
+        assert_eq!(KeySlotMeta::decode_word(U256::ZERO), None);
+        assert_eq!(active.encode_word(), active_word);
+        assert_eq!(KeySlotMeta::decode_word(active_word), Some(active));
+        assert_eq!(revoked.encode_word(), revoked_word);
+        assert_eq!(KeySlotMeta::decode_word(revoked_word), Some(revoked));
     }
 
     #[test]

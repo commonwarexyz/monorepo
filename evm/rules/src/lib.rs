@@ -9,6 +9,7 @@ commonware_macros::stability_scope!(ALPHA {
     pub mod evm;
     pub mod fee;
     pub mod header;
+    mod pending;
     pub mod receipt;
     pub mod staking;
     pub mod tx;
@@ -29,8 +30,6 @@ commonware_macros::stability_scope!(ALPHA {
     pub const DEFAULT_BASE_FEE: u64 = 1_000_000_000;
 
     /// Default validator manager precompile address (`0x0000...0200`).
-    ///
-    /// Placed at `0x0200` to avoid Osaka's EIP-7951 `P256VERIFY` precompile at `0x0100`.
     pub const VALIDATOR_PRECOMPILE_ADDRESS: Address =
         address!("0000000000000000000000000000000000000200");
 
@@ -51,17 +50,20 @@ commonware_macros::stability_scope!(ALPHA {
         "3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f5260205ff35b5f5ffd5b5f35611fff60014303065500"
     );
 
-    /// A nonzero genesis nonce keeps these precompiles' storage alive under EIP-161.
-    pub const BASE_SYSTEM_ACCOUNTS: [Address; 2] =
-        [VALIDATOR_PRECOMPILE_ADDRESS, ACCOUNT_MANAGER_ADDRESS];
+    /// Every chain keeps these accounts alive under EIP-161. The staking
+    /// policy supplies any additional system accounts.
+    pub const BASE_SYSTEM_ACCOUNTS: [Address; 1] = [ACCOUNT_MANAGER_ADDRESS];
 
     /// Re-exports of primary rule types.
     pub use aa::{
         AA_CRYPTO_NAMESPACE, AaAuthMode, AaError, AaSignerWitness, BootstrapKey, BootstrapSpec,
-        IAccountManager, KeyType, TxAaNative, aa_precompiles, eip1271_digest, encode_key_blob,
-         pop_digest,
+        IAccountManager, KeyType, NATIVE_AA, TxAaNative, aa_precompiles, eip1271_digest,
+        encode_key_blob, pop_digest,
     };
-    pub use evm::{CwHooks, build_evm, cw_precompiles, cw_tx_registry, run_eip2935_system_call};
+    pub use evm::{
+        CwHooks, ExtensionRegistry, build_evm, cw_precompiles, cw_tx_registry, run_eip2935_system_call,
+    };
+    pub use pending::{SigningKey, signing_key};
     pub use fee::{FeePolicy, eip1559_effective_gas_price, eip1559_next_base_fee};
     pub use header::{
         EMPTY_REQUESTS_HASH, EMPTY_WITHDRAWALS_ROOT, ExtraData, ExtraDataError, build_osaka_header,
@@ -73,7 +75,7 @@ commonware_macros::stability_scope!(ALPHA {
         StateSnapshot, StaticCommitteePolicy, Submission, ValidatorPeer,
     };
     pub use tx::{
-        CwBlockEnv, CwEvmExt, CwEvmTypes, CwTxEnvelope, CwTxResultExt, KEY_BLOB_TSTORE_ADDR, TxAuthContext,
-        TxAuthRole,
+        CustomEnvelope, CustomTransaction, CwBlockEnv, CwEvmExt, CwEvmTypes, CwTxEnvelope, CwTxResultExt,
+        Extension, KEY_BLOB_TSTORE_ADDR, NonceSlot, TxAuthContext, TxAuthRole,
     };
 });

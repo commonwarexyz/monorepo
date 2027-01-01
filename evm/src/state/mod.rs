@@ -21,7 +21,10 @@ use commonware_evm_rules::{
 };
 use commonware_glue::stateful::{
     ExecutionError,
-    db::{DatabaseSet, Reader, Single, qmdb::BatchError},
+    db::{
+        DatabaseSet, Reader, Single,
+        qmdb::{BatchError, Merkleized},
+    },
 };
 use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::{Spawner, buffer::paged::CacheRef};
@@ -235,6 +238,27 @@ where
     }
 }
 
+/// A boundary certifies the state after all its transactions. Reading the
+/// applied database alone would omit registrations in the boundary itself.
+pub(crate) struct BoundarySnapshot<'a, E: StorageContext + Spawner, S: Strategy>(
+    pub &'a Merkleized<StorageQmdb<E, S>>,
+);
+
+impl<E: StorageContext + Spawner, S: Strategy> StateSnapshot for BoundarySnapshot<'_, E, S> {
+    async fn storage(&self, address: Address, slot: U256) -> Result<U256, PolicyError> {
+        let value =
+            self.0.get(&storage_db_key(address, slot)).await.map_err(
+                |err| match map_batch_err(err) {
+                    ExecutionError::Closed => PolicyError::Closed,
+                    ExecutionError::Stale => PolicyError::Stale,
+                    ExecutionError::Fatal(cause) => PolicyError::State(cause),
+                    other => PolicyError::State(Box::new(other)),
+                },
+            )?;
+        Ok(value.as_ref().map_or(U256::ZERO, storage_value_u256))
+    }
+}
+
 /// Read policy storage from the same allocation that the genesis block commits to.
 pub struct GenesisSnapshot<'a>(pub &'a BTreeMap<Address, GenesisAccount>);
 
@@ -262,16 +286,14 @@ pub struct GenesisAccount {
     pub storage: BTreeMap<U256, U256>,
 }
 
-/// Commits to the chain ID, state pricing and initial allocation.
+/// Commits the chain ID and ordered initial allocation. The genesis state root
+/// binds this commitment to the first epoch's rules.
 pub fn compute_genesis_alloc_commitment(
     chain_id: u64,
-    state_gas_per_byte: u16,
     alloc: &BTreeMap<Address, GenesisAccount>,
 ) -> B256 {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"_COMMONWARE_EVM_GENESIS_ALLOC_V3");
+    let mut buf = Vec::from(&b"_COMMONWARE_EVM_GENESIS_ALLOC_V4"[..]);
     buf.extend_from_slice(&chain_id.to_be_bytes());
-    buf.extend_from_slice(&state_gas_per_byte.to_be_bytes());
     for (&addr, g) in alloc {
         buf.extend_from_slice(addr.as_slice());
         buf.extend_from_slice(&g.nonce.to_be_bytes());
@@ -481,20 +503,21 @@ impl PreloadedDb {
         self.storage.insert((addr, slot), value);
     }
 
-    /// Decodes raw bytes from `CodeQmdb` into an `evm2` [`Bytecode`], preserving EIP-7702
-    /// delegation designators (`0xef0100 || 20B target`) while safely wrapping `0xefaa01` PQ key
-    /// blobs and regular contract bytecode via `Bytecode::new_legacy`.
-    fn decode_stored_code(raw: Bytes) -> Bytecode {
-        if raw.len() == 23 && raw[..3] == [0xef, 0x01, 0x00] {
-            Bytecode::new_eip7702(Address::from_slice(&raw[3..23]))
-        } else {
-            Bytecode::new_legacy(raw)
-        }
+    /// Cache bytecode or a key blob by its Keccak-256 hash. Empty bytes
+    /// record an absent hash until a deployment supplies its contents.
+    pub fn insert_code(&mut self, hash: B256, raw: Bytes) {
+        self.cache_code(hash, || Bytecode::new_legacy(raw));
     }
 
-    /// Inserts bytecode or a `0xefaa01` PQ key blob into the snapshot.
-    pub fn insert_code(&mut self, hash: B256, raw: Bytes) {
-        self.codes.insert(hash, Self::decode_stored_code(raw));
+    // A deployment can fill a cached miss. Once present, the same hash
+    // reuses the decoded code and its jump table without growing the cache.
+    fn cache_code(&mut self, hash: B256, load: impl FnOnce() -> Bytecode) -> usize {
+        let code = self.codes.entry(hash).or_default();
+        if !code.is_empty() {
+            return 0;
+        }
+        *code = load();
+        code.len()
     }
 
     /// Advances an in-memory snapshot by one block.

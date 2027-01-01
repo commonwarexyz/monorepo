@@ -1,6 +1,6 @@
 //! Consensus-committed `EvmBlock` implementing Commonware's `CertifiableBlock` and `BoundedBlock`.
 
-use super::EvmError;
+use super::{EvmError, VotingCommitment};
 use crate::types::shard::ShardHash;
 use alloy_consensus::Header;
 use alloy_primitives::{B256, Bytes};
@@ -24,8 +24,8 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digest, Digestible, Hasher, keccak256};
 use commonware_cryptography_keccak::Keccak256;
-use commonware_cryptography_wots_c::consensus::EpochCommitment;
-use commonware_evm_rules::evm::{BASE_GAS, DATA_FLOOR_PER_BYTE, TX_GAS_CAP};
+pub use commonware_evm_rules::evm::MAX_TX_BYTES;
+use commonware_evm_rules::evm::{BASE_GAS, DATA_FLOOR_PER_BYTE};
 use commonware_parallel::{Sequential, Strategy};
 use commonware_storage::{merkle::mmr, qmdb::sync};
 use commonware_utils::Array;
@@ -33,11 +33,8 @@ use commonware_utils::Array;
 /// Maximum encoded Ethereum RLP header length.
 pub const MAX_HEADER_RLP_BYTES: usize = 8_192;
 
-/// The per-transaction Osaka gas cap also bounds a single raw envelope.
-pub const MAX_TX_BYTES: usize = (TX_GAS_CAP / DATA_FLOOR_PER_BYTE) as usize;
-
-/// Wire limits derived from the chain's gas budget. The header is untrusted
-/// until its gas limit agrees with this local configuration.
+/// Bounds for one gas budget. The wire decoder accepts up to the largest
+/// installed budget. Execution checks the exact budget selected by the parent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockLimits {
     gas: u64,
@@ -169,8 +166,10 @@ pub struct EvmBlock<P: Array, C: BlockFormat<P>> {
     pub context: Context<C::Commitment, P>,
     /// Parent consensus digest (for `Block::parent`).
     pub parent: keccak256::Digest,
+    /// Rules for the child, selected from this block's final state.
+    pub next_fork: B256,
     /// WOTS+C committee certified for the next epoch, or epoch zero at genesis.
-    pub voting_commitment: Option<EpochCommitment<keccak256::Digest>>,
+    pub voting_commitment: Option<VotingCommitment>,
     /// Canonical Osaka Ethereum header (`header.hash_slow()` is the Ethereum block hash).
     pub header: Header,
     /// Raw EIP-2718 encoded transactions.
@@ -209,6 +208,7 @@ impl<P: Array, C: BlockFormat<P>> EvmBlock<P, C> {
     fn write_body(&self, txs: &[impl AsRef<[u8]>], buf: &mut impl BufMut) {
         self.context.write(buf);
         self.parent.write(buf);
+        self.next_fork.0.write(buf);
         self.voting_commitment.write(buf);
         let header_rlp = self.header_rlp();
         header_rlp.as_slice().write(buf);
@@ -248,7 +248,7 @@ impl<P: Array, C: BlockFormat<P>> Digestible for EvmBlock<P, C> {
         let ids = Keccak256::hash_many(&self.transactions, strategy);
         let mut encoded = Vec::with_capacity(1024 + 33 * ids.len());
         self.write_body(&ids, &mut encoded);
-        Keccak256::hash(&[b"_COMMONWARE_EVM_BLOCK_TX_IDS_V1", &encoded])
+        Keccak256::hash(&[b"_COMMONWARE_EVM_BLOCK_TX_IDS_V2", &encoded])
     }
 }
 
@@ -277,6 +277,7 @@ impl<P: Array, C: BlockFormat<P>> EncodeSize for EvmBlock<P, C> {
         let header_rlp = self.header_rlp();
         let mut size = self.context.encode_size()
             + self.parent.encode_size()
+            + self.next_fork.0.encode_size()
             + self.voting_commitment.encode_size()
             + header_rlp.as_slice().encode_size()
             + UInt(self.transactions.len() as u32).encode_size();
@@ -302,7 +303,8 @@ impl<P: Array, C: BlockFormat<P>> Read for EvmBlock<P, C> {
         // Match the trusted budget before allocating any transaction buffers.
         let context = Context::<C::Commitment, P>::read(buf)?;
         let parent = keccak256::Digest::read(buf)?;
-        let voting_commitment = Option::<EpochCommitment<keccak256::Digest>>::read(buf)?;
+        let next_fork = B256::from(<[u8; 32]>::read(buf)?);
+        let voting_commitment = Option::<VotingCommitment>::read_cfg(buf, &((), ()))?;
         let header_bytes =
             Vec::<u8>::read_cfg(buf, &(RangeCfg::from(..=MAX_HEADER_RLP_BYTES), ()))?;
         let mut slice = header_bytes.as_slice();
@@ -312,9 +314,14 @@ impl<P: Array, C: BlockFormat<P>> Read for EvmBlock<P, C> {
             return Err(CodecError::Invalid("EvmBlock", "trailing RLP header bytes"));
         }
 
-        if header.gas_limit != limits.gas {
-            return Err(CodecError::Invalid("EvmBlock", "gas limit mismatch"));
+        if header.gas_limit > limits.gas || header.gas_limit < BASE_GAS {
+            return Err(CodecError::Invalid(
+                "EvmBlock",
+                "gas limit outside installed range",
+            ));
         }
+        let limits = BlockLimits::new(header.gas_limit)
+            .map_err(|_| CodecError::Invalid("EvmBlock", "invalid gas budget"))?;
 
         // Every entry needs a length prefix and at least one byte.
         let tx_count = u32::from(UInt::<u32>::read(buf)?) as usize;
@@ -343,6 +350,7 @@ impl<P: Array, C: BlockFormat<P>> Read for EvmBlock<P, C> {
         Ok(Self {
             context,
             parent,
+            next_fork,
             voting_commitment,
             header,
             transactions,
@@ -360,7 +368,8 @@ impl<P: Array, C: BlockFormat<P>> BoundedBlock for EvmBlock<P, C> {
         // A host may use a name larger than the voting key. Size the context
         // from its codec independently of the transaction payload budget.
         Context::<C::Commitment, P>::MAX_ENCODE_SIZE
-            + Option::<EpochCommitment<keccak256::Digest>>::MAX_ENCODE_SIZE
+            + <[u8; 32]>::MAX_ENCODE_SIZE
+            + Option::<VotingCommitment>::MAX_ENCODE_SIZE
             + MAX_HEADER_RLP_BYTES
             + limits.body
             + limits.transactions * UInt::<u32>::MAX_ENCODE_SIZE

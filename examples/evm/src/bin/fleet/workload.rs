@@ -11,7 +11,7 @@ use commonware_evm::{
     rules::{TxAaNative, eip1559_effective_gas_price},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MARKETS: usize = 4096;
 const BOOK: Address = address!("000000000000000000000000000000000000c10b");
@@ -181,7 +181,13 @@ pub enum Check {
 }
 
 impl Check {
-    pub fn applied(&mut self, block: &FinalizedBlock, opening: bool) -> u64 {
+    pub fn applied(
+        &mut self,
+        block: &FinalizedBlock,
+        opening: bool,
+        validators: &HashSet<Address>,
+        count: usize,
+    ) -> u64 {
         let (sequence, needs_fill) = match self {
             Self::Orders { .. } if opening => {
                 assert!(block.receipts.iter().all(|r| r.logs.is_empty()));
@@ -210,6 +216,9 @@ impl Check {
                     );
                     let gas = receipt.cumulative_gas_used - prior;
                     prior = receipt.cumulative_gas_used;
+                    if validators.contains(&tx.sender) {
+                        continue;
+                    }
                     touched.entry(tx.sender).or_insert(balances[&tx.sender]);
                     touched.entry(to).or_insert(balances[&to]);
                     *balances.get_mut(&tx.sender).unwrap() -=
@@ -240,10 +249,7 @@ impl Check {
                         *balance = write.balance;
                     }
                 }
-                assert_eq!(
-                    credited,
-                    Workload::Transfer.amount() * U256::from(block.transactions.len())
-                );
+                assert_eq!(credited, Workload::Transfer.amount() * U256::from(count));
                 return 0;
             }
         };
@@ -251,7 +257,10 @@ impl Check {
         // Verify the event and the final sequence number for every market written in this block.
         let mut fills = 0;
         let mut changed = vec![false; sequence.len()];
-        for receipt in &block.receipts {
+        for (sender, receipt) in block.senders.iter().zip(&block.receipts) {
+            if validators.contains(sender) {
+                continue;
+            }
             let [log] = receipt.logs.as_slice() else {
                 panic!("expected one order event")
             };
@@ -307,7 +316,7 @@ mod tests {
     fn recorded_market_can_close_without_a_fill() {
         // One buy, with no seller in the input, leaves a resting bid.
         let row = [0u32.to_le_bytes(), 1i32.to_le_bytes()].concat();
-        let activity = Activity::load(Workload::Clob, &row, 1);
+        let activity = Activity::load(Workload::Clob, &row, 1, None);
         let mut check = Workload::Clob.install(&mut BTreeMap::new(), 1, Some(&activity));
         let Check::Orders { sequence, .. } = &mut check else {
             panic!("expected an order book");

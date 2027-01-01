@@ -36,5 +36,4 @@ commonware-macros.workspace = true
 commonware-parallel = { workspace = true, features = ["std"] }
 commonware-utils = { workspace = true, features = ["std"] }
 evm2.workspace = true
-p256 = { workspace = true, features = ["ecdsa"] }
 thiserror.workspace = true

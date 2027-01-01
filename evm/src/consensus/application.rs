@@ -5,19 +5,24 @@
 mod replay;
 
 use crate::{
-    consensus::{FinalizedHeightTracker, incoming::Incoming, provider::Applied},
+    Fork,
+    consensus::{
+        Committee, FinalizedHeightTracker, incoming::Incoming, presets::Checkpoint,
+        provider::Applied,
+    },
     mempool::{Ancestors, Branch, Mempool, Queued, decode},
     metrics::EvmMetrics,
     node::{Bootstrap, EvmConfig, Genesis},
     outbox::OutboxSender,
     parallel::{BlockExecution, InputTx, Prepared, execute_staged, trie},
     state::{
-        Commit, EvmDatabases, EvmMerkleized, EvmReaders, EvmUnmerkleized, GenesisAccount, Image,
-        PreloadedDb, QmdbStateSnapshot, compute_genesis_alloc_commitment, merge_genesis_and_diff,
-        preload::Preload, preload_recent_block_hashes_from_ring,
+        BoundarySnapshot, Commit, EvmDatabases, EvmMerkleized, EvmReaders, EvmUnmerkleized,
+        GenesisAccount, Image, PreloadedDb, QmdbStateSnapshot, StorageQmdb,
+        compute_genesis_alloc_commitment, merge_genesis_and_diff, preload::Preload,
+        preload_recent_block_hashes_from_ring,
     },
     types::{
-        BlockLimits, EvmBlock, FinalizedBlock, QmdbRoots, StateDiff,
+        BlockLimits, EvmBlock, FinalizedBlock, QmdbRoots, StateDiff, VotingCommitment,
         block::{BlockFormat, Whole},
         state::{storage_db_key, storage_value_u256},
     },
@@ -29,39 +34,37 @@ use commonware_codec::{EncodeSize as _, Read};
 use commonware_consensus::{
     Handoff, Heightable as _,
     simplex::{marshal::ancestry::Ancestry, types::Context},
-    types::{Epoch, Epocher as _, FixedEpocher, Round, View},
+    types::{Epoch, Epocher as _, Height, Round, View},
 };
 use commonware_cryptography::{
     Digested, Digestible as _,
     certificate::{Roster, ScopeCfg, Verifier},
     keccak256,
 };
-use commonware_cryptography_wots_c::consensus::EpochCommitment;
 use commonware_evm_rules::{
-    ACCOUNT_MANAGER_ADDRESS, CanonicalReceipt, CwBlockEnv, CwEvmTypes, EIP2935_HISTORY_ADDRESS,
-    ExtraData, FeePolicy, PolicyError, StakingPolicy, VALIDATOR_PRECOMPILE_ADDRESS,
-    compute_receipts_root, compute_state_root, compute_transactions_root, eip1559_next_base_fee,
+    BASE_SYSTEM_ACCOUNTS, CanonicalReceipt, CwEvmTypes, EIP2935_HISTORY_ADDRESS, Extension,
+    ExtraData, FeePolicy, PolicyError, StakingPolicy, compute_receipts_root, compute_state_root,
+    compute_transactions_root, eip1559_next_base_fee,
     fee::next_base_fee,
     header::{OsakaHeaderInput, build_osaka_header},
 };
 use commonware_glue::stateful::{
     Application, ExecutionError, Finality, Input, Proposed,
-    db::{DatabaseSet, Merkleized as _},
+    db::{DatabaseSet, Merkleized as _, qmdb::Merkleized},
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Metrics, Spawner, Supervisor};
 use commonware_storage::Context as StorageContext;
 use commonware_utils::{
-    NZU64,
     channel::{mpsc, oneshot},
-    sync::{AsyncMutex, Mutex, OwnedAsyncMutexGuard},
+    sync::{AsyncMutex, Mutex, OwnedAsyncRwLockWriteGuard},
 };
 use evm2::env::BlockEnv;
 use futures::{
     FutureExt as _, StreamExt as _,
     future::{BoxFuture, MaybeDone, maybe_done},
 };
-use std::{collections::BTreeMap, num::NonZeroU64, pin::Pin, sync::Arc, time::UNIX_EPOCH};
+use std::{collections::BTreeMap, pin::Pin, sync::Arc, time::UNIX_EPOCH};
 use tracing::warn;
 
 /// Hard safety ceiling preventing timestamp saturation at `u64::MAX`.
@@ -74,6 +77,7 @@ const MAX_CACHED_OUTCOMES: usize = 64;
 pub(crate) struct ValidatorUpdate<N, Peer> {
     pub height: commonware_consensus::types::Height,
     pub peers: Bootstrap<N, Peer>,
+    pub next_fork: B256,
     pub ack: oneshot::Sender<()>,
 }
 
@@ -106,6 +110,7 @@ pub(crate) struct Executed<B> {
     round: Round,
     timestamp: u64,
     base_fee: u64,
+    next_fork: B256,
 }
 
 impl<B: Clone> FinalizedHeightTracker<B> {
@@ -115,9 +120,9 @@ impl<B: Clone> FinalizedHeightTracker<B> {
         &self,
         applied: &Applied,
         senders: &[Address],
-    ) -> Option<(B, u64, u64, Branch)> {
+    ) -> Option<(B, u64, u64, Branch, B256)> {
         let cache = self.executed.lock();
-        let height = self.get();
+        let height = applied.height;
         let mut tips: Vec<_> = cache
             .iter()
             .filter(|(_, b)| b.outcome.height > height)
@@ -174,7 +179,13 @@ impl<B: Clone> FinalizedHeightTracker<B> {
                 covered,
                 path: path.into_iter().map(Arc::downgrade).collect(),
             };
-            return Some((tip.batches.clone(), tip.timestamp, tip.base_fee, branch));
+            return Some((
+                tip.batches.clone(),
+                tip.timestamp,
+                tip.base_fee,
+                branch,
+                tip.next_fork,
+            ));
         }
         None
     }
@@ -298,11 +309,9 @@ where
     S: Strategy,
 {
     config: Arc<EvmConfig>,
-    epocher: FixedEpocher,
-    voting_commitments: Arc<[EpochCommitment<keccak256::Digest>]>,
+    voting: Option<Checkpoint<V::Name>>,
     pub(crate) genesis: Arc<Genesis<V::Name, Staking::Peer>>,
     staking: Staking,
-    fee_policy: FeePolicy,
     mempool: Arc<Mempool>,
     builder: Arc<E>,
     next: NextProposal<EvmMerkleized<E, S>>,
@@ -318,7 +327,7 @@ where
     recent_eth_hashes: Arc<Mutex<BTreeMap<u64, B256>>>,
     last_outbox_height: Arc<Mutex<Option<u64>>>,
     validator_updates: Option<mpsc::Sender<ValidatorUpdate<V::Name, Staking::Peer>>>,
-    applying: Option<OwnedAsyncMutexGuard<Option<Applied>>>,
+    applying: Option<OwnedAsyncRwLockWriteGuard<Option<Applied>>>,
     _marker: std::marker::PhantomData<(E, V, F)>,
 }
 
@@ -333,11 +342,9 @@ where
     fn clone(&self) -> Self {
         Self {
             config: Arc::clone(&self.config),
-            epocher: self.epocher.clone(),
-            voting_commitments: self.voting_commitments.clone(),
+            voting: self.voting,
             genesis: Arc::clone(&self.genesis),
             staking: self.staking.clone(),
-            fee_policy: self.fee_policy,
             mempool: Arc::clone(&self.mempool),
             builder: Arc::clone(&self.builder),
             next: Arc::clone(&self.next),
@@ -370,10 +377,9 @@ where
     pub(crate) fn new(
         builder: E,
         config: EvmConfig,
-        voting_commitments: Arc<[EpochCommitment<keccak256::Digest>]>,
+        voting: Option<Checkpoint<V::Name>>,
         genesis: Genesis<V::Name, Staking::Peer>,
         staking: Staking,
-        fee_policy: FeePolicy,
         mempool: Arc<Mempool>,
         outbox: OutboxSender,
         finalized_height: FinalizedHeightTracker<EvmMerkleized<E, S>>,
@@ -381,15 +387,11 @@ where
         strategy: S,
         shared: S,
     ) -> Self {
-        let epoch_len = NonZeroU64::new(config.blocks_per_epoch).unwrap_or(NZU64!(u64::MAX));
-        let epocher = FixedEpocher::new(epoch_len);
         Self {
             config: Arc::new(config),
-            epocher,
-            voting_commitments,
+            voting,
             genesis: Arc::new(genesis),
             staking,
-            fee_policy,
             mempool,
             builder: Arc::new(builder),
             next: Arc::default(),
@@ -420,22 +422,76 @@ where
         &self.staking
     }
 
-    fn voting_commitment(&self, height: u64) -> Option<EpochCommitment<keccak256::Digest>> {
-        let height = commonware_consensus::types::Height::new(height.checked_add(1)?);
-        let next = self.epocher.containing(height)?;
-        if next.first() != height {
-            return None;
+    // The parent has already passed execution or is a certified sync anchor.
+    // A missing local implementation cannot make a certified parent invalid.
+    fn rules(&self, height: u64, epoch: Epoch, id: B256) -> Result<Fork, ExecutionError> {
+        let info = self.config.forks.containing(Height::new(height));
+        if !info.is_some_and(|info| info.epoch() == epoch) {
+            return Err(ExecutionError::Invalid(
+                "height outside consensus epoch".into(),
+            ));
         }
-        self.voting_commitments
-            .get(usize::try_from(next.epoch().get()).ok()?)
-            .copied()
+        self.config.forks.resolve(epoch.get(), id).map_err(|error| {
+            tracing::error!(%error, "cannot execute the active protocol revision");
+            ExecutionError::Closed
+        })
+    }
+
+    // The final transaction can change both the rules and the voting keys.
+    //
+    //   last block of e --> seal storage --> resolve e+1 --> bind to header and proposal
+    //                            ^
+    //   applied state -----------|  may still be several blocks behind
+    async fn child_rules(
+        &self,
+        height: u64,
+        current: B256,
+        storage: &Merkleized<StorageQmdb<E, S>>,
+    ) -> Result<(B256, Option<VotingCommitment>), ExecutionError> {
+        let Some(child) = height.checked_add(1).map(Height::new) else {
+            return Ok((current, None));
+        };
+        let Some(next) = self
+            .config
+            .forks
+            .containing(child)
+            .filter(|info| info.first() == child)
+        else {
+            return Ok((current, None));
+        };
+
+        // Both decisions read the same speculative branch.
+        let snapshot = BoundarySnapshot(storage);
+        let epoch = next.epoch();
+        let policy_error = |err| match err {
+            PolicyError::Closed => ExecutionError::Closed,
+            PolicyError::Stale => ExecutionError::Stale,
+            PolicyError::State(cause) => ExecutionError::Fatal(cause),
+            other => ExecutionError::Invalid(other.to_string()),
+        };
+        let id = self
+            .config
+            .forks
+            .active(epoch.get(), &self.staking, &snapshot)
+            .await
+            .map_err(policy_error)?;
+        let Some(checkpoint) = self.voting else {
+            return Ok((id, None));
+        };
+        let validators = self
+            .staking
+            .validators(epoch.get(), &snapshot)
+            .await
+            .map_err(policy_error)?;
+        let committee = Committee::from_peers::<Staking>(self.config.chain_id, epoch, &validators);
+        let votes = checkpoint(&committee).map_err(|e| ExecutionError::Invalid(e.to_string()))?;
+        Ok((id, Some(votes)))
     }
 
     fn insert_cached_outcome(
         &self,
         digest: keccak256::Digest,
-        header: &alloy_consensus::Header,
-        round: Round,
+        block: &EvmBlock<V::Name, F>,
         batches: &EvmMerkleized<E, S>,
         outcome: CachedOutcome,
     ) {
@@ -457,9 +513,11 @@ where
             Executed {
                 outcome: Arc::new(outcome),
                 batches: batches.clone(),
-                round,
-                timestamp: header.timestamp,
-                base_fee: eip1559_next_base_fee(header, self.config.min_base_fee),
+                round: block.context.round,
+                timestamp: block.header.timestamp,
+                // Admission applies the child's price floor after resolving the revision.
+                base_fee: eip1559_next_base_fee(&block.header, 0),
+                next_fork: block.next_fork,
             },
         );
     }
@@ -483,15 +541,14 @@ where
         }
     }
 
-    /// Decode once for staging, conflict detection and execution. Only locally
-    /// checked Ethereum envelopes may reuse a recovered address.
+    /// Decode once for staging, conflict detection and execution.
     fn input(
         chain_id: u64,
         raw: &Bytes,
-        approved: Option<Address>,
         hint: Option<B256>,
+        extension: Option<Extension>,
     ) -> Result<InputTx, ExecutionError> {
-        let (tx, sender) = decode(raw, chain_id, approved)
+        let (tx, sender) = decode(raw, chain_id, extension)
             .map_err(|err| ExecutionError::Invalid(err.to_string()))?;
         Ok(InputTx {
             raw: raw.clone(),
@@ -501,49 +558,46 @@ where
         })
     }
 
-    fn system_reads(&self, height: u64, beneficiary: Address) -> Preload {
+    fn system_reads(&self, height: u64, beneficiary: Address, fees: FeePolicy) -> Preload {
         // System calls and fee settlement use the same parent as every worker.
         let mut keys = Preload::default();
-        keys.accounts.extend([
-            EIP2935_HISTORY_ADDRESS,
-            VALIDATOR_PRECOMPILE_ADDRESS,
-            ACCOUNT_MANAGER_ADDRESS,
-        ]);
+        keys.accounts.push(EIP2935_HISTORY_ADDRESS);
+        keys.accounts.extend(BASE_SYSTEM_ACCOUNTS);
         keys.storage
             .push((EIP2935_HISTORY_ADDRESS, U256::from((height - 1) % 8191)));
-        keys.accounts
-            .extend(self.fee_policy.tip_recipient(beneficiary));
+        keys.accounts.extend(fees.tip_recipient(beneficiary));
         keys.accounts.extend(self.staking.system_accounts());
         keys
     }
 
-    // Admission can accept a relayer's sender. Recover it from the original
-    // envelope before proposing and retire rejected entries at finality.
+    // A different revision must decode the original bytes before use.
     fn decode_candidates(
         chain_id: u64,
-        entries: &[Arc<Queued>],
+        selected: (Vec<Arc<Queued>>, Vec<B256>),
+        fork: Fork,
         strategy: &impl Strategy,
     ) -> (Vec<InputTx>, Vec<B256>) {
-        strategy.map_partition_collect_vec(entries, |entry| {
+        let (entries, mut rejected) = selected;
+        let id = fork.id();
+        let (inputs, malformed) = strategy.map_partition_collect_vec(&entries, |entry| {
             let tx = &entry.tx;
-            let input = match &entry.recovered {
-                Some(recovered) if recovered.inner().chain_id() == Some(chain_id) => {
+            let input = match entry.decoded(id) {
+                Some((recovered, verified)) if recovered.inner().chain_id() == Some(chain_id) => {
                     Some(InputTx {
                         raw: tx.raw.clone(),
-                        tx: Arc::clone(recovered),
-                        hint: tx.wots_key_id,
-                        verified: entry.verified.clone(),
+                        tx: recovered,
+                        hint: tx.authorization_hint,
+                        verified,
                     })
                 }
-                _ => {
-                    let approved = (!tx.relayed_sender).then_some(tx.sender);
-                    Self::input(chain_id, &tx.raw, approved, tx.wots_key_id)
-                        .ok()
-                        .filter(|input| input.tx.signer() == tx.sender)
-                }
+                _ => Self::input(chain_id, &tx.raw, tx.authorization_hint, fork.extension)
+                    .ok()
+                    .filter(|input| tx.matches_decoded(&input.tx)),
             };
             (tx.hash, input)
-        })
+        });
+        rejected.extend(malformed);
+        (inputs, rejected)
     }
 
     fn set_parent(&self, parent: keccak256::Digest, worker: BoxFuture<'static, Ready>) {
@@ -686,6 +740,7 @@ where
 
     fn block_env(
         &self,
+        fork: Fork,
         height: u64,
         timestamp: u64,
         base_fee: u64,
@@ -695,13 +750,10 @@ where
         BlockEnv::<CwEvmTypes> {
             number: U256::from(height),
             timestamp: U256::from(timestamp),
-            gas_limit: U256::from(self.config.block_gas_limit),
+            gas_limit: U256::from(fork.block_gas_limit),
             basefee: U256::from(base_fee),
             beneficiary,
-            ext: CwBlockEnv {
-                epoch,
-                state_gas_per_byte: self.config.state_gas_per_byte,
-            },
+            ext: fork.environment(epoch),
             ..Default::default()
         }
     }
@@ -721,6 +773,7 @@ where
         let header = &child.header;
         let limits = BlockLimits::new(parent.gas_limit.to()).ok()?;
         if child.transactions.is_empty()
+            || child.context.round.epoch().get() != parent.ext.epoch
             || header.number != parent.number.to::<u64>().checked_add(1)?
             || header.gas_limit != limits.gas()
             || !limits.fits(&child.transactions)
@@ -733,15 +786,12 @@ where
             gas_limit: parent.gas_limit,
             basefee: U256::from(header.base_fee_per_gas?),
             beneficiary: header.beneficiary,
-            ext: CwBlockEnv {
-                epoch: child.context.round.epoch().get(),
-                state_gas_per_byte: parent.ext.state_gas_per_byte,
-            },
+            ext: parent.ext,
             ..Default::default()
         };
         let inputs = strategy
             .try_map_collect_vec(&child.transactions, |raw| {
-                Self::input(chain, raw, None, None)
+                Self::input(chain, raw, None, block.ext.extension)
             })
             .ok()?;
         let prepared = Prepared::run(
@@ -803,6 +853,7 @@ where
         ancestors: Ancestors,
         limits: BlockLimits,
         base_fee: u64,
+        fork: Fork,
     ) -> impl Future<Output = (Vec<InputTx>, Vec<B256>)> + Send + 'static + use<E, V, Staking, S, F>
     {
         let pool = Arc::clone(&self.mempool);
@@ -810,7 +861,7 @@ where
         self.strategy
             .spawn(pool.status().0 as usize, move |strategy| {
                 let entries = pool.select_after(&strategy, &ancestors, limits, base_fee);
-                Self::decode_candidates(chain, &entries, &strategy)
+                Self::decode_candidates(chain, entries, fork, &strategy)
             })
     }
 
@@ -910,10 +961,10 @@ where
         let height = block.number.to::<u64>();
         let mut block_hashes = self.recent_hashes_map();
         block_hashes.insert(height - 1, parent);
-        let mut keys = self.system_reads(height, block.beneficiary);
+        let mut keys = self.system_reads(height, block.beneficiary, block.ext.fee_policy);
         let genesis = Arc::clone(&self.genesis);
         let chain = self.config.chain_id;
-        let fees = self.fee_policy;
+        let fees = block.ext.fee_policy;
         let staking = self.staking.clone();
         let strategy = self.strategy.clone();
         let signatures = self.shared.clone();
@@ -1085,15 +1136,15 @@ where
     async fn genesis(&mut self) -> Self::Block {
         let (acc_target, stor_target, code_target) =
             <EvmDatabases<E, S> as DatabaseSet<E>>::initial_sync_targets();
-        let genesis_alloc_root = compute_genesis_alloc_commitment(
-            self.config.chain_id,
-            self.config.state_gas_per_byte,
-            &self.genesis.alloc,
-        );
+        let fork = self.config.forks.genesis();
+        let next_fork = fork.id();
+        let genesis_alloc_root =
+            compute_genesis_alloc_commitment(self.config.chain_id, &self.genesis.alloc);
         let state_root = compute_state_root(
             genesis_alloc_root,
             B256::from_slice(stor_target.root.as_ref()),
             B256::from_slice(code_target.root.as_ref()),
+            next_fork,
         );
         let header = build_osaka_header(OsakaHeaderInput {
             parent_hash: B256::ZERO,
@@ -1105,10 +1156,10 @@ where
             receipts_root: compute_receipts_root(&[]).1,
             logs_bloom: alloy_primitives::Bloom::ZERO,
             number: 0,
-            gas_limit: self.config.block_gas_limit,
+            gas_limit: fork.block_gas_limit,
             gas_used: 0,
             timestamp: self.config.genesis_timestamp,
-            base_fee_per_gas: self.config.min_base_fee,
+            base_fee_per_gas: fork.min_base_fee,
             extra_data: ExtraData::new(0, 0),
         });
         let eth_hash = header.hash_slow();
@@ -1132,7 +1183,15 @@ where
                 ),
             },
             parent: zero_digest,
-            voting_commitment: self.voting_commitments.first().copied(),
+            next_fork,
+            voting_commitment: self.voting.map(|checkpoint| {
+                let committee = Committee::from_peers::<Staking>(
+                    self.config.chain_id,
+                    Epoch::zero(),
+                    &self.genesis.validators,
+                );
+                checkpoint(&committee).expect("validated genesis committee")
+            }),
             header,
             transactions: Vec::new(),
             accounts_root: acc_target.root,
@@ -1169,7 +1228,8 @@ where
         let parent = parent_digested.inner();
         let parent_eth_hash = parent.eth_hash();
         let height = parent.number().saturating_add(1);
-        let base_fee = eip1559_next_base_fee(&parent.header, self.config.min_base_fee);
+        let fork = self.rules(height, consensus_ctx.round.epoch(), parent.next_fork)?;
+        let base_fee = eip1559_next_base_fee(&parent.header, fork.min_base_fee);
 
         // An idle chain still advances epochs and consumes voting keys.
         // Wake on admission and sample the clock after the wait.
@@ -1209,7 +1269,7 @@ where
 
         // Reuse private work only on its own parent and the predicted
         // round. The exact block environment includes the fee and epoch.
-        let limits = BlockLimits::new(self.config.block_gas_limit)
+        let limits = BlockLimits::new(fork.block_gas_limit)
             .map_err(|err| ExecutionError::Invalid(err.to_string()))?;
         let matches = |block: &BlockEnv<CwEvmTypes>| {
             parent.context.round.epoch() == consensus_ctx.round.epoch()
@@ -1218,6 +1278,7 @@ where
                 && block.timestamp <= U256::from(timestamp)
                 && *block
                     == self.block_env(
+                        fork,
                         height,
                         block.timestamp.to(),
                         base_fee,
@@ -1238,6 +1299,7 @@ where
                     Some(p) => (p.block, p.inputs, p.rejected, Some(p.prepared)),
                     None => {
                         let block = self.block_env(
+                            fork,
                             height,
                             timestamp,
                             base_fee,
@@ -1247,8 +1309,12 @@ where
                         let entries =
                             self.mempool
                                 .select_after(&self.strategy, &ancestors, limits, base_fee);
-                        let (inputs, rejected) =
-                            Self::decode_candidates(self.config.chain_id, &entries, &self.strategy);
+                        let (inputs, rejected) = Self::decode_candidates(
+                            self.config.chain_id,
+                            entries,
+                            fork,
+                            &self.strategy,
+                        );
                         (block, inputs, rejected, None)
                     }
                 };
@@ -1286,11 +1352,12 @@ where
         // The child starts once these writes and its selection are ready.
         // New bids join the following selection.
         let next = height.checked_add(1).filter(|&next| {
-            self.config.term_length > 1
+            fork.term_length > 1
                 && !transactions.is_empty()
                 && self.mempool.status().0 > transactions.len() as u64
                 && self
-                    .epocher
+                    .config
+                    .forks
                     .containing(commonware_consensus::types::Height::new(next))
                     .is_some_and(|info| info.epoch() == consensus_ctx.round.epoch())
         });
@@ -1299,19 +1366,15 @@ where
             ancestors
                 .rejected
                 .extend(output.rejected_hashes.iter().copied());
-            let fee = next_base_fee(
-                base_fee,
-                self.config.block_gas_limit,
-                gas_used,
-                self.config.min_base_fee,
-            );
-            let selection = self.select_next(ancestors, limits, fee);
+            let fee = next_base_fee(base_fee, fork.block_gas_limit, gas_used, fork.min_base_fee);
+            let selection = self.select_next(ancestors, limits, fee, fork);
             let clock = env
                 .current()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
             let block_env = self.block_env(
+                fork,
                 next,
                 clock.max(timestamp).min(MAX_VALID_TIMESTAMP),
                 fee,
@@ -1342,10 +1405,13 @@ where
         let storage_target = stor_m.target();
         let code_target = code_m.target();
 
+        let (next_fork, voting_commitment) =
+            self.child_rules(height, parent.next_fork, &stor_m).await?;
         let state_root = compute_state_root(
             B256::from_slice(accounts_root.as_ref()),
             B256::from_slice(storage_root.as_ref()),
             B256::from_slice(code_target.root.as_ref()),
+            next_fork,
         );
         let (receipts, logs_bloom, receipts_root) = receipts_done(trie).await?;
 
@@ -1357,7 +1423,7 @@ where
             receipts_root,
             logs_bloom,
             number: height,
-            gas_limit: self.config.block_gas_limit,
+            gas_limit: fork.block_gas_limit,
             gas_used,
             timestamp,
             base_fee_per_gas: base_fee,
@@ -1367,7 +1433,8 @@ where
         let block = EvmBlock {
             context: consensus_ctx,
             parent: parent_digest,
-            voting_commitment: self.voting_commitment(height),
+            next_fork,
+            voting_commitment,
             header,
             transactions,
             accounts_root,
@@ -1381,8 +1448,7 @@ where
         let merkleized = (acc_m, stor_m, code_m);
         self.insert_cached_outcome(
             digest,
-            &block.inner().header,
-            block.inner().context.round,
+            block.inner(),
             &merkleized,
             CachedOutcome {
                 parent: parent_digest,
@@ -1427,11 +1493,11 @@ where
                 "non-contiguous block height".into(),
             ));
         }
-        if block.voting_commitment != self.voting_commitment(expected_height) {
-            return Err(ExecutionError::Invalid(
-                "unexpected voting commitment".into(),
-            ));
-        }
+        let fork = self.rules(
+            expected_height,
+            consensus_ctx.round.epoch(),
+            parent.next_fork,
+        )?;
         if block.header.parent_hash != parent.eth_hash() {
             return Err(ExecutionError::Invalid("parent_hash mismatch".into()));
         }
@@ -1453,7 +1519,7 @@ where
             } else {
                 parent.header.timestamp
             };
-            let max_allowed = reference.saturating_add(self.config.max_timestamp_drift_secs);
+            let max_allowed = reference.saturating_add(fork.max_timestamp_drift_secs);
             if block.header.timestamp > max_allowed {
                 return Err(ExecutionError::Invalid(format!(
                     "block timestamp {} exceeds drift bound {}",
@@ -1461,17 +1527,17 @@ where
                 )));
             }
         }
-        if block.header.gas_limit != self.config.block_gas_limit {
+        if block.header.gas_limit != fork.block_gas_limit {
             return Err(ExecutionError::Invalid("gas_limit mismatch".into()));
         }
-        let limits = BlockLimits::new(self.config.block_gas_limit)
+        let limits = BlockLimits::new(fork.block_gas_limit)
             .map_err(|err| ExecutionError::Invalid(err.to_string()))?;
         if !limits.fits(&block.transactions) {
             return Err(ExecutionError::Invalid(
                 "block exceeds gas-derived wire limits".into(),
             ));
         }
-        let expected_base_fee = eip1559_next_base_fee(&parent.header, self.config.min_base_fee);
+        let expected_base_fee = eip1559_next_base_fee(&parent.header, fork.min_base_fee);
         if block.header.base_fee_per_gas != Some(expected_base_fee) {
             return Err(ExecutionError::Invalid("base_fee_per_gas mismatch".into()));
         }
@@ -1490,6 +1556,7 @@ where
         let parent_digest = parent_digested.digest();
         let Ready { image, preview } = self.take_parent(parent_digest).await?;
         let env_block = self.block_env(
+            fork,
             expected_height,
             block.header.timestamp,
             expected_base_fee,
@@ -1512,7 +1579,7 @@ where
                     None => match self
                         .strategy
                         .try_map_collect_vec(&block.transactions, |raw| {
-                            Self::input(self.config.chain_id, raw, None, None)
+                            Self::input(self.config.chain_id, raw, None, fork.extension)
                         }) {
                         Ok(inputs) => (inputs, None),
                         Err(error) => return futures::future::ready(Err(error)).boxed(),
@@ -1556,6 +1623,25 @@ where
                 result = &mut seal => result?,
             }
         };
+
+        // Only authenticated writes can select the next committee.
+        if matches!(done.trie, MaybeDone::Done(Err(_))) {
+            return Err(receipts_done(pending.take()?.trie).await.unwrap_err());
+        }
+        if acc_m.root() != block.accounts_root || stor_m.root() != block.storage_root {
+            return Err(ExecutionError::Invalid(
+                "QMDB canonical root mismatch".into(),
+            ));
+        }
+
+        // The epoch lookup can suspend after sealing. Keep the execution
+        // and its decoded state available until the last await.
+        //
+        //   verify      execute --> seal --> read next rules --X
+        //   finalize       reuse --> seal --> read next rules --> take
+        let (next_fork, voting_commitment) = self
+            .child_rules(expected_height, parent.next_fork, &stor_m)
+            .await?;
         let Execution {
             output,
             root: transactions_root,
@@ -1568,15 +1654,16 @@ where
             .expect("receipt worker finished")?;
         let gas_used = output.gas_used;
         let committed_nonces = output.committed_nonces;
-        if acc_m.root() != block.accounts_root || stor_m.root() != block.storage_root {
+        if block.next_fork != next_fork || block.voting_commitment != voting_commitment {
             return Err(ExecutionError::Invalid(
-                "QMDB canonical root mismatch".into(),
+                "unexpected child rules or voting commitment".into(),
             ));
         }
         let expected_state_root = compute_state_root(
             B256::from_slice(acc_m.root().as_ref()),
             B256::from_slice(stor_m.root().as_ref()),
             B256::from_slice(code_m.target().root.as_ref()),
+            next_fork,
         );
 
         // Full Osaka header reconstruction & exact equality check validates EVERY header field
@@ -1590,7 +1677,7 @@ where
             receipts_root,
             logs_bloom,
             number: expected_height,
-            gas_limit: self.config.block_gas_limit,
+            gas_limit: fork.block_gas_limit,
             gas_used,
             timestamp: block.header.timestamp,
             base_fee_per_gas: expected_base_fee,
@@ -1609,8 +1696,7 @@ where
         }
         self.insert_cached_outcome(
             block_digest,
-            &block.header,
-            block.context.round,
+            block,
             &merkleized,
             CachedOutcome {
                 parent: block.parent,
@@ -1640,7 +1726,7 @@ where
         //
         //   capture ---- apply ---- prune pool ---- publish view ---- outbox
         //   |<------------------ apply lock ------------------>|
-        let mut view = self.finalized_height.view.clone().lock_owned().await;
+        let mut view = self.finalized_height.view.clone().write_owned().await;
         *view = None;
         self.applying = Some(view);
 
@@ -1681,16 +1767,31 @@ where
             .lock()
             .retain(|_, block| block.outcome.height > height);
 
-        let next_base_fee = eip1559_next_base_fee(&block.header, self.config.min_base_fee);
-        self.mempool.set_base_fee(next_base_fee);
-
-        // Release admission before notifying any external consumer.
-        self.finalized_height.advance(height);
-        *self.applying.take().expect("capture precedes apply") = Some(Applied {
+        // Publish the authenticated parent even when the child needs missing
+        // code. Admission can name the revision the operator needs to install.
+        let mut base_fee = eip1559_next_base_fee(&block.header, 0);
+        if let Some(info) = self
+            .config
+            .forks
+            .containing(Height::new(height.saturating_add(1)))
+            && let Ok(fork) = self
+                .config
+                .forks
+                .resolve(info.epoch().get(), block.next_fork)
+        {
+            base_fee = base_fee.max(fork.min_base_fee);
+            self.mempool.set_base_fee(base_fee);
+        }
+        let view = Some(Applied {
+            height,
+            next_fork: block.next_fork,
+            base_fee,
             digest: Some(digest),
             timestamp: block.header.timestamp,
             genesis: None,
         });
+        self.finalized_height.advance(height);
+        *self.applying.take().expect("capture precedes apply") = view;
 
         // Emit explicit state-sync gap if height jumped over skipped heights.
         {
@@ -1740,6 +1841,7 @@ where
                         storage_target: block.storage_target.clone(),
                         code_target: block.code_target.clone(),
                     },
+                    next_fork: block.next_fork,
                     voting_commitment: block.voting_commitment,
                     leader: Bytes::copy_from_slice(block.context.leader.as_ref()),
                     encoded_bytes: block.encode_size(),
@@ -1761,7 +1863,7 @@ where
         // A name absent from the active set may still have a live connection
         // under an older key. Address edits must reach those sets too.
         if let Some(updates) = &mut self.validator_updates
-            && let Some(info) = self.epocher.containing(block.height())
+            && let Some(info) = self.config.forks.containing(block.height())
             && (refresh || block.height() == info.last())
         {
             let epoch = if block.height() == info.last() {
@@ -1794,6 +1896,7 @@ where
             let (ack, done) = oneshot::channel();
             let update = ValidatorUpdate {
                 height: block.height(),
+                next_fork: block.next_fork,
                 peers,
                 ack,
             };
@@ -1818,17 +1921,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BuiltEvmNode, Ed25519Preset, EvmNode, SchemeBuilder};
+    use crate::{BuiltEvmNode, Ed25519Preset, EvmNode, Forks, SchemeBuilder};
     use commonware_consensus::simplex::marshal::ancestry;
     use commonware_cryptography::{Secret, Signer as _, ed25519};
     use commonware_evm_rules::{
-        StaticCommitteePolicy, TxAaNative,
+        ACCOUNT_MANAGER_ADDRESS, AdminValidatorPolicy, StateSnapshot, StaticCommitteePolicy,
+        TxAaNative, VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
         aa::{AaAuthMode, wots::wallet::Wallet},
     };
     use commonware_parallel::Sequential;
     use commonware_runtime::{Runner as _, buffer::paged::CacheRef, deterministic};
-    use commonware_utils::{NZU16, NZUsize, ordered::Set};
+    use commonware_utils::{
+        NZU16, NZUsize,
+        ordered::{Map, Set},
+    };
     use core::task::Poll;
+    use evm2::precompiles::Precompile;
 
     type Databases = EvmDatabases<deterministic::Context, Sequential>;
 
@@ -1855,9 +1963,107 @@ mod tests {
     }
 
     #[test]
+    fn staking_policy_owns_its_genesis_accounts_and_preload() {
+        deterministic::Runner::default().start(|context| async move {
+            // No contract backs a static committee.
+            let static_node = validator(&context.child("fixed"), EvmConfig::default()).await;
+            let app = &static_node.application;
+            let reads = app.system_reads(1, Address::ZERO, app.config.forks.genesis().fee_policy);
+            assert!(app.genesis_alloc().contains_key(&ACCOUNT_MANAGER_ADDRESS));
+            assert!(reads.accounts.contains(&ACCOUNT_MANAGER_ADDRESS));
+            assert!(
+                !app.genesis_alloc()
+                    .contains_key(&VALIDATOR_PRECOMPILE_ADDRESS)
+            );
+            assert!(!reads.accounts.contains(&VALIDATOR_PRECOMPILE_ADDRESS));
+
+            // The on-chain policy installs its registry and requests it once per block.
+            let preset = Ed25519Preset::new(ed25519::PrivateKey::from_seed(1));
+            let peer = ValidatorPeer::symmetric(preset.name(), ([127, 0, 0, 1], 4100).into());
+            let members = Map::try_from([(preset.name(), peer)]).unwrap();
+            let policy = AdminValidatorPolicy::new(Address::ZERO, members);
+            let built = EvmNode::builder(EvmConfig::default(), preset, policy, Sequential)
+                .build_components(
+                    &context.child("registry"),
+                    CacheRef::new(NZU16!(4096), NZUsize!(64)),
+                )
+                .await
+                .unwrap();
+            let app = &built.application;
+            assert_eq!(app.genesis_alloc()[&VALIDATOR_PRECOMPILE_ADDRESS].nonce, 1);
+            let reads = app.system_reads(1, Address::ZERO, app.config.forks.genesis().fee_policy);
+            assert_eq!(
+                reads
+                    .accounts
+                    .iter()
+                    .filter(|&&a| a == VALIDATOR_PRECOMPILE_ADDRESS)
+                    .count(),
+                1
+            );
+        });
+    }
+
+    #[derive(Clone)]
+    struct BoundaryPolicy {
+        committee: StaticCommitteePolicy<ed25519::PublicKey>,
+        pause: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    }
+
+    impl StakingPolicy<ed25519::PublicKey> for BoundaryPolicy {
+        type Peer = ();
+
+        fn precompiles(&self) -> Vec<Precompile<CwEvmTypes>> {
+            self.committee.precompiles()
+        }
+
+        fn system_accounts(&self) -> Vec<Address> {
+            self.committee.system_accounts()
+        }
+
+        async fn validators<R: StateSnapshot>(
+            &self,
+            epoch: u64,
+            state: &R,
+        ) -> Result<Map<ed25519::PublicKey, ()>, PolicyError> {
+            self.committee.validators(epoch, state).await
+        }
+
+        async fn activation(
+            &self,
+            epoch: u64,
+            _state: &impl StateSnapshot,
+        ) -> Result<Option<(u64, B256)>, PolicyError> {
+            let pause = self.pause.lock().take();
+            if let Some(started) = pause {
+                assert_eq!(epoch, 1);
+                started.send(()).unwrap();
+                futures::future::pending::<()>().await;
+            }
+            Ok(None)
+        }
+    }
+
+    #[test]
     fn cold_replay_keeps_writes_when_the_sealing_caller_leaves() {
         deterministic::Runner::default().start(|context| async move {
-            let built = validator(&context, EvmConfig::default()).await;
+            // The first non-genesis block selects the next epoch's rules.
+            let preset = Ed25519Preset::new(ed25519::PrivateKey::from_seed(1));
+            let config = EvmConfig {
+                forks: Forks::new(Fork {
+                    blocks_per_epoch: 2,
+                    ..Default::default()
+                })
+                .unwrap(),
+                ..Default::default()
+            };
+            let policy = BoundaryPolicy {
+                committee: StaticCommitteePolicy::new(Set::try_from(vec![preset.name()]).unwrap()),
+                pause: Arc::default(),
+            };
+            let built = EvmNode::builder(config, preset, policy, Sequential)
+                .build_components(&context, CacheRef::new(NZU16!(4096), NZUsize!(64)))
+                .await
+                .unwrap();
             let db = Databases::init(context.child("db"), built.db_config, None).await;
             let mut app = built.application;
             let genesis = Digested::compute(app.genesis().await, &Sequential).await;
@@ -1906,6 +2112,31 @@ mod tests {
             assert!(matches!(done.staged.take(), Some(Commit::Loaded(_))));
             drop(sealing);
 
+            // Cancel once more after sealing, inside the epoch lookup.
+            let (started, waiting) = oneshot::channel();
+            *app.staking.pause.lock() = Some(started);
+            {
+                let mut boundary = Box::pin(verifier.process(
+                    (context.child("boundary"), round.clone()),
+                    chain(),
+                    Databases::new_batches(&db.readers()).await.unwrap(),
+                    Finality::Candidate,
+                ));
+                commonware_macros::select! {
+                    result = waiting => result.unwrap(),
+                    _ = &mut boundary => panic!("missed the boundary lookup"),
+                }
+            }
+            let mut retained = app
+                .replay
+                .run(genesis.digest(), block.digest(), || {
+                    panic!("epoch lookup discarded the execution")
+                })
+                .await;
+            let done = retained.get().as_mut().unwrap();
+            assert!(Pin::new(&mut done.trie).output_mut().is_some());
+            drop(retained);
+
             // Finalization consumes those writes and resolves its own positions.
             let actual = Box::pin(app.process(
                 (context.child("finalize"), round),
@@ -1936,7 +2167,7 @@ mod tests {
             nonce_key: 0,
             nonce,
             max_priority_fee_per_gas: 1,
-            max_fee_per_gas: u128::from(config.min_base_fee) * 2 + 1,
+            max_fee_per_gas: u128::from(config.forks.genesis().min_base_fee) * 2 + 1,
             gas_limit: 500_000,
             to: alloy_primitives::TxKind::Call(Address::repeat_byte(0x52)),
             value: U256::from(17),
@@ -1964,7 +2195,11 @@ mod tests {
             //   block 3                             spend 2 --> prepare 3
             //   view 5                                          empty
             let mut config = EvmConfig {
-                block_gas_limit: 500_000,
+                forks: crate::Forks::new(Fork {
+                    block_gas_limit: 500_000,
+                    ..Default::default()
+                })
+                .unwrap(),
                 ..Default::default()
             };
             let wallet = Wallet::native(&Secret::new([14; 32]), config.chain_id);
@@ -1979,11 +2214,13 @@ mod tests {
             let mut app = built.application;
             let state = PreloadedDb::from_genesis_alloc(&app.genesis.alloc, Default::default());
             let mut parent = Digested::compute(app.genesis().await, &Sequential).await;
-            let timestamp = parent.inner().header.timestamp;
-            for result in app
-                .mempool
-                .submit_batch_with_db(&raws, &state, timestamp, &Sequential)
-            {
+            for result in app.mempool.submit_batch_with_db_at(
+                &raws,
+                &state,
+                &parent.inner().header,
+                parent.inner().next_fork,
+                &Sequential,
+            ) {
                 result.unwrap();
             }
 
@@ -2075,10 +2312,13 @@ mod tests {
                 let txs = range
                     .map(|n| payment(&wallet, &app.config, n))
                     .collect::<Vec<_>>();
-                for result in app
-                    .mempool
-                    .submit_batch_with_db(&txs, &state, 0, &Sequential)
-                {
+                for result in app.mempool.submit_batch_with_db_at(
+                    &txs,
+                    &state,
+                    &genesis.inner().header,
+                    genesis.inner().next_fork,
+                    &Sequential,
+                ) {
                     result.unwrap();
                 }
             };
@@ -2212,10 +2452,11 @@ mod tests {
             let parent = first.block;
             let state = PreloadedDb::from_genesis_alloc(&app.genesis.alloc, Default::default());
             app.mempool
-                .submit_raw_tx_with_db(
+                .submit_raw_tx_with_db_at(
                     payment(&wallet, &app.config, 0),
                     &state,
-                    parent.inner().header.timestamp,
+                    &parent.inner().header,
+                    parent.inner().next_fork,
                 )
                 .unwrap();
             let second = Box::pin(app.clone().propose(
@@ -2249,9 +2490,10 @@ mod tests {
             // canceled wait and an unrelated offer must leave it intact.
             assert!(ready.preview.is_none());
             let env = app.block_env(
+                app.config.forks.genesis(),
                 1,
                 parent.inner().header.timestamp,
-                app.config.min_base_fee,
+                app.config.forks.genesis().min_base_fee,
                 Address::ZERO,
                 0,
             );
@@ -2348,7 +2590,7 @@ mod tests {
             .await
             .unwrap();
             let app = built.application;
-            let limits = BlockLimits::new(app.config.block_gas_limit).unwrap();
+            let limits = BlockLimits::new(app.config.forks.genesis().block_gas_limit).unwrap();
 
             // The parent can finish only after its worker returns from
             // polling the child. A nested blocking wait traps that worker.
@@ -2362,11 +2604,11 @@ mod tests {
                     Poll::Pending
                 }
             });
-            let block = app.block_env(2, 1, 1, Address::ZERO, 0);
+            let block = app.block_env(app.config.forks.genesis(), 2, 1, 1, Address::ZERO, 0);
             let mut child = Box::pin(async {
                 app.start_child(
                     parent.boxed(),
-                    app.select_next(Ancestors::default(), limits, 1),
+                    app.select_next(Ancestors::default(), limits, 1, app.config.forks.genesis()),
                     block,
                 )
                 .await

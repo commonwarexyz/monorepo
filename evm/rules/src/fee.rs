@@ -11,10 +11,9 @@ pub const BASE_FEE_MAX_CHANGE_DENOMINATOR: u128 = 8;
 
 /// Pluggable transaction fee settlement policy.
 ///
-/// Effective gas prices always follow standard EIP-1559 semantics (`min(max_fee, base_fee + tip)`)
-/// so standard Ethereum wallets never overpay their max fee cap. Tip credits are accumulated per
-/// transaction in [`crate::CwTxResultExt::priority_fee`] and credited **once at end-of-block**,
-/// eliminating intra-block write-after-write contention on `header.beneficiary`.
+/// Each transaction pays `min(max_fee, base_fee + tip)` per gas. Settling the
+/// accumulated [`crate::CwTxResultExt::priority_fee`] once per block avoids
+/// write contention on the recipient.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FeePolicy {
     /// Base fee is burned; accumulated priority fees are credited to `header.beneficiary` once at

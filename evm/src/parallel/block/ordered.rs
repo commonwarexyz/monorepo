@@ -14,8 +14,8 @@ use alloy_consensus::Transaction as _;
 use alloy_eips::eip2718::Typed2718 as _;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use commonware_evm_rules::{
-    CanonicalReceipt, CwEvmExt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, FeePolicy,
-    StakingPolicy, aa::verification::Batch, build_evm,
+    CanonicalReceipt, CwEvmExt, CwEvmTypes, EIP2935_HISTORY_ADDRESS, FeePolicy, StakingPolicy,
+    aa::verification::Batch, build_evm,
 };
 use commonware_glue::stateful::ExecutionError;
 use commonware_parallel::Strategy;
@@ -232,9 +232,9 @@ where
         let result = batch
             .ordered(&mut vm, proposing, input.verified, async |vm| {
                 vm.0.transact_async_send(&input.tx).await.map(|out| {
-                    let (lane, nonce) = match tx {
-                        CwTxEnvelope::AaNative(aa) => (aa.nonce_key, aa.nonce.checked_add(1)),
-                        CwTxEnvelope::Ethereum(_) => (
+                    let (lane, nonce) = match super::explicit_nonce(tx) {
+                        Some((key, nonce)) => (key, Some(nonce)),
+                        None => (
                             0,
                             out.changes()
                                 .account_changes_for(&sender)

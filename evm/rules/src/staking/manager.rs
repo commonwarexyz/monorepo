@@ -3,12 +3,18 @@
 use super::{
     CURRENT_IDS_BASE, CwEvmTypes, History, IValidatorManager as Manager, MAX_KEY_BYTES,
     MAX_VALIDATORS, Member, SLOT_ADMIN, SLOT_COUNT, SLOT_MIN_COUNT, SLOT_REGISTRY_COUNT,
-    Submission, VALIDATOR_PRECOMPILE_ADDRESS, decode_key_words, encode_key_words, endpoint_slots,
-    key_id_lookup_slot, member_id_slot, registry_key_word_slot, submission,
+    SLOT_UPGRADE_COUNT, Submission, VALIDATOR_PRECOMPILE_ADDRESS, decode_key_words,
+    encode_key_words, endpoint_slots, key_id_lookup_slot, member_id_slot, registry_key_word_slot,
+    signals, submission, upgrade_slot, voting,
 };
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_sol_types::SolCall;
-use commonware_codec::{Copying, DecodeExt as _};
+use commonware_codec::{Copying, DecodeExt as _, Encode as _, FixedSize};
+use commonware_cryptography::PublicKey;
+use commonware_cryptography_wots_c::{
+    WotsCKeccakW512,
+    consensus::{EpochConfig, EpochRoots},
+};
 use commonware_utils::Array;
 use evm2::{
     Evm,
@@ -176,11 +182,7 @@ fn snapshot_before_epoch_mutation(
     Ok(())
 }
 
-fn require_admin_and_mutable(
-    evm: &mut Evm<'_, CwEvmTypes>,
-    message: &Message<CwEvmTypes>,
-    gas: &mut GasTracker,
-) -> Result<(), PrecompileError> {
+fn require_mutable_call(message: &Message<CwEvmTypes>) -> Result<(), PrecompileError> {
     if message.is_static()
         || message.kind != MessageKind::Call
         || message.destination != VALIDATOR_PRECOMPILE_ADDRESS
@@ -190,6 +192,15 @@ fn require_admin_and_mutable(
             b"validator manager: direct zero-value mutable call required",
         )));
     }
+    Ok(())
+}
+
+fn require_admin_and_mutable(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    message: &Message<CwEvmTypes>,
+    gas: &mut GasTracker,
+) -> Result<(), PrecompileError> {
+    require_mutable_call(message)?;
     let admin_word = read_slot(evm, gas, SLOT_ADMIN)?;
     let admin = Address::from_word(admin_word.into());
     if admin.is_zero() || message.caller != admin {
@@ -294,6 +305,209 @@ fn decode<T: SolCall>(input: &[u8]) -> Result<T, PrecompileError> {
     T::abi_decode_validate(input).map_err(|_| revert(b"invalid validator manager ABI"))
 }
 
+fn active_roster(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    gas: &mut GasTracker,
+    epoch: u64,
+) -> Result<(u64, usize), PrecompileError> {
+    let history = History::for_epoch(epoch);
+    let tag = read_slot(evm, gas, history.tag)?;
+    let expected = voting::tag(epoch);
+    if tag > expected {
+        return Err(revert(b"invalid active roster tag"));
+    }
+    if tag == expected {
+        Ok((history.ids, read_count(evm, gas, history.count)?))
+    } else {
+        Ok((CURRENT_IDS_BASE, read_count(evm, gas, SLOT_COUNT)?))
+    }
+}
+
+fn signal_upgrade<P: PublicKey>(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    message: &Message<CwEvmTypes>,
+    gas: &mut GasTracker,
+) -> PrecompileResult {
+    require_mutable_call(message)?;
+    if evm.tx_env().ext.role != crate::TxAuthRole::VoteKeys {
+        return Err(revert(b"expected a fee-free validator endorsement"));
+    }
+    let call = signals::decode(evm.message_input(message)).map_err(|err| revert(err.as_bytes()))?;
+    let epoch = evm.block().ext.epoch;
+    if call.epoch != epoch
+        || call.name.len() != P::SIZE
+        || call.signature.len() != P::Signature::SIZE
+    {
+        return Err(revert(b"wrong endorsement epoch or identity encoding"));
+    }
+
+    // Check the tag and the active seat before decoding or verifying a signature.
+    let index = usize::from(call.index);
+    let [tag_slot, rules_slot] = signals::slots(index);
+    let tag = voting::tag(epoch);
+    if read_slot(evm, gas, tag_slot)? >= tag {
+        return Err(revert(b"endorsement already recorded"));
+    }
+    let (base, count) = active_roster(evm, gas, epoch)?;
+    if index >= count {
+        return Err(revert(b"invalid active validator index"));
+    }
+    let member = Member::unpack(read_slot(evm, gas, member_id_slot(base, index))?);
+    if U256::from(member.name) + U256::ONE != read_slot(evm, gas, key_id_lookup_slot(&call.name))? {
+        return Err(revert(b"not an active validator at this index"));
+    }
+
+    gas.spend(signals::VERIFY_GAS)?;
+    let name = P::decode(Copying(&call.name)).map_err(|_| revert(b"invalid validator name"))?;
+    let signature = P::Signature::decode(Copying(&call.signature))
+        .map_err(|_| revert(b"invalid validator signature"))?;
+    let signed = signals::message(evm.version().chain_id, &call.name, epoch, call.rules);
+    if !name.verify(signals::NAMESPACE, &signed, &signature) {
+        return Err(revert(b"unauthorized upgrade endorsement"));
+    }
+
+    // The journal commits the tag and choice together.
+    write_slot(evm, gas, tag_slot, tag)?;
+    write_slot(evm, gas, rules_slot, U256::from_be_bytes(call.rules.0))?;
+    Ok(PrecompileOutput::new(Bytes::new()))
+}
+
+pub(super) fn with_signals<P: PublicKey, K: Array>(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    message: &Message<CwEvmTypes>,
+    gas: &mut GasTracker,
+) -> PrecompileResult {
+    let input = evm.message_input(message);
+    let epoch = evm.block().ext.epoch;
+    let data = match input.first_chunk::<4>().copied() {
+        Some(Manager::signalUpgradeCall::SELECTOR) => {
+            gas.spend(2_500)?;
+            return signal_upgrade::<P>(evm, message, gas);
+        }
+        Some(Manager::getActiveValidatorCountCall::SELECTOR) => {
+            gas.spend(2_500)?;
+            decode::<Manager::getActiveValidatorCountCall>(input)?;
+            let (_, count) = active_roster(evm, gas, epoch)?;
+            Manager::getActiveValidatorCountCall::abi_encode_returns(&U256::from(count))
+        }
+        Some(Manager::getActiveValidatorCall::SELECTOR) => {
+            gas.spend(2_500)?;
+            let index = usize::from(decode::<Manager::getActiveValidatorCall>(input)?.index);
+            let (base, count) = active_roster(evm, gas, epoch)?;
+            if index >= count {
+                return Err(revert(b"invalid active validator index"));
+            }
+            let member = Member::unpack(read_slot(evm, gas, member_id_slot(base, index))?);
+            let name = Bytes::from(read_key_by_id(evm, gas, member.name)?);
+            Manager::getActiveValidatorCall::abi_encode_returns(&name)
+        }
+        Some(Manager::getUpgradeSignalCall::SELECTOR) => {
+            gas.spend(2_500)?;
+            let index = usize::from(decode::<Manager::getUpgradeSignalCall>(input)?.index);
+            let (_, count) = active_roster(evm, gas, epoch)?;
+            if index >= count {
+                return Err(revert(b"invalid active validator index"));
+            }
+            let [tag_slot, rules_slot] = signals::slots(index);
+            let rules = if read_slot(evm, gas, tag_slot)? == voting::tag(epoch) {
+                B256::from(read_slot(evm, gas, rules_slot)?)
+            } else {
+                B256::ZERO
+            };
+            Manager::getUpgradeSignalCall::abi_encode_returns(&rules)
+        }
+        _ => return validator_manager_precompile::<P, K>(evm, message, gas),
+    };
+    Ok(PrecompileOutput::new(data.into()))
+}
+
+pub(super) fn with_voting<K: Array, E: EpochConfig>(
+    evm: &mut Evm<'_, CwEvmTypes>,
+    message: &Message<CwEvmTypes>,
+    gas: &mut GasTracker,
+) -> PrecompileResult {
+    let input = evm.message_input(message);
+    match input.first_chunk::<4>().copied() {
+        Some(Manager::getVoteKeysCall::SELECTOR) => {
+            gas.spend(2_500)?;
+            let call = decode::<Manager::getVoteKeysCall>(input)?;
+            voting::Identity::decode(Copying(&call.name))
+                .map_err(|_| revert(b"invalid validator name"))?;
+            let first = voting::base(&call.name, call.epoch);
+            let mut bytes = Bytes::new();
+            if read_slot(evm, gas, first)? == voting::tag(call.epoch) {
+                let width = EpochRoots::<WotsCKeccakW512, E>::SIZE;
+                let mut words = Vec::with_capacity(width.div_ceil(32));
+                for i in 1..=width.div_ceil(32) {
+                    words.push(read_slot(evm, gas, first.wrapping_add(U256::from(i)))?);
+                }
+                bytes = decode_key_words(width, &words).into();
+            }
+            Ok(PrecompileOutput::new(
+                Manager::getVoteKeysCall::abi_encode_returns(&bytes).into(),
+            ))
+        }
+        Some(Manager::registerVoteKeysCall::SELECTOR) => {
+            // Only the pending membership can supply keys. A relayer may
+            // update the array index after a membership edit.
+            require_mutable_call(message)?;
+            if evm.tx_env().ext.role != crate::TxAuthRole::VoteKeys {
+                return Err(revert(b"expected a voting registration"));
+            }
+            gas.spend(2_500)?;
+            let call = decode::<Manager::registerVoteKeysCall>(input)?;
+            let name = voting::Identity::decode(Copying(&call.name))
+                .map_err(|_| revert(b"invalid validator name"))?;
+            let index = usize::from(call.index);
+            if index >= read_count(evm, gas, SLOT_COUNT)? {
+                return Err(revert(b"invalid validator index"));
+            }
+            let member = Member::unpack(read_slot(
+                evm,
+                gas,
+                member_id_slot(CURRENT_IDS_BASE, index),
+            )?);
+            let id = read_slot(evm, gas, key_id_lookup_slot(&call.name))?;
+            if U256::from(member.name) + U256::ONE != id {
+                return Err(revert(b"not a pending validator"));
+            }
+
+            // Accept only the first valid publication for this name and epoch.
+            let epoch = evm
+                .block()
+                .ext
+                .epoch
+                .checked_add(1)
+                .ok_or_else(|| revert(b"last epoch"))?;
+            let record = voting::Registration::<E>::decode(Copying(&call.registration))
+                .map_err(|_| revert(b"invalid voting registration"))?;
+            let chain = evm.version().chain_id;
+            if record.epoch_id != epoch
+                || record.roots.label != voting::label::<E>(chain, &name, epoch)
+            {
+                return Err(revert(b"wrong voting tree or epoch"));
+            }
+            let tag = read_slot(evm, gas, voting::base(&call.name, epoch))?;
+            if tag == voting::tag(epoch) {
+                return Err(revert(b"already registered"));
+            }
+            gas.spend(voting::VERIFY_GAS)?;
+            if !record.verify(&name, &voting::namespace(chain)) {
+                return Err(revert(b"unauthorized voting registration"));
+            }
+
+            // The EVM journal commits the tag and every root together.
+            for (slot, value) in voting::words(&call.name, epoch, &record.roots.encode())
+                .map_err(|_| revert(b"invalid voting key width"))?
+            {
+                write_slot(evm, gas, slot, value)?;
+            }
+            Ok(PrecompileOutput::new(Bytes::new()))
+        }
+        _ => with_signals::<voting::Identity, K>(evm, message, gas),
+    }
+}
+
 pub(super) fn validator_manager_precompile<P: Array, K: Array>(
     evm: &mut Evm<'_, CwEvmTypes>,
     message: &Message<CwEvmTypes>,
@@ -306,6 +520,55 @@ pub(super) fn validator_manager_precompile<P: Array, K: Array>(
         .first_chunk::<4>()
         .ok_or_else(|| revert(b"missing selector"))?;
     let output = |bytes: Vec<u8>| Ok(PrecompileOutput::new(bytes.into()));
+    if selector == Manager::getUpgradeCall::SELECTOR {
+        let count = u64::try_from(read_slot(evm, gas, SLOT_UPGRADE_COUNT)?)
+            .map_err(|_| revert(b"invalid upgrade count"))?;
+        let (epoch, rules) = if let Some(index) = count.checked_sub(1) {
+            let slot = upgrade_slot(index);
+            (
+                read_slot(evm, gas, slot)?,
+                read_slot(evm, gas, slot + U256::ONE)?,
+            )
+        } else {
+            (U256::ZERO, U256::ZERO)
+        };
+        return output(Manager::getUpgradeCall::abi_encode_returns(
+            &Manager::getUpgradeReturn {
+                epoch: epoch
+                    .try_into()
+                    .map_err(|_| revert(b"invalid activation epoch"))?,
+                rules: rules.into(),
+            },
+        ));
+    }
+    if selector == Manager::scheduleUpgradeCall::SELECTOR {
+        require_admin_and_mutable(evm, message, gas)?;
+        let change = decode::<Manager::scheduleUpgradeCall>(&input)?;
+        let current = evm.block().ext.epoch;
+        if change.epoch <= current || change.rules.is_zero() {
+            return Err(revert(b"expected a future epoch and a rules hash"));
+        }
+
+        // No local code lookup here. All nodes must agree on the scheduling
+        // transaction even if only some have installed the new software.
+        let count = u64::try_from(read_slot(evm, gas, SLOT_UPGRADE_COUNT)?)
+            .map_err(|_| revert(b"invalid upgrade count"))?;
+        if let Some(index) = count.checked_sub(1)
+            && read_slot(evm, gas, upgrade_slot(index))? > U256::from(current)
+        {
+            return Err(revert(b"upgrade already scheduled"));
+        }
+        let slot = upgrade_slot(count);
+        write_slot(evm, gas, SLOT_UPGRADE_COUNT, U256::from(count) + U256::ONE)?;
+        write_slot(evm, gas, slot, U256::from(change.epoch))?;
+        write_slot(
+            evm,
+            gas,
+            slot + U256::ONE,
+            U256::from_be_bytes(change.rules.0),
+        )?;
+        return output(Vec::new());
+    }
     if selector == Manager::getAdminCall::SELECTOR {
         let admin = Address::from_word(read_slot(evm, gas, SLOT_ADMIN)?.into());
         return output(Manager::getAdminCall::abi_encode_returns(&admin));

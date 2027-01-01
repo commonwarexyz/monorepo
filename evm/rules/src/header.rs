@@ -10,8 +10,8 @@ pub const EMPTY_WITHDRAWALS_ROOT: B256 = alloy_consensus::constants::EMPTY_WITHD
 pub const EMPTY_REQUESTS_HASH: B256 =
     b256!("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
 
-/// Domain separator for combining the 3-QMDB roots into `header.state_root`.
-const STATE_ROOT_DOMAIN: &[u8] = b"_COMMONWARE_EVM_STATE_ROOT_V1";
+/// Domain separator for committing state and the next rules into `header.state_root`.
+const STATE_ROOT_DOMAIN: &[u8] = b"_COMMONWARE_EVM_STATE_ROOT_V2";
 
 /// Current `extra_data` format version.
 pub const EXTRA_DATA_VERSION: u8 = 0x01;
@@ -74,15 +74,19 @@ impl ExtraData {
     }
 }
 
-/// Computes `header.state_root` as a domain-separated Keccak-256 commitment over the 3-QMDB roots.
-///
-/// Documented as an authenticated 3-QMDB commitment (not an Ethereum MPT root).
-pub fn compute_state_root(accounts_root: B256, storage_root: B256, code_ops_root: B256) -> B256 {
-    let mut buf = Vec::with_capacity(STATE_ROOT_DOMAIN.len() + 96);
+/// Commits the three QMDB roots and the rules for the child block.
+pub fn compute_state_root(
+    accounts_root: B256,
+    storage_root: B256,
+    code_ops_root: B256,
+    next_fork: B256,
+) -> B256 {
+    let mut buf = Vec::with_capacity(STATE_ROOT_DOMAIN.len() + 128);
     buf.extend_from_slice(STATE_ROOT_DOMAIN);
     buf.extend_from_slice(accounts_root.as_slice());
     buf.extend_from_slice(storage_root.as_slice());
     buf.extend_from_slice(code_ops_root.as_slice());
+    buf.extend_from_slice(next_fork.as_slice());
     keccak256(&buf)
 }
 
@@ -211,7 +215,7 @@ mod tests {
         let header = build_osaka_header(OsakaHeaderInput {
             parent_hash: B256::ZERO,
             beneficiary: Address::ZERO,
-            state_root: compute_state_root(B256::ZERO, B256::ZERO, B256::ZERO),
+            state_root: compute_state_root(B256::ZERO, B256::ZERO, B256::ZERO, B256::ZERO),
             transactions_root: compute_merkle_root(&[]),
             receipts_root: compute_merkle_root(&[]),
             logs_bloom: Bloom::ZERO,

@@ -16,6 +16,7 @@ use super::{PreloadedDb, staged::record};
 use crate::types::{AccountRecord, StateDiff};
 use alloy_primitives::{Address, B256, Bytes, U256};
 use commonware_parallel::Strategy;
+use evm2::bytecode::Bytecode;
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -60,23 +61,19 @@ impl Image {
                 db.storage
                     .extend(loaded.storage.iter().map(|(&k, &v)| (k, v)));
                 for (&hash, code) in &loaded.codes {
-                    if db.codes.insert(hash, code.clone()).is_none() {
-                        self.code_bytes += code.len();
-                    }
+                    self.code_bytes += db.cache_code(hash, || code.clone());
                 }
             }
         }
 
         // Never retain a caller's backing buffer for a short slice of code.
         for update in &diff.code {
-            if let Some(old) = db.codes.get(&update.hash) {
-                self.code_bytes -= old.len();
-            }
-            self.code_bytes += update.code.len();
+            self.code_bytes += db.cache_code(update.hash, || {
+                Bytecode::new_legacy(Bytes::copy_from_slice(&update.code))
+            });
             if self.code_bytes > budget {
                 return None;
             }
-            db.insert_code(update.hash, Bytes::copy_from_slice(&update.code));
         }
 
         // An explicit zero is a known value in a partial view.
@@ -110,6 +107,36 @@ mod tests {
         assert_eq!(db.storage.len(), 1);
         assert_eq!(db.loaded_storage(&owner, &U256::ONE), Some(U256::ZERO));
         assert_eq!(db.loaded_storage(&owner, &U256::ZERO), None);
+    }
+
+    #[test]
+    fn redeployment_reuses_decoded_code_after_a_cached_miss() {
+        let code = Bytes::from_static(&[0x60, 0x01, 0x00]);
+        let hash = keccak256(&code);
+        let budget = size_of::<B256>() + code.len();
+        let deployment = StateDiff {
+            code: vec![CodeDiff { hash, code }],
+            ..Default::default()
+        };
+
+        // A lookup before the first deployment records an empty value.
+        let mut loaded = PreloadedDb::default();
+        loaded.insert_code(hash, Bytes::new());
+        let view = Image::default()
+            .advance(Some(Arc::new(loaded)), &deployment, &Sequential, budget)
+            .unwrap();
+        let first = view.db.codes[&hash].clone();
+        assert_eq!(first.original_bytes(), deployment.code[0].code);
+
+        // Both retained snapshots and the next block keep the decoded object.
+        let mut snapshot = view.db.clone_isolated();
+        snapshot.apply_diff(&deployment);
+        assert!(std::ptr::eq(first.bytes(), snapshot.codes[&hash].bytes()));
+        let next = view
+            .advance(None, &deployment, &Sequential, budget)
+            .unwrap();
+        assert!(std::ptr::eq(first.bytes(), next.db.codes[&hash].bytes()));
+        assert_eq!(next.code_bytes, first.len());
     }
 
     #[test]

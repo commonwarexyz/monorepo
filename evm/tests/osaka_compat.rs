@@ -1,30 +1,26 @@
-//! Standard Ethereum Osaka compatibility integration tests for `commonware-evm`.
+//! Osaka execution and consensus integration tests for `commonware-evm`.
 //!
-//! Verifies end-to-end across a 4-validator deterministic cluster:
-//! - Standard EIP-2718 `0x00` (Legacy), `0x01` (EIP-2930), `0x02` (EIP-1559), and `0x04`
-//!   (EIP-7702) transactions signed with real secp256k1 keys.
-//! - True Keccak-256 `KECCAK256` opcode (reverting PR #5954's SHA-256 hack).
-//! - Dynamic unlisted contract deployment, storage writes, and cross-contract calls via
-//!   `PreloadedDb`'s runtime-agnostic fixpoint preload loop.
-//! - EIP-2935 historical block hash persistence and `BLOCKHASH` opcode equivalence.
-//! - EIP-1559 end-of-block priority tip settlement vs `FeePolicy::BurnAll`.
-//! - Genesis `nonce = 1` on `0x200` / `0x201` / EIP-2935 (EIP-161 sweep protection).
-//! - `AdminValidatorPolicy` epoch committee rotation via standard `0x02` tx to `0x200`.
-//! - `EvmBlock` codec round-trip and EIP-2 high-s signature malleability rejection.
+//! A deterministic four-validator cluster checks PQ payments, gas accounting,
+//! transaction and receipt roots, contract calls, and validator rotation.
+//! Standalone admission also checks rejection of signed Ethereum envelopes.
 
 // Checking Send for the validator traverses three QMDBs and the simulated network.
 #![recursion_limit = "256"]
 
+#[path = "support/wallet.rs"]
+mod wallet;
+
 use alloy_consensus::{
-    SignableTransaction as _, Signed, TxEip1559, TxEip2930, TxEip7702, TxEnvelope, TxLegacy,
+    SignableTransaction, Signed, TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxEnvelope, TxLegacy,
 };
 use alloy_eips::{
-    eip2718::Encodable2718 as _,
+    eip2718::{Decodable2718 as _, Encodable2718 as _},
     eip2930::{AccessList, AccessListItem},
     eip7702::{Authorization, SignedAuthorization},
 };
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, keccak256};
 use alloy_sol_types::SolCall as _;
+use alloy_trie::root::ordered_trie_root_encoded;
 use commonware_codec::{Copying, Encode as _, MaxEncodeSize as _, Read as _};
 use commonware_coding::Scheme as _;
 use commonware_coding_reed_solomon::ReedSolomon;
@@ -40,19 +36,23 @@ use commonware_consensus::{
     types::{Epoch, Round, View},
 };
 use commonware_cryptography::{
-    Digested, Digestible as _, Signer as _, ed25519, keccak256 as hash_suite,
+    Digested, Digestible as _, Secret, Signer as _, ed25519, keccak256 as hash_suite,
 };
 use commonware_cryptography_keccak::Keccak256;
-use commonware_cryptography_wots_c::consensus::EpochCommitment;
+use commonware_cryptography_wots_c::{TreeLayout, consensus::EpochCommitment};
 use commonware_evm::{
     BlockLimits, Bootstrap, ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmError, EvmNode,
-    FinalizedBlock, GenesisAccount, Mempool, MempoolConfig, MempoolError, NodeHandle,
-    OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, WotsCPreset, channels,
+    FinalizedBlock, Fork, Forks, GenesisAccount, Mempool, MempoolConfig, MempoolError, NodeHandle,
+    OrchestratorConfig, OutboxEvent, PoolTx, SchemeBuilder, ValidatorNetwork, WotsCPreset,
+    channels,
+    consensus::wots,
     lookup_peers, max_p2p_message_size,
     rules::{
         ACCOUNT_MANAGER_ADDRESS, AdminValidatorPolicy, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID,
         EIP2935_HISTORY_ADDRESS, FeePolicy, IValidatorManager, StakingPolicy as _,
         StaticCommitteePolicy, Submission, VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
+        compute_state_root,
+        staking::{signals, voting},
     },
     state::{EvmDatabases, PreloadedDb},
     types::{
@@ -84,6 +84,9 @@ const RECIPIENT: Address = address!("2222222222222222222222222222222222222222");
 const KECCAK_CONTRACT: Address = address!("3333333333333333333333333333333333333333");
 const BLOCKHASH_CONTRACT: Address = address!("4444444444444444444444444444444444444444");
 const DELEGATE_CONTRACT: Address = address!("5555555555555555555555555555555555555555");
+const DELEGATING_CONTRACT: Address = address!("6666666666666666666666666666666666666666");
+const OPENING_GAS: u64 = 1_500_000;
+const TIP: u128 = 1_000_000_000;
 
 fn signing_key_from_seed(seed_byte: u8) -> (SigningKey, Address) {
     let key = SigningKey::from_bytes(&[seed_byte; 32].into()).expect("valid secp256k1 key");
@@ -101,36 +104,12 @@ fn sign_prehash(key: &SigningKey, digest: B256) -> Signature {
     Signature::new(r, s, recid.is_y_odd())
 }
 
-fn sign_legacy(key: &SigningKey, tx: TxLegacy) -> Bytes {
+fn signed_ethereum<T: SignableTransaction<Signature>>(key: &SigningKey, tx: T) -> Bytes
+where
+    TxEnvelope: From<Signed<T>>,
+{
     let sig = sign_prehash(key, tx.signature_hash());
-    let env = TxEnvelope::Legacy(Signed::new_unchecked(tx, sig, B256::ZERO));
-    let mut out = Vec::new();
-    env.encode_2718(&mut out);
-    Bytes::from(out)
-}
-
-fn sign_eip2930(key: &SigningKey, tx: TxEip2930) -> Bytes {
-    let sig = sign_prehash(key, tx.signature_hash());
-    let env = TxEnvelope::Eip2930(Signed::new_unchecked(tx, sig, B256::ZERO));
-    let mut out = Vec::new();
-    env.encode_2718(&mut out);
-    Bytes::from(out)
-}
-
-fn sign_eip1559(key: &SigningKey, tx: TxEip1559) -> Bytes {
-    let sig = sign_prehash(key, tx.signature_hash());
-    let env = TxEnvelope::Eip1559(Signed::new_unchecked(tx, sig, B256::ZERO));
-    let mut out = Vec::new();
-    env.encode_2718(&mut out);
-    Bytes::from(out)
-}
-
-fn sign_eip7702(key: &SigningKey, tx: TxEip7702) -> Bytes {
-    let sig = sign_prehash(key, tx.signature_hash());
-    let env = TxEnvelope::Eip7702(Signed::new_unchecked(tx, sig, B256::ZERO));
-    let mut out = Vec::new();
-    env.encode_2718(&mut out);
-    Bytes::from(out)
+    TxEnvelope::from(tx.into_signed(sig)).encoded_2718().into()
 }
 
 /// Minimal contract bytecode:
@@ -149,7 +128,7 @@ const fn blockhash_test_bytecode() -> Bytes {
 
 /// Minimal delegate bytecode:
 /// `PUSH1 0x77; PUSH1 0x01; SSTORE; STOP`
-/// Writes `0x77` to slot `1` of the calling/delegated EOA.
+/// Writes `0x77` to slot `1` of the contract that calls through DELEGATECALL.
 const fn delegate_test_bytecode() -> Bytes {
     Bytes::from_static(&[0x60, 0x77, 0x60, 0x01, 0x55, 0x00])
 }
@@ -159,12 +138,17 @@ fn proposal_during_apply_skips_captured_parent_nonce() {
     type Databases = EvmDatabases<deterministic::Context, Sequential>;
     deterministic::Runner::default().start(|context| async move {
         // Each proposal can afford exactly one of the two signed transfers.
-        let (key, sender) = signing_key_from_seed(42);
+        let key = wallet::wallet(0xe0);
+        let sender = key.address();
         let preset = Ed25519Preset::new(ed25519::PrivateKey::from_seed(1));
         let leader = preset.name();
         let members = Set::try_from(vec![leader.clone()]).unwrap();
         let config = EvmConfig {
-            block_gas_limit: 21_000,
+            forks: Forks::new(Fork {
+                block_gas_limit: OPENING_GAS,
+                ..Default::default()
+            })
+            .unwrap(),
             genesis_alloc: BTreeMap::from([(
                 sender,
                 GenesisAccount {
@@ -174,7 +158,6 @@ fn proposal_during_apply_skips_captured_parent_nonce() {
             )]),
             ..Default::default()
         };
-        let admission = PreloadedDb::from_genesis_alloc(&config.genesis_alloc, Default::default());
         let built = EvmNode::builder(
             config,
             preset,
@@ -186,30 +169,37 @@ fn proposal_during_apply_skips_captured_parent_nonce() {
         .unwrap();
         let db = Databases::init(context.child("db"), built.db_config, None).await;
         let mut app = built.application;
+        let admission = PreloadedDb::from_genesis_alloc(app.genesis_alloc(), Default::default());
+        let genesis = app.genesis().await;
         let txs = [0, 1].map(|nonce| {
-            sign_eip1559(
+            wallet::payment(
                 &key,
                 TxEip1559 {
                     chain_id: DEFAULT_CHAIN_ID,
                     nonce,
                     max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) * 2,
                     max_priority_fee_per_gas: 1,
-                    gas_limit: 21_000,
+                    gas_limit: OPENING_GAS,
                     to: TxKind::Call(RECIPIENT),
                     value: U256::ONE,
                     ..Default::default()
                 },
             )
+            .encode_2718()
         });
         for raw in &txs {
             built
                 .mempool
-                .submit_raw_tx_with_db(raw.clone(), &admission, 0)
+                .submit_raw_tx_with_db_at(
+                    raw.clone(),
+                    &admission,
+                    &genesis.header,
+                    genesis.next_fork,
+                )
                 .unwrap();
         }
 
         // Build the parent. Its forkable batch outlives the capture call.
-        let genesis = app.genesis().await;
         let round = |n, digest| Context {
             round: Round::new(Epoch::zero(), View::new(n)),
             leader: leader.clone(),
@@ -293,11 +283,16 @@ fn run_osaka_scenario(
             presets.iter().map(SchemeBuilder::name).collect();
         let participants = Set::try_from(participants_vec.clone()).expect("unique");
         let n = u32::try_from(participants_vec.len()).expect("small");
+        let forks = Forks::new(Fork {
+            fee_policy,
+            ..Default::default()
+        })
+        .unwrap();
 
         let (network, oracle) = Network::new(
             context.child("sim_network"),
             SimNetConfig {
-                max_size: max_p2p_message_size::<Ed25519Preset>(n, BlockLimits::default())
+                max_size: max_p2p_message_size::<Ed25519Preset>(n, forks.limits())
                     .expect("valid network budget"),
                 disconnect_on_block: true,
                 tracked_peer_sets: NZUsize!(4),
@@ -344,11 +339,10 @@ fn run_osaka_scenario(
             let evm_cfg = EvmConfig {
                 partition_prefix: format!("osaka-{idx}"),
                 beneficiary: BENEFICIARY,
+                forks: forks.clone(),
                 genesis_alloc: alloc.clone(),
                 ..Default::default()
             };
-            let admission = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
-
             let (sink, rx) = ChannelSink::new();
             let page_cache = CacheRef::new(NZU16!(4096), NZUsize!(128));
             let val_net = ValidatorNetwork {
@@ -370,7 +364,6 @@ fn run_osaka_scenario(
                 StaticCommitteePolicy::new(participants.clone()),
                 Sequential,
             )
-            .with_fee_policy(fee_policy)
             .with_sink(sink)
             .start(
                 context.child(LABELS[idx]),
@@ -382,9 +375,12 @@ fn run_osaka_scenario(
             .expect("validator start");
 
             // Submit all transactions into every validator's mempool so any leader can include them.
+            while node.state().readers().is_none() {
+                context.sleep(Duration::from_millis(1)).await;
+            }
             for raw in &txs_to_submit {
-                node.mempool()
-                    .submit_raw_tx_with_db(raw.clone(), &admission, 0)
+                node.submit_raw_tx(raw.clone())
+                    .await
                     .expect("valid test tx");
             }
 
@@ -425,114 +421,112 @@ fn run_osaka_scenario(
             }
         }
 
+        // Rebuild the commitments from the finalized outputs.
+        for block in ref_blocks {
+            let roots = &block.qmdb_roots;
+            assert_eq!(
+                block.header.state_root,
+                compute_state_root(
+                    B256::from_slice(roots.accounts_root.as_ref()),
+                    B256::from_slice(roots.storage_root.as_ref()),
+                    B256::from_slice(roots.code_target.root.as_ref()),
+                    block.next_fork,
+                )
+            );
+            assert_eq!(
+                block.header.transactions_root,
+                ordered_trie_root_encoded(&block.transactions)
+            );
+            let receipts = block
+                .receipts
+                .iter()
+                .map(|receipt| receipt.encoded_2718())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                block.header.receipts_root,
+                ordered_trie_root_encoded(&receipts)
+            );
+            assert_eq!(
+                block.header.gas_used,
+                block.receipts.last().map_or(0, |r| r.cumulative_gas_used)
+            );
+        }
+
         ref_blocks.clone()
     })
 }
 
 #[test]
-fn gas_floor_prices_zero_bytes_lists_and_authorizations() {
-    let (key, sender) = signing_key_from_seed(0x31);
-    let amount = 1_024;
-    let fee = u128::from(DEFAULT_BASE_FEE) + 1;
-    let alloc = BTreeMap::from([(
-        sender,
-        GenesisAccount {
-            balance: U256::from(10u128.pow(19)),
-            ..Default::default()
-        },
-    )]);
-    let floor = |extra: usize| 21_000 + 64 * (amount + extra) as u64;
-
-    // A single gas unit separates a fully priced all-zero input from rejection.
-    let zero = Bytes::from(vec![0; amount]);
-    let legacy = |limit| {
-        sign_legacy(
-            &key,
-            TxLegacy {
-                chain_id: Some(DEFAULT_CHAIN_ID),
-                gas_price: fee,
-                gas_limit: limit,
-                to: TxKind::Call(RECIPIENT),
-                input: zero.clone(),
-                ..Default::default()
-            },
+fn native_gas_floor_prices_calldata_witnesses_and_access_lists() {
+    let key = wallet::wallet(0xe1);
+    let other = wallet::wallet(0xe2);
+    let alloc = [key.address(), other.address()]
+        .into_iter()
+        .map(|sender| {
+            (
+                sender,
+                GenesisAccount {
+                    balance: U256::from(10u128.pow(19)),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let call = |nonce, gas_limit, input, access_list| TxEip1559 {
+        chain_id: DEFAULT_CHAIN_ID,
+        nonce,
+        max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1,
+        gas_limit,
+        to: TxKind::Call(RECIPIENT),
+        input,
+        access_list,
+        ..Default::default()
+    };
+    let opening = |key| {
+        wallet::payment(
+            key,
+            call(0, OPENING_GAS, Bytes::new(), AccessList::default()),
         )
     };
-    let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
-    let pool = Mempool::new(MempoolConfig::default());
-    assert!(
-        pool.submit_raw_tx_with_db(legacy(floor(0) - 1), &db, 0)
-            .is_err()
-    );
-    assert_eq!(pool.status(), (0, 0));
-    let tx0 = legacy(floor(0));
-    pool.submit_raw_tx_with_db(tx0.clone(), &db, 0).unwrap();
+    let open = opening(&key);
 
-    // Compare raw data of the same length and separately priced RLP lists.
-    let access = AccessList(vec![AccessListItem {
+    // Use enough calldata for the floor to exceed intrinsic and authorization gas.
+    let amount = 8_192;
+    let zero = Bytes::from(vec![0; amount]);
+    let nonzero = Bytes::from(vec![0xff; amount]);
+    let list = AccessList(vec![AccessListItem {
         address: RECIPIENT,
         storage_keys: vec![B256::ZERO],
     }]);
-    let list_bytes = alloy_rlp::Encodable::length(&access);
-    let tx1 = sign_eip2930(
-        &key,
-        TxEip2930 {
-            chain_id: DEFAULT_CHAIN_ID,
-            nonce: 1,
-            gas_price: fee,
-            gas_limit: floor(list_bytes),
-            to: TxKind::Call(RECIPIENT),
-            access_list: access,
-            input: zero.clone(),
-            ..Default::default()
-        },
-    );
-    let tx2 = sign_eip1559(
-        &key,
-        TxEip1559 {
-            chain_id: DEFAULT_CHAIN_ID,
-            nonce: 2,
-            max_fee_per_gas: fee,
-            gas_limit: floor(0),
-            to: TxKind::Call(RECIPIENT),
-            input: Bytes::from(vec![0xff; amount]),
-            ..Default::default()
-        },
-    );
-    let auth = Authorization {
-        chain_id: U256::from(DEFAULT_CHAIN_ID),
-        address: DELEGATE_CONTRACT,
-        nonce: 4,
-    };
-    let sig = sign_prehash(&key, auth.signature_hash());
-    let auths = vec![SignedAuthorization::new_unchecked(
-        auth,
-        u8::from(sig.v()),
-        sig.r(),
-        sig.s(),
-    )];
-    let auth_bytes = alloy_rlp::list_length::<_, SignedAuthorization>(&auths);
-    let tx4 = sign_eip7702(
-        &key,
-        TxEip7702 {
-            chain_id: DEFAULT_CHAIN_ID,
-            nonce: 3,
-            max_fee_per_gas: fee,
-            gas_limit: floor(auth_bytes),
-            to: RECIPIENT,
-            input: zero,
-            authorization_list: auths,
-            ..Default::default()
-        },
-    );
+    let witnesses = alloy_rlp::Encodable::length(&open.signers);
+    let list_bytes = alloy_rlp::Encodable::length(&list);
+    let floor = |extra| 21_000 + 64 * (amount + witnesses + extra) as u64;
+    let txs = vec![
+        open.encode_2718(),
+        wallet::payment(&key, call(1, floor(0), zero.clone(), AccessList::default())).encode_2718(),
+        wallet::payment(&key, call(2, floor(0), nonzero, AccessList::default())).encode_2718(),
+        wallet::payment(&key, call(3, floor(list_bytes), zero.clone(), list.clone())).encode_2718(),
+    ];
 
-    // The last bid fits exactly. Lowering the limit by one gas leaves it
-    // queued without disturbing the prefix or requiring an execution retry.
-    let txs = vec![tx0, tx1, tx2, tx4];
-    for raw in &txs[1..] {
+    // The same valid call from a separate wallet has one gas unit too few.
+    let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let pool = Mempool::new(MempoolConfig::default());
+    pool.submit_raw_tx_with_db(opening(&other).encode_2718(), &db, 0)
+        .unwrap();
+    let short = floor(list_bytes) - 1;
+    let underpriced = wallet::payment(&other, call(1, short, zero, list)).encode_2718();
+    assert_eq!(
+        pool.submit_raw_tx_with_db(underpriced, &db, 0),
+        Err(MempoolError::InvalidGasLimit(short))
+    );
+    assert_eq!(pool.status().0, 1);
+
+    // An exact block budget admits the entire nonce prefix.
+    let pool = Mempool::new(MempoolConfig::default());
+    for raw in &txs {
         pool.submit_raw_tx_with_db(raw.clone(), &db, 0).unwrap();
     }
-    let budget = 2 * floor(0) + floor(list_bytes) + floor(auth_bytes);
+    let budget = OPENING_GAS + 2 * floor(0) + floor(list_bytes);
     for (limit, count) in [(budget - 1, 3), (budget, 4)] {
         let limits = BlockLimits::new(limit).unwrap();
         let selected = pool.select_for_block(limits, DEFAULT_BASE_FEE);
@@ -540,172 +534,97 @@ fn gas_floor_prices_zero_bytes_lists_and_authorizations() {
         assert!(selected.iter().map(|tx| tx.raw.len()).sum::<usize>() <= limits.body());
     }
 
-    // Receipt gas must reflect the floor even when the call executes no code.
+    // Receipt gas reflects the floor even when the call executes no code.
     let blocks = run_osaka_scenario(FeePolicy::BurnAll, alloc, txs, 2, 631);
     let mut charged = Vec::new();
     for block in blocks {
         let mut previous = 0;
         for receipt in &block.receipts {
             assert!(receipt.status);
-            charged.push((receipt.tx_type, receipt.cumulative_gas_used - previous));
+            assert_eq!(receipt.tx_type, 0x7a);
+            charged.push(receipt.cumulative_gas_used - previous);
             previous = receipt.cumulative_gas_used;
         }
     }
-    assert_eq!(
-        charged,
-        [
-            (0, floor(0)),
-            (1, floor(list_bytes)),
-            (2, floor(0)),
-            (4, floor(auth_bytes))
-        ]
-    );
+    assert_eq!(&charged[1..], &[floor(0), floor(0), floor(list_bytes)]);
 }
 
 #[test]
-fn osaka_all_tx_types_keccak_blockhash_and_tips_end_to_end() {
-    let (alice_key, alice) = signing_key_from_seed(0x11);
-    let (bob_key, bob) = signing_key_from_seed(0x22);
-
-    let mut alloc = BTreeMap::new();
-    alloc.insert(
-        alice,
+fn osaka_native_payments_execute_keccak_blockhash_and_delegatecall() {
+    let key = wallet::wallet(0xe3);
+    let sender = key.address();
+    let balance = U256::from(10u128.pow(19));
+    let mut alloc = BTreeMap::from([(
+        sender,
         GenesisAccount {
-            balance: U256::from(10_000_000_000_000_000_000u128),
-            nonce: 0,
-            code: Bytes::new(),
-            storage: BTreeMap::new(),
+            balance,
+            ..Default::default()
         },
-    );
-    alloc.insert(
-        bob,
-        GenesisAccount {
-            balance: U256::from(10_000_000_000_000_000_000u128),
-            nonce: 0,
-            code: Bytes::new(),
-            storage: BTreeMap::new(),
-        },
-    );
-    alloc.insert(
-        KECCAK_CONTRACT,
-        GenesisAccount {
-            balance: U256::ZERO,
-            nonce: 1,
-            code: keccak_test_bytecode(),
-            storage: BTreeMap::new(),
-        },
-    );
-    alloc.insert(
-        BLOCKHASH_CONTRACT,
-        GenesisAccount {
-            balance: U256::ZERO,
-            nonce: 1,
-            code: blockhash_test_bytecode(),
-            storage: BTreeMap::new(),
-        },
-    );
-    alloc.insert(
-        DELEGATE_CONTRACT,
-        GenesisAccount {
-            balance: U256::ZERO,
-            nonce: 1,
-            code: delegate_test_bytecode(),
-            storage: BTreeMap::new(),
-        },
-    );
+    )]);
 
-    // Tx 0 (Legacy 0x00): Alice sends 1_000 wei to RECIPIENT with priority tip above base fee.
-    let tx0 = sign_legacy(
-        &alice_key,
-        TxLegacy {
-            chain_id: Some(DEFAULT_CHAIN_ID),
-            nonce: 0,
-            gas_price: u128::from(DEFAULT_BASE_FEE) + 5_000_000_000u128,
-            gas_limit: 21_000,
-            to: TxKind::Call(RECIPIENT),
-            value: U256::from(1_000u64),
-            input: Bytes::new(),
-        },
-    );
+    // DELEGATECALL takes gas, target, and empty input and output ranges.
+    let mut delegating = vec![0x5f, 0x5f, 0x5f, 0x5f, 0x73];
+    delegating.extend_from_slice(DELEGATE_CONTRACT.as_slice());
+    delegating.extend_from_slice(&[0x5a, 0xf4, 0x50, 0x00]);
+    for (address, code) in [
+        (KECCAK_CONTRACT, keccak_test_bytecode()),
+        (BLOCKHASH_CONTRACT, blockhash_test_bytecode()),
+        (DELEGATE_CONTRACT, delegate_test_bytecode()),
+        (DELEGATING_CONTRACT, delegating.into()),
+    ] {
+        alloc.insert(
+            address,
+            GenesisAccount {
+                nonce: 1,
+                code,
+                ..Default::default()
+            },
+        );
+    }
 
-    // Tx 1 (EIP-2930 0x01): Alice calls KECCAK_CONTRACT -> verifies real Keccak-256 (NOT SHA-256!).
-    let tx1 = sign_eip2930(
-        &alice_key,
-        TxEip2930 {
-            chain_id: DEFAULT_CHAIN_ID,
-            nonce: 1,
-            gas_price: u128::from(DEFAULT_BASE_FEE) + 2_000_000_000u128,
-            gas_limit: 100_000,
-            to: TxKind::Call(KECCAK_CONTRACT),
-            value: U256::ZERO,
-            access_list: AccessList(vec![AccessListItem {
-                address: KECCAK_CONTRACT,
-                storage_keys: vec![B256::ZERO],
-            }]),
-            input: Bytes::new(),
-        },
-    );
-
-    // Tx 2 (EIP-1559 0x02): Alice calls BLOCKHASH_CONTRACT -> verifies BLOCKHASH(number - 1).
-    let tx2 = sign_eip1559(
-        &alice_key,
-        TxEip1559 {
-            chain_id: DEFAULT_CHAIN_ID,
-            nonce: 2,
-            max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 3_000_000_000u128,
-            max_priority_fee_per_gas: 3_000_000_000u128,
-            gas_limit: 100_000,
-            to: TxKind::Call(BLOCKHASH_CONTRACT),
-            value: U256::ZERO,
-            access_list: AccessList::default(),
-            input: Bytes::new(),
-        },
-    );
-
-    // Tx 3 (EIP-7702 0x04): Bob delegates his own EOA to DELEGATE_CONTRACT and invokes himself.
-    let auth = Authorization {
-        chain_id: U256::from(DEFAULT_CHAIN_ID),
-        address: DELEGATE_CONTRACT,
-        nonce: 1, // Sender's own nonce is incremented before authorization list processing!
-    };
-    let auth_sig = sign_prehash(&bob_key, auth.signature_hash());
-    let signed_auth = SignedAuthorization::new_unchecked(
-        auth,
-        u8::from(auth_sig.v()),
-        auth_sig.r(),
-        auth_sig.s(),
-    );
-    let tx3 = sign_eip7702(
-        &bob_key,
-        TxEip7702 {
-            chain_id: DEFAULT_CHAIN_ID,
-            nonce: 0,
-            max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000u128,
-            max_priority_fee_per_gas: 1_000_000_000u128,
-            gas_limit: 150_000,
-            to: bob,
-            value: U256::ZERO,
-            access_list: AccessList::default(),
-            authorization_list: vec![signed_auth],
-            input: Bytes::new(),
-        },
-    );
-
+    // The delegate target stays outside the signed access list and must be loaded at runtime.
+    let access_list = AccessList(vec![AccessListItem {
+        address: KECCAK_CONTRACT,
+        storage_keys: vec![B256::ZERO],
+    }]);
+    let txs = [
+        (RECIPIENT, U256::from(1_000u64), AccessList::default()),
+        (KECCAK_CONTRACT, U256::ZERO, access_list),
+        (BLOCKHASH_CONTRACT, U256::ZERO, AccessList::default()),
+        (DELEGATING_CONTRACT, U256::ZERO, AccessList::default()),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(nonce, (to, value, access_list))| {
+        wallet::payment(
+            &key,
+            TxEip1559 {
+                chain_id: DEFAULT_CHAIN_ID,
+                nonce: nonce as u64,
+                max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + TIP,
+                max_priority_fee_per_gas: TIP,
+                gas_limit: if nonce == 0 { OPENING_GAS } else { 500_000 },
+                to: TxKind::Call(to),
+                value,
+                access_list,
+                ..Default::default()
+            },
+        )
+        .encode_2718()
+    })
+    .collect::<Vec<_>>();
     let blocks = run_osaka_scenario(
         FeePolicy::Eip1559CoinbaseEndOfBlock,
         alloc,
-        vec![tx0, tx1, tx2, tx3],
+        txs.clone(),
         3,
         77,
     );
+    assert!(blocks.iter().flat_map(|b| &b.transactions).eq(&txs));
 
-    // Verify block 1 initialized genesis nonces >= 1 on system accounts (EIP-161 sweep protection).
+    // A nonzero genesis nonce protects each system account from EIP-161 clearing.
     let b1 = &blocks[0];
-    for sys_addr in [
-        EIP2935_HISTORY_ADDRESS,
-        VALIDATOR_PRECOMPILE_ADDRESS,
-        ACCOUNT_MANAGER_ADDRESS,
-    ] {
+    for sys_addr in [EIP2935_HISTORY_ADDRESS, ACCOUNT_MANAGER_ADDRESS] {
         let acc = b1
             .diff
             .accounts
@@ -718,20 +637,12 @@ fn osaka_all_tx_types_keccak_blockhash_and_tips_end_to_end() {
         );
     }
 
-    // Aggregate all receipts and diffs across finalized blocks.
-    let all_receipts: Vec<_> = blocks.iter().flat_map(|b| b.receipts.iter()).collect();
-    assert_eq!(all_receipts.len(), 4, "all 4 EIP-2718 txs must execute");
-    assert!(
-        all_receipts.iter().all(|r| r.status),
-        "all 4 txs must succeed"
-    );
+    // Check the receipt type and status independently of the transaction list.
+    let receipts = blocks.iter().flat_map(|b| &b.receipts).collect::<Vec<_>>();
+    assert_eq!(receipts.len(), txs.len());
+    assert!(receipts.iter().all(|r| r.status && r.tx_type == 0x7a));
 
-    // Verify tx types 0x00, 0x01, 0x02, 0x04 are all represented in receipts.
-    let mut tx_types: Vec<u8> = all_receipts.iter().map(|r| r.tx_type).collect();
-    tx_types.sort_unstable();
-    assert_eq!(tx_types, vec![0x00, 0x01, 0x02, 0x04]);
-
-    // Verify KECCAK256 contract wrote true Keccak-256 of empty bytes (0xc5d246...), NOT SHA-256!
+    // The Keccak contract stores the hash of the empty string.
     let expected_keccak = U256::from_be_bytes(keccak256([]).0);
     let keccak_slot = blocks
         .iter()
@@ -760,74 +671,96 @@ fn osaka_all_tx_types_keccak_blockhash_and_tips_end_to_end() {
         B256::from(bh_slot.value.to_be_bytes::<32>()),
         block_with_bh.header.parent_hash
     );
-
-    // Verify EIP-7702 delegated EOA wrote 0x77 to Bob's slot 1!
-    let bob_slot = blocks
+    let history_slot = U256::from((block_with_bh.number() - 1) % 8_191);
+    let history = block_with_bh
+        .diff
+        .storage
         .iter()
-        .flat_map(|b| b.diff.storage.iter())
-        .find(|s| s.address == bob && s.slot == U256::from(1u64))
-        .expect("EIP-7702 delegated execution wrote Bob's slot 1");
-    assert_eq!(bob_slot.value, U256::from(0x77u64));
+        .find(|s| s.address == EIP2935_HISTORY_ADDRESS && s.slot == history_slot)
+        .expect("EIP-2935 stored the parent hash");
+    assert_eq!(history.value, bh_slot.value);
 
-    // Verify EIP-1559 end-of-block priority tips credited BENEFICIARY!
-    let beneficiary_bal = blocks
+    // DELEGATECALL writes in the calling contract's context.
+    let delegated = blocks
         .iter()
-        .rev()
-        .flat_map(|b| b.diff.accounts.iter())
-        .find(|a| a.address == BENEFICIARY)
-        .map(|a| a.balance)
-        .unwrap_or(U256::ZERO);
+        .flat_map(|b| &b.diff.storage)
+        .find(|s| s.address == DELEGATING_CONTRACT && s.slot == U256::ONE)
+        .expect("delegate call wrote the caller's slot");
+    assert_eq!(delegated.value, U256::from(0x77u64));
     assert!(
-        beneficiary_bal > U256::ZERO,
-        "beneficiary must receive end-of-block priority fees"
+        blocks
+            .iter()
+            .flat_map(|b| &b.diff.storage)
+            .all(|s| s.address != DELEGATE_CONTRACT)
     );
 
-    // Verify RECIPIENT received 1_000 wei!
-    let recipient_bal = blocks
+    let mut base_charge = U256::ZERO;
+    let mut tips = U256::ZERO;
+    for block in &blocks {
+        let gas = U256::from(block.header.gas_used);
+        let base_fee = block.header.base_fee_per_gas.unwrap();
+        assert_eq!(base_fee, DEFAULT_BASE_FEE);
+        base_charge += gas * U256::from(base_fee);
+        tips += gas * U256::from(TIP);
+    }
+    let value = U256::from(1_000u64);
+    assert_eq!(balance_after(&blocks, BENEFICIARY), Some(tips));
+    assert_eq!(balance_after(&blocks, RECIPIENT), Some(value));
+    assert_eq!(
+        balance_after(&blocks, sender),
+        Some(balance - value - base_charge - tips)
+    );
+}
+
+fn balance_after(blocks: &[Arc<FinalizedBlock>], address: Address) -> Option<U256> {
+    blocks
         .iter()
         .rev()
-        .flat_map(|b| b.diff.accounts.iter())
-        .find(|a| a.address == RECIPIENT)
+        .flat_map(|b| &b.diff.accounts)
+        .find(|a| a.address == address)
         .map(|a| a.balance)
-        .unwrap_or(U256::ZERO);
-    assert_eq!(recipient_bal, U256::from(1_000u64));
 }
 
 #[test]
 fn fee_policy_burn_all_leaves_beneficiary_zero() {
-    let (alice_key, alice) = signing_key_from_seed(0x33);
+    let key = wallet::wallet(0xe4);
+    let sender = key.address();
+    let balance = U256::from(10u128.pow(19));
     let alloc = BTreeMap::from([(
-        alice,
+        sender,
         GenesisAccount {
-            balance: U256::from(1_000_000_000_000_000_000u128),
-            nonce: 0,
-            code: Bytes::new(),
-            storage: BTreeMap::new(),
+            balance,
+            ..Default::default()
         },
     )]);
-    let tx = sign_eip1559(
-        &alice_key,
+    let value = U256::from(500u64);
+    let gas_price = u128::from(DEFAULT_BASE_FEE) + TIP;
+    let tx = wallet::payment(
+        &key,
         TxEip1559 {
             chain_id: DEFAULT_CHAIN_ID,
-            nonce: 0,
-            max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 5_000_000_000u128,
-            max_priority_fee_per_gas: 5_000_000_000u128,
-            gas_limit: 21_000,
+            max_fee_per_gas: gas_price,
+            max_priority_fee_per_gas: TIP,
+            gas_limit: OPENING_GAS,
             to: TxKind::Call(RECIPIENT),
-            value: U256::from(500u64),
-            access_list: AccessList::default(),
-            input: Bytes::new(),
+            value,
+            ..Default::default()
         },
-    );
+    )
+    .encode_2718();
 
-    let blocks = run_osaka_scenario(FeePolicy::BurnAll, alloc, vec![tx], 2, 88);
-    let beneficiary_touched = blocks
-        .iter()
-        .flat_map(|b| b.diff.accounts.iter())
-        .any(|a| a.address == BENEFICIARY && a.balance > U256::ZERO);
-    assert!(
-        !beneficiary_touched,
-        "BurnAll must never credit beneficiary"
+    let blocks = run_osaka_scenario(FeePolicy::BurnAll, alloc, vec![tx.clone()], 2, 88);
+    let block = blocks.iter().find(|b| !b.transactions.is_empty()).unwrap();
+    assert_eq!(block.transactions, [tx]);
+    assert_eq!(block.receipts.len(), 1);
+    assert!(block.receipts[0].status);
+    assert_eq!(block.header.base_fee_per_gas, Some(DEFAULT_BASE_FEE));
+    let fee = U256::from(block.header.gas_used) * U256::from(gas_price);
+    assert_eq!(balance_after(&blocks, sender), Some(balance - value - fee));
+    assert_eq!(balance_after(&blocks, RECIPIENT), Some(value));
+    assert_eq!(
+        balance_after(&blocks, BENEFICIARY).unwrap_or(U256::ZERO),
+        U256::ZERO
     );
 }
 
@@ -837,7 +770,7 @@ fn fee_policy_burn_all_leaves_beneficiary_zero() {
 struct SimulatedEntry;
 
 impl commonware_stream::Entry for SimulatedEntry {
-    type Key = ed25519::PublicKey;
+    type Key = wots::Identity;
     type Suite = ();
 
     fn suite(&self, _: &Self::Key) {}
@@ -888,7 +821,27 @@ fn bootstrap_rejects_incomplete_history_and_conflicting_genesis_keys() {
 }
 
 #[test]
-fn admin_validator_policy_rotation_via_standard_eip1559_tx() {
+fn voting_profile_binds_tree_height_even_when_the_key_width_matches() {
+    deterministic::Runner::default().start(|context| async move {
+        // The registry holds no genesis roots. Only the profile distinguishes
+        // a different subtree height from an intentional SLH-DSA start.
+        let key = wots::IdentityKey::from_seed(13);
+        let peer = ValidatorPeer::symmetric(key.public_key(), ([127, 0, 0, 1], 4100).into());
+        let peers = Map::try_from([(key.public_key(), peer)]).unwrap();
+        let policy =
+            AdminValidatorPolicy::new(Address::ZERO, peers).with_wots::<TreeLayout<4, 4>>();
+        let preset = WotsCPreset::<TreeLayout<4, 5>>::new(key, None);
+        let cache = CacheRef::new(NZU16!(4096), NZUsize!(128));
+        let result = EvmNode::builder(EvmConfig::default(), preset, policy, Sequential)
+            .build_components(&context, cache)
+            .await;
+        assert!(matches!(result, Err(EvmError::Config(reason))
+            if reason.contains("registration rules")));
+    });
+}
+
+#[test]
+fn admin_validator_policy_rotation_and_fork_survive_restart() {
     let config = deterministic::Config::default()
         .with_seed(123)
         .with_timeout(Some(Duration::from_secs(90)));
@@ -905,15 +858,21 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
     // registry admits it and every incumbent tracks the new peer set.
     const EPOCH: u64 = 24;
     const LABELS: [&str; 5] = ["adm_0", "adm_1", "adm_2", "adm_3", "adm_4"];
-    let presets: Vec<_> = (1..=5)
-        .map(|seed| Ed25519Preset::new(ed25519::PrivateKey::from_seed(seed)))
+    type Tree = TreeLayout<4, 5>;
+    type Preset = WotsCPreset<Tree>;
+    let identities: Vec<_> = (1..=5).map(wots::IdentityKey::from_seed).collect();
+    let seeds: Vec<_> = (1..=5).map(|seed| Secret::new([seed; 32])).collect();
+    let presets: Vec<_> = identities
+        .iter()
+        .zip(&seeds)
+        .map(|(key, seed)| Preset::new(key.clone(), Some(seed.clone())))
         .collect();
     let names = presets.iter().map(SchemeBuilder::name).collect::<Vec<_>>();
     let mut entries = names
         .iter()
         .enumerate()
         .map(|(i, name)| {
-            let key = ed25519::PrivateKey::from_seed(20 + i as u64).public_key();
+            let key = wots::IdentityKey::from_seed(20 + i as u64).public_key();
             (
                 name.clone(),
                 ValidatorPeer::symmetric(key, ([127, 0, 0, 1], 4100 + i as u16).into()),
@@ -923,17 +882,72 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
     entries[0].1.submission = Some(Submission::new("tx.old.example", 443).unwrap());
     entries[4].1.submission = Some(Submission::new("2001:db8::5", 8443).unwrap());
     let genesis = Map::try_from(&entries[..4]).unwrap();
-    let (admin_key, admin) = signing_key_from_seed(0x44);
-    let policy = AdminValidatorPolicy::new(admin, genesis.clone());
+    let admin_key = wallet::wallet(0xe5);
+    let admin = admin_key.address();
+    let policy = AdminValidatorPolicy::new(admin, genesis.clone()).with_wots::<Tree>();
+    let initial = Fork {
+        term_length: 1,
+        blocks_per_epoch: EPOCH,
+        ..Default::default()
+    };
+    let upgrade = Fork {
+        block_gas_limit: 8_000_000,
+        ..initial
+    };
+    let mut forks = Forks::new(initial).unwrap();
+    let revision = forks.install(upgrade).unwrap();
 
     // The new key takes effect in epoch three. The endpoint changes in
     // epoch two, including for the old key in each retained set.
-    let rotated = ed25519::PrivateKey::from_seed(99).public_key();
+    let rotated = wots::IdentityKey::from_seed(99).public_key();
     entries[0].1.ingress = "[2001:db8::1]:5100".parse().unwrap();
     entries[0].1.egress = [192, 0, 2, 7].into();
     entries[0].1.submission =
         Some(Submission::new("new-relay-for-the-first-validator.example", 8443).unwrap());
     let updated = Map::try_from(&entries[..4]).unwrap();
+    // The new validator may publish once the membership edit is visible.
+    // It needs neither the admin's signature nor a funded account.
+    let registration = |member: usize, index: u16, epoch: u64, active: Fork| {
+        let name = &names[member];
+        let roots = wots::roots::<Tree>(
+            &seeds[member],
+            DEFAULT_CHAIN_ID,
+            name,
+            Epoch::new(epoch),
+            &Sequential,
+        );
+        let bytes = Bytes::copy_from_slice(&roots.encode());
+        let record = voting::sign(&identities[member], DEFAULT_CHAIN_ID, epoch, roots);
+        let tx = voting::transaction(
+            DEFAULT_CHAIN_ID,
+            active.block_gas_limit,
+            index,
+            name,
+            &record,
+        );
+        (tx.encode_2718(), bytes)
+    };
+    let (joining, third_keys) = registration(4, 4, 3, initial);
+    let index = genesis.position(&names[0]).unwrap() as u16;
+    let (renewing, fourth_keys) = registration(0, index, 4, upgrade);
+    let endorsements = identities[..4]
+        .iter()
+        .map(|key| {
+            let name = key.public_key();
+            let index = genesis.position(&name).unwrap() as u16;
+            let signature = signals::sign(key, DEFAULT_CHAIN_ID, 2, revision);
+            signals::transaction(
+                DEFAULT_CHAIN_ID,
+                initial.block_gas_limit,
+                index,
+                &name,
+                2,
+                revision,
+                &signature,
+            )
+            .encode_2718()
+        })
+        .collect::<Vec<_>>();
     let calls = [
         entries[4].1.registration(&names[4]).abi_encode(),
         IValidatorManager::setNetworkKeyCall {
@@ -952,35 +966,65 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
             port: 8443,
         }
         .abi_encode(),
+        IValidatorManager::scheduleUpgradeCall {
+            epoch: 3,
+            rules: revision,
+        }
+        .abi_encode(),
     ];
     entries[0].1.network_key = rotated;
     let active = Map::try_from(entries.clone()).unwrap();
-    let txs = calls
+    let mut third = active.clone();
+    third.get_value_mut(&names[4]).unwrap().voting_roots = Some(third_keys);
+    let mut fourth = active.clone();
+    fourth.get_value_mut(&names[0]).unwrap().voting_roots = Some(fourth_keys);
+    let mut txs = calls
         .into_iter()
         .enumerate()
         .map(|(nonce, input)| {
-            sign_eip1559(
+            wallet::payment(
                 &admin_key,
                 TxEip1559 {
                     chain_id: DEFAULT_CHAIN_ID,
                     nonce: nonce as u64,
                     max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
                     max_priority_fee_per_gas: 1_000_000_000,
-                    gas_limit: 1_000_000,
+                    gas_limit: 4_000_000,
                     to: TxKind::Call(VALIDATOR_PRECOMPILE_ADDRESS),
                     value: U256::ZERO,
                     access_list: AccessList::default(),
                     input: input.into(),
                 },
             )
+            .encode_2718()
         })
         .collect::<Vec<_>>();
+    let payment = |nonce, gas_limit| {
+        wallet::payment(
+            &admin_key,
+            TxEip1559 {
+                chain_id: DEFAULT_CHAIN_ID,
+                nonce,
+                max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+                gas_limit,
+                to: TxKind::Call(admin),
+                value: U256::ZERO,
+                access_list: AccessList::default(),
+                input: Bytes::new(),
+            },
+        )
+        .encode_2718()
+    };
+    const HIGH_GAS: u64 = 10_000_000;
+    txs.push(payment(txs.len() as u64, HIGH_GAS));
+    let oversized = payment(txs.len() as u64, HIGH_GAS);
 
     // Each validator starts with an empty peer manager, including on a restart.
     let (network, oracle) = Network::new(
         context.child("sim_network"),
         SimNetConfig {
-            max_size: max_p2p_message_size::<Ed25519Preset>(5, BlockLimits::default()).unwrap(),
+            max_size: max_p2p_message_size::<Preset>(5, forks.limits()).unwrap(),
             disconnect_on_block: true,
             tracked_peer_sets: NZUsize!(4),
             max_peers_per_set: NZUsize!(5),
@@ -1034,8 +1078,7 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
         };
         let config = EvmConfig {
             partition_prefix: format!("adm-{idx}"),
-            term_length: 1,
-            blocks_per_epoch: EPOCH,
+            forks: forks.clone(),
             genesis_alloc: BTreeMap::from([(
                 admin,
                 GenesisAccount {
@@ -1054,16 +1097,31 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
                 context.sleep(Duration::from_millis(10)).await;
             }
             for node in &nodes {
+                assert!(node.submit_raw_tx(joining.clone()).await.is_err());
+                for signal in &endorsements {
+                    node.submit_raw_tx(signal.clone()).await.unwrap();
+                }
+            }
+
+            // Finalize the validators' choices before the admin schedules a revision.
+            while nodes.iter().any(|n| n.finalized_height() < 2 * EPOCH + 5) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            for node in &nodes {
+                assert_eq!(node.mempool().pool_status().0, 0);
+                let snapshot = node.state().storage_snapshot().unwrap();
+                assert_eq!(policy.activation(3, &snapshot).await.unwrap(), None);
                 for tx in &txs {
                     node.submit_raw_tx(tx.clone()).await.unwrap();
                 }
             }
 
             // The live relay changes before the new voter can join the committee.
-            while nodes.iter().any(|n| n.finalized_height() < 2 * EPOCH + 8) {
+            while nodes.iter().any(|n| n.finalized_height() < 2 * EPOCH + 10) {
                 context.sleep(Duration::from_millis(10)).await;
             }
             for node in &nodes {
+                node.submit_raw_tx(joining.clone()).await.unwrap();
                 let routes = node.routes().unwrap();
                 assert_eq!(routes.epoch, 2);
                 assert_eq!(routes.validators.len(), 4);
@@ -1071,6 +1129,25 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
                     routes.validators.into_iter().flatten().collect::<Vec<_>>(),
                     [("new-relay-for-the-first-validator.example".to_owned(), 8443)]
                 );
+            }
+
+            // The same epoch is still open. The registry must reject a replay
+            // even after the original hash has left every local queue.
+            while nodes.iter().any(|n| n.finalized_height() < 2 * EPOCH + 14) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            for node in &nodes {
+                assert_eq!(node.routes().unwrap().epoch, 2);
+                assert_eq!(node.mempool().pool_status().0, 0);
+                assert!(matches!(
+                    node.submit_raw_tx(joining.clone()).await,
+                    Err(MempoolError::InvalidTransaction(_))
+                ));
+                assert!(matches!(
+                    node.submit_raw_tx(endorsements[0].clone()).await,
+                    Err(MempoolError::InvalidTransaction(_))
+                ));
+                assert_eq!(node.mempool().pool_status().0, 0);
             }
 
             // Take a checkpoint at epoch three, then join one epoch later.
@@ -1091,12 +1168,18 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
                     peer.ingress.set_port(4099);
                 }
             }
+            // Renew under the stable name after its network key has rotated.
+            // This signer must recover its spent slots after the restart.
+            for node in &nodes {
+                assert!(node.submit_raw_tx(joining.clone()).await.is_err());
+                node.submit_raw_tx(renewing.clone()).await.unwrap();
+            }
             while nodes.iter().any(|n| n.finalized_height() < 4 * EPOCH + 2) {
                 context.sleep(Duration::from_millis(10)).await;
             }
             builder = builder
                 .with_bootstrap(checkpoint)
-                .with_trusted_committee(Epoch::new(4), active.keys().clone());
+                .with_trusted_committee(Epoch::new(4), fourth.clone());
         }
         let (node, handle) = builder
             .start(
@@ -1119,7 +1202,9 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
         4 * EPOCH + 2
     };
     let mut proposed = BTreeMap::new();
-    let mut edited = false;
+    let mut edited = [false; 3];
+    let mut boundary = [[false; 2]; 4];
+    let mut signalled = [[false; 4]; 4];
     let height = 'wait: loop {
         context.sleep(Duration::from_millis(10)).await;
         for (i, rx) in outputs.iter_mut().enumerate() {
@@ -1127,10 +1212,41 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
                 let OutboxEvent::Block(block) = event else {
                     continue;
                 };
-                if !block.transactions.is_empty() {
-                    assert_eq!(block.transactions, txs);
-                    assert!(block.receipts.iter().all(|r| r.status));
-                    edited = true;
+                let active = if block.epoch < 3 { initial } else { upgrade };
+                let next = if block.number() < 3 * EPOCH - 1 {
+                    initial.id()
+                } else {
+                    revision
+                };
+                assert_eq!(block.header.gas_limit, active.block_gas_limit);
+                assert_eq!(block.next_fork, next);
+                if restart.is_none() && i < boundary.len() {
+                    if block.number() == 3 * EPOCH - 1 {
+                        boundary[i][0] = true;
+                    }
+                    if block.number() == 3 * EPOCH {
+                        boundary[i][1] = true;
+                    }
+                }
+                assert!(block.receipts.iter().all(|r| r.status));
+                if block.epoch == 2 && block.transactions == txs {
+                    edited[0] = true;
+                } else {
+                    for raw in &block.transactions {
+                        match block.epoch {
+                            2 if raw == &joining => edited[1] = true,
+                            2 if i < signalled.len() => {
+                                let signer = endorsements
+                                    .iter()
+                                    .position(|signal| raw == signal)
+                                    .expect("unexpected registry edit");
+                                assert!(!signalled[i][signer], "duplicate upgrade endorsement");
+                                signalled[i][signer] = true;
+                            }
+                            3 if raw == &renewing => edited[2] = true,
+                            _ => panic!("unexpected registry edit"),
+                        }
+                    }
                 }
                 if i == 4 && restart.is_none() {
                     assert!(
@@ -1155,14 +1271,17 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
     let current = if restart.is_some() { 5 } else { 4 };
     assert_eq!((height + 1) / EPOCH, current);
     if restart.is_none() {
-        assert!(edited);
+        assert!(edited.into_iter().all(|seen| seen));
+        assert!(boundary.into_iter().flatten().all(|seen| seen));
+        assert!(signalled.into_iter().flatten().all(|seen| seen));
         for changes in &events[..4] {
             let changes = changes.lock();
             for epoch in 0..=2 {
                 assert!(changes.contains(&(epoch, genesis.clone())));
                 assert!(changes.contains(&(epoch, updated.clone())));
             }
-            assert!(changes.contains(&(3, active.clone())));
+            assert!(changes.contains(&(3, third.clone())));
+            assert!(changes.contains(&(4, fourth.clone())));
         }
         let updates = events[4].lock();
         for (i, (epoch, peers)) in updates[..4].iter().enumerate() {
@@ -1219,14 +1338,29 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
             node.submit_raw_tx(txs[0].clone()).await,
             Err(MempoolError::InvalidNonce)
         );
+        assert!(node.submit_raw_tx(renewing.clone()).await.is_err());
+        assert_eq!(node.mempool().pool_status().0, 0);
+        assert_eq!(
+            node.submit_raw_tx(oversized.clone()).await,
+            Err(MempoolError::InvalidGasLimit(HIGH_GAS))
+        );
         let snapshot = node.state().storage_snapshot().unwrap();
+        assert_eq!(
+            policy.activation(current, &snapshot).await.unwrap(),
+            Some((3, revision))
+        );
         for epoch in 0..=current + 1 {
             let tracked = manager.peer_set(epoch).await;
             if !(current - 3..=current).contains(&epoch) {
                 assert!(tracked.is_none(), "unexpected retained epoch {epoch}");
                 continue;
             }
-            let expected = if epoch < 3 { &updated } else { &active };
+            let expected = match epoch {
+                0..=2 => &updated,
+                3 => &third,
+                4 => &fourth,
+                _ => &active,
+            };
             assert_eq!(&tracked.unwrap().primary, expected.keys());
             let resolved = policy.validators(epoch, &snapshot).await.unwrap();
             assert_eq!(&resolved, expected);
@@ -1239,38 +1373,124 @@ async fn validator_rotation(context: deterministic::Context, restart: Option<u64
 }
 
 #[test]
-fn mempool_rejects_eip2_high_s_malleable_signature() {
-    let (alice_key, _) = signing_key_from_seed(0x55);
-    let tx = TxEip1559 {
-        chain_id: DEFAULT_CHAIN_ID,
-        nonce: 0,
-        max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000u128,
-        max_priority_fee_per_gas: 1_000_000_000u128,
-        gas_limit: 21_000,
-        to: TxKind::Call(RECIPIENT),
-        value: U256::from(1u64),
-        access_list: AccessList::default(),
-        input: Bytes::new(),
+fn mempool_rejects_signed_ethereum_envelopes() {
+    let (key, sender) = signing_key_from_seed(0x55);
+    let fee = u128::from(DEFAULT_BASE_FEE) + TIP;
+    let value = U256::ONE;
+    let gas_limit = 500_000;
+    let authorization = Authorization {
+        chain_id: U256::from(DEFAULT_CHAIN_ID),
+        address: DELEGATE_CONTRACT,
+        nonce: 1,
     };
-    let good_sig = sign_prehash(&alice_key, tx.signature_hash());
-    // Compute malleable high-s = SECP256K1_N - s.
-    let secp256k1_n = U256::from_be_bytes([
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36,
-        0x41, 0x41,
-    ]);
-    let malleable = Signature::new(good_sig.r(), secp256k1_n - good_sig.s(), !good_sig.v());
-    let env = TxEnvelope::Eip1559(Signed::new_unchecked(tx, malleable, B256::ZERO));
-    let mut raw = Vec::new();
-    env.encode_2718(&mut raw);
+    let sig = sign_prehash(&key, authorization.signature_hash());
+    let signed_authorization =
+        SignedAuthorization::new_unchecked(authorization, u8::from(sig.v()), sig.r(), sig.s());
+    let mut blob_hash = B256::ZERO;
+    blob_hash.0[0] = 1;
+    let envelopes = [
+        signed_ethereum(
+            &key,
+            TxLegacy {
+                chain_id: Some(DEFAULT_CHAIN_ID),
+                gas_price: fee,
+                gas_limit,
+                to: TxKind::Call(RECIPIENT),
+                value,
+                ..Default::default()
+            },
+        ),
+        signed_ethereum(
+            &key,
+            TxEip2930 {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_price: fee,
+                gas_limit,
+                to: TxKind::Call(RECIPIENT),
+                value,
+                ..Default::default()
+            },
+        ),
+        signed_ethereum(
+            &key,
+            TxEip1559 {
+                chain_id: DEFAULT_CHAIN_ID,
+                max_fee_per_gas: fee,
+                max_priority_fee_per_gas: TIP,
+                gas_limit,
+                to: TxKind::Call(RECIPIENT),
+                value,
+                ..Default::default()
+            },
+        ),
+        signed_ethereum(
+            &key,
+            TxEip4844 {
+                chain_id: DEFAULT_CHAIN_ID,
+                max_fee_per_gas: fee,
+                max_priority_fee_per_gas: TIP,
+                max_fee_per_blob_gas: fee,
+                gas_limit,
+                to: RECIPIENT,
+                value,
+                blob_versioned_hashes: vec![blob_hash],
+                ..Default::default()
+            },
+        ),
+        signed_ethereum(
+            &key,
+            TxEip7702 {
+                chain_id: DEFAULT_CHAIN_ID,
+                max_fee_per_gas: fee,
+                max_priority_fee_per_gas: TIP,
+                gas_limit,
+                to: sender,
+                value,
+                authorization_list: vec![signed_authorization],
+                ..Default::default()
+            },
+        ),
+    ];
 
-    let mempool = Mempool::new(MempoolConfig {
-        ..MempoolConfig::default()
-    });
-    let err = mempool
-        .submit_raw_tx_with_db(Bytes::from(raw), &PreloadedDb::default(), 0)
-        .unwrap_err();
-    assert!(matches!(err, MempoolError::InvalidSignature(_)));
+    let db = PreloadedDb::from_genesis_alloc(
+        &BTreeMap::from([(
+            sender,
+            GenesisAccount {
+                balance: U256::from(10u128.pow(19)),
+                ..Default::default()
+            },
+        )]),
+        Default::default(),
+    );
+    let pool = Mempool::new(MempoolConfig::default());
+    for (kind, raw) in (0..=4).zip(envelopes) {
+        let tx = TxEnvelope::decode_2718_exact(&raw).expect("valid Ethereum wire encoding");
+        assert_eq!(tx.tx_type() as u8, kind);
+
+        // A host-supplied sender cannot make a reserved transaction type eligible.
+        let trusted = PoolTx {
+            raw: raw.clone(),
+            hash: keccak256(&raw),
+            sender,
+            nonce_key: 0,
+            nonce: 0,
+            value,
+            gas_limit,
+            max_fee_per_gas: fee,
+            max_priority_fee_per_gas: TIP,
+            tx_type: kind,
+            authorization_hint: None,
+        };
+        assert!(matches!(
+            pool.insert_validated(trusted),
+            Err(MempoolError::InvalidEncoding(_))
+        ));
+        assert!(matches!(
+            pool.submit_raw_tx_with_db(raw, &db, 0),
+            Err(MempoolError::InvalidEncoding(_))
+        ));
+    }
+    assert_eq!(pool.status(), (0, 0));
 }
 
 #[test]
@@ -1347,6 +1567,10 @@ fn fixed_committee_broadcast_fits_every_encoded_shard() {
 fn evm_block_codec_roundtrip_and_digest_sensitivity() {
     let leader = ed25519::PrivateKey::from_seed(1).public_key();
     let root = hash_suite::Digest::from([0xaa; 32]);
+    let fork = Fork {
+        block_gas_limit: 30_000_000,
+        ..Default::default()
+    };
     let target = sync::Target {
         root,
         range: non_empty_range!(mmr::Location::new(0), mmr::Location::new(5)),
@@ -1358,10 +1582,11 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
             parent: (View::new(6), root),
         },
         parent: root,
+        next_fork: fork.id(),
         voting_commitment: None,
         header: alloy_consensus::Header {
             number: 7,
-            gas_limit: 30_000_000,
+            gas_limit: fork.block_gas_limit,
             base_fee_per_gas: Some(DEFAULT_BASE_FEE),
             withdrawals_root: Some(B256::ZERO),
             blob_gas_used: Some(0),
@@ -1370,7 +1595,7 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
             requests_hash: Some(B256::ZERO),
             ..Default::default()
         },
-        transactions: vec![Bytes::from_static(&[0x02, 0xc0])],
+        transactions: vec![Bytes::from_static(&[0x7a, 0xc0])],
         accounts_root: root,
         storage_root: root,
         accounts_target: target.clone(),
@@ -1386,6 +1611,9 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
     .expect("decode EvmBlock");
     assert_eq!(decoded, block);
     assert_eq!(decoded.digest(), block.digest());
+    let mut handoff = block.clone();
+    handoff.next_fork = Fork::default().id();
+    assert_ne!(handoff.digest(), block.digest());
 
     // Compute the expected commitment independently from the ordinary codec.
     let pool = commonware_parallel::Rayon::new(commonware_parallel::rayon::ThreadPoolBuilder::new(
@@ -1411,7 +1639,7 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
         let encoded = reference.encode();
         let expected = keccak256(
             [
-                b"_COMMONWARE_EVM_BLOCK_TX_IDS_V1".as_slice(),
+                b"_COMMONWARE_EVM_BLOCK_TX_IDS_V2".as_slice(),
                 encoded.as_ref(),
             ]
             .concat(),
@@ -1432,10 +1660,13 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
     // The handoff is signed by Simplex alongside the Ethereum header.
     let orig_digest = block.digest();
     let header = block.eth_hash();
-    block.voting_commitment = Some(EpochCommitment {
-        participants: NZU32!(4),
+    block.voting_commitment = Some((
+        EpochCommitment {
+            participants: NZU32!(4),
+            root,
+        },
         root,
-    });
+    ));
     assert_ne!(block.digest(), orig_digest);
     assert_eq!(block.eth_hash(), header);
     assert!(
@@ -1461,6 +1692,12 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
     assert_eq!(commonware_evm::types::MAX_TX_BYTES, 262_144);
     assert!(BlockLimits::new(u64::MAX).is_err());
     assert!(max_p2p_message_size::<Ed25519Preset>(u32::MAX, limits).is_err());
+
+    // A block under a smaller fork budget uses its own transaction count bound.
+    block.header.gas_limit = limits.gas() / 2;
+    assert_eq!(decode(&block).unwrap(), block);
+    block.transactions.push(Bytes::from_static(&[1]));
+    assert!(decode(&block).is_err());
 
     // Fill each independent allocation bound, then exceed just that bound.
     block.header.gas_limit = limits.gas();

@@ -55,7 +55,7 @@ the precompile at `0x0201` that stores signing permissions.
               +----------------+---------------+
               v                                v
      initial account spec               public key blob
-     domain || RLP(spec)          0xefaa01 || 0x30 || opening
+     domain || RLP(spec)          0xefaa01 || 0x05 || opening
               |                                |
           Keccak-256                       Keccak-256
               |                                |
@@ -67,7 +67,7 @@ the precompile at `0x0201` that stores signing permissions.
 
 Here `||` joins bytes and RLP is Ethereum's list encoding. The domain is
 `_COMMONWARE_EVM_PQ_ADDR_V1`. The specification contains a zero salt,
-threshold 1 and one key with type `0x30` (WOTS+C), the opening and weight 1.
+threshold 1 and one key with type `0x05` (WOTS+C), the opening and weight 1.
 
 Alice gives Bob just the 20-byte address. He sends funds to it like any
 other address. The account needs enough for the value and maximum gas
@@ -84,7 +84,7 @@ and verifies the signature. This activates full-access slot 1.
 ```text
     native transaction 0x7a        account nonce    signed by    installs
     -----------------------        -------------    ---------    --------
-    BootstrapPq  0x02                    0              K0          K1
+    BootstrapPq  0x01                    0              K0          K1
     Registered   0x00                    1              K1          K2
 
     nonce_key = 0 for both calls
@@ -212,25 +212,16 @@ account. A rotation cannot undo a payment that already landed.
 
 ## Adding WOTS+C to an existing account
 
-Alice can keep an existing Ethereum address `E`. She derives a separate
-credential with `Wallet::registered(seed, chain_id, E, index)` and saves
-the index. Use a fresh index for each enrollment. The current owner
-authorizes the edit and the incoming signer proves possession.
+Suppose Alice already has an ML-DSA owner in slot 1 of account `A`.
+She derives a credential with `Wallet::registered(seed, chain_id, A, index)`
+and saves the index. Use a fresh index for each enrollment. The current
+owner authorizes the edit and the incoming signer proves possession.
 
 ```text
-                     E, slot 0 = Ethereum
-                              |
-               +--------------+--------------+
-        addFullAccessKey                rotateKey(0)
-               |                             |
-               v                             v
-       slot 0 = Ethereum              slot 0 = WOTS+C
-       slot 1 = WOTS+C
-               |
-          revokeKey(0)
-               |
-               v
-        slot 1 = WOTS+C
+                                  slot 1         slot 2
+    open A, threshold 1           ML-DSA         empty
+    addFullAccessKey(WOTS+C)      ML-DSA         WOTS+C
+    revokeKey(1)                  revoked        WOTS+C
 ```
 
 `Wallet::proof` consumes step zero. After successful enrollment, the first

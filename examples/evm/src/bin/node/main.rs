@@ -7,10 +7,11 @@ use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Parser;
 use commonware_allocator::mailloc::Mailloc;
+use commonware_codec::Encode as _;
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::{Secret, Signer as _};
 use commonware_evm::{
-    ChannelSink, EvmConfig, EvmNode, FinalizedBlock, GenesisAccount, NetworkLimits,
+    ChannelSink, EvmConfig, EvmNode, FinalizedBlock, Fork, Forks, GenesisAccount, NetworkLimits,
     OrchestratorConfig, OutboxEvent, ValidatorNetwork, WotsCPreset,
     consensus::{start_validator, wots},
     lookup_peers,
@@ -53,6 +54,9 @@ struct Args {
     /// Gas per new state byte. Use zero for Osaka pricing.
     #[arg(long, default_value_t = commonware_evm::rules::evm::STATE_GAS_PER_BYTE)]
     state_gas_per_byte: u16,
+    /// Require transactions to declare additional accounts and persistent storage slots.
+    #[arg(long)]
+    require_access_lists: bool,
     /// Loopback port for authenticated validator traffic.
     #[arg(long, default_value_t = NZU16!(8228))]
     port: NonZeroU16,
@@ -105,7 +109,12 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
     let wallet = Wallet::native(&Secret::new(rand::random()), args.chain_id);
     let config = EvmConfig {
         chain_id: args.chain_id,
-        state_gas_per_byte: args.state_gas_per_byte,
+        forks: Forks::new(Fork {
+            blocks_per_epoch: wots::SHORT_EPOCH_LENGTH,
+            state_gas_per_byte: args.state_gas_per_byte,
+            require_access_lists: args.require_access_lists,
+            ..Default::default()
+        })?,
         empty_block_wait: Duration::from_millis(250),
         genesis_alloc: [(
             wallet.address(),
@@ -133,15 +142,16 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
     let key = wots::IdentityKey::from_seed(args.seed);
     let name = key.public_key();
     let votes = Secret::new(rand::random());
-    let roots = wots::roots(&votes, &name, Epoch::zero(), &Sequential);
-    let committee = wots::Committee::try_from([(name.clone(), roots)]).expect("one validator");
-    let preset = WotsCPreset::new(name.clone(), Some(&votes), vec![committee])?;
+    let roots =
+        wots::roots::<wots::ShortTree>(&votes, args.chain_id, &name, Epoch::zero(), &Sequential);
+    let preset = WotsCPreset::<wots::ShortTree>::new(key.clone(), Some(votes));
 
     // The genesis registry supplies the voting name and lookup credentials.
     let listen = (Ipv4Addr::LOCALHOST, args.port.get()).into();
-    let peer = ValidatorPeer::symmetric(name.clone(), listen);
+    let mut peer = ValidatorPeer::symmetric(name.clone(), listen);
+    peer.voting_roots = Some(Bytes::copy_from_slice(&roots.encode()));
     let peers = Map::try_from([(name.clone(), peer)]).expect("one validator");
-    let policy = AdminValidatorPolicy::new(wallet.address(), peers);
+    let policy = AdminValidatorPolicy::new(wallet.address(), peers).with_wots::<wots::ShortTree>();
     let cache = CacheRef::new(NZU16!(4096), NZUsize!(1024));
     let (sink, mut finalized) = ChannelSink::new();
     let mut built = EvmNode::builder(config.clone(), preset.clone(), policy, Sequential)
@@ -162,7 +172,7 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
         Duration::from_secs(60),
         Sequential,
     );
-    let sizes = NetworkLimits::new::<WotsCPreset>(1, built.limits)?;
+    let sizes = NetworkLimits::new::<WotsCPreset<wots::ShortTree>>(1, built.limits)?;
     let mut p2p = lookup::Config::local(
         transport,
         P2P_NAMESPACE,

@@ -213,7 +213,7 @@ dashmap = "6.2.1"
 ecdsa = { version = "0.17.1", default-features = false }
 ed25519-consensus = "2.1.0"
 either = "1.16.0"
-evm2 = { version = "1.0.0", default-features = false, features = ["asm-keccak", "blst", "bn", "map-foldhash", "p256-aws-lc-rs", "parse", "portable", "secp256k1", "serde", "std"] }
+evm2 = { version = "1.0.0", default-features = false, features = ["asm-keccak", "map-foldhash", "parse", "portable", "serde", "std"] }
 fixedbitset = { version = "0.5.7", default-features = false }
 fjall = "3.1.13"
 futures = "0.3.34"

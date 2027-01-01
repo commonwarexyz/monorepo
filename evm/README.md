@@ -1,7 +1,7 @@
 # commonware-evm
 
-Run an Osaka EVM with Commonware Simplex, authenticated state and native
-account authorization. The host supplies transport credentials, validator keys,
+Run the Osaka instruction set with Commonware Simplex, authenticated state
+and post-quantum accounts. The host supplies transport credentials, validator keys,
 the RPC server and the finalized block consumer.
 
 ```text
@@ -27,11 +27,15 @@ shows local finality, an optional Exoware index and a multi-validator fleet.
 
 ## Start a validator
 
+This host uses Falcon-512. Each validator's public key is its name in
+the registry. It keeps voting across epoch boundaries without publishing
+new keys. The host can choose another [voting scheme](#validator-names-and-keys).
+
 ```rust,ignore
 use commonware_evm::{
-    EvmConfig, EvmNode, WotsCPreset, OrchestratorConfig, ValidatorNetwork,
+    EvmConfig, EvmNode, FnDsa512Preset, OrchestratorConfig, ValidatorNetwork,
     lookup_peers,
-    rules::{AdminValidatorPolicy, FeePolicy},
+    rules::AdminValidatorPolicy,
 };
 use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_runtime::buffer::paged::CacheRef;
@@ -47,11 +51,10 @@ let _transport = transport.start();
 let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(8)))?;
 let (node, consensus_handle) = EvmNode::builder(
     EvmConfig::default(),
-    WotsCPreset::new(name, Some(&vote_seed), committees)?,
+    FnDsa512Preset::new(signing_key),
     AdminValidatorPolicy::from_bootstrap_spec(&admin_spec, genesis_peers),
     strategy,
 )
-.with_fee_policy(FeePolicy::Eip1559CoinbaseEndOfBlock)
 .with_sink(sink)
 .start(context, CacheRef::new(NZU16!(4096), NZUsize!(1024)), network, OrchestratorConfig::default())
 .await?;
@@ -63,6 +66,78 @@ selects Reed-Solomon shards for at least four validators and whole blocks
 for smaller committees. That choice determines the commitment signed
 by Simplex and stays fixed across epochs. Hosts that drive Marshal directly
 can select `Whole` or `Coded` with `components`.
+
+## Choosing the rules for a block
+
+A validator installs implementations locally. The parent block tells it
+which one to use. `Fork` bundles the gas limit, fee policy, state price,
+access rule, clock and leader settings with the host's consensus ID and
+execution extension. Changing the set of available implementations leaves
+the existing genesis and history intact.
+
+```rust,ignore
+use commonware_evm::{EvmConfig, Fork, Forks};
+
+let initial = Fork::default();
+let strict = Fork { require_access_lists: true, ..initial };
+let mut forks = Forks::new(initial)?;
+let strict_id = forks.install(strict)?;
+let config = EvmConfig { forks, ..Default::default() };
+```
+
+For a fixed activation, call `forks.schedule(8, strict)?` before moving
+`forks` into the config. For an on-chain decision, the admin can call `scheduleUpgrade(8, strict_id)` on
+`0x0200` while epoch 7 is still open. Validators accept a future, nonzero
+ID and at most one pending decision. A later activation takes precedence.
+On-chain governance wins a tie.
+
+```text
+                        last block of 7        first block of 8
+execution rules         initial                strict
+registry call           schedule(8, strict)
+parent of next block    next_fork = strict --> read this ID
+```
+
+The last block executes under the old rules, even if it includes the
+scheduling call. Its state root commits to the next revision. Admission
+uses the selected parent, which can be ahead of finality. Each follower
+independently derives the ID from the schedule and that block's writes.
+A validator missing the implementation can finish the parent and stops
+at the boundary. Install the code on validators and replay hosts before
+activating it. A new epoch length needs a shared height schedule because
+sync locates epochs before it can read the registry.
+
+Use `forks.limits()` for transport capacity. It reserves space for the
+largest installed budget. Only the active revision's gas limit is valid
+in a block. Cache sizes, thread counts and local queue limits stay in
+the node's configuration.
+
+### Who can activate a revision?
+
+An admin can be a wallet, multisig or governance contract. A contract can
+use validator endorsements to decide when to act. On a stateless committee
+enable `AdminValidatorPolicy::with_upgrade_signals()`. The WOTS+C registry
+already supports endorsements.
+
+```text
+epoch 7     A signs ID x     B signs ID x     C signs ID x
+                 |                |                |
+            signalUpgrade    signalUpgrade    signalUpgrade
+                 +----------------+----------------+
+                                  |
+                  admin contract reads active votes
+                  contract policy accepts 3 of 4
+                                  |
+                        scheduleUpgrade(8, x)
+```
+
+The quorum in this example belongs to the contract. Signaling alone
+changes no rules. Each active validator has one fee-free signal per
+epoch, independent of its next-epoch voting roots. The signature binds
+the chain, name, current epoch and ID. Any relayer can deliver it. The
+registry verifies the signer and the active seat, even during a pending
+membership edit. Use `getActiveValidatorCount`, `getActiveValidator`
+and `getUpgradeSignal` to count support from the current roster.
 
 ## Executing a block
 
@@ -122,6 +197,50 @@ If either check fails, the validator replays in order from the same
 parent. Ordered execution can suspend a call while QMDB supplies a
 missing value.
 
+### Requiring access lists
+
+By default the EVM can discover state during execution. A revision with
+`Fork::require_access_lists` requires a signed list in EIP-2930 format.
+A custom type must expose this list to enter the pool in this mode.
+
+The sender, its authorization state and the initial destination are
+implicit. For creation, the destination follows from the sender and nonce.
+An ordinary transfer can sign an empty list. Declare each additional
+account and each persistent storage slot the call will use, including
+those reached through nested calls and precompiles.
+
+```text
+Alice -> Bob             []                         allowed
+Alice -> Book            [(Book, [7, 9])]           allowed to read 7 and 9
+  Book -> Token          [(Book, [7, 9])]           missing Token
+  Book -> Token[3]       [(Book, [7, 9]), (Token, [3])]
+```
+
+Admission authenticates the sender without running the user call. The
+EVM checks the signed list before reading either cached or cold state.
+If a paid call touches an undeclared key, it halts and uses its full
+gas limit. The block includes a failed receipt and can continue with
+the next transaction.
+
+```text
+wallet signs         call reads       receipt   nonce     charged
+[7, 9]               7 and 9          success   4 -> 5    gas used
+[7]                  7 then 9         failed    4 -> 5    gas limit
+invalid signature    no call          none      4 -> 4    zero
+```
+
+A halt discards call writes, value and logs. It keeps wallet activation
+and the next one-time spending key. A session spends its own nonce and gas
+allowance. A validator registration authenticates during the registry
+call, so a failed registration cannot earn a free receipt. A database
+failure still stops processing.
+
+Only the current transaction's list applies. Additional listed keys
+increase the signed size and gas cost. Resolve dependencies before signing
+with a one-time key. A corrected call needs the next key and nonce.
+
+### Loading the parent
+
 The validator keeps a bounded set of decoded parent values. When they
 cover all reads, only writes need QMDB positions. A cold block can load
 the second half of its inputs while it executes the first half.
@@ -132,11 +251,10 @@ cold parent     stage A ----+-> execute A ---+--> execute B --> seal
                             +-> load B ------+
 ```
 
-When starting from genesis, the validator reserves space for storage
-slots using half of `state_cache_bytes`. The fleet's admission mirror
-does the same. This limits copying and rehashing while the state grows.
-The account, storage and code entries still share the full budget.
-The hash index and unused capacity also consume memory.
+At genesis the validator uses half of `state_cache_bytes` to size the
+initial storage table. This limits copying and rehashing as the state
+grows. Accounts, storage and code share the full budget. The hash index
+and unused capacity also consume memory.
 
 The second half sees the preceding writes. A different branch loads its
 own reads from its QMDB batches.
@@ -182,7 +300,14 @@ A proposer can omit invalid candidates and rebuild from the parent.
 
 The two Ethereum tries commit to the included signed bytes and typed
 receipts in block order. The state root commits to the account, storage
-and code QMDBs. Intermediate writes and QMDB positions stay local.
+and code QMDBs and the child revision. Intermediate writes and QMDB
+positions stay local.
+
+Accounts and storage use 256 index partitions each. The immutable code
+database stores one copy of each runtime bytecode or public key blob by
+Keccak-256 hash. A deployment reuses bytes already present in its parent,
+including pending ancestors. Each contract keeps its own address, balance
+and storage. The exported diff can include the same bytes again.
 
 ### Journal and archive files
 
@@ -215,9 +340,9 @@ block gas         count limit           signed bytes
 
 The [EIP-7976 proposal](https://eips.ethereum.org/EIPS/eip-7976) prices zero
 and nonzero calldata bytes equally. This chain also counts the RLP of each
-nonempty access or authorization list, native bootstrap bytes and the encoded
-witness list. The base covers the fixed envelope fields. The usual Osaka
-transaction gas cap still applies.
+nonempty access list, native bootstrap bytes and the encoded witness list. The base covers the fixed fields. Every custom type,
+including `0x7a`, must also pay at least 64 gas per byte of the complete
+signed envelope. The usual Osaka transaction gas cap still applies.
 
 Use `NetworkLimits::new` with the largest supported committee and the same
 `BlockLimits` as the decoder. The transport must fit the largest message,
@@ -233,8 +358,8 @@ wider shards.
 
 ## Pricing new state
 
-`EvmConfig::state_gas_per_byte` is committed at genesis. All validators,
-admission hosts and replay engines must use the same price. Zero keeps
+`Fork::state_gas_per_byte` sets the price for the active revision.
+Validators, admission hosts and replay engines use the same price. Zero keeps
 Osaka pricing. The examples use 1,530 gas per byte. A positive price uses
 the state sizes from [EIP-8037](https://eips.ethereum.org/EIPS/eip-8037)
 and charges account creation at execution. The chain keeps one block gas
@@ -244,7 +369,6 @@ budget and the Osaka instruction set.
 new state                      bytes    state gas at 1,530
 account                          120              183,600
 storage slot                      64               97,920
-delegation                        23               35,190
 code or public key blob           1 per byte        1,530 per byte
 ```
 
@@ -266,9 +390,22 @@ QMDB. After that, the driver reads the registry from finalized state.
 from each stable name to a `ValidatorPeer` with its handshake public key,
 ingress socket, egress IP and optional transaction relay. A wallet, native
 multisig or governance contract can act as admin by calling the manager
-directly with zero value. A zero
-genesis admin makes the registry immutable. Each of up to 256 names has
-one vote. There are no deposits or stake weights.
+directly with zero value. A zero admin disables membership and endpoint
+edits. Each of up to 256 names has one vote. There are no deposits or
+stake weights.
+
+Membership is independent of voting key renewal. The admin registers
+the name and peer information once. Each epoch has a voting scheme.
+
+```text
+scheme           at admission                each epoch
+FN-DSA-512       Falcon-512 public key       keep using that key
+ML-DSA-65        ML-DSA-65 public key        keep using that key
+WOTS+C           SLH-DSA public key          optional roots for the next epoch
+```
+
+Only the [WOTS+C preset](#wotsc-votes) enables `registerVoteKeys` and
+`getVoteKeys`. A validator can renew its own roots even with a zero admin.
 
 ```text
                               epoch 7                     epoch 8
@@ -276,6 +413,7 @@ one vote. There are no deposits or stake weights.
 setAddress(A, new IP)         A uses new IP               A uses new IP
 setSubmission(A, host, port)  A uses new relay            A uses new relay
 setNetworkKey(A, new key)     A uses old key              A uses new key
+registerVoteKeys(i, A, R8)    A keeps voting in epoch 7   A can use R8
 addValidator(B, ...)          B absent                    B joins
 removeValidator(C)            C still votes               C leaves
 ```
@@ -341,12 +479,12 @@ The node asks the checkpoint's newest committee for a recent finalization.
 It verifies replies under their signing epochs and takes
 the highest verified reply from `f + 1` distinct members. For four validators,
 two must reply. If the tip is already in a later epoch, provide its trusted
-voting names with `with_trusted_committee` and its voting keys to the scheme
-builder. A node cannot authenticate an unknown later committee from a peer's
+roster, including that epoch's voting roots, with `with_trusted_committee`. A node cannot authenticate an unknown later committee from a peer's
 claim alone. Keep the checkpoint available until state sync completes.
 
-After sync, the node verifies every overlapping set's names and handshake
-keys against the registry, refreshes addresses and installs any newer sets.
+After sync, the node verifies each overlapping set's names, handshake keys
+and voting roots against the registry. It refreshes addresses and installs
+any newer sets.
 An interior finalization can start Simplex without the previous epoch's last
 block. At a boundary the next epoch starts from the finalized block commitment.
 A completed store recovers locally on restart.
@@ -355,6 +493,55 @@ The examples use SLH-DSA-SHAKE-128f for the SAKE handshake and independent
 WOTS+C signing chains for the two SIPS directions. SIPS authenticates
 records in cleartext. Hosts can also select the FN-DSA-512 or ML-DSA-65
 preset with ML-KEM-768 and encrypted CUPS streams.
+
+### Supplying a staking policy
+
+The host passes a `StakingPolicy` to `EvmNode::builder`. Use the supplied
+admin registry for a fixed key type, a static committee for an immutable
+roster, or implement the trait for the chain's own contract. The policy
+owns the contract address, initial storage and peer record format.
+
+A host can put contract bytecode in the genesis allocation or supply a
+native precompile. Read the roster from the snapshot passed to
+`validators`. It can include the last transaction in a proposed block.
+
+```text
+                  validators(epoch, snapshot)
+                               |
+                     stable name -> peer
+                      /        |         \
+          PeerUpdates      voting_key     submission
+               |               |                |
+           P2P lookup     SchemeBuilder       RPC routing
+```
+
+A host can use an enum for its peer credentials. Preconfigure every
+supported handshake suite. In `PeerUpdates`, select one entry per tracked
+set. The [upgrade example](../examples/upgrade) registers two sets per
+epoch before a switch. The higher index takes priority for dialing.
+
+```text
+                         lower index           higher index
+before the switch        next suite            current suite
+after the switch         new suite
+```
+
+This overlap lets a lagging node accept a connection from an upgraded
+peer. On restart, recreate the retained set indices in order. The
+supplied `lookup_peers` helper uses one entry for all epochs.
+
+Changing certificate algorithms also requires a verifier for each
+historical epoch. The supplied voting presets each use one algorithm or
+one fixed WOTS+C and SLH-DSA pair. Changing a handshake key does not
+change who can vote. A host switching both must preserve the epoch's
+certificate verifier across restarts.
+
+The [live validator tests](tests/validator_upgrades.rs) preload two
+signing keys per stable name. An on-chain decision selects the next set
+by its commitment in `Fork::consensus_id`. One test rotates Falcon-512
+keys. The other switches from ML-DSA-65 to Falcon-512. The host supplies
+a tagged certificate format that can represent both algorithms. Each
+validator checks old certificates with the verifier for their epoch.
 
 ### Keccak network profile
 
@@ -372,24 +559,174 @@ The record suite has its own authenticated domain.
 
 ### WOTS+C votes
 
-Provision the same ordered public schedule on every validator. Each name has
-four roots per epoch, covering 1,024 one-time signatures. Only the signer
-needs its vote seed. Keep that seed and the Simplex vote journal together.
-After losing the journal, retire those voting trees.
+A validator can vote with its stable SLH-DSA-SHAKE-128f key from the
+first view. Registering a WOTS+C tree makes its votes smaller. The tree
+lasts one epoch. Its seed and the journal of spent one-time keys stay
+on the validator.
 
 ```text
-height       0             1 .. 254       255                 256
-committee    epoch 0       epoch 0        epoch 0             epoch 1
-commitment   roots 0       -              roots 1             -
+epoch 7                      last block of 7                  epoch 8
+A signs R8 ----+         +-> apply every transaction     A uses WOTS+C
+B signs R8 ----+-> 0x0200|   commit roots and roster --> B uses WOTS+C
+C misses       |         |   finalize under epoch 7       C uses SLH-DSA
+D signs R8 ----+         +-> install epoch 8              D uses WOTS+C
+
+Any three different names can certify a block. C can register for epoch 9.
 ```
 
-The consensus block commits a 32-byte committee root and a 4-byte count at
-genesis and at each handoff. Followers recompute both from the schedule.
-The Ethereum header alone does not carry this commitment. A full node needs
-the public keys and roots in advance. The schedule has fixed membership and
-a finite horizon. Provision enough epochs for the entire run. The
-[fleet example](https://github.com/commonwarexyz/monorepo/tree/main/examples/evm#stable-leader-experiment)
-uses an immutable on-chain registry for these names and peer endpoints.
+To enable WOTS+C, pass this preset and registry to the node builder.
+
+```rust,ignore
+use commonware_evm::{
+    WotsCPreset, consensus::wots::VoteTree, rules::AdminValidatorPolicy,
+};
+
+let preset = WotsCPreset::<VoteTree>::new(slh_key, Some(vote_seed));
+let registry = AdminValidatorPolicy::new(admin, genesis_peers).with_wots::<VoteTree>();
+```
+
+A genesis peer can supply encoded epoch-zero roots in
+`ValidatorPeer::voting_roots`. An empty entry starts with SLH-DSA.
+The registry and the signing preset must use the same tree dimensions.
+
+During epoch `e`, generate roots for `e + 1` with `wots::roots` and use
+`rules::staking::voting::sign` to authorize them with the stable key.
+The signature binds the chain, epoch, tree parameters and roots. The
+tree label identifies the validator. The private handshake key can rotate
+independently.
+
+Use `voting::transaction` to wrap the record in a `0x7a` transaction with
+`VoteKeys` authorization. A validator needs no fee account. A root
+registration must call `registerVoteKeys` at `0x0200` with zero value, zero fees and the
+exact registry access list. Its sender identifies the validator for indexing.
+Its nonce is the target epoch. Neither field grants control of a wallet.
+
+```text
+epoch 7      validator C signs roots for epoch 8
+                         |
+             any host forwards the signed transaction
+                         |
+             leader checks pending roster and registration tag
+                         |
+             every validator executes the same registry call
+                         |
+             first valid record for (C, 8) sets the tag
+```
+
+Use the name's index in the pending `getValidators()` list. If the admin
+reorders it, rebuild the transaction with the new index and the same signed
+record. A joining validator can publish as soon as the membership change
+is visible on the selected branch.
+
+The pool admits at most one registration per name and target epoch.
+A pending parent suppresses it only on that branch. Finalization removes it
+from the pool. The stored tag rejects repeats before signature verification,
+including after restart. A failed registration invalidates the transaction.
+It cannot occupy a block as a free revert.
+
+```text
+getVoteKeys(A, epoch)       retained epochs    upcoming
+while voting in epoch 7       4   5   6   7   |   8
+after the boundary                5   6   7   8   |   9
+```
+
+A missing record returns empty bytes. Each of the five storage positions
+carries the full epoch number, so an old tree cannot become active again
+when its position is reused. Only the public roots occupy these positions.
+Each publication still uses the block's gas and byte budgets. The gas meter
+counts signature verification and state writes. No balance, refund or tip
+is involved.
+
+A light client needs two commitments. The consensus block includes them
+at genesis for epoch zero and at each boundary for the upcoming epoch.
+Followers recompute both from their own execution of that block.
+
+```text
+boundary checkpoint     WOTS+C root  +  count  +  fallback roster hash
+                             32 B    +    4 B  +         32 B           = 68 B
+```
+
+The Ethereum header alone cannot authenticate this checkpoint. Simplex
+certifies it as part of the consensus block. A mixed certificate carries
+the fallback proof only when it uses a fallback signature.
+
+The default tree holds 64 roots of 4,096 slots each. A successful view
+uses two signatures. At 65,536 blocks per epoch, half of the 262,144
+slots remain for retries. Exhaustion switches the signer to SLH-DSA.
+The default leader term spans 65,536 views. A timeout can move to the
+next term early. Epoch length is measured in blocks, so elapsed time
+depends on throughput.
+
+Restart with the same Simplex journal. After losing it, give
+`WotsCPreset::new` the stable key and `None` for the seed. Keep the
+affected tree disabled for the rest of that epoch. Reopening it with
+an empty counter could sign two votes with the same one-time key.
+
+## Custom transactions
+
+The engine reserves transaction types `0x00` through `0x04`. It rejects
+legacy and typed Ethereum transactions, including EIP-7702 authorizations.
+The standard precompiles are SHA-256, RIPEMD-160, identity, modular
+exponentiation and BLAKE2f. There is no ECRECOVER, P-256, BN254, KZG
+point evaluation or BLS12-381 precompile. A call to a vacant address
+can succeed with empty output. Contracts must check the returned data.
+
+The default `Fork::extension` is `Some(NATIVE_AA)`. It installs the
+`0x7a` decoder, handler, account manager and signature precompiles. A host
+can select `None` or register its own combination. Its revision ID must
+cover the exact code and parameters. The [rules example](tests/extension.rs)
+combines a second transaction format and precompile with native wallets.
+
+```text
+signed envelope --> extension decoder --> sender and typed fields
+                                                 |
+    admission --> validate and check witnesses --+--> reserve funds
+    execution --> prepare, prepay, run call -----+--> settle gas
+                      |                                |
+                      +---> verify witnesses ----------+--> accept
+```
+
+Implement `CustomTransaction` for the decoded type. An optional
+`NonceSlot` gives it a storage counter and spending limit. Supply bounded
+authorization reads and install the handler with `ExtensionRegistry::register`.
+The same handler runs on validators and replay hosts. Its validation
+path must establish authority without executing the user call. The handler
+owns nonce checks and fee collection. Use `prepaid_handler` with standard
+evm2 preparation or `with_paid_list` after custom prepayment to enforce
+the signed list and charge for undeclared reads.
+
+A handler can pass any `TransactionWitness` to `verify_witness` for
+concurrent checks. Include the live key, message, signature and verifier
+context in the witness. Reuse requires equality of all of them.
+
+### Signing ahead of execution
+
+A transaction can authorize the key for the next transaction. For example,
+a custom Falcon handler can install a new owner before entering the call.
+
+```text
+                     nonce 5            nonce 6           nonce 7
+parent owner A   ->  A signs B    ->    B pays Bob  ->   B signs C
+user call            halts              succeeds         succeeds
+owner afterward      B                  B                C
+```
+
+The nonce orders the calls. It cannot say which key signs the next one.
+For a fixed signer, the usual nonce checks suffice. A handler that reads
+a mutable signing key uses `signing_key` in place of `storage_slot`.
+The returned handle reads and writes the normal EVM journal.
+
+During admission the pool carries these words forward along consecutive
+nonces on the same counter. Only mark signing state that survives a failed
+call. The pool reserves spending against the selected parent. It cannot
+spend anticipated transfers or rely on writes from a contract call.
+
+Signature checks can run in parallel. Before reserving funds the pool
+checks that the same predecessors are still queued. A rejected signature
+cannot supply a key. Removing a key change removes its dependent suffix.
+Each validator executes the original transactions against its own parent.
+See the [Falcon handler](tests/extension.rs) and the native
+[WOTS+C wallet](rules/src/aa/wots.rs).
 
 ## Account keys
 
@@ -398,47 +735,43 @@ at `0x0201` assigns each signer a slot. The current owners authorize edits
 with a direct, zero-value call. Adding or rotating a key also requires
 proof of possession from the new signer.
 
-An Ethereum account starts with its secp256k1 key in slot 0. The owner
-can replace that key with `K` or keep both signers.
+To fund a new account, derive its address from its initial key set.
+The first `0x7a` call opens the account and installs its owners.
 
 ```text
-                     slot 0 = Ethereum
-                      /              \
-          rotateKey(0, K)         addFullAccessKey(K)
-                |                         |
-                v                         v
-           slot 0 = K             slot 0 = Ethereum
-                                  slot 1 = K
-                                          |
-                                     revokeKey(0)
-                                          |
-                                          v
-                                  slot 1 = K
+salt, threshold, ordered keys --> RLP(spec)
+address = keccak256("_COMMONWARE_EVM_PQ_ADDR_V1" || RLP(spec))[12:]
+
+mode     action
+0x00     use registered signers
+0x01     open the account and execute its first call
+0x02     submit a validator registration or upgrade signal
+
+key byte    algorithm
+0x00        FN-DSA-512 (draft)
+0x01        FN-DSA-1024 (draft)
+0x02        ML-DSA-44
+0x03        ML-DSA-65
+0x04        ML-DSA-87
+0x05        WOTS+C
+0x06        SLH-DSA-SHAKE-128s
 ```
 
-For a new post-quantum (PQ) account, fund
-`keccak256("_COMMONWARE_EVM_PQ_ADDR_V1" || rlp(spec))[12:]`.
-The first `0x7a` transaction installs exactly the PQ keys in the spec,
-starting at slot 1. It needs no Ethereum signer. All accounts can later
-add, replace or revoke keys of any supported type. Validators read stored
-public key blobs from the parent block. WOTS+C spending keys live in
-manager storage and can advance within a block.
+Signing slots start at one. Read `getKey.active` to decide whether a key
+is live, then check its permissions and validity window. Algorithm byte
+zero identifies FN-DSA-512. A whole zero metadata word means the slot is
+empty. The account nonce uses `nonce_key = 0`.
 
 Full-access keys must meet the account threshold together. An edit must
 leave enough unrestricted owners to meet it with at most 16 witnesses.
-An Ethereum signature alone works only when its recovered address is
-itself an authorized owner with sufficient weight. This applies to
-ordinary transactions, implicit `0x7a` signatures and `ECRECOVER`.
-EIP-7702 also requires a key without an expiry. Removing that authority
-clears any delegation. The owner can add the key back with a new proof.
+Validators read public key blobs from the parent block. WOTS+C spending
+keys live in manager storage and can advance within a block.
 
 The sender pays gas. A reverted call consumes its signing position and
 gas. Failed authentication leaves both unchanged on chain. A one-time
 key that signed the rejected message still cannot sign a different one.
 
-Signature verification gas prices are provisional.
-The PQ options are FN-DSA-512 and -1024 (draft), ML-DSA-44, -65 and -87,
-SLH-DSA-SHAKE-128s and WOTS+C. Use
+Signature verification gas prices are provisional. Use
 [`Wallet`](https://github.com/commonwarexyz/monorepo/blob/main/evm/rules/src/aa/wots/wallet.rs)
 to sign WOTS+C payments.
 
@@ -472,21 +805,35 @@ spend alone. Without a surviving quorum there is no way to replace a key.
 
 ## RPC and indexing
 
-Each validator has its own pool. Enable the `submission` feature to mount
-two independent HTTP routes. The host chooses the listeners and authenticates
-the private connections. Keep these routes separate from consensus traffic.
+Each validator has its own pool. An RPC server with access to indexed state
+can verify the tip certificates itself and keep the elected relay in memory.
 
 ```text
-      Simplex certificates      finalized 0x0200 records
-                |                         |
-                +------> publisher <------+
-                             |
-                     GET /v1/validators
-                             |
+         finalized 0x0200 records       Simplex certificates
+                      |                         |
+                  refresh                    verify
+                      |                         |
+                      +----> RouteVerifier <----+
+                                  |
 wallet -- signed bytes --> RPC server -- HTTPS --> relay --> leader
 ```
 
-Serve `submission::discovery(&node)` to the RPC server. The publisher uses
+Pass the sender of a bounded ring channel to `with_certificates`.
+It carries notarizations, nullifications and finalizations, including
+terms that end without a block. Slow consumers lose the oldest entries.
+The host supplies an authenticated finalized header and its matching
+post-state to `consensus::RouteVerifier`. Match the chain's block format,
+fork schedule, staking policy and signing domain. A WOTS+C observer needs
+only public information.
+
+Refresh the roster at an epoch boundary or after an address edit. Within
+an epoch an edit preserves the highest verified view. A vote, malformed
+certificate or old view cannot move the prediction. A notarization predicts
+the next view before the local validator has finished checking the block.
+
+Enable the `submission` feature for the HTTP handlers. Keep the listeners
+separate from consensus traffic. An RPC server that trusts a publisher
+can also use `submission::discovery(&node)`. The publisher uses
 the active Simplex elector and includes a slot for every validator, even
 those without a relay. A nullification moves the leader to the next term.
 The feed is unavailable until the node installs its active roster.
@@ -522,36 +869,54 @@ nonces. A rejected bid is removed when the rejecting proposal finalizes.
 
 ### Delegating admission signatures
 
-A forwarding relay needs no chain state. By default the validator checks
-every signature. For a relay that also verifies signatures, the host may
-authenticate its verdict and insert `submission::VerifiedByRelay` into
-that request's server-side extensions. Bind the exact transaction hash,
-sender, chain ID and genesis hash. Public headers cannot opt into this path.
+By default the validator verifies every signature at admission. An
+authenticated relay can do that work without a copy of chain state.
+The wallet supplies a `RelayRequest` with the signed transaction and
+one public key per registered witness in signer order. For WOTS+C, send
+the label and the public key for the signed position. An opening already
+contains its keys.
 
 ```text
-relay checks at height 40             validator admits at height 42
-          |                                       |
-          +-- hash, sender, chain --------------->+-- check live policy and nonce
-                                                  +-- reserve funds and gas
-                                                  +-- verify signatures at proposal
+wallet  -- signed bytes + claimed keys --> relay
+relay   -- signed bytes + verdict ------> validator
+                                            |
+                                      check live authorization
+                                            |
+                       same keys and bytes? +-- yes --> skip admission crypto
+                                            +-- no ---> verify locally
 ```
 
-A mismatched verdict falls back to local verification. Ethereum envelopes
-carry no sender, so the proposer recovers the address and checks the relay's
-claim. For native transactions the proposer checks the witnesses against
-the execution state. Followers verify the block independently. A stale or
-dishonest verdict can occupy pool space until the transaction is rejected.
-Only grant this trust to relays that check the signatures themselves.
+`VerifiedByRelay::verify_batch` decodes each native wallet transaction
+and checks all its signatures. Its verdict binds the genesis hash,
+native revision, signed bytes and ordered verification keys. The signed
+bytes include the chain ID and sender. The digest is public. Authenticate
+the relay before calling `NodeHandle::submit_relayed_batch` or inserting
+`submission::VerifiedByRelay` into a server-side HTTP request extension.
+Never trust a verdict supplied by a wallet or a public request header.
+
+The validator decodes the bytes and checks ownership, scope, nonce and
+funds against its selected parent and queued predecessors. A valid
+signature under a replaced key cannot authorize the new key. The proposer
+checks relayed signatures again during execution, and followers verify
+the block independently. A dishonest relay can still occupy pool space
+until proposal. Validator submissions and custom extensions always use
+local verification.
 
 ### Direct pool access and indexing
 
-Hosts that manage their own state can call `submit_raw_tx_with_db` or
-`submit_batch_with_db` with a committed snapshot and timestamp. Load the sender, account
-manager, policy, nonce and signing state needed by the transaction. A missing
+On a live node, use `NodeHandle::submit_raw_tx` or `submit_batch`. A host
+retaining its own state can use `submit_raw_tx_with_db_at` or
+`submit_batch_with_db_at`. Supply a snapshot, header and `next_fork` from
+the same committed parent. The untagged methods accept a timestamp and
+are for standalone pools with fixed rules.
+
+Load the sender, account manager, policy, nonce and signing state. A missing
 read returns `StateAuthenticationRequired`. Supply explicit zeros for known
 empty slots in a partial snapshot. The host bounds request rate, batch
 size and verification concurrency.
 Reserve `insert_validated` for trusted producers that have checked these rules.
+Submit voting registrations and endorsements through `NodeHandle::submit_raw_tx` or its HTTP
+adapter. A wallet snapshot alone does not supply an authoritative epoch.
 
 Submit consecutive nonces in order to the same validator. The account
 must cover the value and maximum gas charge of its pending transactions,

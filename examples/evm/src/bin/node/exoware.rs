@@ -11,9 +11,9 @@ use commonware_evm::{
 };
 use exoware_evm::{
     AccountDiff, ChainCodec, ChainIdentity, CodeDiff, CustomBlockInput, CustomReceiptInput,
-    DecodedTxMeta, EthereumCodec, ExecutionRules, ExtensionError, ForkSchedule, Malformed,
-    PreparedBlock, Reader, RpcConfig, RpcExtensions, RpcServer, StandardEvmRules, StateDiff,
-    StorageDiff, StoreConfig, Writer,
+    DecodedTxMeta, ExecutionRules, ExtensionError, ForkSchedule, Malformed, PreparedBlock, Reader,
+    RpcConfig, RpcExtensions, RpcServer, StandardEvmRules, StateDiff, StorageDiff, StoreConfig,
+    Writer,
 };
 use exoware_sdk::{
     StoreClient, StoreKeyPrefix, StoreWriteBatch,
@@ -53,12 +53,9 @@ impl ChainCodec for Codec {
         header: &Header,
         rules: &R,
     ) -> Result<DecodedTxMeta, Malformed> {
-        if raw.first() != Some(&TX_AA_NATIVE_TYPE) {
-            return EthereumCodec.decode_tx_meta(raw, header, rules);
-        }
-
         // Preserve the signed envelope and its type when computing the transaction index.
         let tx = TxAaNative::decode_2718(raw).map_err(Malformed)?;
+        tx.validate_stateless(rules.chain_id()).map_err(Malformed)?;
         Ok(DecodedTxMeta {
             tx_type: TX_AA_NATIVE_TYPE,
             tx_hash: keccak256(raw),
@@ -373,6 +370,10 @@ mod tests {
                     blob_gas: None,
                 }
             );
+
+            // Reject the same native envelope under another chain's index.
+            let other = StandardEvmRules::new(DEFAULT_CHAIN_ID + 1, ForkSchedule::osaka());
+            assert!(Codec.decode_tx_meta(&raw, &header, &other).is_err());
 
             // Reject trailing bytes before they can change the indexed hash.
             raw.push(0);

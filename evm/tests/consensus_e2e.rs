@@ -7,22 +7,23 @@
 // Checking Send for the validator traverses three QMDBs and the simulated network.
 #![recursion_limit = "256"]
 
-use alloy_primitives::{Address, B256, U256, address};
-use commonware_codec::{Copying, DecodeExt as _};
+use alloy_primitives::{Address, B256, Bytes, U256, address};
+use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::{Secret, Signer as _, ed25519};
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaPrivateKey};
 use commonware_cryptography_ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey};
+use commonware_cryptography_wots_c::TreeLayout;
 use commonware_evm::{
-    BlockLimits, ChannelSink, EvmConfig, EvmNode, FnDsa512Preset, GenesisAccount, MlDsa65Preset,
+    ChannelSink, EvmConfig, EvmNode, FnDsa512Preset, Fork, Forks, GenesisAccount, MlDsa65Preset,
     OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, WotsCPreset, channels,
-    consensus::wots,
+    consensus::{Committee, wots},
     lookup_peers, max_p2p_message_size,
     rules::{
-        CwEvmTypes, FeePolicy, PolicyError, StakingPolicy, StateSnapshot, StaticCommitteePolicy,
-        ValidatorPeer,
+        AdminValidatorPolicy, CwEvmTypes, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, PolicyError,
+        StakingPolicy, StateSnapshot, StaticCommitteePolicy, ValidatorPeer, staking::voting,
     },
-    types::P2P_NAMESPACE,
+    types::{P2P_NAMESPACE, VotingCommitment},
 };
 use commonware_p2p::{
     Manager as _, Provider as _, Receiver as _, Recipients, Sender as _,
@@ -52,13 +53,25 @@ use std::{
 const ALICE: Address = address!("1111111111111111111111111111111111111111");
 
 #[derive(Clone)]
-struct DelayedCommittee<P: Array> {
-    policy: StaticCommitteePolicy<P>,
+struct DelayedCommittee<T> {
+    policy: T,
     delayed: Option<Arc<deterministic::Context>>,
 }
 
-impl<P: Array> StakingPolicy<P> for DelayedCommittee<P> {
-    type Peer = ();
+impl<P: Array, T: StakingPolicy<P>> StakingPolicy<P> for DelayedCommittee<T> {
+    type Peer = T::Peer;
+
+    fn genesis_storage(&self) -> Result<Vec<(Address, U256, U256)>, PolicyError> {
+        self.policy.genesis_storage()
+    }
+
+    fn voting_profile(&self) -> Option<B256> {
+        self.policy.voting_profile()
+    }
+
+    fn voting_key(peer: &Self::Peer) -> Option<Bytes> {
+        T::voting_key(peer)
+    }
 
     fn precompiles(&self) -> Vec<Precompile<CwEvmTypes>> {
         self.policy.precompiles()
@@ -68,11 +81,19 @@ impl<P: Array> StakingPolicy<P> for DelayedCommittee<P> {
         self.policy.system_accounts()
     }
 
+    async fn activation(
+        &self,
+        epoch: u64,
+        state: &impl StateSnapshot,
+    ) -> Result<Option<(u64, B256)>, PolicyError> {
+        self.policy.activation(epoch, state).await
+    }
+
     async fn validators<R: StateSnapshot>(
         &self,
         epoch: u64,
         state: &R,
-    ) -> Result<Map<P, ()>, PolicyError> {
+    ) -> Result<Map<P, Self::Peer>, PolicyError> {
         // Let the leader's first vote cross the link before followers finish
         // reading the next roster, well inside the leader timeout.
         if epoch == 1
@@ -84,16 +105,24 @@ impl<P: Array> StakingPolicy<P> for DelayedCommittee<P> {
     }
 }
 
+struct Renewal {
+    transactions: Vec<Bytes>,
+    next: VotingCommitment,
+}
+
 /// Runs a 4-validator deterministic cluster using `presets` until every validator finalizes at
 /// least `target_height` blocks, returning the finalized block hashes per validator.
-fn run_cluster_e2e<SB>(
+fn run_cluster_e2e<SB, T>(
     presets: Vec<SB>,
     target_height: u64,
     epoch_length: u64,
     seed: u64,
+    policy: impl FnOnce(Set<SB::Name>) -> T,
+    renewal: Option<Renewal>,
 ) -> Vec<Vec<(u64, B256)>>
 where
     SB: SchemeBuilder,
+    T: StakingPolicy<SB::Name>,
     SB::Scheme: commonware_cryptography::certificate::UnboundedCodec,
     <SB::Scheme as commonware_cryptography::certificate::Verifier>::Certificate:
         commonware_codec::Read<
@@ -106,15 +135,22 @@ where
     let executor = deterministic::Runner::new(cfg);
 
     executor.start(|context| async move {
-        let schedule = presets[0].voting_commitments(epoch_length).unwrap();
         let participants_vec: Vec<SB::Name> = presets.iter().map(SchemeBuilder::name).collect();
         let participants = Set::try_from(participants_vec.clone()).expect("unique participants");
         let n = u32::try_from(participants_vec.len()).expect("small n");
+        let policy = policy(participants.clone());
+        let forks = Forks::new(Fork {
+            blocks_per_epoch: epoch_length,
+            rotate_epoch_leader: renewal.is_none(),
+            require_access_lists: renewal.is_some(),
+            ..Default::default()
+        })
+        .unwrap();
 
         let (network, oracle) = Network::new(
             context.child("sim_network"),
             SimNetConfig {
-                max_size: max_p2p_message_size::<SB>(n, BlockLimits::default())
+                max_size: max_p2p_message_size::<SB>(n, forks.limits())
                     .expect("valid network budget"),
                 disconnect_on_block: true,
                 tracked_peer_sets: NZUsize!(4),
@@ -169,7 +205,12 @@ where
             let probe = ctrl.register(channels::PROBE, quota).await.unwrap();
 
             let evm_cfg = EvmConfig {
-                blocks_per_epoch: epoch_length,
+                forks: forks.clone(),
+                empty_block_wait: if renewal.is_some() {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                },
                 partition_prefix: format!("val-{idx}"),
                 genesis_alloc: BTreeMap::from([(
                     ALICE,
@@ -188,7 +229,7 @@ where
             let tracked = Arc::new(AtomicU64::new(0));
             let observer = tracked.clone();
             let names = participants.clone();
-            let delayed = (!schedule.is_empty() && &pk != names.get(1).unwrap())
+            let delayed = (renewal.is_some() && &pk != names.get(1).unwrap())
                 .then(|| Arc::new(context.child("committee")));
             let val_net = ValidatorNetwork {
                 votes,
@@ -211,22 +252,20 @@ where
                 evm_cfg,
                 preset,
                 DelayedCommittee {
-                    policy: StaticCommitteePolicy::new(participants.clone()),
+                    policy: policy.clone(),
                     delayed,
                 },
                 Sequential,
             )
-            .with_fee_policy(FeePolicy::Eip1559CoinbaseEndOfBlock)
             .with_sink(sink)
             .start(
                 context.child(VAL_LABELS[idx]),
                 page_cache,
                 val_net,
-                if schedule.is_empty() {
+                if renewal.is_none() {
                     OrchestratorConfig::default()
                 } else {
                     OrchestratorConfig {
-                        rotate_epoch_leader: false,
                         leader_timeout: Duration::from_secs(4),
                         certification_timeout: Duration::from_secs(5),
                         optimistic_views: 3,
@@ -241,6 +280,24 @@ where
             _handles.push(consensus_handle);
         }
 
+        // Wait for a live registry. Only the leader receives submissions.
+        // Forged records must fail before competing for a place in the block.
+        if let Some(r) = &renewal {
+            let leader = &outbox_rxs[1].0;
+            while leader.state().storage_snapshot().is_none() {
+                context.sleep(Duration::from_millis(1)).await;
+            }
+            for (i, raw) in r.transactions.iter().enumerate() {
+                let verdict = leader.submit_raw_tx(raw.clone()).await;
+                assert_eq!(
+                    verdict.is_ok(),
+                    i < 2,
+                    "registration {i} returned {verdict:?}"
+                );
+            }
+            assert_eq!(leader.mempool().pool_status().0, 2);
+        }
+
         // Wait for every validator to finalize at least `target_height` blocks and collect outbox
         // notifications.
         let mut results = vec![Vec::new(); outbox_rxs.len()];
@@ -250,15 +307,39 @@ where
                 while let Ok(ev) = rx.try_recv() {
                     if let OutboxEvent::Block(b) = ev {
                         assert!(tracked.load(Ordering::SeqCst) > b.epoch);
-                        if !schedule.is_empty() {
+                        if renewal.is_some() {
                             if b.number() == epoch_length {
                                 assert_eq!(b.view, 1, "lost the first proposal of the new epoch");
                             }
                             assert_eq!(&b.leader[..], participants.get(1).unwrap().as_ref());
                         }
-                        let next = (b.number() + 1) / epoch_length;
-                        let expected = if (b.number() + 1).is_multiple_of(epoch_length) {
-                            schedule.get(next as usize).copied()
+                        // Epoch zero's last block includes every registration. In the
+                        // next epoch nobody renews, so the next checkpoint has no roots.
+                        let expected = if let Some(r) = &renewal
+                            && (b.number() + 1).is_multiple_of(epoch_length)
+                        {
+                            if b.epoch == 0 {
+                                assert_eq!(b.receipts.len(), 2);
+                                assert_eq!(
+                                    b.receipts.iter().filter(|receipt| receipt.status).count(),
+                                    2
+                                );
+                                Some(r.next)
+                            } else {
+                                let (_, checkpoint) = SB::voting().unwrap();
+                                Some(
+                                    checkpoint(&Committee {
+                                        chain_id: DEFAULT_CHAIN_ID,
+                                        epoch: Epoch::new(b.epoch + 1),
+                                        members: Map::from_parts(
+                                            participants.clone(),
+                                            vec![None; participants.len()],
+                                        )
+                                        .unwrap(),
+                                    })
+                                    .unwrap(),
+                                )
+                            }
                         } else {
                             None
                         };
@@ -284,12 +365,34 @@ fn four_validator_fndsa512_pq_consensus_reaches_finality() {
     let presets: Vec<FnDsa512Preset> = (1u64..=4)
         .map(|s| FnDsa512Preset::new(FnDsaPrivateKey::<FnDsa512>::from_seed(s)))
         .collect();
-    let per_validator = run_cluster_e2e(presets, 3, 256, 42);
+    // The on-chain registry supplies permanent voting keys. Cross two epoch
+    // boundaries with no renewals, extra transactions or voting commitments.
+    let per_validator = run_cluster_e2e(
+        presets,
+        4,
+        2,
+        42,
+        |names| {
+            let peers = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let peer = ValidatorPeer::symmetric(
+                        name.clone(),
+                        ([127, 0, 0, 1], 8000 + i as u16).into(),
+                    );
+                    (name.clone(), peer)
+                })
+                .collect::<Vec<_>>();
+            AdminValidatorPolicy::new(ALICE, Map::try_from(peers).unwrap()).with_upgrade_signals()
+        },
+        None,
+    );
 
     assert_eq!(per_validator.len(), 4);
     for (idx, blocks) in per_validator.iter().enumerate() {
         assert!(
-            blocks.len() >= 3,
+            blocks.len() >= 4,
             "validator {idx} only finalized {} blocks",
             blocks.len()
         );
@@ -299,10 +402,10 @@ fn four_validator_fndsa512_pq_consensus_reaches_finality() {
         }
     }
     // Every validator agrees bit-for-bit on every Ethereum block hash (and thus 3-QMDB roots).
-    let expected = &per_validator[0][..3];
+    let expected = &per_validator[0][..4];
     for (idx, blocks) in per_validator.iter().enumerate().skip(1) {
         assert_eq!(
-            &blocks[..3],
+            &blocks[..4],
             expected,
             "validator {idx} diverged from validator 0"
         );
@@ -314,7 +417,7 @@ fn four_validator_mldsa65_fips204_pq_consensus_reaches_finality() {
     let presets: Vec<MlDsa65Preset> = (11u64..=14)
         .map(|s| MlDsa65Preset::new(MlDsaPrivateKey::<MlDsa65>::from_seed(s)))
         .collect();
-    let per_validator = run_cluster_e2e(presets, 3, 256, 99);
+    let per_validator = run_cluster_e2e(presets, 3, 256, 99, StaticCommitteePolicy::new, None);
 
     assert_eq!(per_validator.len(), 4);
     let expected = &per_validator[0][..3];
@@ -330,37 +433,123 @@ fn four_validator_mldsa65_fips204_pq_consensus_reaches_finality() {
 
 #[test]
 fn coded_wots_votes_renew_behind_stable_names() {
-    // The names carry no vote keys. The second epoch uses a fresh tree per name.
-    let names: Vec<_> = (0..4)
-        .map(|i| ed25519::PrivateKey::from_seed(i).public_key())
-        .collect();
-    let seeds: Vec<_> = (1..=4).map(|i| Secret::new([i; 32])).collect();
-    let schedule: Vec<_> = (0..2)
-        .map(|epoch| {
-            let records: Vec<_> = names
-                .iter()
-                .zip(&seeds)
-                .map(|(name, seed)| {
-                    (
-                        name.clone(),
-                        wots::roots(seed, name, Epoch::new(epoch), &Sequential),
-                    )
-                })
-                .collect();
-            wots::Committee::try_from(records).unwrap()
-        })
-        .collect();
-    let reused = vec![schedule[0].clone(), schedule[0].clone()];
-    assert!(WotsCPreset::new(names[0].clone(), Some(&seeds[0]), reused).is_err());
-    assert!(WotsCPreset::new(names[0].clone(), Some(&seeds[1]), schedule.clone()).is_err());
+    type Tree = TreeLayout<4, 3>;
+    type Preset = WotsCPreset<Tree>;
 
-    // Height three closes epoch zero. A stale tree cannot certify the next two blocks.
-    let presets = names
+    // Every validator starts with WOTS+C. The first block is also the last
+    // block of epoch zero, so it alone must supply epoch one's roots.
+    let mut keys: Vec<_> = (1..=4).map(wots::IdentityKey::from_seed).collect();
+    keys.sort_by_key(|key| key.public_key());
+    let seeds: Vec<_> = (1..=4).map(|i| Secret::new([i; 32])).collect();
+    let names = keys.iter().map(|k| k.public_key()).collect::<Vec<_>>();
+    let roots = |i: usize, e: u64| {
+        wots::roots::<Tree>(
+            &seeds[i],
+            DEFAULT_CHAIN_ID,
+            &names[i],
+            Epoch::new(e),
+            &Sequential,
+        )
+    };
+    let peers = Map::try_from(
+        (0..4)
+            .map(|i| {
+                let mut peer = ValidatorPeer::symmetric(
+                    names[i].clone(),
+                    ([127, 0, 0, 1], 8000 + i as u16).into(),
+                );
+                peer.voting_roots = Some(Bytes::copy_from_slice(&roots(i, 0).encode()));
+                (names[i].clone(), peer)
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let policy = AdminValidatorPolicy::new(ALICE, peers.clone()).with_wots::<Tree>();
+
+    // Two renewals force every quorum of three to mix the two signature types.
+    let fresh: Vec<_> = (0..4).map(|i| roots(i, 1)).collect();
+    let next = Committee {
+        chain_id: DEFAULT_CHAIN_ID,
+        epoch: Epoch::new(1),
+        members: Map::from_parts(
+            peers.keys().clone(),
+            fresh
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (i < 2).then(|| Bytes::copy_from_slice(&r.encode())))
+                .collect(),
+        )
+        .unwrap(),
+    };
+    let mut renewal = Renewal {
+        transactions: Vec::new(),
+        next: Preset::checkpoint(&next).unwrap(),
+    };
+
+    // A replay, wrong index, foreign chain, future epoch, copied tree and
+    // forged identity must all fail without occupying a registration slot.
+    let record = |i: usize| voting::sign(&keys[i], DEFAULT_CHAIN_ID, 1, fresh[i].clone());
+    let attempts = [
+        (0, 0, record(0)),
+        (1, 1, record(1)),
+        (0, 0, record(0)),
+        (
+            0,
+            0,
+            voting::sign(
+                &keys[0],
+                DEFAULT_CHAIN_ID,
+                1,
+                wots::roots::<Tree>(
+                    &Secret::new([99; 32]),
+                    DEFAULT_CHAIN_ID,
+                    &names[0],
+                    Epoch::new(1),
+                    &Sequential,
+                ),
+            ),
+        ),
+        (0, 2, record(2)),
+        (
+            2,
+            2,
+            voting::sign(&keys[2], DEFAULT_CHAIN_ID + 1, 1, fresh[2].clone()),
+        ),
+        (
+            2,
+            2,
+            voting::sign(&keys[2], DEFAULT_CHAIN_ID, 2, roots(2, 2)),
+        ),
+        (
+            2,
+            2,
+            voting::sign(&keys[2], DEFAULT_CHAIN_ID, 1, fresh[0].clone()),
+        ),
+        (
+            3,
+            3,
+            voting::sign(&keys[2], DEFAULT_CHAIN_ID, 1, fresh[3].clone()),
+        ),
+    ];
+    for (index, member, record) in attempts {
+        let tx = voting::transaction(
+            DEFAULT_CHAIN_ID,
+            DEFAULT_BLOCK_GAS_LIMIT,
+            index,
+            &names[member],
+            &record,
+        );
+        renewal.transactions.push(tx.encode_2718());
+    }
+
+    // All four must deliver a block using the new keys, then a block using
+    // only fallback keys after the next missed registration period.
+    let presets = keys
         .into_iter()
-        .zip(&seeds)
-        .map(|(name, seed)| WotsCPreset::new(name, Some(seed), schedule.clone()).unwrap())
+        .zip(seeds)
+        .map(|(key, seed)| Preset::new(key, Some(seed)))
         .collect();
-    let chains = run_cluster_e2e(presets, 5, 4, 501);
+    let chains = run_cluster_e2e(presets, 5, 2, 501, move |_| policy, Some(renewal));
     assert_eq!(chains.len(), 4);
     for chain in &chains {
         assert_eq!(&chain[..5], &chains[0][..5]);

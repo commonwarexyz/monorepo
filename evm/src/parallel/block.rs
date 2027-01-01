@@ -170,15 +170,14 @@ where
         included_raws.push(raw.clone());
         included_senders.push(*sender);
 
-        match recovered.inner() {
-            CwTxEnvelope::AaNative(aa_tx) => {
-                committed_nonces.insert((*sender, aa_tx.nonce_key), aa_tx.nonce.saturating_add(1));
-            }
-            CwTxEnvelope::Ethereum(_) => {
-                if let Ok(Some(info)) = evm.read_account_info(sender) {
-                    committed_nonces.insert((*sender, 0), info.nonce);
-                }
-            }
+        let tx = recovered.inner();
+        if let Some((key, nonce)) = explicit_nonce(tx) {
+            committed_nonces.insert((*sender, key), nonce);
+        } else if let Some(info) = evm
+            .read_account_info(sender)
+            .map_err(|e| ExecutionError::Invalid(format!("failed to read sender nonce: {e}")))?
+        {
+            committed_nonces.insert((*sender, 0), info.nonce);
         }
     }
 
@@ -228,6 +227,18 @@ where
     })
 }
 
+// A storage counter advances once even on a paid failure. Validator
+// submissions use the epoch as a synthetic nonce. For an ordinary call
+// read the actual account nonce, which can also change during execution.
+fn explicit_nonce(tx: &CwTxEnvelope) -> Option<(u16, u64)> {
+    let key = tx.nonce_key();
+    (key != 0
+        || tx
+            .as_aa_native()
+            .is_some_and(|aa| aa.auth_mode == commonware_evm_rules::AaAuthMode::VoteKeys as u8))
+    .then(|| (key, tx.nonce().saturating_add(1)))
+}
+
 struct ParallelTxOutcome {
     tx_type: u8,
     tx_gas_limit: u64,
@@ -260,10 +271,10 @@ fn execute_detached(
         )
         .map_err(|e| ExecutionError::Invalid(format!("parallel tx {i} failed: {e}")))?;
 
-    let (nonce_key, sender_nonce) = match recovered.inner() {
-        CwTxEnvelope::AaNative(aa_tx) => (aa_tx.nonce_key, Some(aa_tx.nonce.saturating_add(1))),
-        CwTxEnvelope::Ethereum(_) => (
-            0u16,
+    let (nonce_key, sender_nonce) = match explicit_nonce(recovered.inner()) {
+        Some((key, nonce)) => (key, Some(nonce)),
+        None => (
+            0,
             detached
                 .pending_state
                 .account_changes_for(&sender)

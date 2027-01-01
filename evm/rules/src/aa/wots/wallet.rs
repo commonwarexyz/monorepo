@@ -23,10 +23,13 @@
 //! slot. The seed alone cannot tell which messages have left the device.
 
 use super::{
-    CryptoError, Head, KeyType, Opening, PAYMENT_NS, Profile, WITNESS_LEN, encode_key_blob,
-    invalid, key_blob_id, next_position, payment_message,
+    CryptoError, Head, KeyType, Opening, PAYMENT_NS, Profile, WITNESS_LEN, invalid, next_position,
+    payment_message,
 };
-use crate::{AaAuthMode, AaSignerWitness, TxAaNative, TxAuthRole, aa::pop_digest};
+use crate::{
+    AaAuthMode, AaSignerWitness, TxAaNative, TxAuthRole,
+    aa::{encode_key_blob, key_blob_id, pop_digest},
+};
 use alloy_primitives::{Address, B256, Bytes, TxKind, keccak256};
 use commonware_cryptography::{Hasher as _, Secret};
 use commonware_cryptography_keccak::Keccak256;
@@ -126,6 +129,14 @@ impl Wallet {
         self.initial.bytes()
     }
 
+    /// Public input for a stateless relay checking a registered payment.
+    /// Use the signing position of this witness, which can differ from the account nonce.
+    pub fn public_key_at(&self, position: u64) -> Bytes {
+        let label = self.initial.label;
+        let spending = self.root.expose(|key| public(key, label, position));
+        Opening { label, spending }.bytes()
+    }
+
     /// Sign a full-access call using the account nonce in `tx`.
     /// The signing cursor belongs to this key and may differ from that nonce.
     pub fn payment(
@@ -157,6 +168,7 @@ impl Wallet {
             key_slot: slot,
             signature: Bytes::new(),
         }];
+        tx.validate_signer_slots().map_err(invalid)?;
         tx.signers[0].signature = self.sign(tx.signing_digest(), cursor, reserve)?;
         Ok(tx)
     }
@@ -174,6 +186,7 @@ impl Wallet {
         {
             return Err(invalid("wrong registered transaction"));
         }
+        tx.validate_signer_slots().map_err(invalid)?;
         self.sign(tx.signing_digest(), cursor, reserve)
     }
 

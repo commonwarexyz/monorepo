@@ -17,6 +17,10 @@ pub use state::{
 };
 use std::time::SystemTime;
 
+/// The WOTS+C tree commitment and the fallback roster hash. A light client
+/// authenticates both against the same epoch boundary.
+pub type VotingCommitment = (EpochCommitment<keccak256::Digest>, keccak256::Digest);
+
 /// Domain separator for Simplex consensus messages.
 pub const CONSENSUS_NAMESPACE: &[u8] = b"_COMMONWARE_EVM_CONSENSUS";
 
@@ -29,8 +33,9 @@ pub const TX_NAMESPACE: &[u8] = b"_COMMONWARE_EVM_TX";
 /// The default epoch fits one voting tree per validator.
 pub const DEFAULT_BLOCKS_PER_EPOCH: u64 = crate::consensus::wots::EPOCH_LENGTH;
 
-/// Default leader term length (views per leader).
-pub const DEFAULT_TERM_LENGTH: u64 = 16;
+/// A sequencer can propose for an entire epoch of successful views.
+/// A timeout can still advance to the next term early.
+pub const DEFAULT_TERM_LENGTH: u64 = DEFAULT_BLOCKS_PER_EPOCH;
 
 /// Authenticated 3-QMDB roots and sync targets committed by each block.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,8 +73,10 @@ pub struct FinalizedBlock {
     pub diff: StateDiff,
     /// Authenticated 3-QMDB roots and sync targets after applying this block.
     pub qmdb_roots: QmdbRoots,
-    /// Voting commitment for the next epoch, when the schedule advances.
-    pub voting_commitment: Option<EpochCommitment<keccak256::Digest>>,
+    /// Rule identifier for replay of the next block.
+    pub next_fork: B256,
+    /// Voting commitments for the next epoch on a boundary block.
+    pub voting_commitment: Option<VotingCommitment>,
     /// Canonical bytes of the proposing validator's stable name.
     pub leader: Bytes,
     /// Encoded consensus block size, excluding transport framing.

@@ -3,23 +3,29 @@
 
 mod activity;
 mod config;
+mod external;
 mod load;
+mod renewal;
+mod service;
 mod workload;
 
-use alloy_primitives::{B256, U256, hex};
+use alloy_primitives::{B256, Bytes, TxKind, U256, hex};
 use clap::{Parser, Subcommand};
 use commonware_allocator::mailloc::{Config, Mailloc};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::Signer as _;
+use commonware_cryptography_wots_c::consensus::EpochConfig;
 use commonware_deployer::aws::Hosts;
 use commonware_evm::{
-    ChannelSink, EvmConfig, EvmNode, GenesisAccount, NetworkLimits, OrchestratorConfig,
-    OutboxEvent, ValidatorNetwork, WotsCPreset, channels,
+    ChannelSink, EvmConfig, EvmNode, Fork, Forks, GenesisAccount, NetworkLimits,
+    OrchestratorConfig, OutboxEvent, ValidatorNetwork, WotsCPreset, channels,
     consensus::wots::{self, Identity, IdentityKey},
     lookup_peers,
-    rules::{AdminValidatorPolicy, PEER_HISTORY, ValidatorPeer, aa::wots::Witness},
-    state::PreloadedDb,
+    rules::{
+        AaAuthMode, AdminValidatorPolicy, PEER_HISTORY, VALIDATOR_PRECOMPILE_ADDRESS,
+        ValidatorPeer, aa::wots::Witness, staking::voting,
+    },
     types::P2P_NAMESPACE,
 };
 use commonware_p2p::{
@@ -35,9 +41,11 @@ use commonware_runtime::{
         telemetry::{self, Logs},
     },
 };
-use commonware_utils::{NZDuration, NZU16, NZU32, NZUsize, ordered::Map};
-use config::{Generate, LEADER, PORT, Settings, secret};
-use load::Load;
+use commonware_utils::{
+    NZDuration, NZU16, NZU32, NZUsize,
+    ordered::{Map, Set},
+};
+use config::{Generate, LEADER, PORT, Role, Settings};
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
@@ -56,7 +64,7 @@ use tracing::info;
 static ALLOCATOR: Mailloc = Mailloc::with_config(Config::new().pin(16 << 30));
 
 const READY: u64 = 7;
-const OPTIMISTIC_VIEWS: usize = 3;
+const REGISTRATION: u64 = 8;
 
 #[derive(Parser)]
 struct Args {
@@ -90,10 +98,15 @@ fn main() {
     let config = runtime::Config::new()
         .with_storage_directory(storage)
         .with_worker_threads(NZUsize!(4));
-    runtime::Runner::new(config).start(|ctx| run(ctx, settings, hosts));
+    let runner = runtime::Runner::new(config);
+    if settings.blocks_per_epoch <= wots::SHORT_EPOCH_LENGTH {
+        runner.start(|ctx| run::<wots::ShortTree>(ctx, settings, hosts));
+    } else {
+        runner.start(|ctx| run::<wots::VoteTree>(ctx, settings, hosts));
+    }
 }
 
-async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
+async fn run<E: EpochConfig>(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     telemetry::init(
         ctx.child("telemetry"),
         Logs {
@@ -107,12 +120,20 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     let signer =
         IdentityKey::decode(Copying(&hex::decode(&settings.key).unwrap())).expect("identity");
     let name = signer.public_key();
-    let schedule = settings.schedule();
-    let names = schedule[0].keys().clone();
+    let names = Set::try_from(
+        settings
+            .peers
+            .iter()
+            .map(config::Peer::identity)
+            .collect::<Vec<_>>(),
+    )
+    .expect("unique validator names");
     let leader = names.get(LEADER).unwrap().clone();
-    let index = names.position(&name).expect("validator name");
-    let preset = WotsCPreset::new(name.clone(), Some(&secret(&settings.votes)), schedule)
-        .expect("matching validator schedule");
+    let trusted_relay = settings.trusted_relay;
+    assert!(
+        !trusted_relay || settings.service.is_none(),
+        "trusted relay needs a separate authenticated generator"
+    );
 
     // A single stable term spans every successful view of each real epoch.
     let wallets = settings.addresses();
@@ -121,13 +142,57 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         || wallets.len() * settings.rounds,
         |a| wallets.len() + a.count,
     );
-    let mut evm = EvmConfig {
-        term_length: 10_000,
-        blocks_per_epoch: wots::EPOCH_LENGTH,
+
+    // Only the separate generator can sign and submit the workload.
+    let generator = match &settings.role {
+        Role::Validator { generator, .. } => {
+            assert_eq!(
+                generator.is_some(),
+                name == leader && settings.service.is_none()
+            );
+            assert!(
+                !trusted_relay || generator.is_some(),
+                "only the leader can trust the generator"
+            );
+            generator
+        }
+        Role::Generator { wallet_seed } => {
+            assert!(names.position(&name).is_none());
+            info!(expected, wallets = wallets.len(), "preparing");
+            let strategy = ctx.strategy(NZUsize!(settings.workers));
+            let window = load::prepare(&settings, wallet_seed, &wallets, &strategy);
+            let link = external::connect(
+                ctx.child("submission"),
+                &hosts,
+                signer,
+                leader,
+                strategy.clone(),
+                true,
+                trusted_relay,
+            )
+            .await;
+            external::generate(ctx, link, window, expected, strategy, trusted_relay).await;
+            return futures::future::pending().await;
+        }
+    };
+    let index = names.position(&name).expect("validator name");
+    let preset = WotsCPreset::<E>::new(signer.clone(), Some(settings.votes()));
+    let fork = Fork {
+        term_length: E::SLOTS.try_into().expect("term length"),
+        rotate_epoch_leader: false,
+        blocks_per_epoch: settings.blocks_per_epoch,
         block_gas_limit: settings.block_gas_limit,
-        empty_block_wait: Duration::from_millis(100),
         state_gas_per_byte: settings.state_gas_per_byte,
+        require_access_lists: settings.require_access_lists,
+        ..Default::default()
+    };
+    let mut evm = EvmConfig {
+        forks: Forks::new(fork).expect("valid genesis rules"),
+        empty_block_wait: Duration::from_millis(100),
         state_cache_bytes: usize::from(settings.state_cache_mib) << 20,
+        mempool: recorded
+            .map(|trace| trace.mempool(names.len()))
+            .unwrap_or_default(),
         partition_prefix: settings.tag.clone(),
         genesis_alloc: wallets
             .iter()
@@ -143,17 +208,32 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
             .collect(),
         ..Default::default()
     };
-    let limits = commonware_evm::BlockLimits::new(evm.block_gas_limit).expect("block limits");
+    let limits = evm.forks.limits();
     assert_eq!(evm.genesis_alloc.len(), wallets.len());
-    let mut check = settings
-        .workload
-        .install(&mut evm.genesis_alloc, wallets.len(), recorded);
+    let checks = settings.service.is_none().then(|| {
+        settings
+            .workload
+            .install(&mut evm.genesis_alloc, wallets.len(), recorded)
+    });
+
+    // The registry identifies each validator independently of the workload.
+    let validators = names.iter().map(voting::sender).collect::<HashSet<_>>();
+    assert_eq!(validators.len(), settings.peers.len());
+    assert!(
+        validators
+            .iter()
+            .all(|id| !evm.genesis_alloc.contains_key(id))
+    );
     info!(
         index,
         expected,
         workload = ?settings.workload,
-        gas_limit = evm.block_gas_limit,
-        state_gas_per_byte = evm.state_gas_per_byte,
+        gas_limit = fork.block_gas_limit,
+        blocks_per_epoch = fork.blocks_per_epoch,
+        term_length = fork.term_length,
+        state_gas_per_byte = fork.state_gas_per_byte,
+        require_access_lists = fork.require_access_lists,
+        optimistic_views = settings.optimistic_views,
         workers = settings.workers,
         page_cache_mib = settings.page_cache_mib.get(),
         state_cache_mib = settings.state_cache_mib,
@@ -161,19 +241,12 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         markets = recorded.map_or(0, |t| t.markets),
         "preparing"
     );
-    let budget = evm.state_cache_bytes;
-    let mut load = Load::prepare(
-        &settings,
-        &wallets,
-        PreloadedDb::from_genesis_alloc(&evm.genesis_alloc, Default::default()),
-        &ctx.strategy(NZUsize!(settings.workers)),
-    );
-    assert_eq!(load.is_some(), name == leader);
 
-    // Leave workers for the parent commitment while the child executes.
-    // Admission fans out independent batches across its entire budget.
+    // Separate child execution from the parent commitment. A trusted relay
+    // moves the leader's signature checks from admission to proposal, so
+    // those workers must be available to the shared pool.
     let execution = settings.workers / 5;
-    let ingress = if load.is_some() {
+    let ingress = if name == leader && !trusted_relay {
         (settings.workers - settings.workers / 3).min(settings.workers - execution - 1)
     } else {
         0
@@ -191,6 +264,22 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         .map(|workers| ctx.strategy(workers))
         .unwrap_or_else(|| strategy.clone());
 
+    // The authenticated stream starts its first read as soon as the dial succeeds.
+    let submission = generator.as_ref().map(|key| {
+        let peer =
+            Identity::decode(Copying(&hex::decode(key).unwrap())).expect("generator identity");
+        assert!(names.position(&peer).is_none());
+        external::connect(
+            ctx.child("submission"),
+            &hosts,
+            signer.clone(),
+            peer,
+            strategy.clone(),
+            false,
+            trusted_relay,
+        )
+    });
+
     // Authenticate the SAKE handshake with SLH-DSA and each SIPS direction with WOTS+C.
     let (transport, entry) = wots::transport(
         name.clone(),
@@ -202,7 +291,8 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     let addresses = settings
         .peers
         .iter()
-        .map(|p| {
+        .enumerate()
+        .map(|(i, p)| {
             let ip = hosts
                 .hosts
                 .iter()
@@ -210,15 +300,18 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
                 .expect("deployer host")
                 .ip;
             let id = p.identity();
-            (
-                id.clone(),
-                ValidatorPeer::symmetric(id, SocketAddr::new(ip, PORT)),
-            )
+            let mut peer = ValidatorPeer::symmetric(id.clone(), SocketAddr::new(ip, PORT));
+            peer.submission = settings.service.as_ref().and_then(|cfg| cfg.endpoint(i));
+            peer.voting_roots = p
+                .roots
+                .as_ref()
+                .map(|bytes| Bytes::from(hex::decode(bytes).expect("genesis roots")));
+            (id, peer)
         })
         .collect::<Vec<_>>();
     let peers = Map::try_from(addresses).unwrap();
     let limit = authenticated::peer_set_limit(names.iter(), &name);
-    let sizes = NetworkLimits::for_fixed_committee::<WotsCPreset>(names.len() as u32, limits)
+    let sizes = NetworkLimits::for_fixed_committee::<WotsCPreset<E>>(names.len() as u32, limits)
         .expect("valid network budget");
     let mut config = lookup::Config::recommended(
         transport,
@@ -234,12 +327,16 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     let (mut network, oracle) = lookup::Network::new(ctx.child("peers"), config);
     let mut track = lookup_peers(oracle.clone(), entry);
     track(Epoch::zero(), &peers).expect("install peers for the readiness barrier");
-    let staking = AdminValidatorPolicy::new(alloy_primitives::Address::ZERO, peers);
+    let admin = settings
+        .service
+        .as_ref()
+        .map_or(alloy_primitives::Address::ZERO, |cfg| cfg.admin);
+    let staking = AdminValidatorPolicy::new(admin, peers).with_wots::<E>();
     let quota = Quota::per_second(NZU32!(100_000)).allow_burst(NZU32!(128));
     let channels = ValidatorNetwork::register(
         |id| {
             let max_size = sizes.channel(id);
-            let capacity = queue_capacity(id, max_size, names.len());
+            let capacity = queue_capacity(id, max_size, names.len(), settings.optimistic_views);
             network.register_bounded(id, quota, max_size, capacity)
         },
         oracle.clone(),
@@ -247,6 +344,8 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         Some(track),
     );
     let (mut tx, mut rx) = network.register_bounded(READY, quota, 5, limit);
+    let registration =
+        network.register_bounded(REGISTRATION, Quota::per_second(NZU32!(2)), 32 * 1024, limit);
     let _network = network.start();
 
     // A validator can reach every peer while two of those peers are still dialing.
@@ -264,63 +363,70 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
             ctx.sleep(Duration::from_millis(250)).await;
         }
     });
-    let mut seen = BTreeSet::new();
-    let mut ready = BTreeSet::<Identity>::new();
     info!(index, "waiting for authenticated peers");
-    while ready.len() + 1 < names.len() {
-        let (sender, status) = rx.recv().await.expect("readiness channel");
-        if sender == name || names.position(&sender).is_none() {
-            continue;
-        }
-        if !matches!(status.as_ref(), b"hello" | b"ready") {
-            continue;
-        }
-        seen.insert(sender.clone());
-        if seen.len() + 1 == names.len() {
-            connected.store(true, Ordering::Relaxed);
-        }
-        if status.as_ref() == b"ready" {
-            ready.insert(sender);
-        }
-    }
+    let link = rendezvous(
+        &name,
+        &names,
+        &connected,
+        async || rx.recv().await.expect("readiness channel"),
+        submission,
+    )
+    .await;
+
     // Let slower replicas hear the final announcement before dropping this channel.
     ctx.sleep(Duration::from_secs(1)).await;
     beacon.abort();
-    info!(index, peers = ready.len(), "connected");
+    info!(index, peers = names.len() - 1, "connected");
 
     let (sink, mut blocks) = ChannelSink::new();
     let mut options = OrchestratorConfig {
-        rotate_epoch_leader: false,
         leader_timeout: Duration::from_secs(4),
         certification_timeout: Duration::from_secs(5),
         // A missing block holds up every later height. On a single-region
         // network, try another peer after several block intervals.
         fetch_timeout: Duration::from_millis(500),
-        optimistic_views: OPTIMISTIC_VIEWS as u64,
+        optimistic_views: u64::from(settings.optimistic_views),
         ..Default::default()
     };
 
-    // Keep the same number of epochs available for block backfill and
-    // authenticated lookup while a slower replica finishes the run.
+    // Keep four short epochs available for backfill. A longer signing
+    // schedule does not require retaining more full block bodies.
     if let Some(prune) = &mut options.prune_config {
-        prune.retained_marshal_blocks = PEER_HISTORY * wots::EPOCH_LENGTH as usize;
+        prune.retained_marshal_blocks = PEER_HISTORY * wots::SHORT_EPOCH_LENGTH as usize;
     }
     let page_size = NZU16!(4096);
     let pages_per_mib = (1 << 20) / usize::from(page_size.get());
     let pages = usize::from(settings.page_cache_mib.get()) * pages_per_mib;
     let cache = CacheRef::new(page_size, NZUsize!(pages));
+    let forks = evm.forks.clone();
     let (node, _driver) = EvmNode::builder(evm, preset, staking, strategy.clone())
         .with_execution_strategy(execution)
         .with_sink(sink)
         .start(ctx.child("validator"), cache, channels, options)
         .await
         .expect("validator start");
-    let pool = node.mempool();
+    let mut renew = renewal::start::<E>(
+        ctx.child("renewal"),
+        &settings,
+        index,
+        node.clone(),
+        registration,
+        forks,
+    );
+
+    // Arbitrary client calls can revert and can come from any account.
+    // Service validators accept client transactions until shutdown.
+    let Some(mut check) = checks else {
+        return service::run(ctx, node, admission, blocks, renew).await;
+    };
+    let mut server = match link {
+        Some(link) => Some(
+            external::Server::new(ctx.child("admission"), link, node, admission, trusted_relay)
+                .await,
+        ),
+        None => None,
+    };
     let start = Instant::now();
-    if let Some(load) = &mut load {
-        info!(index, time_us = now_us(), "submitting");
-        load.start(&pool, &admission, budget);
-    }
 
     // Only contiguous, successful, applied transactions count. Every replica records
     // the same height and hash so the collector can use the last observed finality.
@@ -328,15 +434,13 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     let mut total = 0;
     let mut height = 0;
     let mut previous: Option<B256> = None;
-    let mut remaining = 0;
     while total < expected {
-        // Refill against a snapshot of the backlog. New arrivals join the
-        // next batch, so a busy producer cannot defer submission forever.
-        if remaining == 0 {
-            remaining = blocks.len().max(1);
-        }
-        remaining -= 1;
-        let Some(OutboxEvent::Block(block)) = blocks.recv().await else {
+        // The first applied block establishes the parent for admission.
+        let event = match &mut server {
+            Some(server) if height > 0 => server.next(&mut blocks).await,
+            _ => blocks.recv().await,
+        };
+        let Some(OutboxEvent::Block(block)) = event else {
             panic!("non-contiguous delivery");
         };
         let elapsed_us = start.elapsed().as_micros() as u64;
@@ -348,30 +452,63 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
         previous = Some(block.hash);
         assert_eq!(&block.leader[..], leader.as_ref());
         assert_eq!(block.receipts.len(), block.transactions.len());
-        assert!(block.receipts.iter().all(|r| r.tx_type == 0x7a && r.status));
+
+        // Registration transactions use the same gas budget, consensus and
+        // state roots. Only user transactions count toward workload throughput.
+        let mut registrations = 0;
+        for (sender, receipt) in block.senders.iter().zip(&block.receipts) {
+            assert_eq!(receipt.tx_type, 0x7a);
+            assert!(receipt.status);
+            if validators.contains(sender) {
+                registrations += 1;
+                let validator = names
+                    .iter()
+                    .position(|n| voting::sender(n) == *sender)
+                    .unwrap();
+                info!(
+                    index,
+                    height,
+                    epoch = block.epoch,
+                    validator,
+                    success = receipt.status,
+                    "vote registration"
+                );
+            }
+        }
+        let count = block.transactions.len() - registrations;
+        renew(&block);
         let opening = recorded.is_some() && total < wallets.len();
 
-        // Replenishment uses the applied view while the workload checks the
-        // same block. Report it only after both paths agree.
-        let (fills, (openings, bytes)) = admission.join(
+        // Check receipts and the signed workload in parallel.
+        let (fills, (openings, bytes)) = strategy.join(
             || {
-                let fills = check.applied(&block, opening);
+                let fills = check.applied(&block, opening, &validators, count);
                 if recorded.is_some() && !opening {
-                    traders.extend(block.senders.iter().copied());
-                }
-                if let Some(load) = &mut load {
-                    let refill_now = remaining == 0 || total + block.transactions.len() == expected;
-                    load.advance(&pool, &admission, &block, refill_now);
+                    traders.extend(
+                        block
+                            .senders
+                            .iter()
+                            .filter(|s| !validators.contains(*s))
+                            .copied(),
+                    );
                 }
                 fills
             },
             || {
-                admission.fold(
+                strategy.fold(
                     block.transactions.iter().zip(&block.senders),
                     || (0usize, 0usize),
                     |(openings, bytes), (raw, sender)| {
                         let tx = commonware_evm::rules::TxAaNative::decode_2718(raw).unwrap();
                         assert_eq!(tx.sender, *sender);
+                        if validators.contains(sender) {
+                            assert_eq!(tx.auth_mode, AaAuthMode::VoteKeys as u8);
+                            assert_eq!(tx.nonce, block.epoch + 1);
+                            assert_eq!((tx.max_fee_per_gas, tx.max_priority_fee_per_gas), (0, 0));
+                            assert!(tx.value.is_zero() && tx.signers.is_empty());
+                            assert_eq!(tx.to, TxKind::Call(VALIDATOR_PRECOMPILE_ADDRESS));
+                            return (openings, bytes);
+                        }
                         assert_eq!(tx.nonce_key, 0);
                         assert_eq!(tx.signers.len(), 1);
                         let proof =
@@ -394,23 +531,33 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
                 )
             },
         );
+
+        // Retire only the exact signed requests observed in the applied block.
+        if height == 1 && index == LEADER {
+            assert_eq!(count, 0);
+            info!(index, time_us = now_us(), "submitting");
+        }
+        if let Some(server) = &mut server {
+            server.applied(&block, &validators).await;
+        }
         let finalized_us = block
             .finalized_at
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_micros() as u64;
-        let count = block.transactions.len();
         if recorded.is_some() {
             assert_eq!(openings, if opening { count } else { 0 });
         }
         total += count;
         assert!(total <= expected);
         info!(index, height, epoch = block.epoch, view = block.view, elapsed_us, time_us,
-            count, total, openings, fills, bytes, finalized_us,
+            count, total, openings, fills, bytes, registrations, finalized_us,
             encoded = block.encoded_bytes, gas = block.header.gas_used,
             hash = %block.hash, state = %block.header.state_root, next = block.voting_commitment.is_some(), "applied");
     }
-    assert!(load.as_ref().is_none_or(Load::drained));
+    if let Some(server) = server {
+        server.finish().await;
+    }
     if let Some(trace) = recorded {
         assert_eq!(traders.len(), trace.wallets);
         check.finish(trace.count);
@@ -419,6 +566,44 @@ async fn run(ctx: runtime::Context, settings: Settings, hosts: Hosts) {
     }
     info!(index, height, total, active = traders.len(), "complete");
     futures::future::pending::<()>().await;
+}
+
+async fn rendezvous<T>(
+    name: &Identity,
+    names: &Set<Identity>,
+    connected: &AtomicBool,
+    mut receive: impl AsyncFnMut() -> (Identity, commonware_runtime::IoBuf),
+    submission: Option<impl Future<Output = T>>,
+) -> Option<T> {
+    // Only the workload leader has a generator. Other validators announce
+    // readiness as soon as they have heard from the whole committee.
+    //
+    //   followers    hello ----> ready -----------------------> start
+    //   leader       hello ----> wait for all ----> dial ----> ready
+    //   generator                                   accept --> read
+    let mut seen = BTreeSet::new();
+    let mut ready = BTreeSet::<Identity>::new();
+    while ready.len() + 1 < names.len() {
+        let (sender, status) = receive().await;
+        if &sender == name || names.position(&sender).is_none() {
+            continue;
+        }
+        if !matches!(status.as_ref(), b"hello" | b"ready") {
+            continue;
+        }
+        seen.insert(sender.clone());
+        if submission.is_none() && seen.len() + 1 == names.len() {
+            connected.store(true, Ordering::Relaxed);
+        }
+        if status.as_ref() == b"ready" {
+            ready.insert(sender);
+        }
+    }
+
+    // Dial last so peer discovery cannot exhaust the generator's read timeout.
+    let link = submission?.await;
+    connected.store(true, Ordering::Relaxed);
+    Some(link)
 }
 
 fn now_us() -> u64 {
@@ -433,11 +618,11 @@ fn now_us() -> u64 {
 //
 //   one view      1 assigned + (validators - 2) relayed
 //   live views    1 current  + optimistic successors
-fn queue_capacity(id: u64, max_size: u32, validators: usize) -> NonZeroUsize {
+fn queue_capacity(id: u64, max_size: u32, validators: usize, optimistic_views: u8) -> NonZeroUsize {
     let slots = if id == channels::BROADCAST {
-        let views = 1 + OPTIMISTIC_VIEWS;
+        let views = 1 + usize::from(optimistic_views);
         let burst = views * (validators - 1);
-        let budget = views * (192 << 20);
+        let budget = views.saturating_mul(192 << 20);
         burst.min(budget / max_size as usize)
     } else {
         (64 << 20) / max_size as usize
@@ -449,6 +634,41 @@ fn queue_capacity(id: u64, max_size: u32, validators: usize) -> NonZeroUsize {
 mod tests {
     use super::*;
     use commonware_evm::BlockLimits;
+    use commonware_runtime::{Clock, deterministic};
+
+    #[test]
+    fn leader_opens_the_submission_stream_after_the_last_peer_is_ready() {
+        deterministic::Runner::default().start(|ctx| async move {
+            let leader = IdentityKey::from_seed(1).public_key();
+            let peer = IdentityKey::from_seed(2).public_key();
+            let names = Set::try_from(vec![leader.clone(), peer.clone()]).unwrap();
+            let connected = AtomicBool::new(false);
+            let start = ctx.current();
+            let delay = Duration::from_secs(65);
+            let mut hello = true;
+
+            // The peer sees the leader immediately but takes longer than a
+            // stream read timeout to reach the rest of the committee.
+            let receive = async || {
+                let status = if std::mem::take(&mut hello) {
+                    b"hello"
+                } else {
+                    ctx.sleep(delay).await;
+                    b"ready"
+                };
+                (peer.clone(), commonware_runtime::IoBuf::from(&status[..]))
+            };
+            let dial = async {
+                assert!(ctx.current() >= start + delay);
+                assert!(!connected.load(Ordering::Relaxed));
+            };
+            assert_eq!(
+                rendezvous(&leader, &names, &connected, receive, Some(dial)).await,
+                Some(())
+            );
+            assert!(connected.load(Ordering::Relaxed));
+        });
+    }
 
     #[test]
     fn a_follower_can_queue_the_full_shard_burst() {
@@ -460,15 +680,20 @@ mod tests {
                     NetworkLimits::for_fixed_committee::<WotsCPreset>(validators, limits).unwrap();
                 let count = validators as usize;
                 let maximum = sizes.channel(channels::BROADCAST);
-                let slots = queue_capacity(channels::BROADCAST, maximum, count).get();
-                let burst = (count - 1) * (1 + OPTIMISTIC_VIEWS);
-                assert_eq!(slots, burst);
-                assert!(slots * maximum as usize <= (1 + OPTIMISTIC_VIEWS) * (192 << 20));
+                for ahead in [0, 3, 8, 16] {
+                    let slots = queue_capacity(channels::BROADCAST, maximum, count, ahead).get();
+                    let views = 1 + usize::from(ahead);
+                    assert_eq!(slots, (count - 1) * views);
+                    assert!(slots * maximum as usize <= views * (192 << 20));
+                }
 
                 // Backfill still admits a whole block and its certificate.
                 let backfill = sizes.channel(channels::BACKFILL);
                 assert!(backfill as usize > limits.body());
-                assert_eq!(queue_capacity(channels::BACKFILL, backfill, count).get(), 1);
+                assert_eq!(
+                    queue_capacity(channels::BACKFILL, backfill, count, 16).get(),
+                    1
+                );
             }
         }
     }

@@ -4,24 +4,19 @@
 // Checking Send for the validator traverses three QMDBs and the simulated network.
 #![recursion_limit = "256"]
 
-use alloy_consensus::{
-    SignableTransaction as _, Signed, TxEip1559, TxEnvelope, transaction::Recovered,
-};
-use alloy_eips::{
-    eip2718::{Decodable2718 as _, Encodable2718 as _},
-    eip2930::AccessList,
-};
-use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, keccak256};
+use alloy_consensus::{TxEip1559, transaction::Recovered};
+use alloy_eips::eip2930::AccessList;
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256, address};
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_evm::{
-    BlockLimits, ChannelSink, Ed25519Preset, EvmConfig, EvmNode, GenesisAccount,
-    OrchestratorConfig, OutboxEvent, SchemeBuilder, ValidatorNetwork, channels,
-    max_p2p_message_size,
+    ChannelSink, Ed25519Preset, EvmConfig, EvmNode, Forks, GenesisAccount, OrchestratorConfig,
+    OutboxEvent, SchemeBuilder, ValidatorNetwork, channels, max_p2p_message_size,
     parallel::{execute_parallel, execute_sequential},
     rules::{
-        CwEvmTypes, CwTxEnvelope, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
-        EIP2935_HISTORY_ADDRESS, EIP2935_HISTORY_BYTECODE, FeePolicy, PolicyError, StakingPolicy,
-        StateSnapshot, StaticCommitteePolicy,
+        ACCOUNT_MANAGER_ADDRESS, CwEvmTypes, CwTxEnvelope, DEFAULT_BASE_FEE,
+        DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID, EIP2935_HISTORY_ADDRESS,
+        EIP2935_HISTORY_BYTECODE, FeePolicy, PolicyError, StakingPolicy, StateSnapshot,
+        StaticCommitteePolicy, TxAaNative,
     },
     state::PreloadedDb,
     types::{AccountRecord, StateDiff, StorageDiff},
@@ -37,68 +32,41 @@ use commonware_runtime::{
     deterministic,
 };
 use commonware_utils::{NZU16, NZU32, NZUsize, ordered::Set, probability::Probability};
-use evm2::{ethereum::TxEnvelope as Evm2TxEnvelope, evm::SystemTx, precompiles::Precompile};
-use k256::ecdsa::SigningKey;
+use evm2::{evm::SystemTx, precompiles::Precompile};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+#[path = "support/wallet.rs"]
+mod wallet;
 
 const BENEFICIARY: Address = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
 const COUNTER_CONTRACT: Address = address!("6666666666666666666666666666666666666666");
 const REVERT_CONTRACT: Address = address!("7777777777777777777777777777777777777777");
 const RECIPIENT_BASE: u8 = 0xa0;
 
-/// Hot counter bytecode:
-/// `PUSH1 0x00; SLOAD; PUSH1 0x01; ADD; PUSH1 0x00; SSTORE; STOP`
-/// Atomically increments slot 0 on every call (maximum write contention across transactions!).
+/// Increment storage slot zero on every call.
 const fn counter_bytecode() -> Bytes {
     Bytes::from_static(&[0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x00])
 }
 
-/// Always-reverting bytecode:
-/// `PUSH1 0x00; PUSH1 0x00; REVERT`
+/// Revert with empty data.
 const fn revert_bytecode() -> Bytes {
     Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xfd])
 }
 
-fn key_from_seed(seed: u8) -> (SigningKey, Address) {
-    let key = SigningKey::from_bytes(&[seed; 32].into()).expect("valid key");
-    let vk = key.verifying_key().to_sec1_point(false);
-    let addr = Address::from_slice(&keccak256(&vk.as_bytes()[1..])[12..]);
-    (key, addr)
-}
-
-fn sign_eip1559(key: &SigningKey, tx: TxEip1559) -> Bytes {
-    let (sig, recid) = key.sign_prehash_recoverable(tx.signature_hash().as_slice());
-    let b = sig.to_bytes();
-    let alloy_sig = Signature::new(
-        U256::from_be_slice(&b[..32]),
-        U256::from_be_slice(&b[32..64]),
-        recid.is_y_odd(),
-    );
-    let env = TxEnvelope::Eip1559(Signed::new_unchecked(tx, alloy_sig, B256::ZERO));
-    let mut out = Vec::new();
-    env.encode_2718(&mut out);
-    Bytes::from(out)
-}
-
 fn decode_tx(raw: &Bytes, sender: Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError> {
-    let mut slice = raw.as_ref();
-    let env =
-        TxEnvelope::decode_2718(&mut slice).map_err(|e| ExecutionError::Invalid(e.to_string()))?;
-    let evm_tx = match env {
-        TxEnvelope::Legacy(s) => Evm2TxEnvelope::Legacy(s.into_parts().0),
-        TxEnvelope::Eip2930(s) => Evm2TxEnvelope::Eip2930(s.into_parts().0),
-        TxEnvelope::Eip1559(s) => Evm2TxEnvelope::Eip1559(s.into_parts().0),
-        TxEnvelope::Eip4844(s) => Evm2TxEnvelope::Eip4844(s.into_parts().0),
-        TxEnvelope::Eip7702(s) => Evm2TxEnvelope::Eip7702(s.into_parts().0.into()),
-    };
-    Ok(Recovered::new_unchecked(
-        CwTxEnvelope::Ethereum(evm_tx),
-        sender,
-    ))
+    let tx = TxAaNative::decode_2718(raw).map_err(ExecutionError::Invalid)?;
+    Ok(Recovered::new_unchecked(CwTxEnvelope::from(tx), sender))
 }
 
 fn build_mixed_workload() -> (BTreeMap<Address, GenesisAccount>, Vec<(Bytes, Address)>) {
     let mut alloc = BTreeMap::new();
+    alloc.insert(
+        ACCOUNT_MANAGER_ADDRESS,
+        GenesisAccount {
+            nonce: 1,
+            ..Default::default()
+        },
+    );
     alloc.insert(
         EIP2935_HISTORY_ADDRESS,
         GenesisAccount {
@@ -128,10 +96,10 @@ fn build_mixed_workload() -> (BTreeMap<Address, GenesisAccount>, Vec<(Bytes, Add
     );
 
     let mut txs = Vec::with_capacity(50);
-    // 10 distinct senders, each submitting 5 txs (2 counter increments, 2 EOA transfers, 1 revert)
-    // -> 50 total transactions with heavy intra-block contention on COUNTER_CONTRACT slot 0!
+    // Each of ten wallets increments the shared counter twice, pays twice, and reverts once.
     for s in 1u8..=10 {
-        let (key, sender) = key_from_seed(s);
+        let key = wallet::wallet(s);
+        let sender = key.address();
         alloc.insert(
             sender,
             GenesisAccount {
@@ -143,15 +111,16 @@ fn build_mixed_workload() -> (BTreeMap<Address, GenesisAccount>, Vec<(Bytes, Add
         );
         for n in 0u64..5 {
             let (to, value, gas_limit) = match n {
-                0 | 2 => (TxKind::Call(COUNTER_CONTRACT), U256::ZERO, 100_000),
+                0 => (TxKind::Call(COUNTER_CONTRACT), U256::ZERO, 1_500_000),
+                2 => (TxKind::Call(COUNTER_CONTRACT), U256::ZERO, 200_000),
                 1 | 3 => (
                     TxKind::Call(Address::repeat_byte(RECIPIENT_BASE + s)),
                     U256::from(1_000u64 * (n + 1)),
-                    21_000,
+                    150_000,
                 ),
-                _ => (TxKind::Call(REVERT_CONTRACT), U256::ZERO, 60_000),
+                _ => (TxKind::Call(REVERT_CONTRACT), U256::ZERO, 150_000),
             };
-            let raw = sign_eip1559(
+            let raw = wallet::payment(
                 &key,
                 TxEip1559 {
                     chain_id: DEFAULT_CHAIN_ID,
@@ -165,7 +134,7 @@ fn build_mixed_workload() -> (BTreeMap<Address, GenesisAccount>, Vec<(Bytes, Add
                     input: Bytes::new(),
                 },
             );
-            txs.push((raw, sender));
+            txs.push((raw.encode_2718(), sender));
         }
     }
     (alloc, txs)
@@ -198,13 +167,12 @@ fn parallel_and_sequential_execution_match_on_contended_contracts() {
     .expect("sequential execution succeeds");
 
     assert_eq!(proposer_out.receipts.len(), 50);
-    // 20 counter calls + 20 EOA transfers succeed; 10 revert calls fail with status=false.
+    // The 20 counter calls and 20 transfers succeed. The remaining ten calls revert.
     let ok_count = proposer_out.receipts.iter().filter(|r| r.status).count();
     let rev_count = proposer_out.receipts.iter().filter(|r| !r.status).count();
     assert_eq!(ok_count, 40);
     assert_eq!(rev_count, 10);
 
-    // Counter slot 0 must equal 20!
     let counter_val = proposer_out
         .diff
         .storage
@@ -243,7 +211,6 @@ fn parallel_and_sequential_execution_match_on_contended_contracts() {
 #[test]
 fn four_validator_rayon_consensus_agrees_on_receipts_and_roots() {
     let (alloc, txs) = build_mixed_workload();
-    let admission = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
     let raw_txs: Vec<Bytes> = txs.into_iter().map(|(r, _)| r).collect();
 
     let cfg = deterministic::Config::default().with_seed(2026);
@@ -257,11 +224,12 @@ fn four_validator_rayon_consensus_agrees_on_receipts_and_roots() {
             presets.iter().map(SchemeBuilder::name).collect();
         let participants = Set::try_from(participants_vec.clone()).unwrap();
         let n = u32::try_from(participants_vec.len()).unwrap();
+        let forks = Forks::default();
 
         let (network, oracle) = Network::new(
             context.child("sim_network"),
             SimNetConfig {
-                max_size: max_p2p_message_size::<Ed25519Preset>(n, BlockLimits::default())
+                max_size: max_p2p_message_size::<Ed25519Preset>(n, forks.limits())
                     .expect("valid network budget"),
                 disconnect_on_block: true,
                 tracked_peer_sets: NZUsize!(4),
@@ -299,6 +267,7 @@ fn four_validator_rayon_consensus_agrees_on_receipts_and_roots() {
             let evm_cfg = EvmConfig {
                 partition_prefix: format!("par-{idx}"),
                 beneficiary: BENEFICIARY,
+                forks: forks.clone(),
                 genesis_alloc: alloc.clone(),
                 ..Default::default()
             };
@@ -333,10 +302,11 @@ fn four_validator_rayon_consensus_agrees_on_receipts_and_roots() {
             .await
             .unwrap();
 
+            while node.state().readers().is_none() {
+                context.sleep(Duration::from_millis(1)).await;
+            }
             for raw in &raw_txs {
-                node.mempool()
-                    .submit_raw_tx_with_db(raw.clone(), &admission, 0)
-                    .unwrap();
+                node.submit_raw_tx(raw.clone()).await.unwrap();
             }
             rxs.push(rx);
             _handles.push(handle);
@@ -350,24 +320,25 @@ fn four_validator_rayon_consensus_agrees_on_receipts_and_roots() {
                     per_val[idx].push(b);
                 }
             }
-            if per_val
-                .iter()
-                .all(|bs| bs.last().is_some_and(|b| b.number() >= 3))
-            {
+            if per_val.iter().all(|blocks| {
+                blocks.len() >= 3 && blocks.iter().map(|b| b.receipts.len()).sum::<usize>() == 50
+            }) {
                 break;
             }
         }
 
-        let total_receipts: usize = per_val[0].iter().map(|b| b.receipts.len()).sum();
-        assert_eq!(total_receipts, 50);
-        for block in per_val.iter().flatten() {
-            assert!(block.header.block_access_list_hash.is_none());
-        }
-        for idx in 1..4 {
-            for h in 0..3 {
-                assert_eq!(per_val[idx][h].hash, per_val[0][h].hash);
-                assert_eq!(per_val[idx][h].receipts, per_val[0][h].receipts);
-                assert_eq!(per_val[idx][h].qmdb_roots, per_val[0][h].qmdb_roots);
+        let last_payment_block = per_val[0]
+            .iter()
+            .rposition(|b| !b.receipts.is_empty())
+            .expect("mixed workload finalized");
+        let through = 3.max(last_payment_block + 1);
+        for blocks in &per_val {
+            assert_eq!(blocks.iter().map(|b| b.receipts.len()).sum::<usize>(), 50);
+            for (block, reference) in blocks[..through].iter().zip(&per_val[0][..through]) {
+                assert!(block.header.block_access_list_hash.is_none());
+                assert_eq!(block.hash, reference.hash);
+                assert_eq!(block.receipts, reference.receipts);
+                assert_eq!(block.qmdb_roots, reference.qmdb_roots);
             }
         }
     });
@@ -415,10 +386,18 @@ fn beneficiary_receives_system_payout_before_tips() {
 }
 
 fn check_beneficiary(staking: &impl StakingPolicy<ed25519::PublicKey>, payout: u64) {
-    // The user transfer, optional system payment and tips all credit the same account.
-    let (sender_key, sender) = key_from_seed(0x42);
+    // The payment, system payout and block tips share a beneficiary.
+    let sender_key = wallet::wallet(0x42);
+    let sender = sender_key.address();
     let transfer_value = U256::from(1_234_567_890u64);
     let mut alloc = BTreeMap::new();
+    alloc.insert(
+        ACCOUNT_MANAGER_ADDRESS,
+        GenesisAccount {
+            nonce: 1,
+            ..Default::default()
+        },
+    );
     alloc.insert(
         EIP2935_HISTORY_ADDRESS,
         GenesisAccount {
@@ -447,33 +426,33 @@ fn check_beneficiary(staking: &impl StakingPolicy<ed25519::PublicKey>, payout: u
         },
     );
     if payout > 0 {
-        // COINBASE SELFDESTRUCT transfers the entire contract balance.
+        // Record the beneficiary balance before sending the system payout.
         alloc.insert(
             COUNTER_CONTRACT,
             GenesisAccount {
                 balance: U256::from(payout),
                 nonce: 1,
-                code: Bytes::from_static(&[0x41, 0xff]),
+                code: Bytes::from_static(&[0x41, 0x31, 0x5f, 0x55, 0x41, 0xff]),
                 ..Default::default()
             },
         );
     }
     let preloaded = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
-    let tx = sign_eip1559(
+    let tx = wallet::payment(
         &sender_key,
         TxEip1559 {
             chain_id: DEFAULT_CHAIN_ID,
             nonce: 0,
             max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 2_000_000_000u128,
             max_priority_fee_per_gas: 2_000_000_000u128,
-            gas_limit: 21_000,
+            gas_limit: 1_500_000,
             to: TxKind::Call(BENEFICIARY),
             value: transfer_value,
             access_list: AccessList::default(),
             input: Bytes::new(),
         },
     );
-    let txs = vec![(tx, sender)];
+    let txs = vec![(tx.encode_2718(), sender)];
 
     // Replay the proposed block against the same parent and compare the complete diff.
     let proposer_out = execute_sequential(
@@ -515,7 +494,18 @@ fn check_beneficiary(staking: &impl StakingPolicy<ed25519::PublicKey>, payout: u
 
     // Check the final balance independently of both execution paths.
     assert_eq!(follower_out.diff, proposer_out.diff);
-    let expected_tip = U256::from(21_000u64) * U256::from(2_000_000_000u64);
+    assert!(proposer_out.receipts[0].status);
+    assert_eq!(follower_out.receipts, proposer_out.receipts);
+    if payout > 0 {
+        let before_payout = follower_out
+            .diff
+            .storage
+            .iter()
+            .find(|s| s.address == COUNTER_CONTRACT && s.slot == U256::ZERO)
+            .expect("system call recorded the beneficiary balance");
+        assert_eq!(before_payout.value, U256::from(500u64) + transfer_value);
+    }
+    let expected_tip = U256::from(proposer_out.gas_used) * U256::from(2_000_000_000u64);
     let expected_bal = U256::from(500u64 + payout) + transfer_value + expected_tip;
     let final_bal = follower_out
         .diff
@@ -658,7 +648,8 @@ fn incomplete_db_preserves_parent_misses_and_known_zero_slots() {
 /// Replay cannot accept an unstaged read as a known empty account.
 #[test]
 fn replay_rejects_an_unstaged_account() {
-    let (sender_key, sender) = key_from_seed(0x55);
+    let sender_key = wallet::wallet(0x55);
+    let sender = sender_key.address();
     let recipient = address!("0000000000000000000000000000000000009999");
 
     let mut alloc = BTreeMap::new();
@@ -680,27 +671,34 @@ fn replay_rejects_an_unstaged_account() {
             storage: BTreeMap::new(),
         },
     );
-    let full_db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
-    let tx = sign_eip1559(
+    alloc.insert(
+        ACCOUNT_MANAGER_ADDRESS,
+        GenesisAccount {
+            nonce: 1,
+            ..Default::default()
+        },
+    );
+    let mut full_db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let open = wallet::payment(
         &sender_key,
         TxEip1559 {
             chain_id: DEFAULT_CHAIN_ID,
             nonce: 0,
             max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000u128,
             max_priority_fee_per_gas: 1_000_000_000u128,
-            gas_limit: 21_000,
-            to: TxKind::Call(recipient),
-            value: U256::from(1_000u64),
+            gas_limit: 1_500_000,
+            to: TxKind::Call(BENEFICIARY),
+            value: U256::ZERO,
             access_list: AccessList::default(),
             input: Bytes::new(),
         },
     );
-    let txs = vec![(tx, sender)];
 
     let dummy_pk = ed25519::PrivateKey::from_seed(1).public_key();
     let staking = StaticCommitteePolicy::new(Set::try_from(vec![dummy_pk]).unwrap());
 
-    let proposer_out = execute_sequential(
+    // Open the wallet in an earlier block so only the payment's parent reads are at issue.
+    let opening = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking,
         FeePolicy::Eip1559CoinbaseEndOfBlock,
@@ -712,6 +710,41 @@ fn replay_rejects_an_unstaged_account() {
         DEFAULT_BASE_FEE,
         BENEFICIARY,
         Default::default(),
+        &[(open.encode_2718(), sender)],
+        false,
+        decode_tx,
+    )
+    .expect("wallet opens");
+    assert!(opening.receipts[0].status);
+    full_db.apply_diff(&opening.diff);
+
+    let tx = wallet::payment(
+        &sender_key,
+        TxEip1559 {
+            chain_id: DEFAULT_CHAIN_ID,
+            nonce: 1,
+            max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000u128,
+            max_priority_fee_per_gas: 1_000_000_000u128,
+            gas_limit: 150_000,
+            to: TxKind::Call(recipient),
+            value: U256::from(1_000u64),
+            access_list: AccessList::default(),
+            input: Bytes::new(),
+        },
+    );
+    let txs = [(tx.encode_2718(), sender)];
+    let proposer_out = execute_sequential(
+        DEFAULT_CHAIN_ID,
+        &staking,
+        FeePolicy::Eip1559CoinbaseEndOfBlock,
+        &full_db,
+        2,
+        B256::repeat_byte(0x02),
+        1_700_000_002,
+        DEFAULT_BLOCK_GAS_LIMIT,
+        DEFAULT_BASE_FEE,
+        BENEFICIARY,
+        Default::default(),
         &txs,
         false,
         decode_tx,
@@ -719,18 +752,10 @@ fn replay_rejects_an_unstaged_account() {
     .expect("proposer succeeds");
     assert!(proposer_out.receipts[0].status);
 
-    // Declare the zero slots read by the history contract and signer check.
-    // The only missing read is the recipient's account.
+    // Supply the next history slot. Only the payment recipient is absent from the snapshot.
     let mut parent = full_db.clone_isolated();
     parent.complete = false;
-    parent.insert_account(BENEFICIARY, None);
-    parent.insert_account(commonware_evm_rules::ACCOUNT_MANAGER_ADDRESS, None);
-    parent.insert_storage(EIP2935_HISTORY_ADDRESS, U256::ZERO, U256::ZERO);
-    parent.insert_storage(
-        commonware_evm_rules::ACCOUNT_MANAGER_ADDRESS,
-        commonware_evm_rules::aa::slot_account_meta(sender),
-        U256::ZERO,
-    );
+    parent.insert_storage(EIP2935_HISTORY_ADDRESS, U256::ONE, U256::ZERO);
 
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon pool");
     let replay = |db| {
@@ -740,9 +765,9 @@ fn replay_rejects_an_unstaged_account() {
             FeePolicy::Eip1559CoinbaseEndOfBlock,
             &rayon,
             Arc::new(db),
-            1,
-            B256::repeat_byte(0x01),
-            1_700_000_001,
+            2,
+            B256::repeat_byte(0x02),
+            1_700_000_002,
             DEFAULT_BLOCK_GAS_LIMIT,
             DEFAULT_BASE_FEE,
             BENEFICIARY,
@@ -767,14 +792,14 @@ fn replay_rejects_an_unstaged_account() {
 #[test]
 fn replay_requires_the_registered_key_blob() {
     use alloy_sol_types::SolCall as _;
-    use commonware_cryptography::Signer as _;
     use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaKey};
     use commonware_evm_rules::{
-        ACCOUNT_MANAGER_ADDRESS, IAccountManager, KeyType, aa::key_blob_id, encode_key_blob,
-        pop_digest,
+        AA_CRYPTO_NAMESPACE, AaAuthMode, AaSignerWitness, IAccountManager, KeyType, TxAuthRole,
+        aa::key_blob_id, encode_key_blob, pop_digest,
     };
 
-    let (sender_key, sender) = key_from_seed(0x66);
+    let sender_key = wallet::wallet(0x66);
+    let sender = sender_key.address();
     let pq_signer = FnDsaKey::<FnDsa512>::from_seed(99);
     let pq_pubkey = Bytes::copy_from_slice(pq_signer.public_key().as_ref());
     let blob = encode_key_blob(KeyType::FnDsa512Draft, &pq_pubkey).expect("blob");
@@ -783,14 +808,11 @@ fn replay_requires_the_registered_key_blob() {
         DEFAULT_CHAIN_ID,
         sender,
         blob_hash,
-        commonware_evm_rules::TxAuthRole::FullAccess as u8,
+        TxAuthRole::FullAccess as u8,
         1,
     );
-    let pop_sig = Bytes::copy_from_slice(
-        pq_signer
-            .sign(commonware_evm_rules::AA_CRYPTO_NAMESPACE, pop.as_slice())
-            .as_ref(),
-    );
+    let pop_sig =
+        Bytes::copy_from_slice(pq_signer.sign(AA_CRYPTO_NAMESPACE, pop.as_slice()).as_ref());
 
     let add_calldata = Bytes::from(
         IAccountManager::addFullAccessKeyCall {
@@ -833,26 +855,26 @@ fn replay_requires_the_registered_key_blob() {
         },
     );
 
-    let raw_add_tx = sign_eip1559(
+    let raw_add_tx = wallet::payment(
         &sender_key,
         TxEip1559 {
             chain_id: DEFAULT_CHAIN_ID,
             nonce: 0,
             max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000u128,
             max_priority_fee_per_gas: 1_000_000_000u128,
-            gas_limit: 500_000,
+            gas_limit: 1_500_000,
             to: TxKind::Call(ACCOUNT_MANAGER_ADDRESS),
             value: U256::ZERO,
             access_list: AccessList::default(),
             input: add_calldata,
         },
-    );
+    )
+    .encode_2718();
     let dummy_pk = ed25519::PrivateKey::from_seed(1).public_key();
     let staking = StaticCommitteePolicy::new(Set::try_from(vec![dummy_pk]).unwrap());
 
-    // Block 1: register the PQ key. Even if `CodeQmdb` already has `blob` (simulating historical
-    // Exoware replay where `CODE` is unversioned while `STORAGE` is at N - 1), first registration
-    // STILL sees `slot_key_blob_registered == 0` and charges identical gas!
+    // Register the second key during opening. In historical replay, the parent
+    // registration bit is zero even if the unversioned code store already has the blob.
     let mut b1_db_clean = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
     let mut b1_db_with_future_code = b1_db_clean.clone_isolated();
     b1_db_with_future_code.insert_code(blob_hash, blob.clone());
@@ -896,40 +918,43 @@ fn replay_requires_the_registered_key_blob() {
     );
     assert_eq!(b1_clean.diff, b1_replay.diff);
 
-    // Advance state to block 2 and call `IAccountManager.isValidSignature` (reads `CodeQmdb`!).
+    // The second key can authorize a payment once its registration is committed.
+    assert!(b1_clean.receipts[0].status);
+    assert_eq!(b1_clean.receipts, b1_replay.receipts);
+    assert!(
+        b1_clean
+            .diff
+            .code
+            .iter()
+            .any(|entry| entry.hash == blob_hash)
+    );
     b1_db_clean.apply_diff(&b1_clean.diff);
-    let msg_hash = B256::repeat_byte(0xab);
-    let eip_digest = commonware_evm_rules::eip1271_digest(DEFAULT_CHAIN_ID, sender, msg_hash);
-    let raw_sig = pq_signer.sign(
-        commonware_evm_rules::AA_CRYPTO_NAMESPACE,
-        eip_digest.as_slice(),
+    let mut tx = TxAaNative {
+        chain_id: DEFAULT_CHAIN_ID,
+        sender,
+        auth_mode: AaAuthMode::Registered as u8,
+        nonce_key: 0,
+        nonce: 1,
+        max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
+        max_priority_fee_per_gas: 1_000_000_000,
+        gas_limit: 500_000,
+        to: TxKind::Call(BENEFICIARY),
+        value: U256::ONE,
+        data: Bytes::new(),
+        access_list: AccessList::default(),
+        access_mode: 0,
+        bootstrap_spec: Bytes::new(),
+        signers: vec![AaSignerWitness {
+            key_slot: 2,
+            signature: Bytes::new(),
+        }],
+    };
+    tx.signers[0].signature = Bytes::copy_from_slice(
+        pq_signer
+            .sign(AA_CRYPTO_NAMESPACE, tx.signing_digest().as_slice())
+            .as_ref(),
     );
-    let mut eip1271_sig = Vec::with_capacity(2 + raw_sig.as_ref().len());
-    eip1271_sig.extend_from_slice(&1u16.to_be_bytes());
-    eip1271_sig.extend_from_slice(raw_sig.as_ref());
-    let verify_calldata = Bytes::from(
-        IAccountManager::isValidSignatureCall {
-            account: sender,
-            hash: msg_hash,
-            signature: Bytes::from(eip1271_sig),
-        }
-        .abi_encode(),
-    );
-    let raw_verify_tx = sign_eip1559(
-        &sender_key,
-        TxEip1559 {
-            chain_id: DEFAULT_CHAIN_ID,
-            nonce: 1,
-            max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000u128,
-            max_priority_fee_per_gas: 1_000_000_000u128,
-            gas_limit: 500_000,
-            to: TxKind::Call(ACCOUNT_MANAGER_ADDRESS),
-            value: U256::ZERO,
-            access_list: AccessList::default(),
-            input: verify_calldata,
-        },
-    );
-    let txs = vec![(raw_verify_tx, sender)];
+    let txs = [(tx.encode_2718(), sender)];
 
     let proposer_out = execute_sequential(
         DEFAULT_CHAIN_ID,
@@ -948,6 +973,7 @@ fn replay_requires_the_registered_key_blob() {
         decode_tx,
     )
     .expect("block 2 proposer succeeds");
+    assert!(proposer_out.receipts[0].status);
 
     // Stage the next history slot and remove just the key blob.
     // Its registration bit and owner metadata remain in place.
@@ -1000,5 +1026,6 @@ fn replay_requires_the_registered_key_blob() {
     )
     .expect("follower with preloaded key blob matches proposer bit-for-bit");
     assert_eq!(follower_out.diff, proposer_out.diff);
+    assert_eq!(follower_out.receipts, proposer_out.receipts);
     assert_eq!(follower_out.gas_used, proposer_out.gas_used);
 }

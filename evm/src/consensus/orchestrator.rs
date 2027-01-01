@@ -6,8 +6,9 @@
 //! `commonware_runtime::deterministic` (reproducible multi-validator simulations).
 
 use crate::{
+    Fork, Forks,
     consensus::{
-        EvmApplication, PeerUpdates, SchemeBuilder,
+        Committee, EvmApplication, PeerUpdates, SchemeBuilder,
         application::ValidatorUpdate,
         epoch::EpochChannel,
         incoming,
@@ -46,9 +47,7 @@ use commonware_consensus::{
         scheme::Scheme as SimplexScheme,
         types::{Activity, Context as ConsensusContext},
     },
-    types::{
-        Epoch, Epocher as _, FixedEpocher, Height, Participant, Round, TermLength, View, ViewDelta,
-    },
+    types::{Epoch, Epocher as _, Height, Participant, Round, TermLength, View, ViewDelta},
 };
 use commonware_cryptography::{
     Digested, Digestible as _,
@@ -156,9 +155,34 @@ impl<S, R, P: Provider, B, Peer> ValidatorNetwork<S, R, P, B, Peer> {
 
 // Only leader selection may repeat. Votes and certificates always use the real epoch.
 #[derive(Clone)]
-struct Schedule<T> {
+pub(super) struct Schedule<T> {
     rounds: T,
     rotate_epoch: bool,
+}
+
+impl OrchestratorConfig {
+    // View skips and stable-leader stalls must both wait past certification.
+    fn recovery_timeout(&self) -> Duration {
+        Duration::from_secs(5).max(
+            self.certification_timeout
+                .saturating_add(self.timeout_retry),
+        )
+    }
+
+    pub(super) fn schedule(&self, fork: &Fork) -> Schedule<RoundRobin<Keccak256>> {
+        let mut rounds = RoundRobin::<Keccak256>::default();
+        if fork.term_length > 1 {
+            rounds = rounds.with_term(
+                TermLength::new(NZU32!(fork.term_length)),
+                NZDuration!(self.recovery_timeout()),
+                ViewDelta::new(self.optimistic_views),
+            );
+        }
+        Schedule {
+            rounds,
+            rotate_epoch: fork.rotate_epoch_leader,
+        }
+    }
 }
 
 impl<S: Roster> elector::Config<S> for Schedule<RoundRobin<Keccak256>> {
@@ -204,9 +228,6 @@ pub struct OrchestratorConfig {
     pub fetch_retry_delay: Duration,
     /// Maximum number of views the leader may propose ahead within a stable term.
     pub optimistic_views: u64,
-    /// Include the epoch number in the leader rotation. A fixed-committee
-    /// deployment can repeat the same term schedule across epoch boundaries.
-    pub rotate_epoch_leader: bool,
     /// View retention window in Simplex & Marshal.
     pub view_retention: u64,
     /// Mailbox capacity for internal actors.
@@ -226,13 +247,14 @@ impl Default for OrchestratorConfig {
             fetch_timeout: Duration::from_secs(2),
             fetch_retry_delay: Duration::from_millis(100),
             optimistic_views: 2,
-            rotate_epoch_leader: true,
             view_retention: 32,
             mailbox_size: NZUsize!(256),
             io_buffer_size: NZUsize!(64 * 1024),
             prune_config: Some(PruneConfig {
                 maintenance_interval: NZUsize!(16),
-                retained_marshal_blocks: crate::consensus::wots::EPOCH_LENGTH as usize + 32,
+                // The latest finalization anchors an interior restart. Retain
+                // a bounded suffix even on chains with long signing epochs.
+                retained_marshal_blocks: 288,
                 retained_qmdb_blocks: 64,
             }),
         }
@@ -530,7 +552,7 @@ async fn run<V, F, E, SB, Staking, S, NetS, NetR, P2pProvider, P2pBlocker, B, A>
             EvmBlock<SB::Name, F>,
         >,
         MarshalMailbox<SB::Scheme, V>,
-        FixedEpocher,
+        Forks,
     ) -> (B, A),
 ) -> Result<(NodeHandle<E, S>, Handle<()>), EvmError>
 where
@@ -565,6 +587,7 @@ where
 
     let BuiltEvmNode {
         bootstrap,
+        certificates,
         limits,
         mut application,
         db_config,
@@ -700,8 +723,7 @@ where
     let sync_proof = plan.floor().cloned();
     let completed = plan.completed().unwrap_or_else(Height::zero);
 
-    let epoch_len = NonZeroU64::new(config.blocks_per_epoch).unwrap_or(NZU64!(u64::MAX));
-    let epocher = FixedEpocher::new(epoch_len);
+    let epocher = config.forks.clone();
 
     // Marshal actor.
     let marshal_cfg = marshal::Config {
@@ -829,18 +851,11 @@ where
     let readers_slot = Arc::new(Mutex::new(None));
     let readers_slot_driver = Arc::clone(&readers_slot);
 
-    // View skips and stable-leader stalls must both wait past certification.
-    let recovery_timeout = Duration::from_secs(5).max(
-        orchestrator
-            .certification_timeout
-            .saturating_add(orchestrator.timeout_retry),
-    );
-    let term = u32::try_from(config.term_length.max(1)).unwrap_or(1);
+    let recovery_timeout = orchestrator.recovery_timeout();
     let scheme_builder = scheme_builder.clone();
     let blocker = network.blocker;
     let applied = finalized_height.clone();
     let admission_pool = mempool.inner.clone();
-    let min_base_fee = config.min_base_fee;
     let chain_id = config.chain_id;
     let routes = Live::default();
     let observer = Arc::downgrade(&routes);
@@ -858,8 +873,11 @@ where
                         let Some(update) = update else { return };
                         let epoch = update.peers.epoch;
                         if provider.verifier(epoch).is_none() {
-                            let scheme = scheme_builder.build(epoch, update.peers.validators.into_keys())
-                                .expect("missing voting keys during sync handoff");
+                            let keys = Committee::from_peers::<Staking>(
+                                chain_id, epoch, &update.peers.validators,
+                            );
+                            let scheme = scheme_builder.verifier(&keys)
+                                .expect("invalid voting keys during sync handoff");
                             provider.register(epoch, scheme);
                         }
                         let _ = update.ack.send(());
@@ -870,33 +888,60 @@ where
             // Recovery takes the later of sync completion and Marshal's anchor.
             // Finalized suffix blocks can already have advanced the database.
             let Some(progress) = marshal_mailbox.wait_for_floor().await else { return };
-            let mut guard = applied.view.lock().await;
+            let mut guard = applied.view.write().await;
             let height = progress.processed().map_or(completed, |p| p.anchor().max(completed))
                 .max(Height::new(applied.get()));
-            let mut current_epoch = epocher.containing(height.next()).expect("fixed epoch").epoch();
-            let recovered = if height == Height::zero() {
-                Bootstrap {
+            let mut current_epoch = epocher.containing(height.next()).expect("configured epoch").epoch();
+            let (recovered, revision) = if height == Height::zero() {
+                (Bootstrap {
                     epoch: current_epoch,
                     validators: genesis_state.validators.clone(),
                     previous: Vec::new(),
-                }
+                }, epocher.genesis().id())
             } else {
                 let snapshot = QmdbStateSnapshot::new(readers.1.clone());
-                match Bootstrap::from_snapshot(current_epoch, &staking_for_driver, &snapshot).await {
+                let peers = match Bootstrap::from_snapshot(current_epoch, &staking_for_driver, &snapshot).await {
                     Ok(peers) => peers,
                     Err(PolicyError::Closed) => return,
                     Err(err) => panic!("failed to resolve validators at height {height}: {err}"),
+                };
+                let revision = match epocher.active(current_epoch.get(), &staking_for_driver, &snapshot).await {
+                    Ok(id) => id,
+                    Err(PolicyError::Closed) => return,
+                    Err(err) => panic!("failed to read the active revision at height {height}: {err}"),
+                };
+                (peers, revision)
+            };
+            let mut fork = match epocher.resolve(current_epoch.get(), revision) {
+                Ok(fork) => fork,
+                Err(error) => {
+                    *guard = None;
+                    tracing::error!(%error, %height, "install the active revision before starting consensus");
+                    return;
                 }
             };
+
             // A recovered database can precede the first live finalization.
             // Without its header, keep admission closed until the next apply.
             if height.get() > applied.get() {
                 *guard = None;
                 if let Some(block) = marshal_mailbox.get_block(height).await {
                     let block = V::into_shared(block);
+                    if block.inner().next_fork != revision {
+                        tracing::error!(%height, %revision, "configured revisions disagree with the recovered parent");
+                        return;
+                    }
                     let header = &block.inner().header;
-                    admission_pool.set_base_fee(eip1559_next_base_fee(header, min_base_fee));
-                    *guard = Some(Applied { digest: Some(block.digest()), timestamp: header.timestamp, genesis: None });
+                    let base_fee = eip1559_next_base_fee(header, fork.min_base_fee);
+                    admission_pool.set_base_fee(base_fee);
+                    *guard = Some(Applied {
+                        height: height.get(),
+                        next_fork: revision,
+                        base_fee,
+                        digest: Some(block.digest()),
+                        timestamp: header.timestamp,
+                        genesis: None,
+                    });
                 }
                 applied.advance(height.get());
             }
@@ -930,9 +975,17 @@ where
                 validators: Vec::new(),
             };
             routing.install::<_, Staking>(height, &recovered.validators);
-            let mut current_scheme = scheme_builder.build(current_epoch, recovered.validators.into_keys())
-                .expect("missing voting keys for the recovered committee");
-            provider.register(current_epoch, current_scheme.clone());
+            for (epoch, peers) in recovered.sets().filter(|(epoch, _)| *epoch < current_epoch) {
+                let keys = Committee::from_peers::<Staking>(chain_id, epoch, peers);
+                let scheme = scheme_builder.verifier(&keys).expect("invalid recovered voting keys");
+                provider.register(epoch, scheme);
+            }
+            let current_keys = Committee::from_peers::<Staking>(
+                chain_id, current_epoch, &recovered.validators,
+            );
+            let mut current_scheme = scheme_builder.build(&current_keys)
+                .expect("invalid voting keys for the recovered committee");
+            provider.activate(current_epoch, current_scheme.clone());
             *readers_slot_driver.lock() = Some(readers);
 
             // Only the first height of an epoch needs the previous boundary.
@@ -943,7 +996,7 @@ where
                 Floor::Genesis(genesis_commitment)
             } else {
                 let previous = current_epoch.previous().expect("nonzero epoch");
-                let boundary = epocher.last(previous).expect("fixed epoch");
+                let boundary = epocher.last(previous).expect("configured epoch");
                 if height > boundary && let Some(proof) = marshal_mailbox.get_finalization(height).await {
                     Floor::Finalized(proof)
                 } else if let Some(block) = marshal_mailbox.get_block(boundary).await {
@@ -963,18 +1016,6 @@ where
             );
             res_mux.start();
 
-            let make_elector = || {
-                if term > 1 {
-                    RoundRobin::<Keccak256>::default().with_term(
-                        TermLength::new(std::num::NonZeroU32::new(term).unwrap_or(NZU32!(1))),
-                        NZDuration!(recovery_timeout),
-                        ViewDelta::new(orchestrator.optimistic_views),
-                    )
-                } else {
-                    RoundRobin::<Keccak256>::default()
-                }
-            };
-
             let mut active_engine: Option<Handle<()>> = None;
 
             loop {
@@ -993,7 +1034,7 @@ where
 
                 // Publish a roster and its first leader together. Use the same
                 // schedule and ordered names as the engine, including on restart.
-                let schedule = Schedule { rounds: make_elector(), rotate_epoch: orchestrator.rotate_epoch_leader };
+                let schedule = orchestrator.schedule(&fork);
                 let elector = elector::Config::<SB::Scheme>::build(schedule.clone(), current_scheme.participants());
                 let initial = match &current_floor {
                     Floor::Genesis(_) => View::new(1),
@@ -1013,6 +1054,7 @@ where
                     reporter: Observer {
                         elector,
                         application: application.clone(),
+                        certificates: certificates.clone(),
                         routes: Arc::downgrade(&routes),
                     },
                     strategy: strategy.clone(),
@@ -1086,20 +1128,31 @@ where
                     return;
                 };
                 let next_epoch = current_epoch.next();
+                fork = match epocher.resolve(next_epoch.get(), transition.next_fork) {
+                    Ok(fork) => fork,
+                    Err(error) => {
+                        *routes.lock() = None;
+                        tracing::error!(%error, %next_epoch, "install the active revision before entering the epoch");
+                        return;
+                    }
+                };
                 if !F::supports(transition.peers.validators.len()) {
                     tracing::error!(%next_epoch, "unsupported committee size for block delivery");
                     return;
                 }
                 routing = routes.lock().take().expect("active routes");
                 routing.install::<_, Staking>(transition.height, &transition.peers.validators);
-                let next_scheme = match scheme_builder.build(next_epoch, transition.peers.validators.into_keys()) {
+                let keys = Committee::from_peers::<Staking>(
+                    chain_id, next_epoch, &transition.peers.validators,
+                );
+                let next_scheme = match scheme_builder.build(&keys) {
                     Ok(scheme) => scheme,
                     Err(error) => {
                         tracing::error!(%next_epoch, %error, "no voting scheme for next committee");
                         return;
                     }
                 };
-                provider.register(next_epoch, next_scheme.clone());
+                provider.activate(next_epoch, next_scheme.clone());
                 let _ = transition.ack.send(());
 
                 current_epoch = next_epoch;

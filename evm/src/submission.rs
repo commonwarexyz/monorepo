@@ -1,12 +1,13 @@
 //! Private HTTP adapters for an RPC server and a fixed validator relay.
 //!
-//! `GET /v1/validators` exposes the active roster and live proposal view to
-//! the RPC server. A public HTTPS relay forwards only `POST /v1/transactions`
+//! A trusted client can query the active roster and proposal view at
+//! `GET /v1/validators`. An indexed client can instead follow certificates.
+//! A public HTTPS relay forwards only `POST /v1/transactions`
 //! to its own validator. The host authenticates those connections and limits
 //! request rates, open connections and body read time before these handlers.
 
 use crate::{MempoolError, NodeHandle, types::MAX_TX_BYTES};
-use alloy_primitives::{Address, B256, Bytes};
+use alloy_primitives::{B256, Bytes};
 use axum::{
     Json, Router,
     body::to_bytes,
@@ -36,22 +37,7 @@ pub fn discovery<E: StorageContext + Spawner, S: Strategy>(node: &NodeHandle<E, 
     )
 }
 
-/// A trusted relayer authenticated the sender of these signed bytes on this chain.
-///
-/// An operator opts in by inserting this request extension in its authenticated
-/// transport middleware. Authenticate the relayer and the complete verdict
-/// together. Never copy these values from public request headers.
-#[derive(Clone, Copy, Debug)]
-pub struct VerifiedByRelay {
-    /// Genesis block hash of the chain the relayer checked.
-    pub genesis: B256,
-    /// EIP-155 chain ID checked by the relayer.
-    pub chain_id: u64,
-    /// Keccak-256 of the exact signed bytes.
-    pub hash: B256,
-    /// Verified native account or recovered Ethereum sender.
-    pub sender: Address,
-}
+pub use commonware_evm_rules::aa::verification::{RelayKey, RelayRequest, VerifiedByRelay};
 
 type RequestResult = Result<B256, MempoolError>;
 type Pending = (
@@ -63,7 +49,10 @@ type Pending = (
 /// at the applied block. Use the applied block itself if no branch qualifies.
 /// Keep the returned worker alive for as long as the route is served.
 /// The default verifies every signature. A matching [`VerifiedByRelay`]
-/// delegates only the signature checks performed during pool admission.
+/// can delegate native wallet signature checks during pool admission.
+/// Only authenticated middleware may install the verdict in request extensions.
+/// Never populate it from public request headers. Validator submissions and
+/// custom extensions always use local checks.
 pub fn relay<E: StorageContext + Spawner, S: Strategy>(
     context: E,
     node: &NodeHandle<E, S>,
@@ -88,9 +77,11 @@ pub fn relay<E: StorageContext + Spawner, S: Strategy>(
                 Ok(hash) | Err(MempoolError::AlreadyKnown(hash)) => {
                     Ok(bytes::Bytes::copy_from_slice(hash.as_slice()).into_response())
                 }
-                Err(MempoolError::StateAuthenticationRequired) => {
-                    Err(StatusCode::SERVICE_UNAVAILABLE)
-                }
+                Err(
+                    MempoolError::StateAuthenticationRequired
+                    | MempoolError::MissingRules(_)
+                    | MempoolError::ForkChanged,
+                ) => Err(StatusCode::SERVICE_UNAVAILABLE),
                 Err(MempoolError::Full | MempoolError::SenderLimit) => {
                     Err(StatusCode::TOO_MANY_REQUESTS)
                 }
@@ -104,21 +95,12 @@ pub fn relay<E: StorageContext + Spawner, S: Strategy>(
         }),
     );
 
-    // Bind each authenticated verdict to the local chain. The pool checks
-    // its transaction hash, sender and live signing permissions.
+    // HTTP and authenticated batch clients use the same admission checks.
     let node = node.clone();
-    let genesis = node.state().genesis_hash();
-    let chain_id = node.mempool().chain_id();
     let handle = context.child("submission").spawn(move |_| async move {
         let mut batch = Vec::new();
         while rx.recv_many(&mut batch, 64).await > 0 {
-            let (entries, replies): (Vec<_>, Vec<_>) = batch
-                .drain(..)
-                .map(|((raw, proof), reply)| {
-                    let verified = proof.filter(|p| p.genesis == genesis && p.chain_id == chain_id);
-                    ((raw, verified.map(|p| (p.hash, p.sender))), reply)
-                })
-                .unzip();
+            let (entries, replies): (Vec<_>, Vec<_>) = batch.drain(..).unzip();
             let results = node.admit(entries, &strategy).await;
             for (reply, result) in replies.into_iter().zip(results) {
                 let _ = reply.send(result);

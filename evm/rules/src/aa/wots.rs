@@ -19,12 +19,10 @@
 pub mod wallet;
 
 use super::{
-    AaSignerWitness, BootstrapKey, BootstrapSpec, CryptoError, KeyType,
-    crypto::{encode_key_blob, key_blob_id},
-    storage::put,
+    AaSignerWitness, BootstrapKey, BootstrapSpec, CryptoError, KeyType, storage::put,
     verification::WitnessSource,
 };
-use crate::{ACCOUNT_MANAGER_ADDRESS, CwEvmTypes};
+use crate::{ACCOUNT_MANAGER_ADDRESS, CwEvmTypes, signing_key};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use commonware_codec::{Copying, DecodeExt as _, FixedSize};
 use commonware_cryptography_wots_c::{BatchItem, PublicKey, Signature, WotsCKeccakW512};
@@ -156,46 +154,6 @@ impl Advance {
     }
 }
 
-/// Public signing state at one position in the spending chain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SigningState {
-    /// Stable ID of the original opening.
-    pub id: B256,
-    /// Immutable label of this spending chain.
-    pub label: U256,
-    /// The position and public key that authorize the next payment.
-    pub word: U256,
-}
-
-impl SigningState {
-    /// Read the first key from an opening. The bootstrap handler authenticates
-    /// the opening against the sender and verifies the first signature.
-    pub fn initial(public: &[u8]) -> Result<Self, CryptoError> {
-        let opening = Opening::parse(public)?;
-        Ok(Self {
-            id: key_blob_id(&encode_key_blob(KeyType::WotsC, public)?),
-            label: opening.label_word(),
-            word: head_word(0, opening.spending),
-        })
-    }
-
-    /// Project an authenticated payment prefix into a discarded admission overlay.
-    /// Only a native opening can create an owner set. Existing permissions remain
-    /// those of the selected parent.
-    pub fn project(
-        self,
-        evm: &mut Evm<'_, CwEvmTypes>,
-        owner: Address,
-        opens_account: bool,
-    ) -> DbResult<()> {
-        if opens_account {
-            super::tx::activate(evm, owner, 1, 1, &[(KeyType::WotsC, self.id, 1)])?;
-            put(evm, slot_label(owner, self.id), self.label)?;
-        }
-        put(evm, slot_head(owner, self.id), self.word)
-    }
-}
-
 /// All inputs to a single payment verification, captured from one execution.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Payment {
@@ -261,6 +219,21 @@ impl<'a> Witness<'a> {
         self.advance().word
     }
 
+    /// Use the caller's claimed key and the signed position for a stateless check.
+    /// Admission independently reads both from the active spending chain.
+    pub(super) fn relay_payment(
+        &self,
+        digest: B256,
+        public: &[u8],
+    ) -> Result<Payment, CryptoError> {
+        let keys = Opening::parse(public)?;
+        self.payment(
+            digest,
+            keys.label_word(),
+            head_word(self.cursor, keys.spending),
+        )
+    }
+
     /// Binds the signature to the exact key, position, successor and transaction.
     pub fn payment(
         &self,
@@ -313,7 +286,7 @@ pub(super) fn verify_live(
     };
     let label = get(evm, slot_label(owner, id))?;
     let slot = slot_head(owner, id);
-    let current = get(evm, slot)?;
+    let current = signing_key(evm, &ACCOUNT_MANAGER_ADDRESS, slot)?.current();
 
     Ok(proof.payment(digest, label, current).and_then(|payment| {
         source.check(payment.into())?;
@@ -384,6 +357,37 @@ mod tests {
             message,
             signature: signer.sign(PAYMENT_NS, &message),
         }
+    }
+
+    #[test]
+    fn relay_binding_distinguishes_live_spending_keys() {
+        let first = payment(1);
+        let second = payment(2);
+        let bind = |p: Payment| Check::relay_binding(B256::ZERO, B256::ZERO, &[p.into()]).unwrap();
+        let original = bind(first.clone());
+
+        // The signed bytes alone cannot identify the current key at this slot.
+        assert_ne!(
+            original,
+            bind(Payment {
+                key: second.key,
+                ..first.clone()
+            })
+        );
+        assert_ne!(
+            original,
+            bind(Payment {
+                label: second.label,
+                ..first.clone()
+            })
+        );
+        assert_ne!(
+            original,
+            bind(Payment {
+                counter: 4,
+                ..first
+            })
+        );
     }
 
     #[test]

@@ -1,30 +1,28 @@
 //! Accounts manage their signers at `0x201`. Only a direct, full-access
-//! transaction can edit keys. `ECRECOVER` honors the same signer set.
+//! transaction can edit the keys of an opened account.
 
 use crate::{
     ACCOUNT_MANAGER_ADDRESS, CwEvmTypes, TxAuthRole,
     aa::{
         crypto::{
             KEY_BLOB_DEPOSIT_GAS_PER_BYTE, KEY_BLOB_LOAD_GAS, KeyType, decode_key_blob,
-            eip1271_digest, encode_key_blob, key_blob_id, pop_digest, verify_signature,
+            eip1271_digest, encode_key_blob, pop_digest, verify_signature,
         },
         storage::{
-            AccountMeta, KeySlotMeta, MAX_FUNCTION_CALL_SELECTORS, can_delegate, ethereum_key,
-            ethereum_signer, install_key, load_key_blob, pack_selectors, read_account_meta,
-            read_active_slot, read_key_escrow, read_key_id, read_key_meta, read_key_target,
-            stage_key_blob, write_account_meta, write_active_slot, write_key_escrow,
-            write_key_meta, write_key_selectors, write_key_target,
+            AccountMeta, KeySlotMeta, MAX_FUNCTION_CALL_SELECTORS, install_key, load_key_blob,
+            pack_selectors, read_account_meta, read_active_slot, read_key_escrow, read_key_id,
+            read_key_meta, read_key_target, stage_key_blob, write_account_meta, write_active_slot,
+            write_key_escrow, write_key_meta, write_key_selectors, write_key_target,
         },
         tx::{MAX_AA_SIGNERS, is_forbidden_session_target},
         verification::WitnessSource,
         wots,
     },
 };
-use alloy_primitives::{Address, B256, Bytes, FixedBytes, KECCAK256_EMPTY, U256, address};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, U256, address};
 use alloy_sol_types::{SolCall as _, SolInterface as _, sol};
 use evm2::{
     Evm, PrecompileError,
-    bytecode::Bytecode,
     evm::precompile::PrecompileOutput,
     interpreter::{GasTracker, Message, MessageKind},
     precompiles::{Precompile, PrecompileId},
@@ -32,9 +30,6 @@ use evm2::{
 use std::collections::BTreeSet;
 
 type PrecompileResult = Result<PrecompileOutput, PrecompileError>;
-
-/// Standard Ethereum `ECRECOVER` precompile address (`0x01`).
-pub const ECRECOVER_ADDRESS: Address = address!("0000000000000000000000000000000000000001");
 
 /// Native **FN-DSA-512** (Falcon-512) signature verification precompile address (`0x0202`).
 pub const FNDSA512_VERIFY_ADDRESS: Address = address!("0000000000000000000000000000000000000202");
@@ -124,15 +119,9 @@ sol! {
     }
 }
 
-/// Returns all Native AA & Post-Quantum precompiles (`0x01` signer-aware `ECRECOVER`, `0x201`
-/// `IAccountManager`, `0x0202` `FNDSA512_VERIFY`, `0x0203` `MLDSA65_VERIFY`).
+/// Returns the native account manager and post-quantum signature precompiles.
 pub fn aa_precompiles() -> Vec<Precompile<CwEvmTypes>> {
     vec![
-        Precompile::new(
-            ECRECOVER_ADDRESS,
-            PrecompileId::custom("commonware_ecrecover"),
-            account_ecrecover,
-        ),
         Precompile::new(
             ACCOUNT_MANAGER_ADDRESS,
             PrecompileId::custom("commonware_account_manager"),
@@ -155,17 +144,13 @@ const fn revert(msg: &'static [u8]) -> PrecompileError {
     PrecompileError::Revert(Bytes::from_static(msg))
 }
 
-/// Enforces the top-level confused-deputy guard for every state-mutating `IAccountManager` method:
-/// 1. `message.depth == evm.initial_call_depth()` (top-level call ONLY — contracts CANNOT trick
-///    users into calling `0x201` via nested `CALL`/`DELEGATECALL`).
-/// 2. `message.caller == evm.tx_env().origin`.
-/// 3. `!message.is_static() && message.kind == MessageKind::Call`.
-/// 4. `message.value == 0` (`0x201.balance == 0` ALWAYS!).
-/// 5. `evm.tx_env().ext.role == TxAuthRole::FullAccess` (`FunctionCall` keys cannot mutate keys).
+/// A direct, zero-value `CALL` by a full-access signer may edit an opened account.
+/// This keeps nested calls and sessions from exercising the origin's authority.
 fn enforce_mutating_guard(
-    evm: &Evm<'_, CwEvmTypes>,
+    evm: &mut Evm<'_, CwEvmTypes>,
+    gas: &mut GasTracker,
     message: &Message<CwEvmTypes>,
-) -> Result<(), PrecompileError> {
+) -> Result<AccountMeta, PrecompileError> {
     if message.depth != evm.initial_call_depth() {
         return Err(revert(
             b"IAccountManager: top-level call required (depth-0 guard)",
@@ -185,7 +170,14 @@ fn enforce_mutating_guard(
     if evm.tx_env().ext.role != TxAuthRole::FullAccess {
         return Err(revert(b"IAccountManager: FullAccess key required"));
     }
-    Ok(())
+    gas.spend(COLD_SLOAD_GAS)?;
+    let meta = read_account_meta(evm, message.caller)?;
+    if !meta.aa_enabled {
+        return Err(revert(
+            b"IAccountManager: account must be opened by bootstrap",
+        ));
+    }
+    Ok(meta)
 }
 
 fn register_proof(
@@ -210,32 +202,18 @@ fn register_proof(
     Ok(())
 }
 
-/// Adding a signer keeps the original Ethereum key as an ordinary owner.
-/// A direct rotation can skip storing the key it replaces.
 fn add_slot(
     evm: &mut Evm<'_, CwEvmTypes>,
-    gas: &mut GasTracker,
     account: Address,
+    meta: &mut AccountMeta,
     id: B256,
-) -> Result<(AccountMeta, u16), PrecompileError> {
-    let mut meta = read_account_meta(evm, account)?;
-    if !meta.aa_enabled {
-        let blob = ethereum_key(account);
-        let deposit = blob.len() as u64 * KEY_BLOB_DEPOSIT_GAS_PER_BYTE;
-        let (original, is_new) = stage_key_blob(evm, blob)?;
-        gas.spend(3 * SSTORE_SET_GAS + if is_new { deposit } else { 0 })?;
-        install_key(evm, account, 0, KeySlotMeta::DEFAULT_OWNER, original)?;
-        meta.aa_enabled = true;
-    }
-
+) -> Result<u16, PrecompileError> {
     // A signer can hold only one live slot, including session keys.
     if read_active_slot(evm, account, id)?.is_some() {
         return Err(revert(b"duplicate key already active on account"));
     }
-    let slot = meta
-        .alloc_slot()
-        .ok_or_else(|| revert(b"key slots exhausted"))?;
-    Ok((meta, slot))
+    meta.alloc_slot()
+        .ok_or_else(|| revert(b"key slots exhausted"))
 }
 
 /// An edit must leave a signing quorum that fits in one transaction.
@@ -260,7 +238,7 @@ fn check_quorum(
     // Keep the heaviest usable witnesses, charging for each slot read.
     let mut weights = [0u16; MAX_AA_SIGNERS];
     let mut sum = 0u32;
-    for slot in 0..meta.next_slot {
+    for slot in 1..meta.next_slot {
         gas.spend(COLD_SLOAD_GAS)?;
         let Some(key) = read_key_meta(evm, account, slot)? else {
             continue;
@@ -275,25 +253,6 @@ fn check_quorum(
         }
     }
     Err(revert(b"threshold requires too many witnesses"))
-}
-
-/// Code installed by a recovered signer cannot outlive its authority.
-fn clear_unauthorized_delegation(
-    evm: &mut Evm<'_, CwEvmTypes>,
-    caller: Address,
-) -> Result<(), PrecompileError> {
-    let hash = evm.state_mut().account(&caller)?.code_hash();
-    if matches!(hash, KECCAK256_EMPTY | B256::ZERO) || can_delegate(evm, caller)? {
-        return Ok(());
-    }
-
-    let mut account = evm.state_mut().account(&caller)?;
-    let code = account.load_code()?;
-    let raw = code.original_bytes();
-    if code.is_eip7702() || (raw.len() == 23 && raw[..3] == [0xef, 0x01, 0x00]) {
-        account.set_code(KECCAK256_EMPTY, Bytecode::default());
-    }
-    Ok(())
 }
 
 fn execute_account_manager(
@@ -327,7 +286,7 @@ fn account_manager(
 
     match call {
         IAccountManager::IAccountManagerCalls::addFullAccessKey(c) => {
-            enforce_mutating_guard(evm, message)?;
+            let mut meta = enforce_mutating_guard(evm, gas, message)?;
             let kt = KeyType::from_u8(c.keyType).ok_or_else(|| revert(b"unsupported keyType"))?;
             if c.weight == 0 {
                 return Err(revert(b"weight must be >= 1"));
@@ -340,8 +299,8 @@ fn account_manager(
             let blob = encode_key_blob(kt, &c.pubkey).map_err(|_| revert(b"invalid pubkey"))?;
             let blob_len = blob.len() as u64;
             let (key_id, is_new) = stage_key_blob(evm, blob)?;
-            // Charge SLOAD (meta + uniqueness) + 4 SSTOREs (meta, kmeta, kid, kact) + verify + deposit.
-            let extra_gas = (2 * COLD_SLOAD_GAS)
+            // Charge the uniqueness check, four writes, verification and any deposit.
+            let extra_gas = COLD_SLOAD_GAS
                 .saturating_add(4 * SSTORE_SET_GAS)
                 .saturating_add(kt.verify_gas())
                 .saturating_add(if is_new {
@@ -351,7 +310,7 @@ fn account_manager(
                 });
             gas.spend(extra_gas)?;
 
-            let (mut meta, slot) = add_slot(evm, gas, caller, key_id)?;
+            let slot = add_slot(evm, caller, &mut meta, key_id)?;
 
             let pop = pop_digest(
                 chain_id,
@@ -395,7 +354,7 @@ fn account_manager(
         }
 
         IAccountManager::IAccountManagerCalls::addFunctionCallKey(c) => {
-            enforce_mutating_guard(evm, message)?;
+            let mut meta = enforce_mutating_guard(evm, gas, message)?;
             let kt = KeyType::from_u8(c.keyType).ok_or_else(|| revert(b"unsupported keyType"))?;
             if c.target == caller || is_forbidden_session_target(c.target) {
                 return Err(revert(
@@ -413,8 +372,8 @@ fn account_manager(
             let blob = encode_key_blob(kt, &c.pubkey).map_err(|_| revert(b"invalid pubkey"))?;
             let blob_len = blob.len() as u64;
             let (key_id, is_new) = stage_key_blob(evm, blob)?;
-            // 2 SLOADs + 7 SSTOREs (meta, kmeta, kid, kact, ktgt, ksel, kesc) + verify + deposit.
-            let extra_gas = (2 * COLD_SLOAD_GAS)
+            // Charge the uniqueness check, seven writes, verification and any deposit.
+            let extra_gas = COLD_SLOAD_GAS
                 .saturating_add(7 * SSTORE_SET_GAS)
                 .saturating_add(kt.verify_gas())
                 .saturating_add(if is_new {
@@ -424,7 +383,7 @@ fn account_manager(
                 });
             gas.spend(extra_gas)?;
 
-            let (meta, slot) = add_slot(evm, gas, caller, key_id)?;
+            let slot = add_slot(evm, caller, &mut meta, key_id)?;
 
             let pop = pop_digest(chain_id, caller, key_id, TxAuthRole::FunctionCall as u8, 0);
             register_proof(evm, gas, kt, key_id, &c.pubkey, pop, &c.popSig)?;
@@ -453,9 +412,8 @@ fn account_manager(
         }
 
         IAccountManager::IAccountManagerCalls::revokeKey(c) => {
-            enforce_mutating_guard(evm, message)?;
-            gas.spend(3 * COLD_SLOAD_GAS + 4 * SSTORE_RESET_GAS)?;
-            let mut meta = read_account_meta(evm, caller)?;
+            let mut meta = enforce_mutating_guard(evm, gas, message)?;
+            gas.spend(2 * COLD_SLOAD_GAS + 4 * SSTORE_RESET_GAS)?;
             let mut kmeta =
                 read_key_meta(evm, caller, c.slot)?.ok_or_else(|| revert(b"unknown slot"))?;
             if !kmeta.active {
@@ -487,7 +445,6 @@ fn account_manager(
             if kmeta.role == TxAuthRole::FullAccess {
                 check_quorum(evm, gas, caller, meta)?;
                 write_account_meta(evm, caller, meta)?;
-                clear_unauthorized_delegation(evm, caller)?;
             } else {
                 write_key_escrow(evm, caller, c.slot, U256::ZERO)?;
             }
@@ -495,14 +452,14 @@ fn account_manager(
         }
 
         IAccountManager::IAccountManagerCalls::rotateKey(c) => {
-            enforce_mutating_guard(evm, message)?;
+            enforce_mutating_guard(evm, gas, message)?;
             let new_kt =
                 KeyType::from_u8(c.newKeyType).ok_or_else(|| revert(b"unsupported keyType"))?;
             let blob =
                 encode_key_blob(new_kt, &c.newPubkey).map_err(|_| revert(b"invalid new pubkey"))?;
             let blob_len = blob.len() as u64;
             let (new_key_id, is_new) = stage_key_blob(evm, blob)?;
-            let extra_gas = (4 * COLD_SLOAD_GAS)
+            let extra_gas = (3 * COLD_SLOAD_GAS)
                 .saturating_add(5 * SSTORE_RESET_GAS)
                 .saturating_add(new_kt.verify_gas())
                 .saturating_add(if is_new {
@@ -512,13 +469,8 @@ fn account_manager(
                 });
             gas.spend(extra_gas)?;
 
-            let mut meta = read_account_meta(evm, caller)?;
-            let mut kmeta = if !meta.aa_enabled && c.slot == 0 {
-                gas.spend(4 * (SSTORE_SET_GAS - SSTORE_RESET_GAS))?;
-                KeySlotMeta::DEFAULT_OWNER
-            } else {
-                read_key_meta(evm, caller, c.slot)?.ok_or_else(|| revert(b"unknown slot"))?
-            };
+            let mut kmeta =
+                read_key_meta(evm, caller, c.slot)?.ok_or_else(|| revert(b"unknown slot"))?;
             if !kmeta.active {
                 return Err(revert(b"cannot rotate inactive slot"));
             }
@@ -532,38 +484,30 @@ fn account_manager(
             register_proof(evm, gas, new_kt, new_key_id, &c.newPubkey, pop, &c.popSig)?;
 
             // Rotation preserves weight, validity, role and any session scope.
-            if meta.aa_enabled {
-                let old_key_id = read_key_id(evm, caller, c.slot)?;
-                write_active_slot(evm, caller, old_key_id, None)?;
-            } else {
-                meta.aa_enabled = true;
-                write_account_meta(evm, caller, meta)?;
-            }
+            let old_key_id = read_key_id(evm, caller, c.slot)?;
+            write_active_slot(evm, caller, old_key_id, None)?;
             kmeta.key_type = new_kt;
             install_key(evm, caller, c.slot, kmeta, new_key_id)?;
-            clear_unauthorized_delegation(evm, caller)?;
             Ok(PrecompileOutput::new(Bytes::new()))
         }
 
         IAccountManager::IAccountManagerCalls::setThreshold(c) => {
-            enforce_mutating_guard(evm, message)?;
-            gas.spend(COLD_SLOAD_GAS + SSTORE_RESET_GAS)?;
+            let mut meta = enforce_mutating_guard(evm, gas, message)?;
+            gas.spend(SSTORE_RESET_GAS)?;
             if c.newThreshold == 0 {
                 return Err(revert(b"threshold must be >= 1"));
             }
-            let mut meta = read_account_meta(evm, caller)?;
             let previous = meta.threshold;
             meta.threshold = c.newThreshold;
             if meta.threshold > previous {
                 check_quorum(evm, gas, caller, meta)?;
             }
             write_account_meta(evm, caller, meta)?;
-            clear_unauthorized_delegation(evm, caller)?;
             Ok(PrecompileOutput::new(Bytes::new()))
         }
 
         IAccountManager::IAccountManagerCalls::topUpAllowance(c) => {
-            enforce_mutating_guard(evm, message)?;
+            enforce_mutating_guard(evm, gas, message)?;
             gas.spend(2 * COLD_SLOAD_GAS + SSTORE_RESET_GAS)?;
             let kmeta =
                 read_key_meta(evm, caller, c.slot)?.ok_or_else(|| revert(b"unknown slot"))?;
@@ -576,7 +520,7 @@ fn account_manager(
         }
 
         IAccountManager::IAccountManagerCalls::withdrawAllowance(c) => {
-            enforce_mutating_guard(evm, message)?;
+            enforce_mutating_guard(evm, gas, message)?;
             gas.spend(2 * COLD_SLOAD_GAS + SSTORE_RESET_GAS)?;
             let kmeta =
                 read_key_meta(evm, caller, c.slot)?.ok_or_else(|| revert(b"unknown slot"))?;
@@ -618,13 +562,7 @@ fn account_manager(
 
         IAccountManager::IAccountManagerCalls::getKey(c) => {
             gas.spend(4 * COLD_SLOAD_GAS)?;
-            let implicit = c.slot == 0 && !read_account_meta(evm, c.account)?.aa_enabled;
-            let opt = if implicit {
-                Some(KeySlotMeta::DEFAULT_OWNER)
-            } else {
-                read_key_meta(evm, c.account, c.slot)?
-            };
-            let out = match opt {
+            let out = match read_key_meta(evm, c.account, c.slot)? {
                 None => IAccountManager::getKeyReturn {
                     active: false,
                     role: 0,
@@ -635,11 +573,7 @@ fn account_manager(
                     allowance: U256::ZERO,
                 },
                 Some(k) => {
-                    let key_id = if implicit {
-                        key_blob_id(&ethereum_key(c.account))
-                    } else {
-                        read_key_id(evm, c.account, c.slot)?
-                    };
+                    let key_id = read_key_id(evm, c.account, c.slot)?;
                     let (target, allowance) = if k.role == TxAuthRole::FunctionCall {
                         (
                             read_key_target(evm, c.account, c.slot)?,
@@ -680,14 +614,14 @@ fn account_manager(
     }
 }
 
-/// All registered encodings include at least two bytes of framing
-/// before a signature of at least 64 bytes.
+/// Verify reusable signatures from distinct live full-access keys.
 ///
 /// ```text
-/// Ethereum       r | s | v
-/// nonzero slot   slot | signature
-/// counted        0x0000 | count | (slot | length | signature) ...
+/// Single    slot   | signature
+/// Counted   0x0000 | count | (slot | length | signature) ...
 /// ```
+///
+/// Signing slots are nonzero in both forms.
 fn valid_account_signature(
     evm: &mut Evm<'_, CwEvmTypes>,
     gas: &mut GasTracker,
@@ -695,22 +629,14 @@ fn valid_account_signature(
     digest: B256,
     signature: &[u8],
 ) -> Result<bool, PrecompileError> {
-    // Adding an owner preserves untagged signatures by the original key.
-    if signature.len() == 65 {
-        gas.spend(KeyType::Secp256k1.verify_gas())?;
-        return Ok(ethereum_signer(evm, account)?.is_some()
-            && verify_signature(KeyType::Secp256k1, account.as_slice(), digest, signature)
-                .is_ok());
+    let meta = read_account_meta(evm, account)?;
+    if !meta.aa_enabled || meta.threshold == 0 {
+        return Ok(false);
     }
 
-    // Slot zero uses the counted form even when it signs alone.
-    let meta = read_account_meta(evm, account)?;
     let Some((prefix, body)) = signature.split_first_chunk::<2>() else {
         return Ok(false);
     };
-    if !meta.aa_enabled {
-        return Ok(false);
-    }
     let compact = u16::from_be_bytes(*prefix);
     let (count, mut rest) = if compact == 0 {
         let Some((&count, rest)) = body.split_first() else {
@@ -739,7 +665,7 @@ fn valid_account_signature(
             let Some((raw, tail)) = tail.split_at_checked(length) else {
                 return Ok(false);
             };
-            if !seen.insert(slot) {
+            if slot == 0 || !seen.insert(slot) {
                 return Ok(false);
             }
             rest = tail;
@@ -772,47 +698,6 @@ fn valid_account_signature(
         weight += u32::from(key.weight);
     }
     Ok(rest.is_empty() && weight >= u32::from(meta.threshold))
-}
-
-/// Return the recovered address only if that key can sign alone.
-/// A missing proof of the signer set is a database error.
-fn account_ecrecover(
-    evm: &mut Evm<'_, CwEvmTypes>,
-    message: &Message<CwEvmTypes>,
-    gas: &mut GasTracker,
-) -> PrecompileResult {
-    const ECRECOVER_GAS: u64 = 3_000;
-    gas.spend(ECRECOVER_GAS)?;
-
-    let msg_input = evm.message_input(message);
-    let mut input = [0u8; 128];
-    let copy_len = msg_input.len().min(128);
-    input[..copy_len].copy_from_slice(&msg_input[..copy_len]);
-
-    let mut hash = [0u8; 32];
-    hash.copy_from_slice(&input[0..32]);
-
-    if input[32..63].iter().any(|&b| b != 0) {
-        return Ok(PrecompileOutput::new(Bytes::new()));
-    }
-    let recid = match input[63] {
-        27 => 0u8,
-        28 => 1u8,
-        _ => return Ok(PrecompileOutput::new(Bytes::new())),
-    };
-    let mut sig = [0u8; 64];
-    sig.copy_from_slice(&input[64..128]);
-
-    let Ok(word) = evm2::precompiles::crypto().secp256k1_ecrecover(&sig, recid, &hash) else {
-        return Ok(PrecompileOutput::new(Bytes::new()));
-    };
-    let recovered = Address::from_word(word.into());
-
-    if ethereum_signer(evm, recovered)?.is_none() {
-        return Ok(PrecompileOutput::new(Bytes::new()));
-    }
-
-    Ok(PrecompileOutput::new(Bytes::copy_from_slice(&word)))
 }
 
 /// Native **FN-DSA-512** (Falcon-512) verification precompile (`0x0202`).

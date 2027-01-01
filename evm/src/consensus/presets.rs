@@ -4,7 +4,8 @@
 //! [`FnDsa512Preset`] and [`MlDsa65Preset`] pair stateless votes with encrypted
 //! ML-KEM-768 streams. [`Ed25519Preset`] supports deterministic tests.
 
-use crate::types::{CONSENSUS_NAMESPACE, EvmError, block::CodingCommitment};
+use crate::types::{CONSENSUS_NAMESPACE, EvmError, VotingCommitment, block::CodingCommitment};
+use alloy_primitives::{B256, Bytes};
 use commonware_consensus::{
     simplex::scheme::{Scheme as SimplexScheme, ed25519 as simplex_ed25519, fn_dsa, ml_dsa},
     types::Epoch,
@@ -17,20 +18,49 @@ use commonware_cryptography::{
 use commonware_cryptography_fn_dsa::{self as cw_fndsa, FnDsa512};
 use commonware_cryptography_ml_dsa::{self as cw_mldsa, MlDsa65};
 use commonware_cryptography_ml_kem::MlKem768;
-use commonware_cryptography_wots_c::consensus::EpochCommitment;
+use commonware_evm_rules::StakingPolicy;
 use commonware_parallel::Strategy;
 use commonware_stream::{SakeCups, cups, sake};
 use commonware_utils::{
     Array,
-    ordered::{BiMap, Set},
+    ordered::{BiMap, Map},
 };
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 /// `SakeCups` post-quantum transport paired with its `Named` ML-KEM-768 cups entry.
 pub type PqTransportPair<P, S> = (
     SakeCups<P, ChaCha20Poly1305, S>,
     cups::Entry<sake::Named<P, MlKem768, Sha3_256>>,
 );
+
+/// Voting keys for exactly one epoch of one chain, in Simplex participant order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Committee<P: Array> {
+    /// Chain ID used to authenticate this assignment.
+    pub chain_id: u64,
+    /// Epoch in which the votes are valid.
+    pub epoch: Epoch,
+    /// Each name has one seat. The host's scheme interprets the optional public key.
+    pub members: Map<P, Option<Bytes>>,
+}
+
+impl<P: Array> Committee<P> {
+    /// Extract the same vote keys from genesis, a trusted roster or authenticated storage.
+    pub fn from_peers<T: StakingPolicy<P>>(
+        chain_id: u64,
+        epoch: Epoch,
+        peers: &Map<P, T::Peer>,
+    ) -> Self {
+        Self {
+            chain_id,
+            epoch,
+            members: peers.map_values(|_, peer| T::voting_key(peer)),
+        }
+    }
+}
+
+/// Derive a light-client checkpoint from an authenticated committee.
+pub type Checkpoint<P> = fn(&Committee<P>) -> Result<VotingCommitment, EvmError>;
 
 /// Builds a Simplex consensus signing/verifying scheme for a given epoch committee.
 pub trait SchemeBuilder: Clone + Send + Sync + 'static {
@@ -47,14 +77,16 @@ pub trait SchemeBuilder: Clone + Send + Sync + 'static {
 
     /// Returns a signer or observer for this exact epoch and committee.
     /// Clones of a stateful signer must share their one-time key counter.
-    fn build(&self, epoch: Epoch, participants: Set<Self::Name>) -> Result<Self::Scheme, EvmError>;
+    fn build(&self, committee: &Committee<Self::Name>) -> Result<Self::Scheme, EvmError>;
 
-    /// Commitments introduced by genesis and successive epoch boundaries.
-    fn voting_commitments(
-        &self,
-        _blocks_per_epoch: u64,
-    ) -> Result<Arc<[EpochCommitment<keccak256::Digest>]>, EvmError> {
-        Ok(Arc::default())
+    /// Verify sync and historical certificates without consuming local signing state.
+    fn verifier(&self, committee: &Committee<Self::Name>) -> Result<Self::Scheme, EvmError> {
+        self.build(committee)
+    }
+
+    /// Registration profile and checkpoint function for schemes with epoch commitments.
+    fn voting() -> Option<(B256, Checkpoint<Self::Name>)> {
+        None
     }
 }
 
@@ -110,11 +142,13 @@ impl SchemeBuilder for FnDsa512Preset {
         self.signer.public_key()
     }
 
-    fn build(&self, _: Epoch, participants: Set<Self::Name>) -> Result<Self::Scheme, EvmError> {
+    fn build(&self, committee: &Committee<Self::Name>) -> Result<Self::Scheme, EvmError> {
         let map = BiMap::try_from(
-            participants
-                .into_iter()
-                .map(|pk| (pk.clone(), pk))
+            committee
+                .members
+                .keys()
+                .iter()
+                .map(|pk| (pk.clone(), pk.clone()))
                 .collect::<Vec<_>>(),
         )
         .expect("unique set yields valid BiMap");
@@ -177,11 +211,13 @@ impl SchemeBuilder for MlDsa65Preset {
         self.signer.public_key()
     }
 
-    fn build(&self, _: Epoch, participants: Set<Self::Name>) -> Result<Self::Scheme, EvmError> {
+    fn build(&self, committee: &Committee<Self::Name>) -> Result<Self::Scheme, EvmError> {
         let map = BiMap::try_from(
-            participants
-                .into_iter()
-                .map(|pk| (pk.clone(), pk))
+            committee
+                .members
+                .keys()
+                .iter()
+                .map(|pk| (pk.clone(), pk.clone()))
                 .collect::<Vec<_>>(),
         )
         .expect("unique set yields valid BiMap");
@@ -223,11 +259,13 @@ impl SchemeBuilder for Ed25519Preset {
         self.signer.public_key()
     }
 
-    fn build(&self, _: Epoch, participants: Set<Self::Name>) -> Result<Self::Scheme, EvmError> {
+    fn build(&self, committee: &Committee<Self::Name>) -> Result<Self::Scheme, EvmError> {
         let map = BiMap::try_from(
-            participants
-                .into_iter()
-                .map(|pk| (pk.clone(), pk))
+            committee
+                .members
+                .keys()
+                .iter()
+                .map(|pk| (pk.clone(), pk.clone()))
                 .collect::<Vec<_>>(),
         )
         .expect("unique set yields valid BiMap");

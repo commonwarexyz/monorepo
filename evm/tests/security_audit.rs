@@ -3,30 +3,31 @@
 // Checking Send for the validator traverses three QMDBs and the simulated network.
 #![recursion_limit = "256"]
 
-use alloy_consensus::{
-    SignableTransaction as _, Signed, TxEip1559, TxEnvelope, transaction::Recovered,
-};
-use alloy_eips::{
-    eip2718::{Decodable2718 as _, Encodable2718 as _},
-    eip2930::AccessList,
-};
-use alloy_primitives::{
-    Address, B256, Bytes, Signature, TxKind, U256, address, aliases::U48, keccak256,
-};
+#[path = "support/chain.rs"]
+mod chain;
+
+#[path = "support/wallet.rs"]
+mod wallet;
+
+use alloy_consensus::{TxEip1559, transaction::Recovered};
+use alloy_eips::eip2930::{AccessList, AccessListItem};
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256, address, aliases::U48, keccak256};
 use alloy_sol_types::SolCall as _;
+use chain::{Block, Databases, Policy, build_at_view, build_next, configured_proposer};
 use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_consensus::{
-    simplex::{marshal::ancestry, types::Context},
-    types::{Epoch, Round, View},
+    simplex::marshal::ancestry,
+    types::{Epoch, View},
 };
-use commonware_cryptography::{Digested, Digestible as _, Secret, Signer as _, ed25519};
+use commonware_cryptography::{Digested, Secret, Signer as _, ed25519};
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaPrivateKey};
 use commonware_cryptography_ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey};
+use commonware_cryptography_wots_c::TreeLayout;
 use commonware_evm::{
-    BlockLimits, BuiltEvmNode, ChannelSink, Ed25519Preset, EvmBlock, EvmConfig, EvmNode,
-    GenesisAccount, Mempool, MempoolConfig, MempoolError, OrchestratorConfig, OutboxEvent,
-    SchemeBuilder, ValidatorNetwork, channels,
-    consensus::EvmApplication,
+    BlockLimits, BuiltEvmNode, ChannelSink, Ed25519Preset, EvmConfig, EvmNode, Fork, Forks,
+    GenesisAccount, Mempool, MempoolConfig, MempoolError, MempoolHandle, OrchestratorConfig,
+    OutboxEvent, SchemeBuilder, ValidatorNetwork, channels,
+    consensus::wots as votes,
     max_p2p_message_size,
     parallel::{BlockExecution, execute_parallel, execute_sequential},
     rules::{
@@ -37,22 +38,24 @@ use commonware_evm::{
         StakingPolicy as _, StaticCommitteePolicy, TxAaNative, TxAuthRole,
         VALIDATOR_PRECOMPILE_ADDRESS, ValidatorPeer,
         aa::{
-            AccountMeta, EIP1271_INVALID, EIP1271_MAGIC, eip1271_digest, encode_key_blob,
-            key_blob_id, pop_digest, slot_account_meta, slot_active_key_id, slot_key_meta,
+            AccountMeta, EIP1271_INVALID, EIP1271_MAGIC, KeySlotMeta, eip1271_digest,
+            encode_key_blob, key_blob_id, pop_digest, slot_account_meta, slot_active_key_id,
+            slot_key_meta,
             tx::{MAX_AA_SIGNERS, MAX_BOOTSTRAP_KEYS},
-            verification::{Batch as SignatureBatch, Check},
+            verification::{
+                Batch as SignatureBatch, Check, RelayKey, RelayRequest, VerifiedByRelay,
+            },
             verify_signature,
             wots::{self, wallet::Wallet},
         },
         compute_merkle_root,
+        staking::voting,
         tx::TX_AA_NATIVE_TYPE,
     },
-    state::{EvmDatabases, EvmUnmerkleized, GenesisSnapshot, PreloadedDb, build_genesis_alloc},
-    types::{AccountRecord, CodeBytes, block::Whole, state::account_key},
+    state::{GenesisSnapshot, PreloadedDb, build_genesis_alloc},
+    types::{AccountRecord, CodeBytes, state::account_key},
 };
-use commonware_glue::stateful::{
-    Application as _, ExecutionError, Finality, Input, Proposed, db::DatabaseSet as _,
-};
+use commonware_glue::stateful::{Application as _, ExecutionError, Finality, db::DatabaseSet as _};
 use commonware_p2p::{
     Manager as _,
     simulated::{Config as SimNetConfig, Link, Network},
@@ -67,75 +70,119 @@ use commonware_utils::{
     ordered::{Map, Set},
     probability::Probability,
 };
-use evm2::ethereum::TxEnvelope as Evm2TxEnvelope;
-use k256::ecdsa::SigningKey;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 const BENEFICIARY: Address = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
 const RECEIVER: Address = address!("2222222222222222222222222222222222222222");
-const ECRECOVER_PROBE: Address = address!("7777777777777777777777777777777777777777");
 const PRECOMPILE_PROBE: Address = address!("9999999999999999999999999999999999999999");
 const CHASE_CONTRACT: Address = address!("c4a5e00000000000000000000000000000000001");
 
 const RICH: u128 = 100_000_000_000_000_000_000;
 
-fn secp_key(seed: u8) -> (SigningKey, Address) {
-    let key = SigningKey::from_bytes(&[seed; 32].into()).expect("valid key");
-    let vk = key.verifying_key().to_sec1_point(false);
-    let addr = Address::from_slice(&keccak256(&vk.as_bytes()[1..])[12..]);
-    (key, addr)
+// Stateless owners can sign competing bids and contract messages independently.
+struct Owner {
+    key: FnDsaPrivateKey<FnDsa512>,
+    spec: BootstrapSpec,
 }
 
-fn sign_secp_digest(key: &SigningKey, digest: B256) -> Signature {
-    let (sig, recid) = key.sign_prehash_recoverable(digest.as_slice());
-    let b = sig.to_bytes();
-    Signature::new(
-        U256::from_be_slice(&b[..32]),
-        U256::from_be_slice(&b[32..64]),
-        recid.is_y_odd(),
-    )
+fn owner_key(seed: u8) -> (Owner, Address) {
+    let key = FnDsaPrivateKey::<FnDsa512>::from_seed(u64::from(seed));
+    let spec = BootstrapSpec {
+        salt: B256::repeat_byte(seed),
+        threshold: 1,
+        keys: vec![BootstrapKey {
+            key_type: KeyType::FnDsa512Draft as u8,
+            pubkey: Bytes::copy_from_slice(&key.public_key().encode()),
+            weight: 1,
+        }],
+    };
+    let address = spec.compute_address();
+    (Owner { key, spec }, address)
 }
 
-fn eip1559(key: &SigningKey, nonce: u64, to: Address, gas_limit: u64, input: Bytes) -> Bytes {
-    let tx = TxEip1559 {
-        chain_id: DEFAULT_CHAIN_ID,
+impl Owner {
+    fn sign(&self, digest: B256) -> Bytes {
+        Bytes::copy_from_slice(
+            &self
+                .key
+                .sign(AA_CRYPTO_NAMESPACE, digest.as_slice())
+                .encode(),
+        )
+    }
+
+    fn signed(&self, mut tx: TxAaNative) -> Bytes {
+        tx.sender = self.spec.compute_address();
+        if tx.nonce == 0 {
+            tx.auth_mode = AaAuthMode::BootstrapPq as u8;
+            tx.bootstrap_spec = self.spec.to_rlp_bytes();
+        }
+        tx.signers = vec![AaSignerWitness {
+            key_slot: 1,
+            signature: Bytes::new(),
+        }];
+        tx.signers[0].signature = self.sign(tx.signing_digest());
+        tx.encode_2718()
+    }
+
+    // Competing bids need an already published signer. A queued FN-DSA
+    // opening cannot supply its public key to a pending successor.
+    fn opened_alloc(&self, balance: U256) -> BTreeMap<Address, GenesisAccount> {
+        let owner = self.spec.compute_address();
+        let mut alloc = base_alloc();
+        fund(&mut alloc, owner);
+        let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+        let raw = owner_call(self, 0, RECEIVER, 500_000, Bytes::new());
+        let opening = propose(&db, 1, &[(raw, owner)], false).unwrap();
+        assert!(opening.receipts[0].status);
+
+        // Genesis publishes code by hash. Give the key blob a separate
+        // holder so the signing account itself has no bytecode.
+        let [blob] = opening.diff.code.as_slice() else {
+            panic!("expected one opening key blob");
+        };
+        deploy(
+            &mut alloc,
+            Address::from_slice(&blob.hash[12..]),
+            blob.code.to_vec(),
+        );
+        let manager = alloc.get_mut(&ACCOUNT_MANAGER_ADDRESS).unwrap();
+        for write in opening.diff.storage {
+            if write.address == ACCOUNT_MANAGER_ADDRESS {
+                manager.storage.insert(write.slot, write.value);
+            }
+        }
+        let account = alloc.get_mut(&owner).unwrap();
+        account.nonce = 1;
+        account.balance = balance;
+        alloc
+    }
+
+    fn bid(&self, nonce: u64, fee: u128, data: Bytes) -> Bytes {
+        self.signed(TxAaNative {
+            nonce,
+            max_fee_per_gas: fee,
+            max_priority_fee_per_gas: fee - u128::from(DEFAULT_BASE_FEE),
+            data,
+            ..payment_call(RECEIVER)
+        })
+    }
+}
+
+fn owner_call(key: &Owner, nonce: u64, to: Address, gas_limit: u64, data: Bytes) -> Bytes {
+    key.signed(TxAaNative {
         nonce,
         max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
         max_priority_fee_per_gas: 1_000_000_000,
         gas_limit,
-        to: TxKind::Call(to),
         value: U256::ZERO,
-        access_list: AccessList::default(),
-        input,
-    };
-    let sig = sign_secp_digest(key, tx.signature_hash());
-    let env = TxEnvelope::Eip1559(Signed::new_unchecked(tx, sig, B256::ZERO));
-    let mut out = Vec::new();
-    env.encode_2718(&mut out);
-    Bytes::from(out)
+        data,
+        ..payment_call(to)
+    })
 }
 
 fn decode_cw_tx(raw: &Bytes, sender: Address) -> Result<Recovered<CwTxEnvelope>, ExecutionError> {
-    if raw.first().copied() == Some(TX_AA_NATIVE_TYPE) {
-        let tx = TxAaNative::decode_2718(raw).map_err(ExecutionError::Invalid)?;
-        return Ok(Recovered::new_unchecked(CwTxEnvelope::from(tx), sender));
-    }
-    let mut slice = raw.as_ref();
-    let env =
-        TxEnvelope::decode_2718(&mut slice).map_err(|e| ExecutionError::Invalid(e.to_string()))?;
-    let evm_tx = match env {
-        TxEnvelope::Legacy(s) => Evm2TxEnvelope::Legacy(s.into_parts().0),
-        TxEnvelope::Eip2930(s) => Evm2TxEnvelope::Eip2930(s.into_parts().0),
-        TxEnvelope::Eip1559(s) => Evm2TxEnvelope::Eip1559(s.into_parts().0),
-        TxEnvelope::Eip4844(_) => {
-            return Err(ExecutionError::Invalid("EIP-4844 disabled".into()));
-        }
-        TxEnvelope::Eip7702(s) => Evm2TxEnvelope::Eip7702(s.into_parts().0.into()),
-    };
-    Ok(Recovered::new_unchecked(
-        CwTxEnvelope::Ethereum(evm_tx),
-        sender,
-    ))
+    let tx = TxAaNative::decode_2718(raw).map_err(ExecutionError::Invalid)?;
+    Ok(Recovered::new_unchecked(CwTxEnvelope::from(tx), sender))
 }
 
 fn base_alloc() -> BTreeMap<Address, GenesisAccount> {
@@ -317,13 +364,7 @@ fn counted_signatures(signatures: &[(u16, &[u8])]) -> Vec<u8> {
     encoded
 }
 
-fn contract_signature(
-    db: &PreloadedDb,
-    relayer: (&SigningKey, Address),
-    owner: Address,
-    hash: B256,
-    signature: Bytes,
-) -> [u8; 4] {
+fn signature_probe(relayer: &Owner, owner: Address, hash: B256, signature: Bytes) -> Bytes {
     let call = IAccountManager::isValidSignatureCall {
         account: owner,
         hash,
@@ -331,18 +372,25 @@ fn contract_signature(
     };
     let mut data = vec![0x02, 0x01];
     data.extend(call.abi_encode());
-    let raw = eip1559(relayer.0, 0, PRECOMPILE_PROBE, 500_000, data.into());
-    let result = propose(db, 3, &[(raw, relayer.1)], false).unwrap();
-    assert!(result.receipts[0].status);
-    let word = storage_value(&result, PRECOMPILE_PROBE, U256::ZERO).unwrap();
-    word.to_be_bytes::<32>()[..4].try_into().unwrap()
+    owner_call(relayer, 0, PRECOMPILE_PROBE, 1_500_000, data.into())
 }
 
-fn ecrecover_probe_bytecode() -> Vec<u8> {
-    vec![
-        0x36, 0x60, 0x00, 0x60, 0x00, 0x37, 0x60, 0x20, 0x60, 0x80, 0x36, 0x60, 0x00, 0x60, 0x01,
-        0x5a, 0xfa, 0x50, 0x60, 0x80, 0x51, 0x60, 0x00, 0x55, 0x00,
-    ]
+fn contract_signature(
+    db: &PreloadedDb,
+    relayer: (&Owner, Address),
+    owner: Address,
+    hash: B256,
+    signature: Bytes,
+) -> [u8; 4] {
+    let raw = signature_probe(relayer.0, owner, hash, signature);
+    let result = propose(db, 3, &[(raw, relayer.1)], false).unwrap();
+    probe_result(&result)
+}
+
+fn probe_result(result: &BlockExecution) -> [u8; 4] {
+    assert!(result.receipts.last().unwrap().status);
+    let word = storage_value(result, PRECOMPILE_PROBE, U256::ZERO).unwrap();
+    word.to_be_bytes::<32>()[..4].try_into().unwrap()
 }
 
 fn storage_value(out: &BlockExecution, addr: Address, slot: U256) -> Option<U256> {
@@ -359,9 +407,9 @@ fn storage_value(out: &BlockExecution, addr: Address, slot: U256) -> Option<U256
 
 #[test]
 fn c1a_same_new_key_blob_registered_twice_in_one_block_matches_proposer_and_follower() {
-    let (alice_k, alice) = secp_key(0x11);
-    let (bob_k, bob) = secp_key(0x22);
-    let shared = ed25519::PrivateKey::from_seed(4242);
+    let (alice_k, alice) = owner_key(0x11);
+    let (bob_k, bob) = owner_key(0x22);
+    let shared = FnDsaPrivateKey::<FnDsa512>::from_seed(4242);
     let shared_pk = Bytes::copy_from_slice(&shared.public_key().encode());
     let sign_pop =
         |d: B256| Bytes::copy_from_slice(&shared.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode());
@@ -372,15 +420,16 @@ fn c1a_same_new_key_blob_registered_twice_in_one_block_matches_proposer_and_foll
     let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
 
     let (_, call_a) =
-        add_full_access_key_calldata(alice, KeyType::Ed25519, &shared_pk, 0, sign_pop);
-    let (_, call_b) = add_full_access_key_calldata(bob, KeyType::Ed25519, &shared_pk, 0, sign_pop);
+        add_full_access_key_calldata(alice, KeyType::FnDsa512Draft, &shared_pk, 0, sign_pop);
+    let (_, call_b) =
+        add_full_access_key_calldata(bob, KeyType::FnDsa512Draft, &shared_pk, 0, sign_pop);
     let txs = vec![
         (
-            eip1559(&alice_k, 0, ACCOUNT_MANAGER_ADDRESS, 500_000, call_a),
+            owner_call(&alice_k, 0, ACCOUNT_MANAGER_ADDRESS, 1_500_000, call_a),
             alice,
         ),
         (
-            eip1559(&bob_k, 0, ACCOUNT_MANAGER_ADDRESS, 500_000, call_b),
+            owner_call(&bob_k, 0, ACCOUNT_MANAGER_ADDRESS, 1_500_000, call_b),
             bob,
         ),
     ];
@@ -393,57 +442,53 @@ fn c1a_same_new_key_blob_registered_twice_in_one_block_matches_proposer_and_foll
 
 #[test]
 fn c1b_is_valid_signature_on_intra_block_key_matches_proposer_and_follower() {
-    let (alice_k, alice) = secp_key(0x11);
-    let (bob_k, bob) = secp_key(0x22);
-    let key = ed25519::PrivateKey::from_seed(777);
+    let (alice_k, alice) = owner_key(0x11);
+    let (bob_k, bob) = owner_key(0x22);
+    let key = FnDsaPrivateKey::<FnDsa512>::from_seed(777);
     let key_pk = Bytes::copy_from_slice(&key.public_key().encode());
 
     let mut alloc = base_alloc();
     fund(&mut alloc, alice);
     fund(&mut alloc, bob);
     deploy(&mut alloc, PRECOMPILE_PROBE, precompile_probe_bytecode());
-    let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
 
-    let (_, add_call) = add_full_access_key_calldata(alice, KeyType::Ed25519, &key_pk, 0, |d| {
-        Bytes::copy_from_slice(&key.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode())
-    });
+    let (_, add_call) =
+        add_full_access_key_calldata(alice, KeyType::FnDsa512Draft, &key_pk, 0, |d| {
+            Bytes::copy_from_slice(&key.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode())
+        });
 
     let app_hash = keccak256(b"order");
     let digest = eip1271_digest(DEFAULT_CHAIN_ID, alice, app_hash);
     let mut sig = Vec::new();
-    sig.extend_from_slice(&1u16.to_be_bytes());
+    sig.extend_from_slice(&2u16.to_be_bytes());
     sig.extend_from_slice(&key.sign(AA_CRYPTO_NAMESPACE, digest.as_slice()).encode());
-    let mut probe_input = vec![0x02, 0x01];
-    probe_input.extend_from_slice(
-        &IAccountManager::isValidSignatureCall {
-            account: alice,
-            hash: app_hash,
-            signature: Bytes::from(sig),
-        }
-        .abi_encode(),
-    );
+    let probe = signature_probe(&bob_k, alice, app_hash, sig.into());
 
     let txs = vec![
         (
-            eip1559(&alice_k, 0, ACCOUNT_MANAGER_ADDRESS, 500_000, add_call),
+            owner_call(&alice_k, 0, ACCOUNT_MANAGER_ADDRESS, 1_500_000, add_call),
             alice,
         ),
-        (
-            eip1559(
-                &bob_k,
-                0,
-                PRECOMPILE_PROBE,
-                300_000,
-                Bytes::from(probe_input),
-            ),
-            bob,
-        ),
+        (probe, bob),
     ];
 
-    let p = propose(&db, 1, &txs, false).expect("honest proposer builds the block");
-    assert!(p.receipts[0].status && p.receipts[1].status);
-    let f = follow(&db, 1, &txs).expect("honest follower MUST match proposer");
+    // The second transaction sees the new slot but the key blob is
+    // private to the registration until the block is published.
+    let p = propose(&db, 1, &txs, false).unwrap();
+    assert!(p.receipts[0].status);
+    assert_eq!(probe_result(&p), EIP1271_INVALID.0);
+    let f = follow(&db, 1, &txs).unwrap();
     assert_eq!(f.diff, p.diff);
+    assert_eq!(f.receipts, p.receipts);
+
+    // Move only the block boundary. The identical probe now succeeds.
+    apply_checked(&mut db, 1, &txs[..1], &[true]);
+    let p = propose(&db, 2, &txs[1..], false).unwrap();
+    assert_eq!(probe_result(&p), EIP1271_MAGIC.0);
+    let f = follow(&db, 2, &txs[1..]).unwrap();
+    assert_eq!(f.diff, p.diff);
+    assert_eq!(f.receipts, p.receipts);
 }
 
 #[test]
@@ -543,118 +588,60 @@ fn c1c_dropped_bootstrap_tx_must_not_leave_stale_staged_key_blob_on_proposer() {
 
 #[test]
 fn replay_uses_the_parent_signer_set_after_revocation() {
-    let (alice_k, alice) = secp_key(0x11);
-    let (bob_k, bob) = secp_key(0x22);
-    let alice_pq = FnDsaPrivateKey::<FnDsa512>::from_seed(101);
-    let alice_pq_pk = Bytes::copy_from_slice(&alice_pq.public_key().encode());
-
+    let (owner, alice) = owner_key(0x11);
+    let (relayer, bob) = owner_key(0x22);
+    let (backup, _) = owner_key(101);
     let mut alloc = base_alloc();
     fund(&mut alloc, alice);
     fund(&mut alloc, bob);
-    deploy(&mut alloc, ECRECOVER_PROBE, ecrecover_probe_bytecode());
     deploy(&mut alloc, PRECOMPILE_PROBE, precompile_probe_bytecode());
     let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
 
-    // The manager verifies an untagged signature over its account-bound digest.
-    let hash = keccak256(b"order");
-    let digest = eip1271_digest(DEFAULT_CHAIN_ID, alice, hash);
-    let signature = Bytes::copy_from_slice(&sign_secp_digest(&alice_k, digest).as_rsy());
-    let verify = |state: &PreloadedDb| {
-        contract_signature(state, (&bob_k, bob), alice, hash, signature.clone())
-    };
-    assert_eq!(verify(&db), EIP1271_MAGIC.0);
-
-    let (_, add_call) =
-        add_full_access_key_calldata(alice, KeyType::FnDsa512Draft, &alice_pq_pk, 0, |d| {
-            Bytes::copy_from_slice(&alice_pq.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode())
-        });
-    let b1 = propose(
-        &db,
-        1,
-        &[(
-            eip1559(&alice_k, 0, ACCOUNT_MANAGER_ADDRESS, 800_000, add_call),
-            alice,
-        )],
-        false,
-    )
-    .unwrap();
-    assert!(b1.receipts[0].status);
-    db.apply_diff(&b1.diff);
-    let before_removal = db.clone();
-    assert_eq!(verify(&before_removal), EIP1271_MAGIC.0);
-
-    // Adding a second owner preserves the original Ethereum authority.
-    let permit_hash = keccak256(b"ERC2612 permit(alice -> attacker, MAX_UINT)");
-    let permit_sig = sign_secp_digest(&alice_k, permit_hash);
-    let mut input = [0u8; 128];
-    input[0..32].copy_from_slice(permit_hash.as_slice());
-    input[63] = 27 + u8::from(permit_sig.v());
-    input[64..96].copy_from_slice(&permit_sig.r().to_be_bytes::<32>());
-    input[96..128].copy_from_slice(&permit_sig.s().to_be_bytes::<32>());
-    let alice_word = U256::from_be_slice(alice.as_slice());
-    let before_revocation = propose(
-        &db,
-        2,
-        &[(
-            eip1559(
-                &bob_k,
-                0,
-                ECRECOVER_PROBE,
-                100_000,
-                Bytes::copy_from_slice(&input),
-            ),
-            bob,
-        )],
-        false,
-    )
-    .unwrap();
-    assert_eq!(
-        storage_value(&before_revocation, ECRECOVER_PROBE, U256::ZERO),
-        Some(alice_word),
-        "the original owner still has full access"
+    // The opening adds a second owner that can later revoke the first.
+    let (_, add) = add_full_access_key_calldata(
+        alice,
+        KeyType::FnDsa512Draft,
+        &backup.spec.keys[0].pubkey,
+        0,
+        |d| backup.sign(d),
     );
+    let opening = owner_call(&owner, 0, ACCOUNT_MANAGER_ADDRESS, 1_500_000, add);
+    apply_checked(&mut db, 1, &[(opening, alice)], &[true]);
+    let before_removal = db.clone();
 
-    // Revoke the original owner with the registered PQ key.
+    // A relayer presents the original owner's signature in both replays.
+    let hash = keccak256(b"order");
+    let signature = owner.sign(eip1271_digest(DEFAULT_CHAIN_ID, alice, hash));
+    let probe = signature_probe(
+        &relayer,
+        alice,
+        hash,
+        counted_signatures(&[(1, &signature)]).into(),
+    );
+    let txs = [(probe, bob)];
+
+    // Revocation removes both transaction and contract signing authority.
     let revoke = aa_registered_tx(
         alice,
         1,
         ACCOUNT_MANAGER_ADDRESS,
-        200_000,
-        Bytes::from(IAccountManager::revokeKeyCall { slot: 0 }.abi_encode()),
-        1,
-        |d| Bytes::copy_from_slice(&alice_pq.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode()),
+        500_000,
+        IAccountManager::revokeKeyCall { slot: 1 }
+            .abi_encode()
+            .into(),
+        2,
+        |d| backup.sign(d),
     );
-    let b2 = propose(&db, 2, &[(revoke, alice)], false).unwrap();
-    assert!(b2.receipts[0].status);
-    db.apply_diff(&b2.diff);
+    apply_checked(&mut db, 2, &[(revoke, alice)], &[true]);
+    let old = owner_call(&owner, 2, RECEIVER, 500_000, Bytes::new());
+    assert!(propose(&db, 3, &[(old, alice)], false).is_err());
 
-    let txs = vec![(
-        eip1559(
-            &bob_k,
-            0,
-            ECRECOVER_PROBE,
-            100_000,
-            Bytes::copy_from_slice(&input),
-        ),
-        bob,
-    )];
-
-    // Both ways of checking the removed key must now fail.
-    assert_eq!(verify(&db), EIP1271_INVALID.0);
-    let honest = propose(&db, 3, &txs, false).unwrap();
-    assert_ne!(
-        storage_value(&honest, ECRECOVER_PROBE, U256::ZERO),
-        Some(alice_word)
-    );
-
-    // Change only the parent. The original key works before revocation.
+    // Change only the parent of the exact same signed probe.
     let stale = follow(&before_removal, 3, &txs).unwrap();
     let live = follow(&db, 3, &txs).unwrap();
-    assert_eq!(
-        storage_value(&stale, ECRECOVER_PROBE, U256::ZERO),
-        Some(alice_word)
-    );
-    assert_ne!(live.diff, stale.diff);
+    let honest = propose(&db, 3, &txs, false).unwrap();
+    assert_eq!(probe_result(&stale), EIP1271_MAGIC.0);
+    assert_eq!(probe_result(&live), EIP1271_INVALID.0);
     assert_eq!(live.diff, honest.diff);
     assert_eq!(live.receipts, honest.receipts);
 }
@@ -665,53 +652,27 @@ fn replay_uses_the_parent_signer_set_after_revocation() {
 
 #[test]
 fn h2_mempool_rejects_unauthenticated_0x7a_nonce_squatting() {
-    let (victim_k, victim) = secp_key(0x33);
+    let (victim_k, victim) = owner_key(0x33);
     let mut alloc = base_alloc();
     fund(&mut alloc, victim);
     let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
     let mempool = Mempool::new(MempoolConfig::default());
 
-    let forged = TxAaNative {
-        chain_id: DEFAULT_CHAIN_ID,
-        sender: victim,
-        auth_mode: AaAuthMode::Registered as u8,
-        nonce_key: 0,
-        nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) * 10,
-        gas_limit: 100_000,
-        to: TxKind::Call(RECEIVER),
-        value: U256::ZERO,
-        data: Bytes::new(),
-        access_list: AccessList::default(),
-        access_mode: 0,
-        bootstrap_spec: Bytes::new(),
-        signers: vec![AaSignerWitness {
-            key_slot: 1,
-            signature: Bytes::from(vec![0u8; 64]),
-        }],
-    };
-    assert!(
-        mempool
-            .submit_raw_tx_with_db(forged.encode_2718(), &db, 0)
-            .is_err()
-    );
+    // The forged opening has the correct address, nonce, key and gas budget.
+    let genuine = owner_call(&victim_k, 0, RECEIVER, 500_000, Bytes::new());
+    let mut forged = TxAaNative::decode_2718(&genuine).unwrap();
+    forged.value += U256::ONE;
+    assert!(matches!(
+        mempool.submit_raw_tx_with_db(forged.encode_2718(), &db, 0),
+        Err(MempoolError::InvalidSignature(_))
+    ));
 
-    let genuine = eip1559(&victim_k, 0, RECEIVER, 21_000, Bytes::new());
     assert!(mempool.submit_raw_tx_with_db(genuine, &db, 0).is_ok());
 }
 
 #[test]
 fn h3_signature_encodings_must_be_canonical() {
     let digest = keccak256(b"digest");
-
-    let ed = ed25519::PrivateKey::from_seed(5);
-    let mut sig = ed
-        .sign(AA_CRYPTO_NAMESPACE, digest.as_slice())
-        .encode()
-        .to_vec();
-    sig.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
-    assert!(verify_signature(KeyType::Ed25519, &ed.public_key().encode(), digest, &sig).is_err());
 
     let fnk = FnDsaPrivateKey::<FnDsa512>::from_seed(6);
     let mut sig = fnk
@@ -737,31 +698,21 @@ fn h3_signature_encodings_must_be_canonical() {
     sig.extend_from_slice(&[0u8; 1024]);
     assert!(verify_signature(KeyType::MlDsa65, &mlk.public_key().encode(), digest, &sig).is_err());
 
-    let mut pk = ed.public_key().encode().to_vec();
+    let mut pk = fnk.public_key().encode().to_vec();
+    let sig = fnk.sign(AA_CRYPTO_NAMESPACE, digest.as_slice()).encode();
+    assert!(verify_signature(KeyType::FnDsa512Draft, &pk, digest, &sig).is_ok());
     pk.push(0x00);
-    let sig = ed.sign(AA_CRYPTO_NAMESPACE, digest.as_slice()).encode();
-    assert!(verify_signature(KeyType::Ed25519, &pk, digest, &sig).is_err());
-
-    // secp256k1: ONLY v in {0, 1} is accepted; v in {27, 28} MUST be rejected!
-    let (k, addr) = secp_key(0x55);
-    let s = sign_secp_digest(&k, digest);
-    let mut raw = [0u8; 65];
-    raw[..32].copy_from_slice(&s.r().to_be_bytes::<32>());
-    raw[32..64].copy_from_slice(&s.s().to_be_bytes::<32>());
-    raw[64] = u8::from(s.v());
-    assert!(verify_signature(KeyType::Secp256k1, addr.as_slice(), digest, &raw).is_ok());
-    raw[64] += 27;
-    assert!(verify_signature(KeyType::Secp256k1, addr.as_slice(), digest, &raw).is_err());
+    assert!(verify_signature(KeyType::FnDsa512Draft, &pk, digest, &sig).is_err());
 }
 
 #[test]
 fn a_quorum_must_survive_expiry_and_cannot_be_bypassed_by_slot_zero() {
-    let (alice_k, alice) = secp_key(0x41);
+    let (alice_k, alice) = owner_key(0x41);
     let k1 = FnDsaPrivateKey::<FnDsa512>::from_seed(10);
     let k1_pk = Bytes::copy_from_slice(&k1.public_key().encode());
     let k2 = FnDsaPrivateKey::<FnDsa512>::from_seed(11);
     let k2_pk = Bytes::copy_from_slice(&k2.public_key().encode());
-    let (relayer_key, relayer) = secp_key(70);
+    let (relayer_key, relayer) = owner_key(70);
 
     let mut alloc = base_alloc();
     fund(&mut alloc, alice);
@@ -776,7 +727,7 @@ fn a_quorum_must_survive_expiry_and_cannot_be_bypassed_by_slot_zero() {
         });
     let edit = |nonce, data| {
         (
-            eip1559(&alice_k, nonce, ACCOUNT_MANAGER_ADDRESS, 800_000, data),
+            owner_call(&alice_k, nonce, ACCOUNT_MANAGER_ADDRESS, 1_500_000, data),
             alice,
         )
     };
@@ -788,13 +739,13 @@ fn a_quorum_must_survive_expiry_and_cannot_be_bypassed_by_slot_zero() {
         1,
         ACCOUNT_MANAGER_ADDRESS,
         200_000,
-        Bytes::from(IAccountManager::revokeKeyCall { slot: 0 }.abi_encode()),
-        1,
+        Bytes::from(IAccountManager::revokeKeyCall { slot: 1 }.abi_encode()),
+        2,
         |d| Bytes::copy_from_slice(&k1.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode()),
     );
     apply_checked(&mut db, 2, &[(remove_last_owner, alice)], &[false]);
 
-    // The Ethereum signer and a second unrestricted owner can meet threshold two.
+    // The opening key and a second unrestricted owner can meet threshold two.
     let (_, add_k2) = add_full_access_key_calldata(alice, KeyType::FnDsa512Draft, &k2_pk, 0, |d| {
         Bytes::copy_from_slice(&k2.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode())
     });
@@ -808,25 +759,32 @@ fn a_quorum_must_survive_expiry_and_cannot_be_bypassed_by_slot_zero() {
     );
 
     // The original key alone no longer meets the threshold.
-    let classical_bypass = eip1559(&alice_k, 4, RECEIVER, 21_000, Bytes::new());
-    let b4 = propose(&db, 4, &[(classical_bypass, alice)], false);
+    let lone_signature = owner_call(&alice_k, 4, RECEIVER, 500_000, Bytes::new());
+    let b4 = propose(&db, 4, &[(lone_signature, alice)], false);
     assert!(
         b4.is_err(),
         "the original owner cannot bypass the threshold"
     );
 
-    // Contract signatures can include slot zero exactly once.
+    // Only distinct, nonzero owner slots count toward the contract quorum.
     let hash = keccak256(b"order");
     let digest = eip1271_digest(DEFAULT_CHAIN_ID, alice, hash);
-    let first = sign_secp_digest(&alice_k, digest).as_rsy();
+    let first = alice_k.sign(digest);
     let second = k2.sign(AA_CRYPTO_NAMESPACE, digest.as_slice()).encode();
     let verify =
         |sig: Vec<u8>| contract_signature(&db, (&relayer_key, relayer), alice, hash, sig.into());
-    let signed = counted_signatures(&[(0, &first), (2, &second)]);
+    let signed = counted_signatures(&[(1, &first), (3, &second)]);
     assert_eq!(verify(signed.clone()), EIP1271_MAGIC.0);
-    assert_eq!(verify(first.to_vec()), EIP1271_INVALID.0);
     assert_eq!(
-        verify(counted_signatures(&[(0, &first), (0, &first)])),
+        verify(counted_signatures(&[(1, &first)])),
+        EIP1271_INVALID.0
+    );
+    assert_eq!(
+        verify(counted_signatures(&[(0, &first), (3, &second)])),
+        EIP1271_INVALID.0
+    );
+    assert_eq!(
+        verify(counted_signatures(&[(1, &first), (1, &first)])),
         EIP1271_INVALID.0
     );
     assert_eq!(
@@ -843,7 +801,7 @@ fn a_quorum_must_survive_expiry_and_cannot_be_bypassed_by_slot_zero() {
         auth_mode: AaAuthMode::Registered as u8,
         sender: alice,
         nonce: 4,
-        signers: [0, 2]
+        signers: [1, 3]
             .into_iter()
             .map(|key_slot| AaSignerWitness {
                 key_slot,
@@ -853,7 +811,7 @@ fn a_quorum_must_survive_expiry_and_cannot_be_bypassed_by_slot_zero() {
         ..payment_call(RECEIVER)
     };
     let digest = tx.signing_digest();
-    tx.signers[0].signature = Bytes::copy_from_slice(&sign_secp_digest(&alice_k, digest).as_rsy());
+    tx.signers[0].signature = alice_k.sign(digest);
     tx.signers[1].signature =
         Bytes::copy_from_slice(&k2.sign(AA_CRYPTO_NAMESPACE, digest.as_slice()).encode());
     apply_checked(&mut db, 4, &[(tx.encode_2718(), alice)], &[true]);
@@ -861,10 +819,10 @@ fn a_quorum_must_survive_expiry_and_cannot_be_bypassed_by_slot_zero() {
 
 #[test]
 fn timed_keys_share_the_full_access_weight_limit() {
-    let (key, owner) = secp_key(75);
-    let extra = ed25519::PrivateKey::from_seed(75);
+    let (key, owner) = owner_key(75);
+    let extra = FnDsaPrivateKey::<FnDsa512>::from_seed(76);
     let public = Bytes::copy_from_slice(&extra.public_key().encode());
-    let id = key_blob_id(&encode_key_blob(KeyType::Ed25519, &public).unwrap());
+    let id = key_blob_id(&encode_key_blob(KeyType::FnDsa512Draft, &public).unwrap());
     let mut alloc = base_alloc();
     fund(&mut alloc, owner);
     let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
@@ -879,7 +837,7 @@ fn timed_keys_share_the_full_access_weight_limit() {
             weight,
         );
         let call = IAccountManager::addFullAccessKeyCall {
-            keyType: KeyType::Ed25519 as u8,
+            keyType: KeyType::FnDsa512Draft as u8,
             pubkey: public.clone(),
             weight,
             validAfter: U48::ZERO,
@@ -888,54 +846,52 @@ fn timed_keys_share_the_full_access_weight_limit() {
                 &extra.sign(AA_CRYPTO_NAMESPACE, proof.as_slice()).encode(),
             ),
         };
-        let raw = eip1559(
+        let raw = owner_call(
             &key,
             nonce,
             ACCOUNT_MANAGER_ADDRESS,
-            500_000,
+            1_500_000,
             call.abi_encode().into(),
         );
         (raw, owner)
     };
-    apply_checked(
-        &mut db,
-        1,
-        &[add(0, u16::MAX), add(1, u16::MAX - 1)],
-        &[false, true],
-    );
+    // The failed edit still opens the account and publishes its signing key.
+    apply_checked(&mut db, 1, &[add(0, u16::MAX)], &[false]);
+    apply_checked(&mut db, 2, &[add(1, u16::MAX - 1)], &[true]);
 }
 
 #[test]
 fn an_owner_quorum_must_fit_in_one_transaction() {
-    let (key, owner) = secp_key(65);
+    let (key, owner) = owner_key(65);
     let mut alloc = base_alloc();
     fund(&mut alloc, owner);
     let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
     let edit = |nonce, input| {
         (
-            eip1559(&key, nonce, ACCOUNT_MANAGER_ADDRESS, 500_000, input),
+            owner_call(&key, nonce, ACCOUNT_MANAGER_ADDRESS, 1_500_000, input),
             owner,
         )
     };
 
-    // The implicit owner already counts. Re-registering it must not add weight.
+    // The opening key already counts. Re-registering it must not add weight.
     let (_, duplicate) = add_full_access_key_calldata(
         owner,
-        KeyType::Secp256k1,
-        &Bytes::copy_from_slice(owner.as_slice()),
+        KeyType::FnDsa512Draft,
+        &key.spec.keys[0].pubkey,
         0,
-        |d| Bytes::copy_from_slice(&sign_secp_digest(&key, d).as_rsy()),
+        |d| key.sign(d),
     );
     apply_checked(&mut db, 1, &[edit(0, duplicate)], &[false]);
 
     // The original key and sixteen other keys each have weight one.
     let mut calls = Vec::new();
     for n in 1..=MAX_AA_SIGNERS as u64 {
-        let extra = ed25519::PrivateKey::from_seed(n);
+        let extra = FnDsaPrivateKey::<FnDsa512>::from_seed(n);
         let public = Bytes::copy_from_slice(&extra.public_key().encode());
-        let (_, add) = add_full_access_key_calldata(owner, KeyType::Ed25519, &public, 0, |d| {
-            Bytes::copy_from_slice(&extra.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode())
-        });
+        let (_, add) =
+            add_full_access_key_calldata(owner, KeyType::FnDsa512Draft, &public, 0, |d| {
+                Bytes::copy_from_slice(&extra.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode())
+            });
         calls.push(edit(n, add));
     }
     apply_checked(&mut db, 2, &calls, &[true; MAX_AA_SIGNERS]);
@@ -1015,11 +971,16 @@ fn run_cluster(
             presets.iter().map(SchemeBuilder::name).collect();
         let participants = Set::try_from(participants_vec.clone()).unwrap();
         let n = u32::try_from(participants_vec.len()).unwrap();
+        let mut fork = Fork::default();
+        if let Some(length) = blocks_per_epoch {
+            fork.blocks_per_epoch = length;
+        }
+        let forks = Forks::new(fork).unwrap();
 
         let (network, oracle) = Network::new(
             context.child("sim_network"),
             SimNetConfig {
-                max_size: max_p2p_message_size::<Ed25519Preset>(n, BlockLimits::default())
+                max_size: max_p2p_message_size::<Ed25519Preset>(n, forks.limits())
                     .expect("valid network budget"),
                 disconnect_on_block: true,
                 tracked_peer_sets: NZUsize!(4),
@@ -1055,15 +1016,13 @@ fn run_cluster(
         for (idx, preset) in presets.into_iter().enumerate() {
             let pk = preset.name();
             let ctrl = oracle.control(pk.clone());
-            let mut evm_cfg = EvmConfig {
+            let evm_cfg = EvmConfig {
                 partition_prefix: format!("{prefix}-{idx}"),
                 beneficiary: BENEFICIARY,
+                forks: forks.clone(),
                 genesis_alloc: alloc.clone(),
                 ..Default::default()
             };
-            if let Some(bpe) = blocks_per_epoch {
-                evm_cfg.blocks_per_epoch = bpe;
-            }
 
             let (sink, rx) = ChannelSink::new();
             let val_net = ValidatorNetwork {
@@ -1100,7 +1059,6 @@ fn run_cluster(
             _handles.push(handle);
         }
 
-        let admission = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
         let mut heights = vec![0u64; 4];
         let mut tx_finalized = false;
         let mut submitted = false;
@@ -1109,7 +1067,10 @@ fn run_cluster(
             for (idx, rx) in rxs.iter_mut().enumerate() {
                 while let Ok(OutboxEvent::Block(b)) = rx.try_recv() {
                     heights[idx] = heights[idx].max(b.number());
-                    if !b.receipts.is_empty() {
+                    if let Some(raw) = &late_tx
+                        && let Some(index) = b.transactions.iter().position(|tx| tx == raw)
+                    {
+                        assert!(b.receipts[index].status);
                         tx_finalized = true;
                     }
                 }
@@ -1120,9 +1081,7 @@ fn run_cluster(
                 && min_h >= 2
             {
                 for node in &nodes {
-                    node.mempool()
-                        .submit_raw_tx_with_db(raw.clone(), &admission, 0)
-                        .unwrap();
+                    node.submit_raw_tx(raw.clone()).await.unwrap();
                 }
                 submitted = true;
             }
@@ -1160,11 +1119,11 @@ fn chase_contract(depth: u8) -> GenesisAccount {
 }
 
 fn run_chase(depth: u8, seed: u64, prefix: &'static str) -> ClusterReport {
-    let (eve_k, eve) = secp_key(0x77);
+    let (eve_k, eve) = owner_key(0x77);
     let mut alloc = BTreeMap::new();
     fund(&mut alloc, eve);
     alloc.insert(CHASE_CONTRACT, chase_contract(depth));
-    let tx = eip1559(&eve_k, 0, CHASE_CONTRACT, 400_000, Bytes::new());
+    let tx = owner_call(&eve_k, 0, CHASE_CONTRACT, 1_500_000, Bytes::new());
     run_cluster(seed, prefix, alloc, None, Some(tx), 0, 1_200)
 }
 
@@ -1181,7 +1140,7 @@ fn c3_dependent_sload_chain_of_80_finalizes_without_halting() {
 #[test]
 fn c4_chain_finalizes_cleanly_across_multiple_epoch_boundaries() {
     let mut alloc = BTreeMap::new();
-    fund(&mut alloc, secp_key(0x11).1);
+    fund(&mut alloc, owner_key(0x11).1);
     let report = run_cluster(7, "epoch", alloc, Some(4), None, 10, 600);
     assert!(
         report.heights.iter().all(|&h| h >= 10),
@@ -1191,10 +1150,10 @@ fn c4_chain_finalizes_cleanly_across_multiple_epoch_boundaries() {
 }
 
 #[test]
-fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validator() {
+fn admin_adds_validator_66_and_rejects_an_out_of_range_index() {
     use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaKey};
 
-    let (admin_k, admin) = secp_key(0x77);
+    let (admin_k, admin) = owner_key(0x77);
 
     // Cross the first 64 members to exercise disjoint snapshot and live ID ranges.
     let initial: Vec<_> = (1u64..=65)
@@ -1208,8 +1167,8 @@ fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validato
     let policy = AdminValidatorPolicy::new(admin, Map::try_from(initial).unwrap());
     let new_val = FnDsaKey::<FnDsa512>::from_seed(999).public_key();
 
-    let mut alloc = base_alloc();
-    fund(&mut alloc, admin);
+    // The administrator's signing key must be readable by both calls.
+    let mut alloc = admin_k.opened_alloc(U256::from(RICH));
     let mut val_storage = BTreeMap::new();
     for (addr, slot, val) in policy.genesis_storage().unwrap() {
         assert_eq!(addr, VALIDATOR_PRECOMPILE_ADDRESS);
@@ -1226,24 +1185,24 @@ fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validato
     );
     let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
 
-    // 1. Add 66th FN-DSA-512 validator in a single tx under Osaka's 16,777,216 per-tx gas cap!
+    // Add the next validator within the Osaka transaction gas cap.
     let add_call = Bytes::from(
         ValidatorPeer::symmetric(new_val.clone(), ([127, 0, 0, 1], 4200).into())
             .registration(&new_val)
             .abi_encode(),
     );
-    let tx_add = eip1559(
+    let tx_add = owner_call(
         &admin_k,
-        0,
+        1,
         VALIDATOR_PRECOMPILE_ADDRESS,
         16_000_000,
         add_call,
     );
 
-    // 2. Call `getValidator(U256::MAX)` — MUST revert cleanly without panicking!
+    // An out-of-range index must revert without affecting the registration.
     let bad_get =
         Bytes::from(IValidatorManager::getValidatorCall { index: U256::MAX }.abi_encode());
-    let tx_get_max = eip1559(&admin_k, 1, VALIDATOR_PRECOMPILE_ADDRESS, 200_000, bad_get);
+    let tx_get_max = owner_call(&admin_k, 2, VALIDATOR_PRECOMPILE_ADDRESS, 200_000, bad_get);
 
     let out = execute_sequential(
         DEFAULT_CHAIN_ID,
@@ -1282,23 +1241,24 @@ fn astra_admin_validator_50_fndsa_rotation_65_disjoint_and_u256_max_get_validato
 fn validator_history_preserves_active_keys_through_sparse_and_pending_edits() {
     deterministic::Runner::default().start(|_| async move {
         // Begin with one name and a distinct handshake key.
-        let (key, admin) = secp_key(47);
+        let (key, admin) = owner_key(47);
         let public = |seed| ed25519::PrivateKey::from_seed(seed).public_key();
         let name = public(1);
         let mut peer = ValidatorPeer::symmetric(public(10), ([127, 0, 0, 1], 4001).into());
         let genesis = Map::try_from([(name.clone(), peer.clone())]).unwrap();
         let policy = AdminValidatorPolicy::new(admin, genesis);
         let mut alloc = build_genesis_alloc(
-            &base_alloc(),
+            &key.opened_alloc(U256::from(RICH)),
             &policy.system_accounts(),
             &policy.genesis_storage().unwrap(),
         );
-        fund(&mut alloc, admin);
         let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
 
         // Each edit is a block. Only the last key written in an epoch becomes active.
         let mut expected = BTreeMap::from([(0, public(10))]);
-        for (nonce, (epoch, seed)) in [
+        let mut revisions = BTreeMap::new();
+        let mut nonce = 1;
+        for (height, (epoch, seed)) in [
             (0u64, 11),
             (1, 12),
             (2, 13),
@@ -1319,22 +1279,40 @@ fn validator_history_preserves_active_keys_through_sparse_and_pending_edits() {
                 name: Bytes::copy_from_slice(name.as_ref()),
                 networkKey: Bytes::copy_from_slice(public(seed).as_ref()),
             };
-            let nonce = nonce as u64;
-            let tx = eip1559(
-                &key,
-                nonce,
-                VALIDATOR_PRECOMPILE_ADDRESS,
-                1_000_000,
-                call.abi_encode().into(),
-            );
+            let mut calls = vec![call.abi_encode()];
+            if let std::collections::btree_map::Entry::Vacant(entry) = revisions.entry(epoch + 1) {
+                let rules = keccak256(epoch.to_be_bytes());
+                entry.insert(rules);
+                calls.push(
+                    IValidatorManager::scheduleUpgradeCall {
+                        epoch: epoch + 1,
+                        rules,
+                    }
+                    .abi_encode(),
+                );
+            }
+            let txs = calls
+                .into_iter()
+                .map(|input| {
+                    let raw = owner_call(
+                        &key,
+                        nonce,
+                        VALIDATOR_PRECOMPILE_ADDRESS,
+                        1_000_000,
+                        input.into(),
+                    );
+                    nonce += 1;
+                    (raw, admin)
+                })
+                .collect::<Vec<_>>();
             let block = execute_sequential(
                 DEFAULT_CHAIN_ID,
                 &policy,
                 FeePolicy::BurnAll,
                 &db,
-                nonce + 1,
+                height as u64 + 1,
                 B256::repeat_byte(1),
-                1_700_000_001 + nonce,
+                1_700_000_001 + height as u64,
                 DEFAULT_BLOCK_GAS_LIMIT,
                 DEFAULT_BASE_FEE,
                 BENEFICIARY,
@@ -1342,12 +1320,13 @@ fn validator_history_preserves_active_keys_through_sparse_and_pending_edits() {
                     epoch,
                     ..Default::default()
                 },
-                &[(tx, admin)],
+                &txs,
                 false,
                 decode_cw_tx,
             )
             .unwrap();
-            assert!(block.receipts[0].status);
+            assert_eq!(block.receipts.len(), txs.len());
+            assert!(block.receipts.iter().all(|receipt| receipt.status));
             db.apply_diff(&block.diff);
             for write in block.diff.storage {
                 alloc
@@ -1361,6 +1340,14 @@ fn validator_history_preserves_active_keys_through_sparse_and_pending_edits() {
             expected.insert(epoch + 1, public(seed));
             let snapshot = GenesisSnapshot(&alloc);
             for requested in epoch.saturating_sub(3)..=epoch + 1 {
+                let rules = revisions
+                    .range(..=requested)
+                    .next_back()
+                    .map(|(&at, &id)| (at, id));
+                assert_eq!(
+                    policy.activation(requested, &snapshot).await.unwrap(),
+                    rules
+                );
                 peer.network_key = expected.range(..=requested).next_back().unwrap().1.clone();
                 let roster = policy.validators(requested, &snapshot).await.unwrap();
                 assert_eq!(
@@ -1376,9 +1363,151 @@ fn validator_history_preserves_active_keys_through_sparse_and_pending_edits() {
 }
 
 #[test]
+fn vote_keys_survive_four_epochs_without_reappearing_after_a_miss() {
+    // A short tree with the full registration width exercises every storage
+    // word. Only the validator can authorize it, even with the admin disabled.
+    type Tree = TreeLayout<64, 1>;
+    let identity = votes::IdentityKey::from_seed(4);
+    let name = identity.public_key();
+    let seed = Secret::new([17; 32]);
+    let peer = ValidatorPeer::symmetric(name.clone(), ([127, 0, 0, 1], 4001).into());
+    let peers = Map::try_from([(name.clone(), peer)]).unwrap();
+    let policy = AdminValidatorPolicy::new(Address::ZERO, peers).with_wots::<Tree>();
+    let (wallet, payer) = owner_key(53);
+    let mut alloc = build_genesis_alloc(
+        &base_alloc(),
+        &policy.system_accounts(),
+        &policy.genesis_storage().unwrap(),
+    );
+    fund(&mut alloc, payer);
+    let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let block = evm2::env::BlockEnv::<CwEvmTypes> {
+        number: U256::ONE,
+        timestamp: U256::from(1_700_000_001u64),
+        gas_limit: U256::from(DEFAULT_BLOCK_GAS_LIMIT),
+        basefee: U256::from(DEFAULT_BASE_FEE),
+        ..Default::default()
+    };
+    let mut evm = commonware_evm_rules::build_evm(
+        DEFAULT_CHAIN_ID,
+        block,
+        evm2::evm::DbRef::new(&db),
+        policy.precompiles(),
+    );
+
+    // The validator has no funds. An unrelated wallet reads the registry.
+    let request = |epoch: u64| {
+        let roots = votes::roots::<Tree>(
+            &seed,
+            DEFAULT_CHAIN_ID,
+            &name,
+            Epoch::new(epoch),
+            &Sequential,
+        );
+        let record = voting::sign(&identity, DEFAULT_CHAIN_ID, epoch, roots);
+        let tx = voting::transaction(DEFAULT_CHAIN_ID, DEFAULT_BLOCK_GAS_LIMIT, 0, &name, &record);
+        (tx, Bytes::copy_from_slice(&record.roots.encode()))
+    };
+    let read = |evm: &mut evm2::Evm<'_, CwEvmTypes>, epoch| {
+        let data = IValidatorManager::getVoteKeysCall {
+            name: Bytes::copy_from_slice(name.as_ref()),
+            epoch,
+        }
+        .abi_encode();
+        let raw = owner_call(
+            &wallet,
+            0,
+            VALIDATOR_PRECOMPILE_ADDRESS,
+            10_000_000,
+            data.into(),
+        );
+        let tx = decode_cw_tx(&raw, payer).unwrap();
+        let result = evm.call_tx(&tx).unwrap();
+        assert!(result.status);
+        IValidatorManager::getVoteKeysCall::abi_decode_returns(&result.output).unwrap()
+    };
+    let recovered = |tx: &TxAaNative| decode_cw_tx(&tx.encode_2718(), tx.sender).unwrap();
+
+    // Neither a forged wrapper nor an unauthorized signer can turn the
+    // exemption into calldata, a transfer or an ordinary contract call.
+    let (first, one) = request(1);
+    assert_eq!(one.len(), 1040);
+    assert_eq!(evm.read_account_info(&first.sender).unwrap(), None);
+    for change in 0..12 {
+        let mut bad = first.clone();
+        match change {
+            0 => bad.sender = payer,
+            1 => bad.to = TxKind::Call(RECEIVER),
+            2 => bad.value = U256::ONE,
+            3 => bad.max_fee_per_gas = 1,
+            4 => bad.gas_limit -= 1,
+            5 => bad.access_list.0[0].storage_keys.pop().map(drop).unwrap(),
+            6 => bad.nonce += 1,
+            7 => bad.data = IValidatorManager::getAdminCall {}.abi_encode().into(),
+            8 => bad.nonce_key = 1,
+            9 => bad.bootstrap_spec = Bytes::from_static(&[1]),
+            10 => bad.signers.push(AaSignerWitness {
+                key_slot: 1,
+                signature: Bytes::from_static(&[1]),
+            }),
+            _ => {
+                let mut call =
+                    IValidatorManager::registerVoteKeysCall::abi_decode(&bad.data).unwrap();
+                let mut signature = call.registration.to_vec();
+                *signature.last_mut().unwrap() ^= 1;
+                call.registration = signature.into();
+                bad.data = call.abi_encode().into();
+            }
+        }
+        let signed = Recovered::new_unchecked(CwTxEnvelope::from(bad.clone()), bad.sender);
+        assert!(
+            Check::prepare(&mut evm, &signed).is_err(),
+            "admission accepted mutation {change}"
+        );
+        assert!(
+            evm.transact(&signed).is_err(),
+            "block accepted mutation {change}"
+        );
+    }
+    let mut disabled =
+        commonware_evm_rules::build_evm(DEFAULT_CHAIN_ID, block, evm2::evm::DbRef::new(&db), []);
+    assert!(disabled.transact(&recovered(&first)).is_err());
+
+    // Validation must not consume the slot, touch an account or pay a tip.
+    let signed = recovered(&first);
+    evm.validate_tx(&signed).unwrap();
+    assert!(read(&mut evm, 1).is_empty());
+    let result = evm.transact(&signed).unwrap().commit();
+    assert!(result.status && result.ext.priority_fee.is_zero());
+    assert!(result.tx_gas_used() >= first.encode_2718().len() as u64 * 64);
+    assert_eq!(evm.read_account_info(&first.sender).unwrap(), None);
+    assert_eq!(read(&mut evm, 1), one);
+    assert!(evm.validate_tx(&signed).is_err());
+    assert!(evm.transact(&signed).is_err());
+
+    // The epoch tag distinguishes the live record from an empty or recycled bucket.
+    //
+    //   voting epoch 4     retained 1 2 3 4    pending 5
+    //   voting epoch 5     retained   2 3 4 5  pending 6 (reuses 1)
+    let mut env = block;
+    env.ext.epoch = 4;
+    evm.set_block(env);
+    assert_eq!(read(&mut evm, 1), one);
+    env.ext.epoch = 5;
+    evm.set_block(env);
+    assert!(read(&mut evm, 6).is_empty());
+    assert!(evm.transact(&signed).is_err());
+    let (next, six) = request(6);
+    assert!(evm.transact(&recovered(&next)).unwrap().commit().status);
+    assert_ne!(one, six);
+    assert_eq!(read(&mut evm, 6), six);
+    assert!(read(&mut evm, 1).is_empty());
+}
+
+#[test]
 fn replay_reads_an_earlier_validator_registration_in_the_same_block() {
     // A later query reads the name and key registered by the first transaction.
-    let (key, admin) = secp_key(47);
+    let (key, admin) = owner_key(47);
     let [first, second] = [41, 42].map(|i| ed25519::PrivateKey::from_seed(i).public_key());
     let peer = |name: &ed25519::PublicKey, port| {
         ValidatorPeer::symmetric(name.clone(), ([127, 0, 0, 1], port).into())
@@ -1387,12 +1516,11 @@ fn replay_reads_an_earlier_validator_registration_in_the_same_block() {
         admin,
         Map::try_from([(first.clone(), peer(&first, 4001))]).unwrap(),
     );
-    let mut alloc = build_genesis_alloc(
-        &base_alloc(),
+    let alloc = build_genesis_alloc(
+        &key.opened_alloc(U256::from(RICH)),
         &policy.system_accounts(),
         &policy.genesis_storage().unwrap(),
     );
-    fund(&mut alloc, admin);
     let db = Arc::new(PreloadedDb::from_genesis_alloc(&alloc, Default::default()));
     let add = peer(&second, 4002).registration(&second);
     let read = IValidatorManager::getPeerCall {
@@ -1403,9 +1531,9 @@ fn replay_reads_an_earlier_validator_registration_in_the_same_block() {
         .enumerate()
         .map(|(i, data)| {
             (
-                eip1559(
+                owner_call(
                     &key,
-                    i as u64,
+                    i as u64 + 1,
                     VALIDATOR_PRECOMPILE_ADDRESS,
                     1_000_000,
                     data.into(),
@@ -1463,137 +1591,74 @@ fn replay_reads_an_earlier_validator_registration_in_the_same_block() {
 
 #[test]
 fn astra_mempool_enforces_max_tx_bytes_and_replacement_byte_cap() {
-    use commonware_evm::{
-        mempool::{Mempool, MempoolConfig, MempoolError, PoolTx},
-        types::MAX_TX_BYTES,
-    };
+    use commonware_evm::types::MAX_TX_BYTES;
 
-    let cfg = MempoolConfig {
-        max_txs: 16,
-        max_bytes: 2048,
+    // Both bids are valid for the same account and nonce in isolation.
+    let (key, sender) = owner_key(43);
+    let mut alloc = base_alloc();
+    fund(&mut alloc, sender);
+    let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let validated = |fee, data| {
+        let pool = Mempool::new(MempoolConfig::default());
+        let hash = pool
+            .submit_raw_tx_with_db(key.bid(0, fee, data), &db, 0)
+            .unwrap();
+        pool.get_tx(hash).unwrap().as_ref().clone()
+    };
+    let base = validated(10_000_000_000, Bytes::new());
+    let replacement = validated(20_000_000_000, Bytes::from_static(&[1; 256]));
+    let size = base.raw.len();
+    assert!(replacement.raw.len() > size);
+    let pool = Mempool::new(MempoolConfig {
+        max_bytes: size,
         ..MempoolConfig::default()
-    };
-    let pool = Mempool::new(cfg);
-    let sender = address!("0000000000000000000000000000000000001234");
+    });
 
-    // A transaction larger than the per-transaction gas budget cannot enter the pool.
-    let huge = PoolTx {
-        raw: Bytes::from(vec![0xaa; MAX_TX_BYTES + 1]),
-        hash: B256::repeat_byte(0x01),
-        sender,
-        nonce_key: 0,
-        nonce: 0,
-        value: U256::ZERO,
-        gas_limit: 21_000,
-        max_fee_per_gas: 10_000_000_000,
-        max_priority_fee_per_gas: 1_000_000_000,
-        tx_type: 2,
-        relayed_sender: false,
-        wots_key_id: None,
-    };
+    // The envelope size limit applies even before the pool byte budget.
+    let mut huge = base.clone();
+    huge.raw = Bytes::from(vec![huge.tx_type; MAX_TX_BYTES + 1]);
     assert!(matches!(
         pool.insert_validated(huge),
         Err(MempoolError::InvalidEncoding(_))
     ));
 
-    // 2. Same-nonce replacement that exceeds `max_bytes` is rejected when nothing cheaper exists.
-    let base_tx = PoolTx {
-        raw: Bytes::from(vec![0x11; 1500]),
-        hash: B256::repeat_byte(0x02),
-        sender,
-        nonce_key: 0,
-        nonce: 0,
-        value: U256::ZERO,
-        gas_limit: 21_000,
-        max_fee_per_gas: 10_000_000_000,
-        max_priority_fee_per_gas: 1_000_000_000,
-        tx_type: 2,
-        relayed_sender: false,
-        wots_key_id: None,
-    };
-    pool.insert_validated(base_tx).expect("initial insert fits");
-
-    let bloated_replacement = PoolTx {
-        raw: Bytes::from(vec![0x22; 2200]),
-        hash: B256::repeat_byte(0x03),
-        sender,
-        nonce_key: 0,
-        nonce: 0,
-        value: U256::ZERO,
-        gas_limit: 21_000,
-        max_fee_per_gas: 20_000_000_000,
-        max_priority_fee_per_gas: 2_000_000_000,
-        tx_type: 2,
-        relayed_sender: false,
-        wots_key_id: None,
-    };
-    assert!(matches!(
-        pool.insert_validated(bloated_replacement),
-        Err(MempoolError::Full)
-    ));
-    assert_eq!(pool.status(), (1, 1500));
+    // A higher bid cannot replace the original when it exceeds the byte cap.
+    let hash = pool.insert_validated(base).expect("initial insert fits");
+    assert_eq!(pool.insert_validated(replacement), Err(MempoolError::Full));
+    assert_eq!(pool.status(), (1, size as u64));
+    assert!(pool.get_tx(hash).is_some());
 }
 
 #[test]
-fn ethereum_and_pq_accounts_share_a_block() {
-    // An ordinary EOA still works alongside a new PQ wallet years after genesis.
+fn wots_and_fn_dsa_openings_share_a_block() {
+    // Independent algorithms open and pay the same recipient in one block.
     let timestamp = 1_900_000_000;
-    let (classical_k, classical_addr) = secp_key(0x88);
-    let classical_tx = eip1559(
-        &classical_k,
-        0,
-        address!("0000000000000000000000000000000000009999"),
-        21_000,
-        Bytes::new(),
-    );
+    let wots = wallet::wallet(0x88);
+    let wots_tx = wallet::payment(
+        &wots,
+        TxEip1559 {
+            chain_id: DEFAULT_CHAIN_ID,
+            max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            gas_limit: 1_500_000,
+            to: TxKind::Call(RECEIVER),
+            value: U256::from(17),
+            ..Default::default()
+        },
+    )
+    .encode_2718();
     let pool = Mempool::new(MempoolConfig::default());
 
     let mut alloc = base_alloc();
-    fund(&mut alloc, classical_addr);
-    let pq_signer = FnDsaPrivateKey::<FnDsa512>::from_seed(777);
-    let pq_pk = Bytes::copy_from_slice(&pq_signer.public_key().encode());
-    let spec = BootstrapSpec {
-        salt: B256::repeat_byte(0x77),
-        threshold: 1,
-        keys: vec![BootstrapKey {
-            key_type: KeyType::FnDsa512Draft as u8,
-            weight: 1,
-            pubkey: pq_pk,
-        }],
-    };
-    let pq_addr = spec.compute_address();
+    fund(&mut alloc, wots.address());
+    let (key, pq_addr) = owner_key(0x77);
     fund(&mut alloc, pq_addr);
     let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
-
-    // Activate a PQ account at the same height.
-    let mut aa_tx = TxAaNative {
-        chain_id: DEFAULT_CHAIN_ID,
-        sender: pq_addr,
-        auth_mode: AaAuthMode::BootstrapPq as u8,
-        nonce_key: 0,
-        nonce: 0,
-        max_priority_fee_per_gas: 1_000_000_000,
-        max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + 1_000_000_000,
-        gas_limit: 500_000,
-        to: TxKind::Call(address!("0000000000000000000000000000000000009999")),
-        value: U256::from(1234u64),
-        data: Bytes::new(),
-        access_list: AccessList::default(),
-        access_mode: 0,
-        bootstrap_spec: spec.to_rlp_bytes(),
-        signers: vec![AaSignerWitness {
-            key_slot: 1,
-            signature: Bytes::new(),
-        }],
-    };
-    let digest = aa_tx.signing_digest();
-    aa_tx.signers[0].signature = Bytes::copy_from_slice(
-        &pq_signer
-            .sign(commonware_evm_rules::AA_CRYPTO_NAMESPACE, digest.as_slice())
-            .encode(),
-    );
-    let raw_pq_tx = aa_tx.encode_2718();
-    pool.submit_raw_tx_with_db(classical_tx.clone(), &db, timestamp)
+    let raw_pq_tx = key.signed(TxAaNative {
+        value: U256::from(1234),
+        ..payment_call(RECEIVER)
+    });
+    pool.submit_raw_tx_with_db(wots_tx.clone(), &db, timestamp)
         .unwrap();
     pool.submit_raw_tx_with_db(raw_pq_tx.clone(), &db, timestamp)
         .unwrap();
@@ -1602,10 +1667,9 @@ fn ethereum_and_pq_accounts_share_a_block() {
             .len(),
         2
     );
-    let txs = [(classical_tx, classical_addr), (raw_pq_tx, pq_addr)];
+    let txs = [(wots_tx, wots.address()), (raw_pq_tx, pq_addr)];
 
     // The execution order and resulting state must agree on every validator.
-
     let proposer_out = execute_sequential(
         DEFAULT_CHAIN_ID,
         &staking(),
@@ -1624,6 +1688,16 @@ fn ethereum_and_pq_accounts_share_a_block() {
     )
     .expect("mixed block");
     assert_eq!(proposer_out.receipts.len(), 2);
+    assert_eq!(
+        proposer_out
+            .diff
+            .accounts
+            .iter()
+            .find(|a| a.address == RECEIVER)
+            .unwrap()
+            .balance,
+        U256::from(1251),
+    );
     assert!(proposer_out.receipts.iter().all(|receipt| receipt.status));
 
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).expect("rayon");
@@ -1691,18 +1765,24 @@ fn a_pq_account_starts_without_slot_zero_and_can_change_algorithms() {
         (meta.threshold, meta.active_full_count, meta.next_slot),
         (1, 1, 2)
     );
+    let first =
+        KeySlotMeta::decode_word(db.storage[&(ACCOUNT_MANAGER_ADDRESS, slot_key_meta(owner, 1))])
+            .unwrap();
+    assert!(first.active);
+    assert_eq!(first.key_type, KeyType::FnDsa512Draft);
+    assert_eq!(first.key_type as u8, 0);
     assert!(propose(&db, 2, &[(tx.encode_2718(), owner)], false).is_err());
 
-    // The only owner cannot disappear, but can rotate to a non-PQ key.
-    let key = ed25519::PrivateKey::from_seed(346);
+    // The only owner cannot disappear, but can rotate from FN-DSA to ML-DSA.
+    let key = MlDsaPrivateKey::<MlDsa65>::from_seed(346);
     let public = Bytes::copy_from_slice(&key.public_key().encode());
-    let id = key_blob_id(&encode_key_blob(KeyType::Ed25519, &public).unwrap());
+    let id = key_blob_id(&encode_key_blob(KeyType::MlDsa65, &public).unwrap());
     let proof = pop_digest(DEFAULT_CHAIN_ID, owner, id, TxAuthRole::FullAccess as u8, 1);
     let sign =
         |d: B256| Bytes::copy_from_slice(&key.sign(AA_CRYPTO_NAMESPACE, d.as_slice()).encode());
     let rotate = IAccountManager::rotateKeyCall {
         slot: 1,
-        newKeyType: KeyType::Ed25519 as u8,
+        newKeyType: KeyType::MlDsa65 as u8,
         newPubkey: public,
         popSig: sign(proof),
     };
@@ -1712,7 +1792,7 @@ fn a_pq_account_starts_without_slot_zero_and_can_change_algorithms() {
                 owner,
                 nonce,
                 ACCOUNT_MANAGER_ADDRESS,
-                500_000,
+                1_500_000,
                 data,
                 1,
                 sign_pq,
@@ -1741,8 +1821,22 @@ fn a_pq_account_starts_without_slot_zero_and_can_change_algorithms() {
 
 #[test]
 fn mempool_per_sender_limit() {
-    use commonware_evm::mempool::{Mempool, MempoolConfig, MempoolError, PoolTx};
     use std::sync::Barrier;
+
+    // Authenticate one complete nonce sequence before racing the trusted inserts.
+    let wallet = wallet::wallet(87);
+    let mut alloc = base_alloc();
+    fund(&mut alloc, wallet.address());
+    let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let source = Mempool::new(MempoolConfig::default());
+    let raws = (0..64)
+        .map(|nonce| native_payment(&wallet, RECEIVER, nonce).encode_2718())
+        .collect::<Vec<_>>();
+    let bids = source
+        .submit_batch_with_db(&raws, &db, 0, &Sequential)
+        .into_iter()
+        .map(|result| source.get_tx(result.unwrap()).unwrap())
+        .collect::<Vec<_>>();
 
     // Concurrent submissions share the same sender quota.
     let pool = Arc::new(Mempool::new(MempoolConfig {
@@ -1751,36 +1845,17 @@ fn mempool_per_sender_limit() {
         max_bytes: 64 * 1024,
         ..MempoolConfig::default()
     }));
-    let sender = address!("000000000000000000000000000000000000beef");
-    let threads = 8usize;
-    let barrier = Arc::new(Barrier::new(threads));
+    let barrier = Arc::new(Barrier::new(8));
     let mut handles = Vec::new();
-    for tid in 0..threads {
+    for group in bids.chunks_exact(8) {
+        let group = group.to_vec();
         let pool = Arc::clone(&pool);
         let barrier = Arc::clone(&barrier);
         handles.push(std::thread::spawn(move || {
             barrier.wait();
             let mut accepted = 0usize;
-            for step in 0..8usize {
-                let nonce = (tid * 8 + step) as u64;
-                let mut hash = [0u8; 32];
-                hash[0] = tid as u8;
-                hash[1] = step as u8;
-                let tx = PoolTx {
-                    raw: Bytes::from(vec![0x7a; 100]),
-                    hash: B256::from(hash),
-                    sender,
-                    nonce_key: 0,
-                    nonce,
-                    value: U256::ZERO,
-                    gas_limit: 21_000,
-                    max_fee_per_gas: 10_000_000_000,
-                    max_priority_fee_per_gas: 1_000_000_000,
-                    tx_type: 0x7a,
-                    relayed_sender: false,
-                    wots_key_id: None,
-                };
-                match pool.insert_validated(tx) {
+            for tx in group {
+                match pool.insert_validated(tx.as_ref().clone()) {
                     Ok(_) => accepted += 1,
                     Err(MempoolError::SenderLimit) => {}
                     Err(other) => panic!("unexpected mempool error: {other:?}"),
@@ -1789,13 +1864,26 @@ fn mempool_per_sender_limit() {
             accepted
         }));
     }
-    let total_accepted: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
-    assert_eq!(total_accepted, 4);
-    assert_eq!(pool.status(), (4, 400));
+    let accepted: usize = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .sum();
+    assert_eq!(accepted, 4);
+
+    // Check the published entries against both accounting counters.
+    let admitted = bids
+        .iter()
+        .filter(|tx| pool.get_tx(tx.hash).is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(admitted.len(), accepted);
+    assert_eq!(
+        pool.status(),
+        (4, admitted.iter().map(|tx| tx.raw.len() as u64).sum())
+    );
 }
 
 #[test]
-fn bootstrap_admin_rotates_validators_without_classical_tx() {
+fn bootstrap_admin_rotates_validators_with_fn_dsa() {
     let admin_signer = FnDsaPrivateKey::<FnDsa512>::from_seed(555);
     let admin_pk = Bytes::copy_from_slice(&admin_signer.public_key().encode());
     let admin_spec = BootstrapSpec {
@@ -1941,16 +2029,13 @@ fn native_payment(wallet: &Wallet, target: Address, nonce: u64) -> TxAaNative {
 
 #[cfg(feature = "submission")]
 mod submission {
-    use super::*;
+    use super::{chain::App, *};
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode},
     };
-    use commonware_evm::{
-        NodeHandle,
-        node::StateReader,
-        submission::{VerifiedByRelay, relay},
-    };
+    use commonware_evm::{NodeHandle, node::StateReader, submission::relay};
+    use commonware_glue::stateful::Proposed;
     use commonware_utils::sync::Mutex;
     use tower_service::Service as _;
 
@@ -1964,6 +2049,20 @@ mod submission {
         let mut req = request(raw);
         req.extensions_mut().insert(proof);
         req
+    }
+
+    fn precheck(
+        genesis: B256,
+        raw: &Bytes,
+        keys: Vec<RelayKey>,
+    ) -> Result<VerifiedByRelay, String> {
+        let request = RelayRequest {
+            raw: raw.clone(),
+            keys,
+        };
+        VerifiedByRelay::verify_batch(DEFAULT_CHAIN_ID, genesis, &[request], &Sequential)
+            .pop()
+            .unwrap()
     }
 
     type Node = NodeHandle<deterministic::Context, Sequential>;
@@ -2187,70 +2286,114 @@ mod submission {
     }
 
     fn registration(owner: Address) -> (Bytes, impl Fn(u64) -> Bytes) {
-        let extra = ed25519::PrivateKey::from_seed(77);
+        let extra = FnDsaPrivateKey::<FnDsa512>::from_seed(77);
         let public = Bytes::copy_from_slice(&extra.public_key().encode());
         let sign = move |digest: B256| {
             Bytes::copy_from_slice(&extra.sign(AA_CRYPTO_NAMESPACE, digest.as_slice()).encode())
         };
-        let (_, add) = add_full_access_key_calldata(owner, KeyType::Ed25519, &public, 0, &sign);
+        let (_, add) =
+            add_full_access_key_calldata(owner, KeyType::FnDsa512Draft, &public, 0, &sign);
         (add, move |nonce| {
-            aa_registered_tx(owner, nonce, RECEIVER, 200_000, Bytes::new(), 1, &sign)
+            aa_registered_tx(owner, nonce, RECEIVER, 200_000, Bytes::new(), 2, &sign)
         })
     }
 
     #[test]
     fn admission_uses_only_the_selected_branch_for_registered_keys() {
         deterministic::Runner::default().start(|context| async move {
-            // Only A installs the key. A later round builds B on genesis.
+            // Both branches open the account. Only A installs the second key.
             //
             //   genesis --+-- A1 (register) --> A2 (use)
             //             +-- B1 (transfer)
-            let (key, owner) = secp_key(97);
+            let (key, owner) = owner_key(97);
             let (add, signed) = registration(owner);
             let mut alloc = BTreeMap::new();
             fund(&mut alloc, owner);
-            let remote = proposer(&context.child("remote"), alloc.clone(), DEFAULT_BLOCK_GAS_LIMIT).await;
+            let remote = proposer(
+                &context.child("remote"),
+                alloc.clone(),
+                DEFAULT_BLOCK_GAS_LIMIT,
+            )
+            .await;
             let (mut app, genesis, db, node) = validator(&context, alloc).await;
-            let unregistered = |result| assert!(matches!(result,
-                Err(MempoolError::InvalidTransaction(reason)) if reason.contains("AA not enabled")
-            ));
+            let unregistered = |result, expected: &str| {
+                assert!(matches!(result,
+                    Err(MempoolError::InvalidTransaction(reason)) if reason.contains(expected)
+                ))
+            };
+            let payment = signed(1);
+            let next = signed(2);
 
             // A queued registration has no authority. Its executed block has
             // both the manager slot and the public key in the pending QMDBs.
-            node.submit_raw_tx(eip1559(&key, 0, ACCOUNT_MANAGER_ADDRESS, 500_000, add)).await.unwrap();
-            unregistered(node.submit_raw_tx(signed(1)).await);
-            let a = build_next(&context, &app, &genesis, Databases::new_batches(&db.readers()).await.unwrap()).await;
-            node.submit_raw_tx(signed(1)).await.unwrap();
-            let child = build_next(&context, &app, &a.block, Databases::fork_batches(&a.merkleized)).await;
-            assert_eq!(child.block.inner().transactions, [signed(1)]);
+            node.submit_raw_tx(owner_call(&key, 0, ACCOUNT_MANAGER_ADDRESS, 1_500_000, add))
+                .await
+                .unwrap();
+            unregistered(node.submit_raw_tx(payment.clone()).await, "AA not enabled");
+            let a = build_next(
+                &context,
+                &app,
+                &genesis,
+                Databases::new_batches(&db.readers()).await.unwrap(),
+            )
+            .await;
+            node.submit_raw_tx(payment.clone()).await.unwrap();
+            let child = build_next(
+                &context,
+                &app,
+                &a.block,
+                Databases::fork_batches(&a.merkleized),
+            )
+            .await;
+            assert_eq!(
+                child.block.inner().transactions,
+                std::slice::from_ref(&payment)
+            );
             assert_eq!(node.finalized_height(), 0);
 
             // A follower switches to the more recent round even though A is taller.
             let snapshot = PreloadedDb::from_genesis_alloc(app.genesis_alloc(), Default::default());
-            let transfer = eip1559(&key, 0, RECEIVER, 60_000, Bytes::new());
-            remote.mempool.submit_raw_tx_with_db(transfer.clone(), &snapshot, 0).unwrap();
-            let mut b = build_at_view(&context, &remote.application, &genesis,
-                Databases::new_batches(&db.readers()).await.unwrap(), View::new(3)).await;
+            let transfer = owner_call(&key, 0, RECEIVER, 500_000, Bytes::new());
+            admit_at(
+                &remote.mempool,
+                genesis.inner(),
+                &snapshot,
+                transfer.clone(),
+            );
+            let mut b = build_at_view(
+                &context,
+                &remote.application,
+                &genesis,
+                Databases::new_batches(&db.readers()).await.unwrap(),
+                View::new(3),
+            )
+            .await;
             assert_eq!(b.block.inner().transactions, [transfer]);
             b.merkleized = Box::pin(app.process(
                 (context.child("receive"), b.block.inner().context.clone()),
-                ancestry::from_iter([
-                    b.block.clone(),
-                    genesis,
-                ]),
+                ancestry::from_iter([b.block.clone(), genesis]),
                 Databases::new_batches(&db.readers()).await.unwrap(),
                 Finality::Candidate,
-            )).await.unwrap().unwrap();
-            unregistered(node.submit_raw_tx(signed(2)).await);
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+            unregistered(node.submit_raw_tx(next.clone()).await, "unknown key slot 2");
             assert_eq!(node.mempool().pool_status().0, 2);
 
             // After B1 finalizes, cached A2 has the right height but the wrong
             // parent digest. Only finalizing the rejection retires A's payment.
             let (db, b) = apply(&context, &mut app, db, b).await;
-            unregistered(node.submit_raw_tx(signed(2)).await);
-            let b2 = build_next(&context, &app, &b, Databases::new_batches(&db.readers()).await.unwrap()).await;
+            unregistered(node.submit_raw_tx(next).await, "unknown key slot 2");
+            let b2 = build_next(
+                &context,
+                &app,
+                &b,
+                Databases::new_batches(&db.readers()).await.unwrap(),
+            )
+            .await;
             assert!(b2.block.inner().transactions.is_empty());
-            assert!(node.mempool().pending_tx(keccak256(signed(1))).is_some());
+            assert!(node.mempool().pending_tx(keccak256(payment)).is_some());
             let _ = apply(&context, &mut app, db, b2).await;
             assert_eq!(node.mempool().pool_status().0, 0);
         });
@@ -2294,7 +2437,7 @@ mod submission {
     #[test]
     fn submission_does_not_treat_a_malformed_witness_as_missing_state() {
         deterministic::Runner::default().start(|context| async move {
-            // A native account has no implicit Ethereum owner in slot zero.
+            // The opening installs one WOTS+C owner in slot one.
             let wallet = Wallet::native(&Secret::new([95; 32]), DEFAULT_CHAIN_ID);
             let mut alloc = BTreeMap::new();
             fund(&mut alloc, wallet.address());
@@ -2313,14 +2456,16 @@ mod submission {
 
             // Witness length alone cannot select the WOTS+C storage reads.
             let mut wrong = native_payment(&wallet, RECEIVER, 1);
-            wrong.auth_mode = AaAuthMode::ImplicitSecp256k1 as u8;
             wrong.signers[0].key_slot = 0;
             let (mut ingress, _worker) = relay(context.child("relay"), &node, Sequential);
             let response = ingress.call(request(wrong.encode_2718())).await.unwrap();
             assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-            // A nonzero nonce key cannot select a session in implicit mode.
-            wrong.nonce_key = 1;
+            // A session nonce must match the witness slot.
+            wrong.signers[0].key_slot = 1;
+            wrong.nonce_key = 2;
+            wrong.value = U256::ZERO;
+            wrong.data = Bytes::from_static(&[1, 2, 3, 4]);
             let response = ingress.call(request(wrong.encode_2718())).await.unwrap();
             assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(node.mempool().pool_status().0, 0);
@@ -2330,8 +2475,8 @@ mod submission {
     #[test]
     fn a_confirmed_wots_session_rotation_releases_the_old_bid() {
         deterministic::Runner::default().start(|context| async move {
-            // The owner manages slot 1. The session has its own nonce.
-            let (key, owner) = secp_key(99);
+            // The session in slot two has its own nonce.
+            let (key, owner) = owner_key(99);
             let wallet = |i| Wallet::registered(&Secret::new([75; 32]), DEFAULT_CHAIN_ID, owner, i);
             let old_key = wallet(0);
             let new_key = wallet(1);
@@ -2350,7 +2495,7 @@ mod submission {
                     .proof(TxAuthRole::FunctionCall, 0, |_| true)
                     .unwrap(),
             };
-            let first = eip1559(
+            let first = owner_call(
                 &key,
                 0,
                 ACCOUNT_MANAGER_ADDRESS,
@@ -2372,14 +2517,14 @@ mod submission {
 
             // Rotating the slot leaves both session transactions at nonce zero.
             let rotate = IAccountManager::rotateKeyCall {
-                slot: 1,
+                slot: 2,
                 newKeyType: KeyType::WotsC as u8,
                 newPubkey: new_key.public_key(),
                 popSig: new_key
                     .proof(TxAuthRole::FunctionCall, 0, |_| true)
                     .unwrap(),
             };
-            let edit = eip1559(
+            let edit = owner_call(
                 &key,
                 1,
                 ACCOUNT_MANAGER_ADDRESS,
@@ -2408,11 +2553,11 @@ mod submission {
             let payment = |key: &Wallet| {
                 let mut tx = TxAaNative {
                     sender: owner,
-                    nonce_key: 1,
+                    nonce_key: 2,
                     value: U256::ZERO,
                     data: Bytes::from_static(&[1, 2, 3, 4]),
                     signers: vec![AaSignerWitness {
-                        key_slot: 1,
+                        key_slot: 2,
                         signature: Bytes::new(),
                     }],
                     ..payment_call(RECEIVER)
@@ -2421,10 +2566,27 @@ mod submission {
                 tx.encode_2718()
             };
             let old = payment(&old_key);
-            let hash = node
-                .mempool()
-                .submit_raw_tx_with_db(old, &snapshot, 0)
-                .unwrap();
+            let proof = precheck(
+                genesis.inner().eth_hash(),
+                &old,
+                vec![RelayKey {
+                    kind: KeyType::WotsC,
+                    public: old_key.public_key_at(1),
+                }],
+            )
+            .unwrap();
+
+            // The pending replacement has the same slot, nonce and cursor.
+            // A signature under the old spending key cannot reserve its funds.
+            let result = node
+                .submit_relayed_batch(vec![(old.clone(), proof)], &Sequential)
+                .await;
+            assert!(matches!(
+                &result[..],
+                [Err(MempoolError::InvalidSignature(_))]
+            ));
+            assert!(node.mempool().pending_tx(keccak256(&old)).is_none());
+            let hash = admit_at(&node.mempool(), block.inner(), &snapshot, old);
             assert!(node.mempool().pending_tx(hash).is_some());
 
             // A change on a speculative branch cannot retire an applied key.
@@ -2456,13 +2618,13 @@ mod submission {
     #[test]
     fn admission_reads_the_applied_owner_and_registered_key() {
         deterministic::Runner::default().start(|context| async move {
-            // Register a second signer, leaving the Ethereum owner in slot zero.
-            let (key, owner) = secp_key(96);
+            // The opening also registers a second signer in slot two.
+            let (key, owner) = owner_key(96);
             let (add, signed) = registration(owner);
             let mut alloc = BTreeMap::new();
             fund(&mut alloc, owner);
             let (mut app, genesis, db, node) = validator(&context, alloc).await;
-            node.submit_raw_tx(eip1559(&key, 0, ACCOUNT_MANAGER_ADDRESS, 500_000, add))
+            node.submit_raw_tx(owner_call(&key, 0, ACCOUNT_MANAGER_ADDRESS, 1_500_000, add))
                 .await
                 .unwrap();
             let proposal = build_next(
@@ -2474,10 +2636,10 @@ mod submission {
             .await;
             let (db, block) = apply(&context, &mut app, db, proposal).await;
 
-            // The second signer needs the committed blob. The original signer
-            // needs the reverse lookup and the preceding pending nonce.
+            // Load both committed blobs. The second signer fills the gap
+            // before the original owner's queued payment.
             let registered = signed(1);
-            let ordinary = eip1559(&key, 2, RECEIVER, 60_000, Bytes::new());
+            let ordinary = owner_call(&key, 2, RECEIVER, 500_000, Bytes::new());
             assert_eq!(
                 node.submit_raw_tx(ordinary.clone()).await,
                 Err(MempoolError::InvalidNonce)
@@ -2500,20 +2662,31 @@ mod submission {
         deterministic::Runner::default().start(|context| async move {
             // Two bad verdicts and a valid payment share the same proposal.
             let wallet = Wallet::native(&Secret::new([38; 32]), DEFAULT_CHAIN_ID);
-            let (key, _) = secp_key(51);
-            let (_, wrong_sender) = secp_key(52);
-            let (honest, owner) = secp_key(53);
+            let (key, wrong_sender) = owner_key(51);
+            let (honest, owner) = owner_key(53);
             let mut alloc = BTreeMap::new();
             for address in [wallet.address(), wrong_sender, owner] {
                 fund(&mut alloc, address);
             }
+            let snapshot = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
             let (mut app, genesis, db, node) = validator(&context, alloc).await;
             let (mut ingress, _worker) = relay(context.child("relay"), &node, Sequential);
-            let verdict = |raw: &Bytes, sender| VerifiedByRelay {
-                hash: keccak256(raw),
-                sender,
-                genesis: genesis.inner().eth_hash(),
-                chain_id: DEFAULT_CHAIN_ID,
+            let chain = genesis.inner().eth_hash();
+
+            // A dishonest relay can attest to the live inputs without checking the signature.
+            let verdict = |raw: &Bytes, sender, genesis| {
+                let block = evm2::env::BlockEnv::<CwEvmTypes> {
+                    gas_limit: U256::from(DEFAULT_BLOCK_GAS_LIMIT),
+                    ..Default::default()
+                };
+                let mut evm = commonware_evm_rules::build_evm(
+                    DEFAULT_CHAIN_ID,
+                    block,
+                    evm2::evm::DbRef::new(&snapshot),
+                    [],
+                );
+                let checks = Check::prepare(&mut evm, &decode_cw_tx(raw, sender).unwrap()).unwrap();
+                VerifiedByRelay(Check::relay_binding(genesis, keccak256(raw), &checks).unwrap())
             };
 
             // Change one fact at a time. A mismatched verdict must fall back to local verification.
@@ -2524,25 +2697,11 @@ mod submission {
             let mut forged = payment.to_vec();
             *forged.last_mut().unwrap() ^= 1;
             let forged: Bytes = forged.into();
-            let proof = verdict(&forged, wallet.address());
-            for mismatch in [
-                VerifiedByRelay {
-                    hash: keccak256(&payment),
-                    ..proof
-                },
-                VerifiedByRelay {
-                    sender: owner,
-                    ..proof
-                },
-                VerifiedByRelay {
-                    genesis: B256::ZERO,
-                    ..proof
-                },
-                VerifiedByRelay {
-                    chain_id: DEFAULT_CHAIN_ID + 1,
-                    ..proof
-                },
-            ] {
+            assert!(precheck(chain, &forged, vec![]).is_err());
+            let proof = verdict(&forged, wallet.address(), chain);
+            let signed = precheck(chain, &payment, vec![]).unwrap();
+            assert_eq!(signed, verdict(&payment, wallet.address(), chain));
+            for mismatch in [signed, verdict(&forged, wallet.address(), B256::ZERO)] {
                 assert_eq!(
                     ingress
                         .call(checked(forged.clone(), mismatch))
@@ -2564,15 +2723,19 @@ mod submission {
             );
             assert_eq!(trusted.unwrap().status(), StatusCode::OK);
             assert_eq!(ordinary.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
-            assert!(node.mempool().pending_tx(proof.hash).is_some());
+            assert!(node.mempool().pending_tx(keccak256(&forged)).is_some());
 
-            // An Ethereum envelope carries no sender. Check the relayer's claim at proposal.
-            let wrong = eip1559(&key, 0, RECEIVER, 60_000, Bytes::new());
-            let good = eip1559(&honest, 0, RECEIVER, 60_000, Bytes::new());
+            // A second delegated verdict covers a different algorithm. The
+            // signature still binds the original amount when the proposer checks it.
+            let raw = owner_call(&key, 0, RECEIVER, 500_000, Bytes::new());
+            let mut wrong = TxAaNative::decode_2718(&raw).unwrap();
+            wrong.value += U256::ONE;
+            let wrong = wrong.encode_2718();
+            let good = owner_call(&honest, 0, RECEIVER, 500_000, Bytes::new());
             for (raw, sender) in [(&wrong, wrong_sender), (&good, owner)] {
                 assert_eq!(
                     ingress
-                        .call(checked(raw.clone(), verdict(raw, sender)))
+                        .call(checked(raw.clone(), verdict(raw, sender, chain)))
                         .await
                         .unwrap()
                         .status(),
@@ -2580,10 +2743,10 @@ mod submission {
                 );
                 let admitted = node.mempool().pending_tx(keccak256(raw)).unwrap();
                 assert_eq!(admitted.sender, sender);
-                assert!(admitted.relayed_sender);
+                assert_eq!(&admitted.raw, raw);
             }
 
-            // Forged AA and misattributed Ethereum bytes cannot enter the proposed block.
+            // Only the correctly signed transaction may enter the proposed block.
             let proposed = build_next(
                 &context,
                 &app,
@@ -2604,6 +2767,70 @@ mod submission {
     }
 
     #[test]
+    fn trusted_relay_cannot_authorize_a_replaced_key() {
+        deterministic::Runner::default().start(|context| async move {
+            // Both FN-DSA keys can sign for this address. Only slot one has authority.
+            let (old, owner) = owner_key(103);
+            let (new, _) = owner_key(104);
+            let (mut app, genesis, db, node) =
+                validator(&context, old.opened_alloc(U256::from(RICH))).await;
+            let (mut ingress, _worker) = relay(context.child("relay"), &node, Sequential);
+            let raw = owner_call(&old, 2, RECEIVER, 500_000, Bytes::new());
+            let tx = TxAaNative::decode_2718(&raw).unwrap();
+            let key = |signer: &Owner| RelayKey {
+                kind: KeyType::FnDsa512Draft,
+                public: signer.spec.keys[0].pubkey.clone(),
+            };
+            let chain = genesis.inner().eth_hash();
+            let approval = precheck(chain, &raw, vec![key(&old)]).unwrap();
+            assert!(precheck(chain, &raw, vec![key(&new)]).is_err());
+
+            // Replace the key without changing its algorithm, signing slot or account.
+            let public = new.spec.keys[0].pubkey.clone();
+            let id = key_blob_id(&encode_key_blob(KeyType::FnDsa512Draft, &public).unwrap());
+            let proof = pop_digest(DEFAULT_CHAIN_ID, owner, id, TxAuthRole::FullAccess as u8, 1);
+            let rotate = IAccountManager::rotateKeyCall {
+                slot: 1,
+                newKeyType: KeyType::FnDsa512Draft as u8,
+                newPubkey: public,
+                popSig: new.sign(proof),
+            };
+            let change = owner_call(
+                &old,
+                1,
+                ACCOUNT_MANAGER_ADDRESS,
+                1_500_000,
+                rotate.abi_encode().into(),
+            );
+            node.submit_raw_tx(change.clone()).await.unwrap();
+            let proposed = build_next(
+                &context,
+                &app,
+                &genesis,
+                Databases::new_batches(&db.readers()).await.unwrap(),
+            )
+            .await;
+            assert_eq!(proposed.block.inner().transactions, [change]);
+            let (_db, _) = apply(&context, &mut app, db, proposed).await;
+
+            // The old signature still verifies, but only the new key can spend nonce two.
+            assert_eq!(
+                ingress.call(checked(raw, approval)).await.unwrap().status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            assert_eq!(node.mempool().pool_status().0, 0);
+            let mut live = tx;
+            live.signers[0].signature = new.sign(live.signing_digest());
+            let raw = live.encode_2718();
+            let approval = precheck(chain, &raw, vec![key(&new)]).unwrap();
+            assert_eq!(
+                ingress.call(checked(raw, approval)).await.unwrap().status(),
+                StatusCode::OK
+            );
+        });
+    }
+
+    #[test]
     fn trusted_relay_uses_local_state_across_heights() {
         deterministic::Runner::default().start(|context| async move {
             // The relayer checked both requests before the first payment advanced the key.
@@ -2615,12 +2842,15 @@ mod submission {
             let (mut ingress, _worker) = relay(context.child("relay"), &node, Sequential);
             let signed = |nonce| {
                 let tx = native_payment(&wallet, RECEIVER, nonce).encode_2718();
-                let verdict = VerifiedByRelay {
-                    hash: keccak256(&tx),
-                    sender: owner,
-                    chain_id: DEFAULT_CHAIN_ID,
-                    genesis: genesis.inner().eth_hash(),
+                let keys = if nonce == 0 {
+                    Vec::new()
+                } else {
+                    vec![RelayKey {
+                        kind: KeyType::WotsC,
+                        public: wallet.public_key_at(nonce),
+                    }]
                 };
+                let verdict = precheck(genesis.inner().eth_hash(), &tx, keys).unwrap();
                 (tx, verdict)
             };
             let (spent, old) = signed(0);
@@ -2653,43 +2883,26 @@ mod submission {
     }
 }
 
-fn implicit_call(key: &SigningKey, sender: Address, nonce: u64, fee: u128, data: Bytes) -> Bytes {
-    let mut tx = TxAaNative {
-        sender,
-        auth_mode: AaAuthMode::ImplicitSecp256k1 as u8,
-        nonce,
-        max_fee_per_gas: fee,
-        max_priority_fee_per_gas: fee - u128::from(DEFAULT_BASE_FEE),
-        data,
-        signers: vec![AaSignerWitness {
-            key_slot: 0,
-            signature: Bytes::new(),
-        }],
-        ..payment_call(RECEIVER)
-    };
-    let sig = sign_secp_digest(key, tx.signing_digest());
-    tx.signers[0].signature = Bytes::copy_from_slice(&sig.as_rsy());
-    tx.encode_2718()
-}
-
 #[test]
 fn mempool_unfunded_or_gapped_aa_cannot_starve_another_sender() {
     // A single high bid can claim the entire selection budget.
-    let (key, sender) = secp_key(61);
+    let (key, _) = owner_key(61);
     let wallet = Wallet::native(&Secret::new([62; 32]), DEFAULT_CHAIN_ID);
     let honest = wallet
         .payment(payment_call(RECEIVER), 1, 0, |_| true)
         .unwrap();
     let bid = u128::from(DEFAULT_BASE_FEE) * 3;
-    for nonce in [0, 1] {
-        let mut alloc = base_alloc();
+    for nonce in [0, 2] {
+        // The funded account has consumed nonce zero and is missing nonce one.
+        let mut alloc = if nonce == 0 {
+            base_alloc()
+        } else {
+            key.opened_alloc(U256::from(RICH))
+        };
         fund(&mut alloc, wallet.address());
-        if nonce != 0 {
-            fund(&mut alloc, sender);
-        }
         let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
         let pool = Mempool::new(MempoolConfig::default());
-        let high = implicit_call(&key, sender, nonce, bid, Bytes::new());
+        let high = key.bid(nonce, bid, Bytes::new());
         let ready = honest.encode_2718();
         let attempted = pool.submit_raw_tx_with_db(high, &db, 0);
         pool.submit_raw_tx_with_db(ready.clone(), &db, 0).unwrap();
@@ -2711,7 +2924,13 @@ fn mempool_unfunded_or_gapped_aa_cannot_starve_another_sender() {
             included.extend(block.included_raws);
         }
         assert_eq!(included, [ready]);
-        assert!(attempted.is_err());
+        if nonce == 0 {
+            assert!(
+                matches!(attempted, Err(MempoolError::InvalidTransaction(reason)) if reason.contains("insufficient balance"))
+            );
+        } else {
+            assert_eq!(attempted, Err(MempoolError::InvalidNonce));
+        }
         assert_eq!(pool.status(), (0, 0));
     }
 }
@@ -2719,18 +2938,19 @@ fn mempool_unfunded_or_gapped_aa_cannot_starve_another_sender() {
 #[test]
 fn oversized_entries_do_not_shift_hashes_in_a_mixed_batch() {
     // Interleave good calls, a truncated envelope and two size errors.
-    let (key, sender) = secp_key(163);
+    let wallet = wallet::wallet(163);
     let mut alloc = base_alloc();
-    fund(&mut alloc, sender);
+    fund(&mut alloc, wallet.address());
     let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
+    let mut messages = (0..17)
+        .map(|nonce| native_payment(&wallet, RECEIVER, nonce).encode_2718())
+        .collect::<Vec<_>>();
+    let max_bytes = messages.iter().map(|raw| raw.len()).sum();
     let pool = Mempool::new(MempoolConfig {
-        max_bytes: 8192,
+        max_bytes,
         ..Default::default()
     });
-    let mut messages = (0..17)
-        .map(|nonce| eip1559(&key, nonce, RECEIVER, 21000, Bytes::new()))
-        .collect::<Vec<_>>();
-    messages.insert(0, Bytes::from(vec![0; 8193]));
+    messages.insert(0, Bytes::from(vec![0; max_bytes + 1]));
     messages.insert(7, Bytes::from_static(&[TX_AA_NATIVE_TYPE]));
     messages.insert(
         9,
@@ -2751,22 +2971,16 @@ fn oversized_entries_do_not_shift_hashes_in_a_mixed_batch() {
 }
 
 #[test]
-fn mempool_finalized_ethereum_and_aa_replays_cannot_hide_the_current_nonce() {
-    // Both transaction types consume the same account nonce.
-    let (key, sender) = secp_key(83);
+fn mempool_finalized_opening_and_registered_replays_cannot_hide_the_current_nonce() {
+    // The opening and every registered payment consume the same account nonce.
+    let (key, sender) = owner_key(83);
     let mut alloc = base_alloc();
     fund(&mut alloc, sender);
     let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
-    let transfer = |nonce| eip1559(&key, nonce, RECEIVER, 21_000, Bytes::new());
-    let aa = implicit_call(
-        &key,
-        sender,
-        2,
-        2 * u128::from(DEFAULT_BASE_FEE),
-        Bytes::new(),
-    );
-    let history = [transfer(0), transfer(1), aa, transfer(3)].map(|raw| (raw, sender));
-    apply_checked(&mut db, 1, &history, &[true; 4]);
+    let transfer = |nonce| owner_call(&key, nonce, RECEIVER, 500_000, Bytes::new());
+    let history = [0, 1, 2, 3].map(|nonce| (transfer(nonce), sender));
+    apply_checked(&mut db, 1, &history[..1], &[true]);
+    apply_checked(&mut db, 2, &history[1..], &[true; 3]);
 
     // Nonadjacent replays would fill the queue and stop selection at the first gap.
     let pool = Mempool::new(MempoolConfig {
@@ -2779,7 +2993,7 @@ fn mempool_finalized_ethereum_and_aa_replays_cannot_hide_the_current_nonce() {
     assert_eq!(results[0], Err(MempoolError::InvalidNonce));
     assert_eq!(results[1], Err(MempoolError::InvalidNonce));
     assert_eq!(results[2], Ok(keccak256(&current)));
-    let selected = pool.select_for_block(BlockLimits::new(21_000).unwrap(), DEFAULT_BASE_FEE);
+    let selected = pool.select_for_block(BlockLimits::new(500_000).unwrap(), DEFAULT_BASE_FEE);
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].raw, current);
 }
@@ -2787,33 +3001,26 @@ fn mempool_finalized_ethereum_and_aa_replays_cannot_hide_the_current_nonce() {
 #[test]
 fn mempool_nonce_chain_cannot_outbid_another_sender_with_the_same_funds_twice() {
     // The sender can cover either transaction in isolation.
-    let (key, sender) = secp_key(81);
-    let (other_key, other) = secp_key(82);
+    let (key, sender) = owner_key(81);
+    let (other_key, other) = owner_key(82);
     let fee = u128::from(DEFAULT_BASE_FEE);
     let bid = 3 * fee;
     let call = payment_call(RECEIVER);
     let cost = U256::from(call.gas_limit) * U256::from(bid) + call.value;
-    let mut alloc = base_alloc();
+    let mut alloc = key.opened_alloc(cost);
     fund(&mut alloc, other);
-    alloc.insert(
-        sender,
-        GenesisAccount {
-            balance: cost,
-            ..Default::default()
-        },
-    );
     let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
     let pool = Mempool::new(MempoolConfig {
         max_txs: 2,
         ..MempoolConfig::default()
     });
-    let low = implicit_call(&other_key, other, 0, 2 * fee, Bytes::new());
+    let low = other_key.bid(0, 2 * fee, Bytes::new());
     let queued = pool.submit_raw_tx_with_db(low, &db, 0).unwrap();
-    let head = implicit_call(&key, sender, 0, bid, Bytes::new());
+    let head = key.bid(1, bid, Bytes::new());
     pool.submit_raw_tx_with_db(head, &db, 0).unwrap();
 
     // Only a fully funded prefix can displace the other sender.
-    let next = implicit_call(&key, sender, 1, bid, Bytes::new());
+    let next = key.bid(2, bid, Bytes::new());
     assert_eq!(
         pool.submit_raw_tx_with_db(next.clone(), &db, 0),
         Err(MempoolError::InsufficientFunds)
@@ -2827,14 +3034,14 @@ fn mempool_nonce_chain_cannot_outbid_another_sender_with_the_same_funds_twice() 
         .balance += cost;
     pool.submit_raw_tx_with_db(next, &db, 0).unwrap();
     assert!(pool.get_tx(queued).is_none());
-    assert_eq!(pool.pending_nonce(sender, 0), Some(2));
+    assert_eq!(pool.pending_nonce(sender, 0), Some(3));
 }
 
 #[test]
 fn mempool_wots_successors_reserve_the_entire_prefix() {
     // A valid successor cannot displace another wallet with money already reserved.
     let payer = Wallet::native(&Secret::new([84; 32]), DEFAULT_CHAIN_ID);
-    let (key, other) = secp_key(85);
+    let (key, other) = owner_key(85);
     let fee = u128::from(DEFAULT_BASE_FEE);
     let call = TxAaNative {
         max_fee_per_gas: 3 * fee,
@@ -2870,7 +3077,7 @@ fn mempool_wots_successors_reserve_the_entire_prefix() {
         max_txs: 2,
         ..MempoolConfig::default()
     });
-    let low = implicit_call(&key, other, 0, 2 * fee, Bytes::new());
+    let low = key.bid(0, 2 * fee, Bytes::new());
     let queued = pool.submit_raw_tx_with_db(low, &db, 0).unwrap();
 
     // The first bid consumes the entire available balance.
@@ -2901,14 +3108,15 @@ fn mempool_failed_admission_preserves_cheaper_transactions() {
     let mut alloc = base_alloc();
     let fee = u128::from(DEFAULT_BASE_FEE);
     let mut call = |seed, price, len| {
-        let (key, sender) = secp_key(seed);
+        let (key, sender) = owner_key(seed);
         fund(&mut alloc, sender);
-        implicit_call(&key, sender, 0, price, vec![1; len].into())
+        key.bid(0, price, vec![1; len].into())
     };
     let low = call(71, 2 * fee, 0);
     let high = call(72, 4 * fee, 0);
-    let middle = call(73, 3 * fee, 500);
-    let best = call(74, 5 * fee, 500);
+    let padding = low.len() + high.len();
+    let middle = call(73, 3 * fee, padding);
+    let best = call(74, 5 * fee, padding);
     let db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
     let pool = Mempool::new(MempoolConfig {
         max_bytes: best.len().max(middle.len()),
@@ -3046,13 +3254,18 @@ fn state_pricing_meters_a_wallet_once_across_admission_and_execution() {
         ext: CwBlockEnv {
             epoch: 1,
             state_gas_per_byte: price,
+            ..Default::default()
         },
         ..Default::default()
     };
-    let pool = Mempool::new(MempoolConfig {
-        state_gas_per_byte: price,
-        ..Default::default()
-    });
+    let pool = Mempool::with_rules(
+        MempoolConfig::default(),
+        DEFAULT_CHAIN_ID,
+        Fork {
+            state_gas_per_byte: price,
+            ..Default::default()
+        },
+    );
     let mut evm =
         commonware_evm_rules::build_evm(DEFAULT_CHAIN_ID, block, evm2::evm::DbRef::new(&db), []);
     let key_size = encode_key_blob(KeyType::WotsC, &wallet.public_key())
@@ -3204,93 +3417,41 @@ fn mempool_requires_every_aa_list_to_fit_before_decoding_it() {
     assert!(BootstrapSpec::from_rlp_bytes(&spec.to_rlp_bytes()).is_err());
 }
 
-type Databases = EvmDatabases<deterministic::Context, Sequential>;
-type Policy = StaticCommitteePolicy<ed25519::PublicKey>;
-type App = EvmApplication<
-    deterministic::Context,
-    <Ed25519Preset as SchemeBuilder>::Scheme,
-    Policy,
-    Sequential,
->;
-
 async fn proposer(
     context: &deterministic::Context,
     alloc: BTreeMap<Address, GenesisAccount>,
     gas: u64,
 ) -> BuiltEvmNode<deterministic::Context, Ed25519Preset, Policy, Sequential> {
-    let preset = Ed25519Preset::new(ed25519::PrivateKey::from_seed(1));
-    let members = Set::try_from(vec![preset.name()]).unwrap();
-    let config = EvmConfig {
-        block_gas_limit: gas,
-        genesis_alloc: alloc,
-        ..Default::default()
-    };
-    EvmNode::builder(
-        config,
-        preset,
-        StaticCommitteePolicy::new(members),
-        Sequential,
-    )
-    .build_components(context, CacheRef::new(NZU16!(4096), NZUsize!(64)))
-    .await
-    .unwrap()
-}
-
-type Block = EvmBlock<ed25519::PublicKey, Whole>;
-
-async fn build_next(
-    context: &deterministic::Context,
-    app: &App,
-    parent: &Digested<Block>,
-    batches: EvmUnmerkleized<deterministic::Context, Sequential>,
-) -> Proposed<App, deterministic::Context> {
-    build_at_view(
+    configured_proposer(
         context,
-        app,
-        parent,
-        batches,
-        parent.inner().context.round.view().next(),
+        EvmConfig {
+            forks: Forks::new(Fork {
+                block_gas_limit: gas,
+                ..Default::default()
+            })
+            .unwrap(),
+            genesis_alloc: alloc,
+            ..Default::default()
+        },
     )
     .await
 }
 
-async fn build_at_view(
-    context: &deterministic::Context,
-    app: &App,
-    parent: &Digested<Block>,
-    batches: EvmUnmerkleized<deterministic::Context, Sequential>,
-    view: View,
-) -> Proposed<App, deterministic::Context> {
-    let round = Context {
-        round: Round::new(Epoch::zero(), view),
-        leader: parent.inner().context.leader.clone(),
-        parent: (parent.inner().context.round.view(), parent.digest()),
-    };
-    Box::pin(app.clone().propose(
-        (context.child("build"), round),
-        ancestry::from_iter([parent.clone()]),
-        batches,
-        Input {
-            upstream: (),
-            provider: (),
-        },
-    ))
-    .await
-    .unwrap()
-    .unwrap()
+fn admit_at(pool: &MempoolHandle, parent: &Block, state: &PreloadedDb, raw: Bytes) -> B256 {
+    pool.submit_raw_tx_with_db_at(raw, state, &parent.header, parent.next_fork)
+        .unwrap()
 }
 
 #[test]
 fn child_execution_uses_the_named_parent_even_after_a_replacement() {
     deterministic::Runner::default().start(|context| async move {
-        // Both branches consume nonce zero. Only B credits the receiver.
+        // Both branches consume nonce one. Only B credits the receiver.
         //
         //             +-- A (+0)  --> same payment (+17)
         //     genesis |
         //             +-- B (+17) --> same payment (+17)
-        let (key, sender) = secp_key(86);
-        let mut alloc = BTreeMap::new();
-        fund(&mut alloc, sender);
+        let (key, _) = owner_key(86);
+        let mut alloc = key.opened_alloc(U256::from(RICH));
         fund(&mut alloc, RECEIVER);
         let gas = payment_call(RECEIVER).gas_limit;
         let built = proposer(&context, alloc, gas).await;
@@ -3298,11 +3459,11 @@ fn child_execution_uses_the_named_parent_even_after_a_replacement() {
         let mut app = built.application;
         let genesis = Digested::compute(app.genesis().await, &Sequential).await;
         let base = PreloadedDb::from_genesis_alloc(app.genesis_alloc(), Default::default());
-        let submit = |raw| built.mempool.submit_raw_tx_with_db(raw, &base, 0).unwrap();
+        let submit = |raw| admit_at(&built.mempool, genesis.inner(), &base, raw);
         let fee = u128::from(DEFAULT_BASE_FEE);
-        let a = eip1559(&key, 0, RECEIVER, gas, Bytes::new());
-        let b = implicit_call(&key, sender, 0, 4 * fee, Bytes::new());
-        let payment = implicit_call(&key, sender, 1, 2 * fee, Bytes::new());
+        let a = owner_call(&key, 1, RECEIVER, gas, Bytes::new());
+        let b = key.bid(1, 4 * fee, Bytes::new());
+        let payment = key.bid(2, 2 * fee, Bytes::new());
 
         // Check the predicted execution on A, then replace A's transaction.
         submit(a.clone());
@@ -3384,28 +3545,18 @@ fn a_late_bid_waits_for_the_next_selection() {
         //         C           C            C
         let mut alloc = BTreeMap::new();
         let [a, b, c] = [(51, 4), (52, 2), (53, 3)].map(|(seed, multiplier)| {
-            let (key, sender) = secp_key(seed);
+            let (key, sender) = owner_key(seed);
             fund(&mut alloc, sender);
-            implicit_call(
-                &key,
-                sender,
-                0,
-                multiplier * u128::from(DEFAULT_BASE_FEE),
-                Bytes::new(),
-            )
+            key.bid(0, multiplier * u128::from(DEFAULT_BASE_FEE), Bytes::new())
         });
         let built = proposer(&context, alloc, payment_call(RECEIVER).gas_limit).await;
         let db = Databases::init(context.child("db"), built.db_config, None).await;
         let mut app = built.application;
-        let mut parent = Digested::compute(app.genesis().await, &Sequential).await;
+        let genesis = Digested::compute(app.genesis().await, &Sequential).await;
+        let mut parent = genesis.clone();
         let mut batches = Databases::new_batches(&db.readers()).await.unwrap();
         let snapshot = PreloadedDb::from_genesis_alloc(app.genesis_alloc(), Default::default());
-        let submit = |raw| {
-            built
-                .mempool
-                .submit_raw_tx_with_db(raw, &snapshot, 0)
-                .unwrap()
-        };
+        let submit = |raw| admit_at(&built.mempool, genesis.inner(), &snapshot, raw);
         submit(a.clone());
         submit(b.clone());
 
@@ -3424,6 +3575,172 @@ fn a_late_bid_waits_for_the_next_selection() {
             );
             batches = Databases::fork_batches(&proposed.merkleized);
         }
+    });
+}
+
+#[test]
+fn required_access_lists_bind_each_signed_call_on_cold_and_warm_parents() {
+    deterministic::Runner::default().start(|context| async move {
+        // Three wallets follow the same links. The middle call leaves out
+        // slot two even though the preceding call has already loaded it.
+        //
+        //   signed keys   [1, 2]   [1]     [1, 2]
+        //   status           1       0         1
+        //   credited        17       0        17 wei
+        let mut alloc = BTreeMap::from([(CHASE_CONTRACT, chase_contract(2))]);
+        let calls = [(71, 2, 3), (72, 1, 2), (73, 2, 1)].map(|(seed, count, tip)| {
+            let wallet = Wallet::native(&Secret::new([seed; 32]), DEFAULT_CHAIN_ID);
+            fund(&mut alloc, wallet.address());
+            let call = TxAaNative {
+                max_priority_fee_per_gas: tip,
+                max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + tip,
+                access_list: AccessList(vec![AccessListItem {
+                    address: CHASE_CONTRACT,
+                    storage_keys: (1..=count).map(B256::with_last_byte).collect(),
+                }]),
+                ..payment_call(CHASE_CONTRACT)
+            };
+            let raw = wallet.payment(call, 1, 0, |_| true).unwrap().encode_2718();
+            (raw, wallet.address())
+        });
+
+        // Both policies see the same state but commit to different rules.
+        let mut normal = proposer(
+            &context.child("normal"),
+            alloc.clone(),
+            DEFAULT_BLOCK_GAS_LIMIT,
+        )
+        .await
+        .application;
+        let built = configured_proposer(
+            &context.child("strict"),
+            EvmConfig {
+                forks: Forks::new(Fork {
+                    require_access_lists: true,
+                    ..Default::default()
+                })
+                .unwrap(),
+                state_cache_bytes: 0,
+                genesis_alloc: alloc,
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut app = built.application;
+        let genesis = Digested::compute(app.genesis().await, &Sequential).await;
+        assert_ne!(
+            genesis.inner().header.state_root,
+            normal.genesis().await.header.state_root
+        );
+
+        // Check the warm path and account for each wallet independently.
+        let snapshot = Arc::new(PreloadedDb::from_genesis_alloc(
+            app.genesis_alloc(),
+            Default::default(),
+        ));
+        let replay = |require_access_lists, txs: &[(Bytes, Address)]| {
+            execute_parallel(
+                DEFAULT_CHAIN_ID,
+                app.staking(),
+                FeePolicy::default(),
+                &Sequential,
+                Arc::clone(&snapshot),
+                1,
+                B256::ZERO,
+                1,
+                DEFAULT_BLOCK_GAS_LIMIT,
+                DEFAULT_BASE_FEE,
+                Address::ZERO,
+                CwBlockEnv {
+                    require_access_lists,
+                    ..Default::default()
+                },
+                txs,
+                decode_cw_tx,
+            )
+        };
+        let control = replay(false, &calls).unwrap();
+        assert_eq!(control.receipts.len(), calls.len());
+        assert!(control.receipts.iter().all(|r| r.status));
+        let strict = replay(true, &calls).unwrap();
+        let receipts = &strict.receipts;
+        assert_eq!(
+            receipts.iter().map(|r| r.status).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        let failed = TxAaNative::decode_2718(&calls[1].0).unwrap();
+        let cost = U256::from(failed.gas_limit) * U256::from(failed.max_fee_per_gas);
+        assert_eq!(
+            receipts[1].cumulative_gas_used - receipts[0].cumulative_gas_used,
+            failed.gas_limit
+        );
+        assert!(receipts[1].logs.is_empty());
+        let account = |addr| {
+            strict
+                .diff
+                .accounts
+                .iter()
+                .find(|a| a.address == addr)
+                .unwrap()
+        };
+        assert_eq!(account(failed.sender).nonce, 1);
+        assert_eq!(account(failed.sender).balance, U256::from(RICH) - cost);
+        assert_eq!(account(CHASE_CONTRACT).balance, U256::from(34));
+        assert_eq!(receipts[0], control.receipts[0]);
+        assert_eq!(
+            receipts[2].cumulative_gas_used - receipts[1].cumulative_gas_used,
+            control.receipts[2].cumulative_gas_used - control.receipts[1].cumulative_gas_used
+        );
+
+        // A forged opening cannot claim the same paid failure.
+        let mut forged = failed.clone();
+        forged.value += U256::ONE;
+        assert!(matches!(
+            replay(true, &[(forged.encode_2718(), failed.sender)]),
+            Err(ExecutionError::Invalid(_))
+        ));
+
+        // Run the same sequence from a QMDB parent without a decoded cache.
+        let db = Databases::init(context.child("db"), built.db_config, None).await;
+        let parent = build_next(
+            &context,
+            &app,
+            &genesis,
+            Databases::new_batches(&db.readers()).await.unwrap(),
+        )
+        .await;
+        for (raw, _) in &calls {
+            admit_at(&built.mempool, genesis.inner(), &snapshot, raw.clone());
+        }
+        let proposed = build_next(
+            &context,
+            &app,
+            &parent.block,
+            Databases::fork_batches(&parent.merkleized),
+        )
+        .await;
+        let block = proposed.block.inner();
+        assert_eq!(block.transactions, calls.map(|(raw, _)| raw));
+        assert_eq!(
+            block.header.receipts_root,
+            commonware_evm_rules::compute_receipts_root(receipts).1
+        );
+        let (accounts, _, _) = Databases::fork_batches(&proposed.merkleized);
+        let sender = accounts
+            .get(&account_key(failed.sender))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sender.balance, U256::from(RICH) - cost);
+        assert_eq!(sender.nonce, 1);
+        let processed = Box::pin(app.process(
+            (context.child("replay"), block.context.clone()),
+            ancestry::from_iter([proposed.block.clone(), parent.block]),
+            Databases::fork_batches(&parent.merkleized),
+            Finality::Candidate,
+        ))
+        .await;
+        assert!(processed.unwrap().is_some());
     });
 }
 
@@ -3458,10 +3775,7 @@ fn dynamic_reads_resume_without_restarting_or_deferring_calls() {
         .await;
         let snapshot = PreloadedDb::from_genesis_alloc(app.genesis_alloc(), Default::default());
         for raw in &txs {
-            built
-                .mempool
-                .submit_raw_tx_with_db(raw.clone(), &snapshot, 0)
-                .unwrap();
+            admit_at(&built.mempool, genesis.inner(), &snapshot, raw.clone());
         }
 
         // Their gas reservations fit in one block, irrespective of read depth.
@@ -3470,17 +3784,22 @@ fn dynamic_reads_resume_without_restarting_or_deferring_calls() {
             &app,
             &parent.block,
             Databases::fork_batches(&parent.merkleized),
-        ).await.block.inner().clone();
+        )
+        .await
+        .block
+        .inner()
+        .clone();
         assert_eq!(block.transactions.len(), txs.len());
         assert!(block.header.gas_used > 3 * 200 * 2_100);
 
         // Keep every signed transaction fixed and change one header field.
         assert!(block.header.block_access_list_hash.is_none());
-        let mut cases = [block.clone(), block.clone(), block.clone(), block.clone(), block.clone()];
+        let mut cases: [_; 6] = std::array::from_fn(|_| block.clone());
         cases[1].header.transactions_root = B256::ZERO;
         cases[2].header.receipts_root = B256::ZERO;
         cases[3].header.state_root = B256::ZERO;
         cases[4].header.block_access_list_hash = Some(B256::ZERO);
+        cases[5].header.gas_limit -= 1;
         for (i, candidate) in cases.into_iter().enumerate() {
             let result = Box::pin(app.process(
                 (context.child("replay"), candidate.context.clone()),
@@ -3490,11 +3809,17 @@ fn dynamic_reads_resume_without_restarting_or_deferring_calls() {
                 ]),
                 Databases::fork_batches(&parent.merkleized),
                 Finality::Candidate,
-            )).await;
+            ))
+            .await;
             if i == 0 {
                 assert!(result.unwrap().is_some());
             } else {
-                assert!(matches!(result, Err(ExecutionError::Invalid(ref why)) if why == "Osaka header verification mismatch"));
+                let expected = if i == 5 {
+                    "gas_limit mismatch"
+                } else {
+                    "Osaka header verification mismatch"
+                };
+                assert!(matches!(result, Err(ExecutionError::Invalid(ref why)) if why == expected));
             }
         }
         let mut included = block.transactions;
@@ -3509,13 +3834,13 @@ fn dynamic_reads_resume_without_restarting_or_deferring_calls() {
 fn mempool_payment_that_lost_its_funding_cannot_block_other_wallets() {
     deterministic::Runner::default().start(|context| async move {
         // The remote leader spends the balance reserved locally for a successor.
-        let (key, payer) = secp_key(92);
+        let (key, _) = owner_key(92);
         let other = Wallet::native(&Secret::new([93; 32]), DEFAULT_CHAIN_ID);
         let fee = u128::from(DEFAULT_BASE_FEE);
         let gas = payment_call(RECEIVER).gas_limit;
-        let first = implicit_call(&key, payer, 0, 5 * fee, vec![0; 6_000].into());
-        let local = implicit_call(&key, payer, 0, 2 * fee, Bytes::new());
-        let stale = implicit_call(&key, payer, 1, 3 * fee, Bytes::new());
+        let first = key.bid(1, 5 * fee, vec![0; 6_000].into());
+        let local = key.bid(1, 2 * fee, Bytes::new());
+        let stale = key.bid(2, 3 * fee, Bytes::new());
         let ready = other
             .payment(
                 TxAaNative {
@@ -3528,31 +3853,21 @@ fn mempool_payment_that_lost_its_funding_cannot_block_other_wallets() {
             )
             .unwrap()
             .encode_2718();
-        let mut alloc = BTreeMap::new();
+        let mut alloc = key.opened_alloc(U256::from(gas) * U256::from(5 * fee) + U256::from(34));
         fund(&mut alloc, other.address());
-        alloc.insert(
-            payer,
-            GenesisAccount {
-                balance: U256::from(gas) * U256::from(5 * fee) + U256::from(34),
-                ..Default::default()
-            },
-        );
         let remote = proposer(&context.child("remote"), alloc.clone(), gas).await;
         let built = proposer(&context, alloc, gas).await;
         let mut db = Databases::init(context.child("db"), built.db_config, None).await;
         let mut app = built.application;
+        let genesis = Digested::compute(app.genesis().await, &Sequential).await;
         let snapshot = PreloadedDb::from_genesis_alloc(app.genesis_alloc(), Default::default());
         let pool = built.mempool;
-        remote
-            .mempool
-            .submit_raw_tx_with_db(first.clone(), &snapshot, 0)
-            .unwrap();
+        admit_at(&remote.mempool, genesis.inner(), &snapshot, first.clone());
         for tx in [local, stale.clone(), ready.clone()] {
-            pool.submit_raw_tx_with_db(tx, &snapshot, 0).unwrap();
+            admit_at(&pool, genesis.inner(), &snapshot, tx);
         }
 
-        // The expensive replacement must actually spend enough to strand nonce one.
-        let genesis = Digested::compute(app.genesis().await, &Sequential).await;
+        // The expensive replacement must actually spend enough to strand nonce two.
         let mut parent = build_next(
             &context,
             &remote.application,
@@ -3805,7 +4120,7 @@ fn wots_a_forged_duplicate_cannot_redirect_the_next_signature() {
 #[test]
 fn wots_uses_the_account_nonce_across_changes_of_signer() {
     // Enrollment consumes the first key before the first WOTS+C transaction.
-    let (key, owner) = secp_key(61);
+    let (key, owner) = owner_key(61);
     let wallet = Wallet::registered(&Secret::new([101; 32]), DEFAULT_CHAIN_ID, owner, 0);
     let mut alloc = base_alloc();
     fund(&mut alloc, owner);
@@ -3818,13 +4133,13 @@ fn wots_uses_the_account_nonce_across_changes_of_signer() {
         &mut db,
         1,
         &[(
-            eip1559(&key, 0, ACCOUNT_MANAGER_ADDRESS, 600_000, add),
+            owner_call(&key, 0, ACCOUNT_MANAGER_ADDRESS, 1_500_000, add),
             owner,
         )],
         &[true],
     );
 
-    // The middle transaction uses the Ethereum key. It takes nonce two
+    // The middle transaction uses the FN-DSA key. It takes nonce two
     // without advancing the WOTS+C signing step.
     let payment = |nonce, step| {
         wallet
@@ -3833,7 +4148,7 @@ fn wots_uses_the_account_nonce_across_changes_of_signer() {
                     nonce,
                     ..payment_call(RECEIVER)
                 },
-                1,
+                2,
                 step,
                 |_| true,
             )
@@ -3842,7 +4157,7 @@ fn wots_uses_the_account_nonce_across_changes_of_signer() {
     };
     let txs = [
         payment(1, 1),
-        eip1559(&key, 2, RECEIVER, 60_000, Bytes::new()),
+        owner_call(&key, 2, RECEIVER, 500_000, Bytes::new()),
         payment(3, 2),
     ];
     let pool = Mempool::new(MempoolConfig::default());
@@ -3997,11 +4312,42 @@ fn mixed_witnesses_must_all_pass_even_above_threshold() {
     let mut evm =
         commonware_evm_rules::build_evm(DEFAULT_CHAIN_ID, block, evm2::evm::DbRef::new(&db), []);
     let checks = Check::prepare(&mut evm, &decode_cw_tx(&raw, owner).unwrap()).unwrap();
+    let binding = Check::relay_binding(B256::ZERO, keccak256(&raw), &checks).unwrap();
     let verified: Vec<_> = Check::authenticate(checks)
         .into_iter()
         .map(Option::unwrap)
         .collect();
     assert_eq!(verified.len(), 2);
+
+    // The relay needs one public key for each witness in signed slot order.
+    let relay = RelayRequest {
+        raw: raw.clone(),
+        keys: vec![
+            RelayKey {
+                kind: KeyType::WotsC,
+                public: wallet.public_key_at(1),
+            },
+            RelayKey {
+                kind: KeyType::MlDsa65,
+                public: Bytes::copy_from_slice(&second.public_key().encode()),
+            },
+        ],
+    };
+    let mut reversed = relay.clone();
+    reversed.keys.reverse();
+    let mut missing = relay.clone();
+    missing.keys.pop();
+    let mut extra = relay.clone();
+    extra.keys.push(relay.keys[0].clone());
+    let verdicts = VerifiedByRelay::verify_batch(
+        DEFAULT_CHAIN_ID,
+        B256::ZERO,
+        &[reversed, relay.clone(), missing, extra],
+        &Sequential,
+    );
+    assert_eq!(verdicts.len(), 4);
+    assert_eq!(verdicts[1], Ok(VerifiedByRelay(binding)));
+    assert!([0, 2, 3].into_iter().all(|i| verdicts[i].is_err()));
 
     // The detached call succeeds with either signature corrupted. The final
     // verdict must still reject the block and leave the nonce available.
@@ -4012,6 +4358,15 @@ fn mixed_witnesses_must_all_pass_even_above_threshold() {
         let mut bytes = altered.signers[bad].signature.to_vec();
         *bytes.last_mut().unwrap() ^= 1;
         altered.signers[bad].signature = bytes.into();
+        let forged_request = RelayRequest {
+            raw: altered.encode_2718(),
+            ..relay.clone()
+        };
+        assert!(
+            VerifiedByRelay::verify_batch(DEFAULT_CHAIN_ID, B256::ZERO, &[forged_request], &rayon)
+                [0]
+            .is_err()
+        );
         let forged = altered.encode_2718();
         let signed = decode_cw_tx(&forged, owner).unwrap();
         let checks = Check::authenticate(Check::prepare(&mut evm, &signed).unwrap());
@@ -4103,9 +4458,9 @@ fn wots_second_owner_can_replace_a_lost_spending_key() {
 }
 
 #[test]
-fn slot_zero_works_for_registered_transactions_and_contract_signatures() {
-    let (key, owner) = secp_key(68);
-    let (sender, relayer) = secp_key(69);
+fn slot_zero_cannot_rotate_or_sign_transactions_or_contract_messages() {
+    let (key, owner) = owner_key(68);
+    let (sender, relayer) = owner_key(69);
     let replacement = MlDsaPrivateKey::<MlDsa65>::from_seed(68);
     let public = Bytes::copy_from_slice(&replacement.public_key().encode());
     let id = key_blob_id(&encode_key_blob(KeyType::MlDsa65, &public).unwrap());
@@ -4122,8 +4477,8 @@ fn slot_zero_works_for_registered_transactions_and_contract_signatures() {
     deploy(&mut alloc, PRECOMPILE_PROBE, precompile_probe_bytecode());
     let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
 
-    // Replace the Ethereum key without adding a second owner first.
-    let call = IAccountManager::rotateKeyCall {
+    // The proof is valid for this owner. Only the live slot can rotate.
+    let mut call = IAccountManager::rotateKeyCall {
         slot: 0,
         newKeyType: KeyType::MlDsa65 as u8,
         newPubkey: public,
@@ -4135,143 +4490,131 @@ fn slot_zero_works_for_registered_transactions_and_contract_signatures() {
             1,
         )),
     };
-    apply_checked(
-        &mut db,
-        1,
-        &[(
-            eip1559(
-                &key,
-                0,
-                ACCOUNT_MANAGER_ADDRESS,
-                900_000,
-                call.abi_encode().into(),
-            ),
+    let edit = |nonce, data| {
+        (
+            owner_call(&key, nonce, ACCOUNT_MANAGER_ADDRESS, 1_500_000, data),
             owner,
-        )],
-        &[true],
-    );
+        )
+    };
+    let missing = edit(0, call.abi_encode().into());
+    call.slot = 1;
+    apply_checked(&mut db, 1, &[missing], &[false]);
+    apply_checked(&mut db, 2, &[edit(1, call.abi_encode().into())], &[true]);
 
-    // The old EOA now sends a registered call with one slot-zero witness.
-    let raw = aa_registered_tx(owner, 1, RECEIVER, 500_000, Bytes::new(), 0, sign);
+    // Sign the correct digest for each slot at the same nonce.
+    let payment = |slot| aa_registered_tx(owner, 2, RECEIVER, 500_000, Bytes::new(), slot, sign);
     let pool = Mempool::new(MempoolConfig::default());
+    let zero = payment(0);
+    assert!(pool.submit_raw_tx_with_db(zero.clone(), &db, 0).is_err());
+    assert!(propose(&db, 3, &[(zero.clone(), owner)], false).is_err());
+    assert!(follow(&db, 3, &[(zero, owner)]).is_err());
+    let raw = payment(1);
     pool.submit_raw_tx_with_db(raw.clone(), &db, 0).unwrap();
-    apply_checked(&mut db, 2, &[(raw, owner)], &[true]);
+    apply_checked(&mut db, 3, &[(raw, owner)], &[true]);
 
     // The zero prefix selects the counted format, even for one witness.
     let hash = keccak256(b"order");
     let signature = sign(eip1271_digest(DEFAULT_CHAIN_ID, owner, hash));
-    let mut counted = counted_signatures(&[(0, &signature)]);
+    let mut counted = counted_signatures(&[(1, &signature)]);
     let probe =
         |bytes: Vec<u8>| contract_signature(&db, (&sender, relayer), owner, hash, bytes.into());
     assert_eq!(probe(counted.clone()), EIP1271_MAGIC.0);
-    counted[4] = 1;
+    counted[4] = 0;
     assert_eq!(probe(counted), EIP1271_INVALID.0);
 }
 
 #[test]
-fn direct_rotation_to_wots_can_restore_the_ethereum_signer() {
-    let (key, owner) = secp_key(67);
+fn direct_rotation_to_wots_can_reenroll_the_original_owner() {
+    let (key, owner) = owner_key(67);
     let wallet = Wallet::registered(&Secret::new([114; 32]), DEFAULT_CHAIN_ID, owner, 0);
     let mut alloc = base_alloc();
     fund(&mut alloc, owner);
     let mut db = PreloadedDb::from_genesis_alloc(&alloc, Default::default());
 
-    // A bad proof leaves the Ethereum key usable. The real proof replaces it.
+    // A bad proof leaves the opening key usable. The real proof replaces it.
     let mut rotation = IAccountManager::rotateKeyCall {
-        slot: 0,
+        slot: 1,
         newKeyType: KeyType::WotsC as u8,
         newPubkey: wallet.public_key(),
         popSig: Bytes::new(),
     };
     let edit = |nonce, data| {
         (
-            eip1559(&key, nonce, ACCOUNT_MANAGER_ADDRESS, 700_000, data),
+            owner_call(&key, nonce, ACCOUNT_MANAGER_ADDRESS, 1_500_000, data),
             owner,
         )
     };
     let invalid = edit(0, rotation.abi_encode().into());
     rotation.popSig = wallet.proof(TxAuthRole::FullAccess, 1, |_| true).unwrap();
+    apply_checked(&mut db, 1, &[invalid], &[false]);
     apply_checked(
         &mut db,
-        1,
-        &[invalid, edit(1, rotation.abi_encode().into())],
-        &[false, true],
+        2,
+        &[edit(1, rotation.abi_encode().into())],
+        &[true],
     );
     assert_eq!(wots_cursor(&db, &wallet), 1);
 
-    // Both Ethereum signing modes have the right nonce and a valid signature.
-    let ethereum = eip1559(&key, 2, RECEIVER, 21_000, Bytes::new());
-    let implicit = implicit_call(
-        &key,
-        owner,
-        2,
-        u128::from(DEFAULT_BASE_FEE) + 1,
-        Bytes::new(),
-    );
+    // The original signer has the right nonce but no longer owns slot one.
+    let old = owner_call(&key, 2, RECEIVER, 500_000, Bytes::new());
     let pool = Mempool::new(MempoolConfig::default());
-    for raw in [&ethereum, &implicit] {
-        assert!(matches!(
-            pool.submit_raw_tx_with_db(raw.clone(), &db, 0),
-            Err(MempoolError::InvalidTransaction(_))
-        ));
-        assert!(propose(&db, 2, &[(raw.clone(), owner)], false).is_err());
-    }
+    assert!(pool.submit_raw_tx_with_db(old.clone(), &db, 0).is_err());
+    assert!(propose(&db, 3, &[(old, owner)], false).is_err());
 
-    // A slot-zero payment uses account nonce two and signing position one.
+    // The replacement uses account nonce two and signing position one.
     let (id, add) = add_full_access_key_calldata(
         owner,
-        KeyType::Secp256k1,
-        &Bytes::copy_from_slice(owner.as_slice()),
+        KeyType::FnDsa512Draft,
+        &key.spec.keys[0].pubkey,
         0,
-        |d| Bytes::copy_from_slice(&sign_secp_digest(&key, d).as_rsy()),
+        |d| key.sign(d),
     );
     let call = TxAaNative {
+        nonce: 2,
         value: U256::ZERO,
+        gas_limit: 1_500_000,
         data: add,
         ..payment_call(ACCOUNT_MANAGER_ADDRESS)
     };
-    let tx = wallet
-        .payment(TxAaNative { nonce: 2, ..call }, 0, 1, |_| true)
-        .unwrap();
+    let tx = wallet.payment(call, 1, 1, |_| true).unwrap();
     let hash = pool
         .submit_raw_tx_with_db(tx.encode_2718(), &db, 0)
         .unwrap();
     assert_eq!(
-        pool.get_tx(hash).unwrap().wots_key_id,
+        pool.get_tx(hash).unwrap().authorization_hint,
         Some(wallet.key_id())
     );
     assert_eq!(pool.pending_nonce(owner, 0), Some(3));
     assert_eq!(pool.pending_nonce(owner, 1), None);
-    apply_checked(&mut db, 2, &[(tx.encode_2718(), owner)], &[true]);
-    assert_eq!(
-        db.storage[&(ACCOUNT_MANAGER_ADDRESS, slot_active_key_id(owner, id))],
-        U256::from(2)
-    );
+    apply_checked(&mut db, 3, &[(tx.encode_2718(), owner)], &[true]);
+    let reverse = |id| (ACCOUNT_MANAGER_ADDRESS, slot_active_key_id(owner, id));
+    assert_eq!(db.storage[&reverse(id)], U256::from(2));
+    assert_eq!(db.storage[&reverse(wallet.key_id())], U256::ONE);
 
-    // The restored owner must sign for the next ordinary nonce.
-    let ethereum = eip1559(&key, 3, RECEIVER, 21_000, Bytes::new());
-    let implicit = implicit_call(
-        &key,
-        owner,
-        3,
-        u128::from(DEFAULT_BASE_FEE) + 1,
-        Bytes::new(),
-    );
-    for raw in [&ethereum, &implicit] {
-        Mempool::new(MempoolConfig::default())
-            .submit_raw_tx_with_db(raw.clone(), &db, 0)
-            .unwrap();
-    }
-    apply_checked(&mut db, 3, &[(implicit, owner)], &[true]);
-    let revoke = IAccountManager::revokeKeyCall { slot: 0 }
+    // The original key now signs through slot two, including the final edit.
+    let restored =
+        |nonce, to, data| aa_registered_tx(owner, nonce, to, 500_000, data, 2, |d| key.sign(d));
+    let payment = restored(3, RECEIVER, Bytes::new());
+    pool.submit_raw_tx_with_db(payment.clone(), &db, 0).unwrap();
+    apply_checked(&mut db, 4, &[(payment, owner)], &[true]);
+    let revoke = IAccountManager::revokeKeyCall { slot: 1 }
         .abi_encode()
         .into();
-    apply_checked(&mut db, 4, &[edit(4, revoke)], &[true]);
+    let edit = restored(4, ACCOUNT_MANAGER_ADDRESS, revoke);
+    apply_checked(&mut db, 5, &[(edit, owner)], &[true]);
+    assert_eq!(
+        db.storage
+            .get(&reverse(wallet.key_id()))
+            .copied()
+            .unwrap_or_default(),
+        U256::ZERO
+    );
+    assert_eq!(db.storage[&reverse(id)], U256::from(2));
 }
 
 #[test]
 fn wots_enrollment_consumes_a_position_and_cannot_be_replayed() {
-    let (key, owner) = secp_key(60);
+    let (key, owner) = owner_key(60);
     let wallet = Wallet::registered(&Secret::new([99; 32]), DEFAULT_CHAIN_ID, owner, 0);
     let mut alloc = base_alloc();
     fund(&mut alloc, owner);
@@ -4283,7 +4626,7 @@ fn wots_enrollment_consumes_a_position_and_cannot_be_replayed() {
         });
     let call = |nonce, data| {
         (
-            eip1559(&key, nonce, ACCOUNT_MANAGER_ADDRESS, 600_000, data),
+            owner_call(&key, nonce, ACCOUNT_MANAGER_ADDRESS, 1_500_000, data),
             owner,
         )
     };
@@ -4297,7 +4640,7 @@ fn wots_enrollment_consumes_a_position_and_cannot_be_replayed() {
                 nonce: 1,
                 ..payment_call(RECEIVER)
             },
-            1,
+            2,
             1,
             |_| true,
         )
@@ -4308,12 +4651,12 @@ fn wots_enrollment_consumes_a_position_and_cannot_be_replayed() {
                 nonce: 4,
                 ..payment_call(RECEIVER)
             },
-            1,
+            2,
             2,
             |_| true,
         )
         .unwrap();
-    let revoke = IAccountManager::revokeKeyCall { slot: 1 }
+    let revoke = IAccountManager::revokeKeyCall { slot: 2 }
         .abi_encode()
         .into();
     apply_checked(

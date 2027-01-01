@@ -65,9 +65,10 @@ wallet --> eth_sendRawTransaction --> local validator pool
 
 The [adapter](src/bin/node/exoware.rs) uses an in-process Exoware RPC
 server. Its submission hook forwards each request once to the only
-validator. The example opens no public RPC port. It uses the custom
-transaction codec from [Exoware #371](https://github.com/exowarexyz/monorepo/pull/371)
-to preserve native `0x7a` transactions and receipts.
+validator. The example opens no public RPC port. Its codec indexes native
+`0x7a` transactions and receipts for the configured chain. It uses the
+server only for submission and indexed reads. A server exposing simulation
+or replay must also install the chain's execution rules and precompiles.
 
 The Store prefix includes the genesis hash. After publishing genesis, the
 example takes up to 32 consecutive blocks already waiting in the queue.
@@ -99,7 +100,13 @@ For separate RPC and validator processes, see
 
 Build for the CPUs in the deployment. Use a new, private output directory.
 The generator writes disposable signing keys, a manifest and the public
-schedule. The deployer runs each validator with `--hosts` and `--config`.
+roots for epoch zero. The deployer runs each validator with `--hosts` and
+`--config`.
+
+The local node and the fleet generator accept `--require-access-lists`.
+This selects the [chain rule](../../evm/README.md#requiring-access-lists)
+at genesis. The same transactions work in both modes. Transfers sign an
+empty list and orders name the bid, ask, sequence and trader position.
 
 ```bash
 umask 077
@@ -112,23 +119,116 @@ deployer aws create --config "$RUN/config.yaml"
 deployer aws destroy --tag "$TAG"
 ```
 
-Use a fresh configuration for each run. The signing process refuses to
-restart in the same directory. It prepares one signature per transaction, then
-waits for authenticated records from all peers. The same physical leader
-opens each epoch's first term. Real epochs, votes and voting keys advance.
+Use a fresh configuration for each run. Each process refuses to reuse
+its storage directory. The generator signs the workload before voting
+starts. The same validator leads the first term of every epoch, and each
+epoch uses fresh voting keys.
 
-An idle leader can run through a finite voting schedule while another
-validator is still applying the final blocks. After an empty block, an
-empty pool waits up to 100 ms for admission. The fleet keeps four epochs
-of finalized blocks available for backfill. A single missing block can
+### Where transactions come from
+
+Every benchmark runs the generator on a separate machine. A four-validator
+run therefore needs five workload machines, plus the deployer's monitoring
+host. Only the generator gets the wallet seed and recorded requests. It has
+no vote.
+
+```text
+generator                       leader                     followers
+    | <--- authenticated dial ----- |                           |
+    | ---- signed transactions ---> | ---- coded proposal ----> |
+    | <--- admission results ------ | <---- Simplex votes ----- |
+    | <--- applied transactions --- |                           |
+```
+
+After the other validators are ready, the leader dials the generator.
+Each side authenticates the other. The leader then signals that voting
+can begin. Peer discovery can take longer than a stream read timeout.
+
+The generator keeps up to eight batches in flight. A batch carries up to
+4,096 signed transactions and keeps each wallet's nonces together.
+When the leader replies, those wallets can submit more transactions
+while other batches are still being checked. Only an applied receipt
+with the exact signed bytes frees a place in the window.
+
+Pass `--trusted-relay` to `generate` to run a stateless relay on the
+generator machine. After presigning, the relay decodes each offered
+batch and verifies its signatures using public keys supplied by the
+wallets. It sends the signed bytes and a 32-byte verdict per transaction
+over a separate authenticated protocol. Only the leader accepts these
+verdicts. It checks the live keys and account state at admission and
+verifies signatures during proposal. This option requires the external
+generator and cannot be combined with `--serve`.
+
+To submit your own transactions, pass `--serve service.yaml` to
+`generate`. This starts a continuous service without a generated workload.
+The following example funds the registry administrator with 100,000
+native tokens at genesis. Replace the placeholder address in both fields
+with the address derived from your administrator's opening specification.
+Only a wallet with the matching keys can use those funds. The relay list
+follows validator numbers, with one entry per seat.
+
+```yaml
+admin: "0x1111111111111111111111111111111111111111"
+funded: ["0x1111111111111111111111111111111111111111"]
+relays:
+  - null
+  - ["tx.example.org", 443]
+  - null
+  - null
+```
+
+The stable leader starts in seat 1. A relay may use an IP address or a
+DNS name. Registering one at `0x0200` publishes the address. The operator
+must run the HTTPS relay and restrict its upstream to the local validator.
+
+```text
+RPC ---- HTTPS ----> relay ---- POST 127.0.0.1:8547/v1/transactions
+                                  signed bytes in, 32-byte hash out
+operator ---------------------- GET  127.0.0.1:8546/v1/validators
+```
+
+Both listeners bind to loopback. Expose only the POST path through the
+relay. Bound request size, rate and concurrency at the edge. The validator
+checks signatures and account state. The returned hash acknowledges local
+admission. Watch for the finalized receipt to learn the execution result.
+
+### Validator operation
+
+The default epoch lasts 65,536 blocks. For a shorter exercise, pass
+`--blocks-per-epoch 256` to `generate`. The generator selects a smaller
+tree for epochs of at most 256 blocks.
+
+Each validator builds the next tree on a dedicated thread so proposal
+workers stay available. It signs the public roots with its stable SLH-DSA
+key. Non-leaders send one fee-free `0x7a` transaction to the leader on a
+bounded authenticated channel. The leader queues its own transaction locally.
+The registry at `0x0200` checks the signature and accepts one record per
+validator for the upcoming epoch. The call uses block gas and needs no fee
+wallet. The fleet sends once. A missed registration leaves that validator
+voting with SLH-DSA. See [voting keys](../../evm/README.md#wotsc-votes).
+
+```text
+validator A --> signed call --> leader pool --> block h      in epoch e
+validator B --> signed call --> leader pool --> block h + 1  in epoch e
+                                                  |
+                       finalized last block of e -+--> votes in e + 1
+```
+
+After an empty block, an empty pool waits up to 100 ms for admission.
+The fleet retains 1,024 finalized blocks for backfill. A missing block can
 hold up every later height. The single-region fleet gives a fetch attempt
 500 ms before retrying. Set `OrchestratorConfig::fetch_timeout` for the
 latency and bandwidth of your deployment. Every replica must report the
 full workload before a run is complete.
 
+Pass `--optimistic-views` to `generate` to set how far the stable leader
+can propose ahead. The default is three. A direct notarization advances
+the window. Use the same setting for all peers so their queues and vote
+admission windows cover the same burst.
+
 The fixed committee gives every follower one shard from the leader and
 one relay from each other follower. The broadcast receiver and the
-decoder each need room for the views that can arrive together.
+decoder each need room for the views that can arrive together. At the
+default setting a 50-validator committee needs the following capacity.
 
 ```text
 50 validators      1 assigned + 48 relayed = 49 shards per view
@@ -140,11 +240,16 @@ If larger gas limits make that budget bind, a simultaneous burst can
 drop shards. Backfill and the other channels each use a separate 64 MiB
 budget with room for at least one message.
 
-Pass `--workers` to set the compute budget per validator. With 52 workers,
-the leader uses 35 for admission and workload checks, 10 for execution
-and 7 for shared work. Followers use 10 for execution and 42 for shared
-work. Consensus, signature checks and QMDB share that pool. With a
-smaller budget an unstaffed stage shares the same pool.
+Pass `--workers` to set the compute budget per validator. Each process
+also has four runtime workers. On a 32-core host, `--workers 28` assigns
+five workers to transaction execution. With direct submission, the leader
+reserves 19 workers for admission and shares four across consensus, block
+signature checks, QMDB and receipt checks.
+
+With `--trusted-relay`, the leader checks signatures at proposal, so it
+shares all 23 remaining workers across those tasks and admission. Followers
+use the same split. With a smaller budget, a stage without dedicated workers
+uses the shared pool.
 
 Each validator shares a 2,048 MiB page cache across the state and consensus
 journals. Pass `--page-cache-mib` to `generate` to change the budget. Journal
@@ -171,17 +276,34 @@ raw transaction bytes in `bytes` and the full consensus block size before
 erasure coding in `encoded`.
 
 The node and fleet generator both accept `--state-gas-per-byte`. The
-default is 1,530. Use zero for Osaka pricing. The
-[state schedule](../../evm/README.md#pricing-new-state) is fixed at genesis.
+default is 1,530. Use zero for Osaka pricing. These examples keep the
+[same price](../../evm/README.md#pricing-new-state) throughout a run.
+A host can [schedule a new price](../../evm/README.md#choosing-the-rules-for-a-block)
+at an epoch boundary.
 
-Only the leader submits transactions, using the state after each finalized
-block to authenticate the next request from each wallet. Earlier steps pay
-a higher tip so a busy wallet cannot crowd out the other openings. Count
-only successful transactions at matching heights on all replicas.
+The generator sends signed batches to the leader, which admits them
+through `NodeHandle::submit_batch`.
+Each batch reads balances, nonces and keys from one executed parent.
+The generator tracks the outstanding bytes per wallet. It can process
+applied receipts while the validator checks the next batch.
+
+```text
+generator                               validator
+  A1 A2 A3 ----+                       +-- check A1, A2, A3 in order
+  B1 B2 -------+--> signed requests ---+-- check B1, B2 in order
+       ^                                      |
+       +--------- applied receipts -----------+
+```
+
+Uniform traffic gives earlier steps a higher tip so a busy wallet cannot
+crowd out the other openings. Registration calls consume block space and
+gas. Each `applied` record reports their count in `registrations` and
+counts only workload transactions in `count` and `total`. Count only
+successful transactions at matching heights on all replicas.
 Separate opening payments from steady traffic and include the elapsed
-time for empty blocks and epoch changes. This measures validator throughput
-with local submission and presigned transactions. RPC, wallet signing and
-external indexing are outside the timed path.
+time for empty blocks and epoch changes. The timed path includes the
+generator link and validator admission. Wallet signing, public RPC and
+external indexing happen outside the measurement.
 
 ### Recorded activity
 
@@ -203,14 +325,30 @@ Wallet IDs start at zero and must be dense. Every wallet must send at
 least once. A transfer needs a different recipient. Market numbers start
 at one. Use `--wallets` to check the number inferred from the input.
 
-The leader opens each funded wallet with a signed, zero-value self-call.
-Once all openings have applied, it admits up to `--window` rows from
-the input, then replaces each applied transaction with the next row.
-The default window is 65,536. Each wallet submits consecutive nonces
-together, up to the sender limit. An applied receipt lets that wallet
-extend its pending prefix. If the pool already retired the prefix, the
-generator waits for the next receipt and offers the same signed bytes.
+The generator opens each funded wallet with a signed, zero-value self-call.
+Once all openings have applied, the generator draws up to 16,384 new
+rows at a time while space remains in `--window`.
+The default window is 65,536. Larger windows raise the fleet's pool
+capacity as needed, leaving room for validator registrations.
+
+Use `--max-txs-per-sender` with `--activity` to limit how many calls one
+wallet can submit before receiving receipts. The generator and validator
+use the same limit, which defaults to 4,096. Raising it lets a busy wallet
+submit more calls while it waits for finality. It also lets one wallet
+occupy more of the shared pool. Each batch still carries at most 4,096
+calls. The wallet waits for each admission reply before sending its next
+batch.
+
+A receipt from any wallet frees a place for the next row, even if its
+sender still has payments in the pool. If the pool already retired the
+prefix, the generator waits for that sender's receipt and offers the
+same signed bytes.
 The mempool chooses block order across wallets.
+
+The window includes rows awaiting admission, bids ready for selection
+and payments already proposed but awaiting receipts. A stable leader can
+select the next block while sealing its parent. Requests admitted after
+that selection wait for another block.
 
 The file sets activity and trade direction. An order can rest without
 a fill, including in a recording with only buys. The contract, quantities
@@ -219,7 +357,20 @@ first order in each market reserves gas for a new position. For
 transfers every replica checks the senders' and recipients' balances
 after accounting for value and fees.
 
-Use the last replica's application of the final opening as the start
-and the last replica's application of the final row as the end. Include
-initial admission, empty blocks and the time to drain the window.
-`complete` reports the number of distinct senders after opening.
+Synchronize the validator clocks. Find the block containing the last
+wallet opening and use the earliest `finalized_us` for that block across
+all replicas. Stop at the latest `complete` log timestamp. This includes
+initial admission, empty blocks, the last wallet's outstanding requests
+and every replica's checks.
+
+```text
+                 last opening                 final checks
+replica A             |--- recorded calls ---------|
+replica B                 |--- recorded calls -----------|
+                      |<---------- elapsed ------------->|
+transactions per second = input rows / elapsed seconds
+```
+
+Count each input row once. Check that every replica reports the same
+block hashes and state roots, and that `complete.active` matches the
+number of wallets.

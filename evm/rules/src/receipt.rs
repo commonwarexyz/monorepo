@@ -4,11 +4,10 @@ use alloy_consensus::{Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom};
 use alloy_primitives::{B256, Bloom, Log, keccak256, logs_bloom};
 use alloy_rlp::Encodable as _;
 
-/// Canonical EIP-658 transaction receipt supporting standard Ethereum types (`0x00..=0x04`)
-/// as well as native AA / post-quantum type `0x7a`.
+/// EIP-658 receipt for the original transaction type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalReceipt {
-    /// EIP-2718 transaction type byte (`0x00`..=`0x04`, or `0x7a`).
+    /// EIP-2718 type byte, including `0x7a` for native accounts.
     pub tx_type: u8,
     /// Execution status (`true` = success, `false` = reverted/halted).
     pub status: bool,
