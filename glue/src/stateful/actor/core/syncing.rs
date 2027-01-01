@@ -272,12 +272,9 @@ where
         // Serving must not wait for the next finalization, so the synced state
         // alone publishes first.
         let context = self.context.as_present();
-        if until_stopped(context, processor.publish_snapshot())
-            .await
-            .is_none()
-        {
+        let Some(Ok(())) = until_stopped(context, processor.publish_snapshot()).await else {
             return;
-        }
+        };
 
         let mut pending_acknowledgements = Vec::new();
 
@@ -314,7 +311,7 @@ where
         // Acknowledge applied handoffs only after one barrier makes the whole applied suffix
         // durable.
         if !pending_acknowledgements.is_empty() {
-            let Some(barrier) = until_stopped(context, processor.start_sync()).await else {
+            let Some(Ok(barrier)) = until_stopped(context, processor.start_sync()).await else {
                 return;
             };
             let Some(true) = until_stopped(context, barrier.durable()).await else {
@@ -431,7 +428,8 @@ mod tests {
         tests::{
             fixtures::{self, MarshalFixture},
             mocks::{
-                FlushControl, TestApp, TestBlock, TestDb, TestScheme, TestVariant, anchor, digested,
+                DbCall, FlushControl, TestApp, TestBlock, TestDb, TestScheme, TestVariant, anchor,
+                digested,
             },
         },
     };
@@ -881,19 +879,33 @@ mod tests {
         });
     }
 
+    enum HandoffStop {
+        Read,
+        Database(DbCall),
+        Flush,
+    }
+
     #[rstest::rstest]
-    #[case::read(true)]
-    #[case::flush(false)]
-    fn interrupted_handoff_cancels_ack_and_keeps_sync_incomplete(#[case] read: bool) {
+    #[case::read(HandoffStop::Read)]
+    #[case::snapshot(HandoffStop::Database(DbCall::Snapshot))]
+    #[case::apply(HandoffStop::Database(DbCall::Apply))]
+    #[case::finalize(HandoffStop::Database(DbCall::Finalize))]
+    #[case::flush(HandoffStop::Flush)]
+    fn interrupted_handoff_cancels_ack_and_keeps_sync_incomplete(#[case] stop: HandoffStop) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-            // Interrupt reconstruction or the barrier that would make the handoff durable.
+            // Interrupt one step from snapshot capture through the durability wait.
             let mut harness = TestHarness::new(context.child("harness")).await;
-            let database = if read {
-                harness.syncing.application =
-                    TestApp::default().with_process_hook(|| Err(ExecutionError::Closed));
-                TestDb::default()
-            } else {
-                TestDb::with_sync(Handle::ready(Err(RuntimeError::Aborted)))
+            let database = match stop {
+                HandoffStop::Read => {
+                    harness.syncing.application =
+                        TestApp::default().with_process_hook(|| Err(ExecutionError::Closed));
+                    TestDb::default()
+                }
+                HandoffStop::Database(call) => {
+                    TestDb::fail_next(call, RuntimeError::Closed);
+                    TestDb::default()
+                }
+                HandoffStop::Flush => TestDb::with_sync(Handle::ready(Err(RuntimeError::Aborted))),
             };
             let artifact = artifact(anchor(7, 9), database);
 

@@ -2,7 +2,10 @@
 //! mutations, and cloneable [`Reader`]s hand out short read guards, one per
 //! storage call. [`Reader`] documents the lock rules.
 
-use commonware_utils::sync::{AsyncRwLock, AsyncRwLockWriteGuard, OwnedAsyncRwLockReadGuard};
+use commonware_utils::{
+    futures::{Threaded, rebind},
+    sync::{AsyncRwLock, AsyncRwLockWriteGuard, OwnedAsyncRwLockReadGuard},
+};
 use std::{
     future::Future,
     marker::PhantomData,
@@ -53,21 +56,25 @@ impl<T> Writer<T> {
         }
     }
 
-    /// Wait for exclusive access and run one mutation. Cancelling the mutation drops the writer, so
-    /// queued and future reads return [`Closed`].
-    pub async fn mutate<F, Fut, R>(self, mutation: F) -> (Self, R)
+    /// Runs a mutation under exclusive access and returns the writer and any extra
+    /// outputs (see [`Threaded`]). Failure or cancellation closes the cell to queued
+    /// and future reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns the mutation's error without restoring the cell.
+    pub async fn mutate<Out, Fut, E>(
+        self,
+        mutation: impl FnOnce(T) -> Fut,
+    ) -> Result<(Self, Out::Rest), E>
     where
-        F: FnOnce(T) -> Fut,
-        Fut: Future<Output = (T, R)>,
+        Out: Threaded<T>,
+        Fut: Future<Output = Result<Out, E>>,
     {
         let mut slot = self.write().await;
-        let db = slot
-            .take()
-            .expect("the writer must find its database in the cell");
-        let (db, result) = mutation(db).await;
-        *slot = Some(db);
+        let result = rebind(&mut slot, mutation).await?;
         drop(slot);
-        (self, result)
+        Ok((self, result))
     }
 
     /// Wait for exclusive access to the cell, recording lock-wait time.
@@ -191,10 +198,7 @@ pub(crate) mod tests {
 
     /// Polls `mutation` until it waits for the write lock behind a granted guard. A waiting
     /// mutation holds every free read permit, so a new read can no longer be granted.
-    async fn queue_mutation<T>(
-        slot: &Weak<Slot<T>>,
-        mut mutation: Pin<&mut impl Future<Output = (Writer<T>, ())>>,
-    ) {
+    async fn queue_mutation<T>(slot: &Weak<Slot<T>>, mut mutation: Pin<&mut impl Future>) {
         loop {
             assert!(
                 futures::poll!(mutation.as_mut()).is_pending(),
@@ -210,6 +214,26 @@ pub(crate) mod tests {
             }
             commonware_runtime::reschedule().await;
         }
+    }
+
+    #[test]
+    fn failed_mutation_closes_waiting_and_future_reads() {
+        deterministic::Runner::default().start(|_context| async move {
+            // A reader queues while the mutation owns the database.
+            let (writer, reader) = split(0u64);
+            let (release, failure) = oneshot::channel();
+            let mut mutation =
+                Box::pin(writer.mutate(|_| async move { Err::<u64, _>(failure.await.unwrap()) }));
+            assert!(futures::poll!(&mut mutation).is_pending());
+            let mut queued = Box::pin(reader.read());
+            assert!(futures::poll!(&mut queued).is_pending());
+
+            // Only the owner receives the cause. No reader can borrow the failed instance.
+            release.send("write failed").unwrap();
+            assert_eq!(mutation.await.err(), Some("write failed"));
+            assert_eq!(queued.await.err(), Some(Closed));
+            assert_eq!(reader.read().await.err(), Some(Closed));
+        });
     }
 
     /// Reads that arrive while a mutation waits queue behind it, so the mutation runs once the
@@ -238,7 +262,7 @@ pub(crate) mod tests {
             }
 
             // The mutation waits behind the held guards.
-            let mut mutation = Box::pin(writer.mutate(|db| async move { (db + 1, ()) }));
+            let mut mutation = Box::pin(writer.mutate(|db| future::ok::<_, Closed>(db + 1)));
             queue_mutation(&slot, mutation.as_mut()).await;
 
             // Later readers enter the lock while the mutation waits. A read has no await before
@@ -258,7 +282,7 @@ pub(crate) mod tests {
             for release in releases {
                 release.send(()).expect("worker must hold the guard");
             }
-            let (_writer, ()) = mutation.await;
+            let (_writer, ()) = mutation.await.unwrap();
             for worker in workers {
                 worker.await.expect("worker must release its guard");
             }
@@ -286,9 +310,10 @@ pub(crate) mod tests {
                     .mutate(|db| async move {
                         let _ = acquired_tx.send(());
                         let _ = release.await;
-                        (db + 1, ())
+                        Ok::<_, Closed>(db + 1)
                     })
-                    .await;
+                    .await
+                    .unwrap();
                 writer
             });
 
@@ -375,7 +400,7 @@ pub(crate) mod tests {
             let second = reader.clone();
             let guard = reader.read().await.expect("writer must be live");
 
-            let mut mutation = Box::pin(writer.mutate(|db| async move { (db, ()) }));
+            let mut mutation = Box::pin(writer.mutate(future::ok::<_, Closed>));
             queue_mutation(&slot, mutation.as_mut()).await;
             drop(mutation);
             assert_eq!(
@@ -406,7 +431,7 @@ pub(crate) mod tests {
 
             // A mutation queues behind the guard, and a read queues behind the mutation. A read
             // has no await before the lock queue, so its first poll queues it.
-            let mut mutation = Box::pin(writer.mutate(|db| async move { (db, ()) }));
+            let mut mutation = Box::pin(writer.mutate(future::ok::<_, Closed>));
             queue_mutation(&slot, mutation.as_mut()).await;
             let mut read = Box::pin(second.read());
             assert!(
@@ -463,7 +488,7 @@ pub(crate) mod tests {
             let guard = reader.read().await.expect("writer must be live");
 
             // The mutation waits behind the guard, and a read waits behind the mutation.
-            let mut mutation = Box::pin(writer.mutate(|db| async move { (db, ()) }));
+            let mut mutation = Box::pin(writer.mutate(future::ok::<_, Closed>));
             queue_mutation(&slot, mutation.as_mut()).await;
             let mut read = Box::pin(reader.read());
             assert!(read.as_mut().now_or_never().is_none());
@@ -497,7 +522,7 @@ pub(crate) mod tests {
             let mut mutation = Box::pin(writer.mutate(|db| async move {
                 let _ = started_tx.send(());
                 future::pending::<()>().await;
-                (db, ())
+                Ok::<_, Closed>(db)
             }));
             select! {
                 _ = &mut mutation => panic!("the mutation must park in its closure"),
@@ -530,7 +555,7 @@ pub(crate) mod tests {
             let mut mutation = Box::pin(writer.mutate(|db| async move {
                 let _ = started_tx.send(());
                 future::pending::<()>().await;
-                (db, ())
+                Ok::<_, Closed>(db)
             }));
             select! {
                 _ = &mut mutation => panic!("the mutation must park in its closure"),

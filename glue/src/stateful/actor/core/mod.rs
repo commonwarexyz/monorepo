@@ -350,12 +350,11 @@ where
 
         // The recovered state alone must publish before the loop starts, so
         // serving begins before the next finalization.
-        if until_stopped(self.context.as_present(), processor.publish_snapshot())
-            .await
-            .is_none()
-        {
+        let Some(Ok(())) =
+            until_stopped(self.context.as_present(), processor.publish_snapshot()).await
+        else {
             return;
-        }
+        };
         Processing {
             context: self.context,
             mailbox: self.mailbox,
@@ -378,7 +377,7 @@ mod tests {
         db::{Publisher, StateSyncDb, SyncEngineConfig},
         tests::{
             fixtures,
-            mocks::{TestApp, TestBlock, TestDb, digested},
+            mocks::{DbCall, TestApp, TestBlock, TestDb, digested},
         },
     };
     use commonware_consensus::{
@@ -392,7 +391,8 @@ mod tests {
     use commonware_macros::select;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Clock, Handle, Runner as _, Supervisor as _, deterministic, reschedule,
+        Clock, Error as RuntimeError, Handle, Metrics as _, Runner as _, Supervisor as _,
+        deterministic, reschedule, telemetry::metrics::has_metric_value,
     };
     use commonware_utils::{
         Acknowledgement as _, NZU64, NZUsize,
@@ -520,8 +520,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn startup_serves_recovered_state_before_any_block() {
+    #[rstest::rstest]
+    #[case::ready(None)]
+    #[case::closed(Some(RuntimeError::Closed))]
+    #[case::aborted(Some(RuntimeError::Aborted))]
+    #[should_panic(expected = "injected database open failure")]
+    #[case::failed(Some(std::io::Error::other("injected database open failure").into()))]
+    fn startup_serves_recovered_state_before_any_block(#[case] fault: Option<RuntimeError>) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             let mut signing_context = context.child("signing");
             let fixture = scheme_mocks::fixture(&mut signing_context, b"startup-serve", 1);
@@ -564,6 +569,14 @@ mod tests {
                     strategy: Sequential,
                 },
             );
+
+            // An interrupted open cannot publish a snapshot.
+            if let Some(error) = fault {
+                TestDb::fail_next(DbCall::Init, error);
+                stateful.start().await.unwrap();
+                assert!(has_metric_value(&context.encode(), "publications_total", 0));
+                return;
+            }
             let handle = stateful.start();
 
             // No block is ever reported, so the recovered state alone must

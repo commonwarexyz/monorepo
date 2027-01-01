@@ -40,6 +40,7 @@ use commonware_runtime::{
 };
 use commonware_utils::{
     Array, Widen,
+    futures::rebind,
     sync::{Mutex, Notify},
 };
 use futures::{
@@ -66,8 +67,6 @@ type PendingBatches<A, E> = <<A as Application<E>>::Databases as DatabaseSet<E>>
 type Unmerkleized<A, E> = <<A as Application<E>>::Databases as DatabaseSet<E>>::Unmerkleized;
 type Readers<A, E> = <<A as Application<E>>::Databases as DatabaseSet<E>>::Readers;
 
-const DATABASES_LOST: &str =
-    "database set used after an interrupted mutation, which must have stopped the actor";
 type PendingMap<A, E> = BTreeMap<BlockDigest<A, E>, PendingEntry<A, E>>;
 
 /// A waiter can tell a discarded fork from an earlier winner after both leave the cache. Keeping
@@ -358,16 +357,20 @@ impl<T> Prune<T> {
     ///
     /// The caller must ensure a completed database barrier covers `barrier_height` and that no
     /// database barrier is active.
-    async fn run<E, DBs, S, V, N>(self, databases: DBs, marshal: &MarshalMailbox<S, V, N>) -> DBs
+    async fn run<E, DBs, S, V, N>(
+        self,
+        databases: DBs,
+        marshal: &MarshalMailbox<S, V, N>,
+    ) -> Result<DBs, Closed>
     where
         DBs: DatabaseSet<E, SyncTargets = T>,
         S: CertificateVerifier,
         V: MarshalVariant,
         N: Array,
     {
-        let databases = databases.prune(&self.qmdb_target).await;
+        let databases = databases.prune(&self.qmdb_target).await?;
         marshal.prune(self.marshal_height);
-        databases
+        Ok(databases)
     }
 }
 
@@ -553,25 +556,22 @@ where
         self.execution.readers.clone()
     }
 
-    /// Takes the database set for a by-value mutation. Until the caller restores it, the set
-    /// counts as lost.
-    const fn take_databases(&mut self) -> A::Databases {
-        self.databases.take().expect(DATABASES_LOST)
-    }
-
     /// Prunes the databases and marshal to `prune`'s targets (see [`Prune::run`]).
     #[boxed]
     pub(super) async fn prune<S, V, N>(
         &mut self,
         prune: Prune<SyncTargets<A, E>>,
         marshal: &MarshalMailbox<S, V, N>,
-    ) where
+    ) -> Result<(), Closed>
+    where
         S: CertificateVerifier,
         V: MarshalVariant,
         N: Array,
     {
-        let databases = self.take_databases();
-        self.databases = Some(prune.run(databases, marshal).await);
+        rebind(&mut self.databases, |databases| {
+            prune.run(databases, marshal)
+        })
+        .await
     }
 
     /// Returns the current branch anchor.
@@ -582,23 +582,22 @@ where
     /// Capture a snapshot of the database set's applied state and publish it at the branch
     /// anchor's height.
     #[boxed]
-    pub(super) async fn publish_snapshot(&mut self) {
-        let (databases, snapshots) = self.take_databases().snapshot().await;
-        self.databases = Some(databases);
+    pub(super) async fn publish_snapshot(&mut self) -> Result<(), Closed> {
+        let snapshots = rebind(&mut self.databases, DatabaseSet::snapshot).await?;
         self.publisher
             .publish(self.execution.branch_anchor().height, snapshots);
+        Ok(())
     }
 
     /// Capture and publish applied state, and start the barrier that makes it durable.
     ///
     /// The caller must await the previous barrier before starting another.
     #[boxed]
-    pub(super) async fn start_sync(&mut self) -> Barrier {
-        let (databases, snapshots, barrier) = self.take_databases().finalize().await;
-        self.databases = Some(databases);
+    pub(super) async fn start_sync(&mut self) -> Result<Barrier, Closed> {
+        let (snapshots, barrier) = rebind(&mut self.databases, DatabaseSet::finalize).await?;
         self.publisher
             .publish(self.execution.branch_anchor().height, snapshots);
-        barrier
+        Ok(barrier)
     }
 
     #[cfg(test)]
@@ -783,10 +782,9 @@ where
 
         // A request can arrive while one member is still applying the block.
         self.publisher.begin_apply();
-        let databases = self.take_databases().apply(batch).await;
-        self.databases = Some(databases);
+        rebind(&mut self.databases, |databases| databases.apply(batch)).await?;
         let barrier = if start_barrier {
-            Some(self.start_sync().await)
+            Some(self.start_sync().await?)
         } else {
             None
         };
@@ -2196,7 +2194,8 @@ mod tests {
             let databases = <DbSet<deterministic::Context> as DatabaseSet<
                 deterministic::Context,
             >>::init(context.child("databases"), config.clone(), None)
-            .await;
+            .await
+            .unwrap();
             let metrics = StatefulMetrics::new(&context);
             let (publisher, _) = crate::stateful::db::Publisher::new(&context);
             Self {
@@ -2613,7 +2612,8 @@ mod tests {
                 config,
                 None,
             )
-            .await;
+            .await
+            .unwrap();
         });
     }
 

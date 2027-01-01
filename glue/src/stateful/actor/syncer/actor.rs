@@ -248,16 +248,16 @@ mod tests {
             context: deterministic::Context,
             config: Self::Config,
             expected: Option<Self::SyncTargets>,
-        ) -> Self {
+        ) -> Result<Self, Closed> {
             assert_eq!(
                 expected,
                 Some(config),
                 "startup must pass the configured target"
             );
-            Self {
+            Ok(Self {
                 target: config,
                 context,
-            }
+            })
         }
 
         fn initial_sync_targets() -> Self::SyncTargets {
@@ -278,20 +278,20 @@ mod tests {
 
         fn readers(&self) -> Self::Readers {}
 
-        async fn apply(self, _batches: Self::Merkleized) -> Self {
+        async fn apply(self, _batches: Self::Merkleized) -> Result<Self, Closed> {
             unreachable!("WedgeSet only serves the syncer harness")
         }
 
-        async fn finalize(self) -> (Self, Self::Snapshots, Barrier) {
+        async fn finalize(self) -> Result<(Self, Self::Snapshots, Barrier), Closed> {
             unreachable!("WedgeSet only serves the syncer harness")
         }
 
-        async fn snapshot(self) -> (Self, Self::Snapshots) {
+        async fn snapshot(self) -> Result<(Self, Self::Snapshots), Closed> {
             let target = self.target;
-            (self, target)
+            Ok((self, target))
         }
 
-        async fn prune(self, _targets: &Self::SyncTargets) -> Self {
+        async fn prune(self, _targets: &Self::SyncTargets) -> Result<Self, Closed> {
             unreachable!("WedgeSet only serves the syncer harness")
         }
 

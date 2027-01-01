@@ -163,7 +163,8 @@ where
 /// ([`Processed::anchor`](commonware_consensus::simplex::marshal::core::Processed::anchor)), or at
 /// genesis when neither exists.
 ///
-/// Returns `None` if marshal drops the block lookup. A confirmed miss is fatal.
+/// Returns `None` if marshal drops the block lookup or a database open is interrupted.
+/// A confirmed miss is fatal.
 /// A crash can leave databases ahead of the block or at different checkpoints. Each database
 /// discards any suffix past its target and panics if it cannot open at that target.
 pub(crate) async fn open<E, A, V, N>(
@@ -200,7 +201,9 @@ where
 
     // Open every database at the targets of the same block.
     let processed_targets = A::sync_targets(block.inner());
-    let databases = A::Databases::init(context, db_config, Some(processed_targets)).await;
+    let databases = A::Databases::init(context, db_config, Some(processed_targets))
+        .await
+        .ok()?;
     Some(Artifact {
         databases,
         anchor: Anchor::from_block(&block),

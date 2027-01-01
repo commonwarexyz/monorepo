@@ -28,7 +28,8 @@ async fn serial_chain(
         multi_qmdb_config(prefix, CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE)),
         None,
     )
-    .await;
+    .await
+    .unwrap();
     let mut parent = multi_genesis();
     let mut chain = Vec::with_capacity(views.len());
 
@@ -50,8 +51,10 @@ async fn serial_chain(
             .unwrap();
 
         // Persist the checkpoint before the next block can read it.
-        let applied = Box::pin(databases.apply(proposed.merkleized)).await;
-        let (next, _, barrier) = applied.finalize().await;
+        let applied = Box::pin(databases.apply(proposed.merkleized))
+            .await
+            .unwrap();
+        let (next, _, barrier) = applied.finalize().await.unwrap();
         assert!(barrier.durable().await);
         databases = next;
         parent = proposed.block;

@@ -750,7 +750,7 @@ mod tests {
             // Apply makes the parent visible without starting durability.
             let end = merkleized.target().range.end();
             let starts = pending.starts();
-            let db = db.apply(merkleized).await;
+            let db = db.apply(merkleized).await.unwrap();
             assert_eq!(pending.starts(), starts, "apply must not start durability");
             {
                 let guard = reader.read().await.unwrap();
@@ -759,7 +759,7 @@ mod tests {
 
             // The snapshot and the barrier share one write, including the partial page.
             recordings.clear();
-            let (_db, snapshot, barrier) = db.finalize().await;
+            let (_db, snapshot, barrier) = db.finalize().await.unwrap();
             assert_eq!(recordings.snapshot().writes.len(), 1);
             assert!(
                 pending.starts() > pending.completions(),

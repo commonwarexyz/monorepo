@@ -103,9 +103,10 @@
 //! prune. [`Barrier::durable`] panics on deferred sync failure. These failures remain fatal during
 //! shutdown. [`StateSyncSet::sync`] reports state sync failures to its caller.
 //!
-//! Cancelling a mutation drops its [`Writer`]. Queued and future reads through that cell return
-//! [`Closed`].
+//! An interrupted open or mutation returns [`Closed`]. A failed or cancelled mutation
+//! drops its [`Writer`]. Queued and future reads through that cell return [`Closed`].
 
+use super::storage_error;
 use commonware_actor::mailbox::{self, Policy};
 use commonware_consensus::{
     CertifiableBlock, Epochable, Heightable, Roundable, Viewable,
@@ -114,6 +115,7 @@ use commonware_consensus::{
 use commonware_cryptography::{Digest, Digested, Digestible};
 use commonware_macros::select;
 use commonware_runtime::{Error as RuntimeError, Handle, Metrics, Spawner};
+use commonware_storage::Error as StorageError;
 use commonware_utils::{
     NZUsize,
     channel::{fallible::AsyncFallibleExt, mpsc, oneshot, ring},
@@ -221,7 +223,8 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
 
     /// Error returned by [`Self::apply`], [`Self::finalize`], [`Self::snapshot`], and
     /// [`Self::prune`], and carried by [`InitError::Database`] from [`Self::init`].
-    type Error: Debug + Send;
+    /// Report only closed storage and aborted waits as interruptions.
+    type Error: StorageError + Send;
 
     /// Configuration passed to [`Self::init`].
     type Config: Send;
@@ -404,8 +407,9 @@ impl Barrier {
 
 /// A group of [`ManagedDb`] instances executed and committed as one unit.
 ///
-/// Every method treats a database error as fatal and panics. Deferred flush
-/// failures surface later, through [`Barrier`].
+/// An interrupted open or mutation returns [`Closed`] without a usable set. Reopen every
+/// member at the same recovery target. Storage failures panic, including those deferred
+/// until [`Barrier::durable`].
 pub trait DatabaseSet<E>: Send + Sync + Sized + 'static {
     /// One [`ManagedDb::Unmerkleized`] per database in the set.
     type Unmerkleized: Send;
@@ -430,14 +434,18 @@ pub trait DatabaseSet<E>: Send + Sync + Sized + 'static {
 
     /// Opens every database in the set, each at its target in `expected` when supplied.
     ///
+    /// # Errors
+    ///
+    /// Returns [`Closed`] if opening any member is interrupted.
+    ///
     /// # Panics
     ///
-    /// Panics if a database fails to open, including when it does not match its expected target.
+    /// Panics on a storage failure or a mismatch with the expected target.
     fn init(
         context: E,
         config: Self::Config,
         expected: Option<Self::SyncTargets>,
-    ) -> impl Future<Output = Self> + Send;
+    ) -> impl Future<Output = Result<Self, Closed>> + Send;
 
     /// Returns the sync targets of a new, empty set.
     fn initial_sync_targets() -> Self::SyncTargets;
@@ -485,23 +493,28 @@ pub trait DatabaseSet<E>: Send + Sync + Sized + 'static {
     ///
     /// Returns once every database exposes its batch as an independently recoverable checkpoint.
     /// Durability starts separately with [`Self::finalize`].
-    fn apply(self, batches: Self::Merkleized) -> impl Future<Output = Self> + Send;
+    fn apply(self, batches: Self::Merkleized) -> impl Future<Output = Result<Self, Closed>> + Send;
 
     /// Captures the applied state of every member and starts persisting it.
     ///
     /// The snapshots are usable immediately. Await the returned [`Barrier`] before finalizing
     /// again. It covers only the batches applied before this call. Later batches need a new
     /// barrier.
-    fn finalize(self) -> impl Future<Output = (Self, Self::Snapshots, Barrier)> + Send;
+    fn finalize(
+        self,
+    ) -> impl Future<Output = Result<(Self, Self::Snapshots, Barrier), Closed>> + Send;
 
     /// Captures a snapshot of every database's current applied state.
     ///
     /// A snapshot can include state that is not yet durably persisted.
-    fn snapshot(self) -> impl Future<Output = (Self, Self::Snapshots)> + Send;
+    fn snapshot(self) -> impl Future<Output = Result<(Self, Self::Snapshots), Closed>> + Send;
 
     /// Prunes each database to its target in `targets` (see [`ManagedDb::prune`] for the
     /// durability contract).
-    fn prune(self, targets: &Self::SyncTargets) -> impl Future<Output = Self> + Send;
+    fn prune(
+        self,
+        targets: &Self::SyncTargets,
+    ) -> impl Future<Output = Result<Self, Closed>> + Send;
 }
 
 /// The snapshot set a [`DatabaseSet`] captures for publication.
@@ -556,14 +569,15 @@ where
     type Config = T::Config;
     type SyncTargets = T::SyncTarget;
 
-    async fn init(context: E, config: Self::Config, expected: Option<Self::SyncTargets>) -> Self {
-        match T::init(context, config, expected).await {
-            Ok(database) => Self::from(database),
-            Err(err) => panic!(
-                "database initialization must succeed (type {}): {err:?}",
-                core::any::type_name::<T>(),
-            ),
-        }
+    async fn init(
+        context: E,
+        config: Self::Config,
+        expected: Option<Self::SyncTargets>,
+    ) -> Result<Self, Closed> {
+        T::init(context, config, expected)
+            .await
+            .map(Self::from)
+            .map_err(database_error::<T, _>("database init failed", None))
     }
 
     fn initial_sync_targets() -> Self::SyncTargets {
@@ -597,23 +611,23 @@ where
         self.reader().read().await.expect(WRITER_HELD).sync_target()
     }
 
-    async fn apply(self, batches: Self::Merkleized) -> Self {
+    async fn apply(self, batches: Self::Merkleized) -> Result<Self, Closed> {
         apply(self, batches, None).await
     }
 
-    async fn finalize(self) -> (Self, Self::Snapshots, Barrier) {
-        let (member, snapshot, handle) = finalize(self, None).await;
+    async fn finalize(self) -> Result<(Self, Self::Snapshots, Barrier), Closed> {
+        let (member, snapshot, handle) = finalize(self, None).await?;
         let barrier = Barrier {
             syncs: vec![(core::any::type_name::<T>(), None, handle)],
         };
-        (member, snapshot, barrier)
+        Ok((member, snapshot, barrier))
     }
 
-    async fn snapshot(self) -> (Self, Self::Snapshots) {
+    async fn snapshot(self) -> Result<(Self, Self::Snapshots), Closed> {
         snapshot(self, None).await
     }
 
-    async fn prune(self, targets: &Self::SyncTargets) -> Self {
+    async fn prune(self, targets: &Self::SyncTargets) -> Result<Self, Closed> {
         prune(self, targets, None).await
     }
 }
@@ -778,6 +792,12 @@ pub enum InitError<E: Debug, T: Debug> {
         /// The target recovered from storage.
         recovered: T,
     },
+}
+
+impl<E: StorageError, T: Debug> StorageError for InitError<E, T> {
+    fn is_closed_or_aborted(&self) -> bool {
+        matches!(self, Self::Database(error) if error.is_closed_or_aborted())
+    }
 }
 
 /// Validates the requested sync target before returning the database.
@@ -964,25 +984,21 @@ macro_rules! impl_database_set {
             type Config = ($($T::Config,)+);
             type SyncTargets = ($($T::SyncTarget,)+);
 
-            async fn init(context: E, config: Self::Config, expected: Option<Self::SyncTargets>) -> Self {
-                join!($(
+            async fn init(
+                context: E,
+                config: Self::Config,
+                expected: Option<Self::SyncTargets>,
+            ) -> Result<Self, Closed> {
+                futures::try_join!($(
                     async {
-                        Single::new(
-                            concat!("stateful.db.", stringify!($idx)),
-                            $T::init(
-                                context.child(concat!("db_", stringify!($idx))),
-                                config.$idx,
-                                expected.as_ref().map(|targets| targets.$idx.clone()),
-                            )
-                            .await
-                            .expect(concat!(
-                                "database init failed (index ",
-                                stringify!($idx),
-                                ", type ",
-                                stringify!($T),
-                                ")",
-                            )),
+                        let database = $T::init(
+                            context.child(concat!("db_", stringify!($idx))),
+                            config.$idx,
+                            expected.as_ref().map(|targets| targets.$idx.clone()),
                         )
+                        .await
+                        .map_err(database_error::<$T, _>("database init failed", Some($idx)))?;
+                        Ok(Single::new(concat!("stateful.db.", stringify!($idx)), database))
                     },
                 )+)
             }
@@ -1027,39 +1043,39 @@ macro_rules! impl_database_set {
                 )+)
             }
 
-            async fn apply(self, batches: Self::Merkleized) -> Self {
-                join!($(
+            async fn apply(self, batches: Self::Merkleized) -> Result<Self, Closed> {
+                futures::try_join!($(
                     apply(self.$idx, batches.$idx, Some($idx)),
                 )+)
             }
 
-            async fn finalize(self) -> (Self, Self::Snapshots, Barrier) {
+            async fn finalize(self) -> Result<(Self, Self::Snapshots, Barrier), Closed> {
                 // Every database captures at its own durability boundary inside this
                 // call, so the snapshots together describe the set's one applied state.
-                let results = join!($(
+                let results = futures::try_join!($(
                     finalize(self.$idx, Some($idx)),
-                )+);
+                )+)?;
                 let barrier = Barrier {
                     syncs: vec![$(
                         (core::any::type_name::<$T>(), Some($idx), results.$idx.2),
                     )+],
                 };
-                (
+                Ok((
                     ($(results.$idx.0,)+),
                     ($(results.$idx.1,)+),
                     barrier,
-                )
+                ))
             }
 
-            async fn snapshot(self) -> (Self, Self::Snapshots) {
-                let results = join!($(
+            async fn snapshot(self) -> Result<(Self, Self::Snapshots), Closed> {
+                let results = futures::try_join!($(
                     snapshot(self.$idx, Some($idx)),
-                )+);
-                (($(results.$idx.0,)+), ($(results.$idx.1,)+))
+                )+)?;
+                Ok((($(results.$idx.0,)+), ($(results.$idx.1,)+)))
             }
 
-            async fn prune(self, targets: &Self::SyncTargets) -> Self {
-                join!($(
+            async fn prune(self, targets: &Self::SyncTargets) -> Result<Self, Closed> {
+                futures::try_join!($(
                     prune(self.$idx, &targets.$idx, Some($idx)),
                 )+)
             }
@@ -1700,76 +1716,64 @@ impl<D: Digest, T: Clone> CoordinatorState<D, T> {
     }
 }
 
+/// Classify a member's error before combining results from different database types.
+fn database_error<T, E: StorageError>(
+    operation: &'static str,
+    index: Option<usize>,
+) -> impl FnOnce(E) -> Closed {
+    move |error| {
+        let index = index.map_or(String::new(), |i| format!("index {i}, "));
+        storage_error(format_args!(
+            "{operation} ({index}type {})",
+            core::any::type_name::<T>()
+        ))(error)
+    }
+}
+
 #[tracing::instrument(name = "stateful.db.apply", level = "info", skip_all, fields(index = index))]
 async fn apply<E, T: ManagedDb<E>>(
     member: Single<T>,
     batch: T::Merkleized,
     index: Option<usize>,
-) -> Single<T> {
-    // Mutable apply failures are fatal because the batch may already have been
-    // applied to other databases in the same set, leaving partially applied state.
-    let Single { writer } = member;
-    let (writer, ()) = writer
-        .mutate(|database| async move {
-            match database.apply(batch).await {
-                Ok(database) => (database, ()),
-                Err(err) => {
-                    let index = index.map_or(String::new(), |i| format!("index {i}, "));
-                    panic!(
-                        "database apply failed ({index}type {}): {err:?}",
-                        core::any::type_name::<T>(),
-                    );
-                }
-            }
-        })
-        .await;
-    Single { writer }
+) -> Result<Single<T>, Closed> {
+    // Other members may already have applied the batch. An error consumes the whole set.
+    let (writer, ()) = member
+        .writer
+        .mutate(|db| db.apply(batch))
+        .await
+        .map_err(database_error::<T, _>("database apply failed", index))?;
+    Ok(Single { writer })
 }
 
 #[tracing::instrument(name = "stateful.db.snapshot", level = "info", skip_all, fields(index = index))]
 async fn snapshot<E, T: ManagedDb<E>>(
     member: Single<T>,
     index: Option<usize>,
-) -> (Single<T>, T::Snapshot) {
-    let Single { writer } = member;
-    let (writer, snapshot) = writer
-        .mutate(|database| async move {
-            match database.snapshot().await {
-                Ok(result) => result,
-                Err(err) => {
-                    let index = index.map_or(String::new(), |i| format!("index {i}, "));
-                    panic!(
-                        "snapshot capture must succeed ({index}type {}): {err:?}",
-                        core::any::type_name::<T>(),
-                    );
-                }
-            }
-        })
-        .await;
-    (Single { writer }, snapshot)
+) -> Result<(Single<T>, T::Snapshot), Closed> {
+    let (writer, snapshot) = member
+        .writer
+        .mutate(T::snapshot)
+        .await
+        .map_err(database_error::<T, _>(
+            "snapshot capture must succeed",
+            index,
+        ))?;
+    Ok((Single { writer }, snapshot))
 }
+
+type FinalizedMember<E, T> = (Single<T>, <T as ManagedDb<E>>::Snapshot, Handle<()>);
 
 #[tracing::instrument(name = "stateful.db.finalize", level = "info", skip_all, fields(index = index))]
 async fn finalize<E, T: ManagedDb<E>>(
     member: Single<T>,
     index: Option<usize>,
-) -> (Single<T>, T::Snapshot, Handle<()>) {
-    let Single { writer } = member;
-    let (writer, (snapshot, handle)) = writer
-        .mutate(|database| async move {
-            match database.finalize().await {
-                Ok((database, snapshot, handle)) => (database, (snapshot, handle)),
-                Err(err) => {
-                    let index = index.map_or(String::new(), |i| format!("index {i}, "));
-                    panic!(
-                        "database finalize failed ({index}type {}): {err:?}",
-                        core::any::type_name::<T>(),
-                    );
-                }
-            }
-        })
-        .await;
-    (Single { writer }, snapshot, handle)
+) -> Result<FinalizedMember<E, T>, Closed> {
+    let (writer, (snapshot, handle)) = member
+        .writer
+        .mutate(T::finalize)
+        .await
+        .map_err(database_error::<T, _>("database finalize failed", index))?;
+    Ok((Single { writer }, snapshot, handle))
 }
 
 /// Drop the guard once the database has chosen the reads.
@@ -1788,25 +1792,14 @@ async fn prune<E, T: ManagedDb<E>>(
     member: Single<T>,
     target: &T::SyncTarget,
     index: Option<usize>,
-) -> Single<T> {
-    // Prune failures are fatal because pruning may already have discarded part
-    // of the retained history before the error surfaced.
-    let Single { writer } = member;
-    let (writer, ()) = writer
-        .mutate(|database| async move {
-            match database.prune(target).await {
-                Ok(database) => (database, ()),
-                Err(err) => {
-                    let index = index.map_or(String::new(), |i| format!("index {i}, "));
-                    panic!(
-                        "database prune failed ({index}type {}): {err:?}",
-                        core::any::type_name::<T>(),
-                    );
-                }
-            }
-        })
-        .await;
-    Single { writer }
+) -> Result<Single<T>, Closed> {
+    // The database may already have discarded part of its retained history.
+    let (writer, ()) = member
+        .writer
+        .mutate(|db| db.prune(target))
+        .await
+        .map_err(database_error::<T, _>("database prune failed", index))?;
+    Ok(Single { writer })
 }
 
 #[cfg(test)]
@@ -2199,10 +2192,9 @@ mod tests {
 
                 // Batch creation releases the read guard, permitting a sibling to be applied.
                 let (_writer, ()) = writer
-                    .mutate(
-                        |database| async move { (T::apply(database, winner).await.unwrap(), ()) },
-                    )
-                    .await;
+                    .mutate(|database| T::apply(database, winner))
+                    .await
+                    .unwrap();
 
                 let error = match stale.merkleize().await {
                     Err(error) => error,
@@ -2254,8 +2246,8 @@ mod tests {
                     .merkleize()
                     .await
                     .unwrap();
-                let set = DatabaseSet::<Context>::apply(set, winner).await;
-                let _ = DatabaseSet::<Context>::apply(set, loser).await;
+                let set = DatabaseSet::<Context>::apply(set, winner).await.unwrap();
+                let _ = DatabaseSet::<Context>::apply(set, loser).await.unwrap();
             });
         }
 
@@ -2565,9 +2557,6 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct TestApplyError;
-
     struct FailingApplyDb;
 
     struct SlowSyncDb {
@@ -2619,7 +2608,7 @@ mod tests {
 
     impl<E: Send> ManagedDb<E> for FailingApplyDb {
         test_batches!();
-        type Error = TestApplyError;
+        type Error = RuntimeError;
         type Config = ();
         type SyncTarget = ();
         unit_snapshot!();
@@ -2635,7 +2624,7 @@ mod tests {
         }
 
         async fn apply(self, _batch: Self::Merkleized) -> Result<Self, Self::Error> {
-            Err(TestApplyError)
+            Err(RuntimeError::WriteFailed)
         }
 
         fn sync_target(&self) -> Self::SyncTarget {}
@@ -2646,7 +2635,7 @@ mod tests {
 
     impl<E: Send> ManagedDb<E> for RecoverableStartupDb {
         test_batches!();
-        type Error = &'static str;
+        type Error = RuntimeError;
         type Config = (Arc<AtomicU64>, bool);
         type SyncTarget = u64;
         unit_snapshot!();
@@ -2663,13 +2652,13 @@ mod tests {
             let retained = state.load(Ordering::Relaxed);
             let selected = expected.unwrap_or(retained);
             if selected > retained {
-                return Err(InitError::Database("database is behind"));
+                return Err(InitError::Database(
+                    std::io::Error::other("database is behind").into(),
+                ));
             }
             state.store(selected, Ordering::Relaxed);
             if fail {
-                return Err(InitError::Database(
-                    "initialization interrupted after durable repair",
-                ));
+                return Err(InitError::Database(RuntimeError::Aborted));
             }
             Ok(Self(selected))
         }
@@ -2685,17 +2674,17 @@ mod tests {
 
     impl<E: Send> ManagedDb<E> for FailingSnapshotDb {
         test_batches!();
-        type Error = TestApplyError;
+        type Error = RuntimeError;
         type Config = ();
         type SyncTarget = ();
         type Snapshot = ();
 
         async fn finalize(self) -> Result<(Self, Self::Snapshot, Handle<()>), Self::Error> {
-            Err(TestApplyError)
+            Err(RuntimeError::WriteFailed)
         }
 
         async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Err(TestApplyError)
+            Err(RuntimeError::WriteFailed)
         }
 
         fn initial_sync_target() -> Self::SyncTarget {}
@@ -2714,30 +2703,35 @@ mod tests {
     }
 
     #[test]
-    fn tuple_initialization_retries_partial_failure_and_rejects_behind() {
+    fn tuple_initialization_recovers_interrupted_repair_and_rejects_behind() {
         deterministic::Runner::default().start(|context| async move {
             type DbSet = (Single<RecoverableStartupDb>, Single<RecoverableStartupDb>);
             let left = Arc::new(AtomicU64::new(3));
             let right = Arc::new(AtomicU64::new(2));
-            let result = std::panic::AssertUnwindSafe(<DbSet as DatabaseSet<_>>::init(
+
+            // Interrupt the second open after both repairs reached storage.
+            let result = <DbSet as DatabaseSet<_>>::init(
                 context.child("interrupted"),
                 ((left.clone(), false), (right.clone(), true)),
                 Some((1, 1)),
-            ))
-            .catch_unwind()
+            )
             .await;
-            assert!(result.is_err());
+            assert!(matches!(result, Err(Closed)));
             assert_eq!(left.load(Ordering::Relaxed), 1);
             assert_eq!(right.load(Ordering::Relaxed), 1);
+
+            // Reopen at the repaired target before checking a target beyond it.
             let recovered = <DbSet as DatabaseSet<_>>::init(
                 context.child("retry"),
                 ((left.clone(), false), (right.clone(), false)),
                 Some((1, 1)),
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(recovered.0.reader().read().await.unwrap().0, 1);
             assert_eq!(recovered.1.reader().read().await.unwrap().0, 1);
             drop(recovered);
+
             let result = std::panic::AssertUnwindSafe(<DbSet as DatabaseSet<_>>::init(
                 context.child("behind"),
                 ((left, false), (right, false)),
@@ -2753,8 +2747,9 @@ mod tests {
     fn tuple_initialization_validates_ahead_and_aligned_databases() {
         deterministic::Runner::default().start(|context| async move {
             type DbSet = (Single<InitializationDb>, Single<InitializationDb>);
-            let (left, right) =
-                <DbSet as DatabaseSet<_>>::init(context, (2, 1), Some((1, 1))).await;
+            let (left, right) = <DbSet as DatabaseSet<_>>::init(context, (2, 1), Some((1, 1)))
+                .await
+                .unwrap();
             for database in [left, right] {
                 let reader = database.reader();
                 let db = reader.read().await.unwrap();
@@ -2771,7 +2766,9 @@ mod tests {
                 prune_count: prune_count.clone(),
             });
 
-            let _database = DatabaseSet::<deterministic::Context>::prune(database, &()).await;
+            let _database = DatabaseSet::<deterministic::Context>::prune(database, &())
+                .await
+                .unwrap();
 
             assert_eq!(prune_count.load(Ordering::SeqCst), 1);
         });
@@ -3688,7 +3685,7 @@ mod tests {
             );
 
             drop(reader1);
-            let _databases = apply.await;
+            let _databases = apply.await.unwrap();
         });
     }
 
@@ -3724,7 +3721,7 @@ mod tests {
 
             let _ = release1_tx.send(());
             let _ = release2_tx.send(());
-            apply.await;
+            apply.await.unwrap();
         });
     }
 
@@ -3739,7 +3736,8 @@ mod tests {
                 databases,
                 (TestMerkleized, TestMerkleized),
             )
-            .await;
+            .await
+            .unwrap();
         });
     }
 
@@ -3750,7 +3748,9 @@ mod tests {
     fn tuple_snapshot_panic_identifies_failing_database() {
         deterministic::Runner::default().start(|_context| async move {
             let databases = (Single::from(TestDb), Single::from(FailingSnapshotDb));
-            let _ = DatabaseSet::<deterministic::Context>::snapshot(databases).await;
+            let _ = DatabaseSet::<deterministic::Context>::snapshot(databases)
+                .await
+                .unwrap();
         });
     }
 
@@ -3859,7 +3859,9 @@ mod tests {
                 Single::from(GatedDb::with_sync(Handle::from_receiver(r))),
             );
             let (_databases, _, barrier) =
-                DatabaseSet::<deterministic::Context>::finalize(databases).await;
+                DatabaseSet::<deterministic::Context>::finalize(databases)
+                    .await
+                    .unwrap();
 
             // Either database can be the last to persist its changes.
             let (first, last) = if reverse {

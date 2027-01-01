@@ -332,10 +332,10 @@ impl<L: Layout> DatabaseSet<Ctx> for SlowSet<L> {
         context: Ctx,
         (config, slow): Self::Config,
         expected: Option<Self::SyncTargets>,
-    ) -> Self {
+    ) -> Result<Self, Closed> {
         let clock = Arc::new(context.child("slow_set"));
-        let inner = L::Set::init(context, config, expected).await;
-        Self { inner, clock, slow }
+        let inner = L::Set::init(context, config, expected).await?;
+        Ok(Self { inner, clock, slow })
     }
 
     fn initial_sync_targets() -> Self::SyncTargets {
@@ -360,16 +360,16 @@ impl<L: Layout> DatabaseSet<Ctx> for SlowSet<L> {
         self.inner.readers()
     }
 
-    async fn apply(mut self, batches: Self::Merkleized) -> Self {
-        self.inner = self.inner.apply(batches).await;
-        self
+    async fn apply(mut self, batches: Self::Merkleized) -> Result<Self, Closed> {
+        self.inner = self.inner.apply(batches).await?;
+        Ok(self)
     }
 
-    async fn finalize(mut self) -> (Self, Self::Snapshots, Barrier) {
-        let (inner, snapshots, barrier) = self.inner.finalize().await;
+    async fn finalize(mut self) -> Result<(Self, Self::Snapshots, Barrier), Closed> {
+        let (inner, snapshots, barrier) = self.inner.finalize().await?;
         self.inner = inner;
         if self.slow.delay.is_zero() {
-            return (self, snapshots, barrier);
+            return Ok((self, snapshots, barrier));
         }
         let clock = self.clock.clone();
         let delay = self.slow.delay;
@@ -380,18 +380,18 @@ impl<L: Layout> DatabaseSet<Ctx> for SlowSet<L> {
             }
             Ok(())
         });
-        (self, snapshots, Barrier::from_handles::<Self>([slowed]))
+        Ok((self, snapshots, Barrier::from_handles::<Self>([slowed])))
     }
 
-    async fn snapshot(mut self) -> (Self, Self::Snapshots) {
-        let (inner, snapshots) = self.inner.snapshot().await;
+    async fn snapshot(mut self) -> Result<(Self, Self::Snapshots), Closed> {
+        let (inner, snapshots) = self.inner.snapshot().await?;
         self.inner = inner;
-        (self, snapshots)
+        Ok((self, snapshots))
     }
 
-    async fn prune(mut self, targets: &Self::SyncTargets) -> Self {
-        self.inner = self.inner.prune(targets).await;
-        self
+    async fn prune(mut self, targets: &Self::SyncTargets) -> Result<Self, Closed> {
+        self.inner = self.inner.prune(targets).await?;
+        Ok(self)
     }
 
     fn committed_targets(&self) -> impl Future<Output = Self::SyncTargets> + Send {
