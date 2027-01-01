@@ -92,6 +92,7 @@ mod tests {
     /// Maximum epoch so epoch-bound schemes exercise the widest 9-byte varint encoding.
     const EPOCH: Epoch = Epoch::new(u64::MAX);
 
+    /// Erasure coding scheme used by the coding variant tests.
     type RS = ReedSolomon<Sha256Hasher>;
 
     /// Both variants over the coding harness block. Its context names its parent by commitment, so
