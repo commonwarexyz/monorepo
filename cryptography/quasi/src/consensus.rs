@@ -2254,6 +2254,7 @@ mod tests {
     use commonware_utils::{N3f1, TestRng, test_rng};
     use rand_core::Rng as _;
     use rstest::rstest;
+    use std::panic::catch_unwind;
 
     #[derive(Clone, Debug)]
     pub struct TestNs(Vec<u8>);
@@ -3402,10 +3403,10 @@ mod tests {
         type Cert = Certificate<QuasiBlake3Q16, SlotMajor64>;
 
         let empty_signers = Signers::new(4, []).unwrap();
-        assert!(std::panic::catch_unwind(|| Cert::new(empty_signers.clone(), Vec::new())).is_err());
+        assert!(catch_unwind(|| Cert::new(empty_signers.clone(), Vec::new())).is_err());
 
         let one_signer = Signers::new(4, [Participant::new(0)]).unwrap();
-        assert!(std::panic::catch_unwind(|| Cert::new(one_signer, Vec::new())).is_err());
+        assert!(catch_unwind(|| Cert::new(one_signer, Vec::new())).is_err());
 
         // Decoding must also reject an empty signer bitmap.
         let encoded_empty = empty_signers.encode();
