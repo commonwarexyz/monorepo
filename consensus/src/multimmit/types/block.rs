@@ -448,6 +448,12 @@ where
         }
     }
 
+    /// Returns the largest encoding of a block under `codec` whose body encodes to at most `body`
+    /// bytes, or `None` if it overflows.
+    pub fn max_encode_size(codec: CodecConfig, body: usize) -> Option<usize> {
+        TransactionBlockHeader::<H::Digest>::max_encode_size(codec)?.checked_add(body)
+    }
+
     /// Pairs a canonical producer header with its application body.
     pub fn new(
         header: TransactionBlockHeader<H::Digest>,
@@ -1551,6 +1557,34 @@ mod tests {
         assert_eq!(
             TransactionBlock::<Sha256, MockBody>::decode(expected).unwrap(),
             block
+        );
+    }
+
+    #[test]
+    fn transaction_block_bound_covers_every_header_the_epoch_admits() {
+        let native = codec_config();
+        let mut closing = native;
+        closing.successor = true;
+        let context = Context::new(
+            Epoch::new(u64::MAX),
+            ChainId::new(1),
+            Height::new(u64::MAX),
+            digest(b"parent"),
+        )
+        .unwrap();
+        let payment = context.payment(CertificateId::new(digest(b"reference")));
+        for (codec, context) in [(native, context), (closing, payment)] {
+            let body = MockBody(7);
+            let size = body.encode_size();
+            let block = TransactionBlock::<Sha256, _>::from_context(context, body);
+            assert_eq!(
+                TransactionBlock::<Sha256, MockBody>::max_encode_size(codec, size),
+                Some(block.encode().len())
+            );
+        }
+        assert_eq!(
+            TransactionBlock::<Sha256, MockBody>::max_encode_size(native, usize::MAX),
+            None
         );
     }
 

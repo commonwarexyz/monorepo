@@ -1,10 +1,9 @@
 //! Scalar identifiers used by Multimmit.
 
-use super::bounds::{MAX_U64_VARINT_SIZE, checked_sum};
 use crate::{Heightable, multimmit::scheme::Scheme, types::Height};
 use bytes::BufMut;
 use commonware_codec::{
-    Buf, Encode, EncodeSize, Error, FixedSize, Read, ReadExt, Write, varint::UInt,
+    Buf, Encode, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, Write, varint::UInt,
 };
 use commonware_cryptography::{Digest, Hasher, certificate};
 use core::fmt::{self, Display, Formatter};
@@ -46,6 +45,10 @@ macro_rules! impl_numeric_codec {
             fn encode_size(&self) -> usize {
                 UInt(self.0).encode_size()
             }
+        }
+
+        impl MaxEncodeSize for $type {
+            const MAX_ENCODE_SIZE: usize = UInt::<$integer>::MAX_ENCODE_SIZE;
         }
     };
 }
@@ -191,11 +194,6 @@ impl<D: Digest> BlockRef<D> {
     pub const fn digest(&self) -> D {
         self.digest
     }
-
-    /// Returns the largest encoding of a block reference.
-    pub(super) fn max_encode_size() -> Option<usize> {
-        checked_sum(&[5, MAX_U64_VARINT_SIZE, D::SIZE])
-    }
 }
 
 impl<D: Digest> Heightable for BlockRef<D> {
@@ -230,6 +228,10 @@ impl<D: Digest> EncodeSize for BlockRef<D> {
     }
 }
 
+impl<D: Digest> MaxEncodeSize for BlockRef<D> {
+    const MAX_ENCODE_SIZE: usize = ChainId::MAX_ENCODE_SIZE + Height::MAX_ENCODE_SIZE + D::SIZE;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +247,19 @@ mod tests {
             let position = Position::new(value);
             assert_eq!(Position::decode(position.encode()).unwrap(), position);
         }
+    }
+
+    #[test]
+    fn widest_block_reference_meets_its_bound() {
+        let widest = BlockRef::new(
+            ChainId::new(u32::MAX),
+            Height::new(u64::MAX),
+            Sha256::hash(&[b"block"]),
+        );
+        assert_eq!(
+            widest.encode().len(),
+            BlockRef::<Sha256Digest>::MAX_ENCODE_SIZE
+        );
     }
 
     #[test]

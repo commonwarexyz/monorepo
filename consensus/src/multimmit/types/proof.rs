@@ -33,6 +33,15 @@ impl<S: Scheme, D: Digest> ViewProof<S, D> {
         }
     }
 
+    /// Returns the largest encoding of a view proof under `codec`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::multimmit) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
+        Nullification::<S>::max_encode_size(codec)?
+            .max(Vqc::<S, D>::max_encode_size(codec)?)
+            .max(Lqc::<S, D>::max_encode_size(codec)?)
+            .checked_add(1)
+    }
+
     /// Returns the proof carried by `artifact`, or `None` when it is not a view proof.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn from_artifact(artifact: &Artifact<S, D>) -> Option<Self> {

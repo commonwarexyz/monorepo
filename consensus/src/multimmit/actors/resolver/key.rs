@@ -5,8 +5,10 @@ use crate::{
     types::{Height, View},
 };
 use bytes::BufMut;
-use commonware_codec::{Buf, EncodeSize, Error, Read, ReadExt as _, Write};
-use commonware_utils::Span;
+use commonware_codec::{
+    Buf, EncodeSize, Error, FixedSize as _, MaxEncodeSize, Read, ReadExt as _, Write,
+};
+use commonware_utils::{Span, max};
 use core::fmt;
 
 /// One request a peer serves: a view proof, or a chain's DA certificate.
@@ -55,6 +57,15 @@ impl EncodeSize for ResolverKey {
             Self::Certificate { chain, after } => chain.encode_size() + after.encode_size(),
         }
     }
+}
+
+impl MaxEncodeSize for ResolverKey {
+    // A tag and the wider of a view and a chain's height.
+    const MAX_ENCODE_SIZE: usize = u8::SIZE
+        + max(
+            View::MAX_ENCODE_SIZE,
+            ChainId::MAX_ENCODE_SIZE + Height::MAX_ENCODE_SIZE,
+        );
 }
 
 impl Read for ResolverKey {

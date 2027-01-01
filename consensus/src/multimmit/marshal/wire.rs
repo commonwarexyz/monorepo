@@ -18,9 +18,11 @@ use crate::multimmit::types::{
     BlockRef, Body, CertificateId, CodecConfig, Lqc, TipRecord, TransactionBlock,
 };
 use bytes::{BufMut, Bytes};
-use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write};
+use commonware_codec::{
+    Buf, EncodeSize, Error, FixedSize as _, MaxEncodeSize, RangeCfg, Read, ReadExt as _, Write,
+};
 use commonware_cryptography::{Digest, Hasher};
-use commonware_utils::Span;
+use commonware_utils::{Span, max};
 use core::{fmt, num::NonZeroU16};
 use std::sync::Arc;
 
@@ -98,6 +100,15 @@ impl<D: Digest> EncodeSize for Key<D> {
             Self::Lqc { id } => id.encode_size(),
         }
     }
+}
+
+impl<D: Digest> MaxEncodeSize for Key<D> {
+    // A tag and the widest of a block range, a commitment, and a certificate identifier.
+    const MAX_ENCODE_SIZE: usize = u8::SIZE
+        + max(
+            BlockRef::<D>::MAX_ENCODE_SIZE + NonZeroU16::SIZE,
+            max(Option::<D>::MAX_ENCODE_SIZE, CertificateId::<D>::SIZE),
+        );
 }
 
 impl<D: Digest> Read for Key<D> {

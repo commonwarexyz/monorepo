@@ -6,7 +6,9 @@ use super::{
 };
 use crate::{multimmit::scheme::Scheme, types::Height};
 use bytes::BufMut;
-use commonware_codec::{Buf, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write};
+use commonware_codec::{
+    Buf, EncodeSize, Error as CodecError, MaxEncodeSize as _, RangeCfg, Read, ReadExt, Write,
+};
 use commonware_cryptography::{Digest, Hasher};
 
 /// Version byte prefixing every canonical [`ClosingReport`] encoding.
@@ -67,7 +69,7 @@ impl<S: Scheme, D: Digest> ReportBase<S, D> {
     pub(super) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
         checked_sum(&[
             1,
-            BlockRef::<D>::max_encode_size()?.max(DaCertificate::<S, D>::max_encode_size(codec)?),
+            BlockRef::<D>::MAX_ENCODE_SIZE.max(DaCertificate::<S, D>::max_encode_size(codec)?),
         ])
     }
 }
