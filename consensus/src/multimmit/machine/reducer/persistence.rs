@@ -12,19 +12,23 @@ use crate::{
                 BarrierAck, BatchId, Change, Cursor, DomainEvent, DurableEffect, DurableJob,
                 EffectId, PersistDirective, PersistJob, ReplayError, SendRequest, TransitionReason,
             },
+            finality::FinalityUpdate,
             input::{Step, StepError, StepStatus},
             job::{Generation, Issued},
             scheduler::{ProtocolComponent, WorkKey},
             view::ViewTimer,
         },
         scheme::Scheme,
-        types::{Activity, Anchor, Artifact, ArtifactId, BlockRef, DaCertificate},
+        types::{Activity, Artifact, ArtifactId, BlockRef, DaCertificate},
     },
     types::{Round, View},
 };
 use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{Digest, Hasher};
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::Arc,
+};
 
 /// Emitted-but-unacknowledged barriers allowed before ordinary batches stop entering the
 /// journal pipeline. The journal must flush by this limit to release the core's capacity.
@@ -795,15 +799,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             // and the certificates a V-QC or L-QC carries are admitted like any observed
             // certificate.
             match artifact.as_ref() {
-                Artifact::LeaderBlock(block) => {
-                    let anchors = block.block().proposals().iter().filter_map(|proposal| {
-                        match proposal.anchor() {
-                            Anchor::Certificate(certificate) => Some(certificate.clone()),
-                            Anchor::Tip(_) => None,
-                        }
-                    });
-                    self.chain.da.install_anchors::<H>(anchors)?;
-                }
+                Artifact::LeaderBlock(block) => self.chain.install_anchors::<H>(block.block())?,
                 Artifact::Vqc(certificate) => self.carry_certificates(certificate.leader()),
                 Artifact::Lqc(certificate) => self.carry_certificates(certificate.leader()),
                 _ => {}
@@ -821,12 +817,23 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
 
         // Recovery never reports, so a restarted engine reports once more the history of the
-        // leaders its retained state still proves.
+        // leaders its retained state still proves, and the L-QCs it retains. A producer's next
+        // payment names the signing-floor L-QC, and the first report of it may have reached no
+        // Marshal.
         self.report_finality_histories();
         let histories = self.views.take_histories();
-        let placed = self.place_facts(&histories, &[]);
+        let mut certified = self.finality.drain_updates();
+        let mut seen = BTreeSet::new();
+        certified.retain(|update| {
+            matches!(update, FinalityUpdate::Certified(_, proof) if seen.insert(proof.id()))
+        });
+        let placed = self.place_facts(&histories, &certified);
         activities.extend(histories.into_iter().map(history_accepted));
         activities.extend(placed);
+        activities.extend(certified.into_iter().filter_map(|update| match update {
+            FinalityUpdate::Certified(fact, proof) => Some(Activity::Proven { proof, fact }),
+            _ => None,
+        }));
         let _ = self.placement.take_halts();
         Ok(activities)
     }

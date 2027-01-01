@@ -272,6 +272,9 @@ pub(crate) struct DurableState<S: Scheme, D: Digest> {
     /// Whether this state belongs only to successor-epoch opening consensus, before predecessor
     /// adoption and before any data-plane activity.
     pub(in crate::multimmit::machine) opening_only: bool,
+    /// Whether a generation started after the epoch adopted its predecessor. From then on a V-QC
+    /// on another predecessor still exits its view but is never the proposal anchor.
+    pub(in crate::multimmit::machine) adopted: bool,
     /// Durable current-epoch ordinary choices above the safe ordered floor.
     pub(in crate::multimmit::machine) carry: OrdinaryCarry<S, D>,
 }
@@ -303,6 +306,7 @@ impl<S: Scheme, D: Digest> DurableState<S, D> {
             forwarded_nullifications: BTreeMap::new(),
             nullified_exits: BTreeSet::new(),
             opening_only,
+            adopted: false,
             carry: OrdinaryCarry::default(),
         }
     }
@@ -466,7 +470,10 @@ impl<S: Scheme, D: Digest> DurableState<S, D> {
         self.certified_tips.get(chain.index()).map(BlockRef::height)
     }
 
-    /// Returns the view of the durable proposal anchor, or zero before any anchor is installed.
+    /// Returns the view of the recorded proposal anchor, or zero before any anchor is installed.
+    ///
+    /// The machine measures against `usable_proposal_anchor_view`, which leaves out a V-QC on a
+    /// losing candidate.
     pub(crate) fn proposal_anchor_view(&self) -> View {
         match self.proposal_anchor.as_deref() {
             Some(Artifact::Vqc(anchor)) => anchor.view(),

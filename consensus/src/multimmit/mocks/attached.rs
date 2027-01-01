@@ -55,7 +55,7 @@ impl commonware_p2p::Blocker for RecordingBlocker {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 type VerifyPayload = dyn Fn(Context<Sha256Digest>, Sha256Digest) -> futures::future::BoxFuture<'static, bool>
     + Send
     + Sync;
@@ -75,7 +75,7 @@ pub struct MockApplicationLog {
     pub builds: Vec<(Context<Sha256Digest>, Sha256Digest)>,
     /// Optional application-specific custody check that decides an otherwise accepted
     /// verification.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzz"))]
     pub(crate) validate: Option<Arc<VerifyPayload>>,
     /// Context and commitment supplied to payload verification.
     pub verifications: Vec<(Context<Sha256Digest>, Sha256Digest)>,
@@ -451,7 +451,7 @@ impl Automaton for MockApplication {
         async move {
             let (sender, receiver) = oneshot::channel();
             log.lock().verifications.push((context, payload));
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fuzz"))]
             let result = {
                 let validate = log.lock().validate.clone();
                 match (result, validate) {

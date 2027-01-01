@@ -20,8 +20,8 @@ use crate::{
         config::{EpochState, Profile, ProposalPolicy, Role},
         scheme::Scheme,
         types::{
-            Artifact, ArtifactId, BlockRef, ChainId, ChainLimits, CodecConfig, Context,
-            DaCertificate, PathLimits, SignedTransactionBlock,
+            Anchor, Artifact, ArtifactId, BlockRef, ChainId, ChainLimits, CodecConfig, Context,
+            DaCertificate, LeaderBlock, PathLimits, SignedTransactionBlock,
         },
     },
     types::{Epoch, Height, Participant, View},
@@ -95,7 +95,8 @@ pub(crate) struct ChainState<S: Scheme, D: Digest> {
     /// The highest held certificate height each chain had above its placed tip at the last view
     /// entry. [`Self::unplaced_certificates`] reads and updates it.
     unplaced: Vec<Option<Height>>,
-    /// Whether any chain is certified-only, so [`Self::unplaced_certificates`] has work to do.
+    /// Whether any chain is certified-only and DA work has started, so
+    /// [`Self::unplaced_certificates`] has work to do.
     forwards: bool,
     /// Whether any chain's placement implies a certificate (`d = 0` and `e = 0`), so that
     /// certificates may need to be recovered from peers.
@@ -141,11 +142,12 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             da_quorum: config.da_quorum(),
             limits: profile.protocol().chain_limits().clone(),
             unplaced: vec![None; genesis.len()],
-            forwards: profile
-                .protocol()
-                .chain_limits()
-                .iter()
-                .any(PathLimits::certified_only),
+            forwards: !profile.protocol().opening()
+                && profile
+                    .protocol()
+                    .chain_limits()
+                    .iter()
+                    .any(PathLimits::certified_only),
             implies_certificates: profile
                 .protocol()
                 .chain_limits()
@@ -203,9 +205,31 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         u64::from(limits.pipeline_window())
     }
 
-    /// Returns whether any chain is certified-only, so its certificates may need forwarding.
+    /// Returns whether any chain is certified-only, so its certificates may need forwarding. An
+    /// opening epoch forwards none.
     pub(crate) const fn forwards_certificates(&self) -> bool {
         self.forwards
+    }
+
+    /// Installs the producer-chain certificates the verified `leader` anchors at.
+    ///
+    /// An opening epoch installs none. DA work starts with adoption, and until then the DA state
+    /// stands at the preferred candidate's tips, which the chains the committee certifies can
+    /// contradict.
+    pub(crate) fn install_anchors<H: Hasher<Digest = D>>(
+        &mut self,
+        leader: &LeaderBlock<S, D>,
+    ) -> Result<(), ChainError> {
+        if matches!(self.epoch_state, EpochState::Opening(_)) {
+            return Ok(());
+        }
+        self.da
+            .install_anchors::<H>(leader.proposals().iter().filter_map(|proposal| {
+                match proposal.anchor() {
+                    Anchor::Certificate(certificate) => Some(certificate.clone()),
+                    Anchor::Tip(_) => None,
+                }
+            }))
     }
 
     /// Returns the certificates to forward to an upcoming leader at a view entry, given each
