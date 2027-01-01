@@ -89,6 +89,9 @@ mod tests {
     /// Signing namespace for the certificates these tests assemble.
     const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MARSHAL_LIMITS";
 
+    /// Maximum epoch so epoch-bound schemes exercise the widest 9-byte varint encoding.
+    const EPOCH: Epoch = Epoch::new(u64::MAX);
+
     type RS = ReedSolomon<Sha256Hasher>;
 
     /// Both variants over the coding harness block. Its context names its parent by commitment, so
@@ -106,12 +109,10 @@ mod tests {
     type QuasiSugar =
         quasi::Sugar<SugarBlake3S2W1024Compact, TreeLayout<4, 0>, QuasiBlake3Q16, TreeLayout<8, 0>>;
 
-    /// Checks backfill bounds and encodings across `rounds` for application blocks of at most
-    /// `application` bytes.
-    fn check_encoding_rounds<V: Variant, S: Scheme<V::Commitment>>(
+    /// Checks backfill bounds and encodings for application blocks of at most `application` bytes.
+    fn check_encoding<V: Variant, S: Scheme<V::Commitment>>(
         fixture: Fixture<S>,
         application: usize,
-        rounds: &[(Epoch, u64)],
     ) {
         let schemes = fixture.schemes;
         let participants = u32::try_from(schemes.len()).unwrap();
@@ -146,40 +147,27 @@ mod tests {
         }
         assert!(block + MAX_RESPONSE_OVERHEAD <= backfill);
 
-        // Sign each round's Notarize and Finalize once per validator so stateful schemes cover
-        // both roles at quorum and full committee size without reusing a slot.
-        for &(epoch, view) in rounds {
+        // Views cover the one-byte varint boundary and the largest view. Signing Notarize and
+        // Finalize once per view lets stateful and epoch-bound schemes exercise both roles
+        // (one-time on view 1, fallback on later views) at quorum and full committee size.
+        let sign = |subject: Subject<'_, V::Commitment>| -> Vec<_> {
+            schemes
+                .iter()
+                .map(|scheme| scheme.sign_after::<V::Commitment>(subject, 0).unwrap())
+                .collect()
+        };
+        for view in [1, 127, 128, u64::MAX] {
             let proposal = Proposal::new(
-                Round::new(epoch, View::new(view)),
+                Round::new(EPOCH, View::new(view)),
                 View::new(view - 1),
                 V::Commitment::random(test_rng()),
             );
-            let notarize_votes: Vec<_> = schemes
-                .iter()
-                .map(|scheme| {
-                    scheme
-                        .sign_after::<V::Commitment>(
-                            Subject::Notarize {
-                                proposal: &proposal,
-                            },
-                            0,
-                        )
-                        .unwrap()
-                })
-                .collect();
-            let finalize_votes: Vec<_> = schemes
-                .iter()
-                .map(|scheme| {
-                    scheme
-                        .sign_after::<V::Commitment>(
-                            Subject::Finalize {
-                                proposal: &proposal,
-                            },
-                            0,
-                        )
-                        .unwrap()
-                })
-                .collect();
+            let notarize_votes = sign(Subject::Notarize {
+                proposal: &proposal,
+            });
+            let finalize_votes = sign(Subject::Finalize {
+                proposal: &proposal,
+            });
 
             // Certificates from a quorum or every signer fit `max_certificate_size` and decode. A
             // notarized response adds the backfill block to a notarization and a finalized
@@ -222,24 +210,6 @@ mod tests {
                 assert!(finalized <= backfill);
             }
         }
-    }
-
-    /// Checks backfill bounds and encodings for application blocks of at most `application` bytes.
-    fn check_encoding<V: Variant, S: Scheme<V::Commitment>>(
-        fixture: Fixture<S>,
-        application: usize,
-    ) {
-        // Views cover the one-byte varint boundary and the largest view.
-        check_encoding_rounds::<V, S>(
-            fixture,
-            application,
-            &[
-                (Epoch::new(1), 1),
-                (Epoch::new(127), 127),
-                (Epoch::new(128), 128),
-                (Epoch::new(u64::MAX), u64::MAX),
-            ],
-        );
     }
 
     #[test]
@@ -294,6 +264,33 @@ mod tests {
         );
         check_encoding::<StandardVariant, _>(
             wots_c::fixture::<WotsCBlake3W16, TreeLayout<1, 8>, _>(&mut rng, NAMESPACE, 4),
+            0,
+        );
+
+        // Epoch-bound fallback schemes use one-time keys on view 1 and stateless fallback keys on
+        // views 127, 128, and u64::MAX. Partial registrations (2 of 4 per role, quorum = 3)
+        // produce both HybridNotarize and HybridDecision certificates.
+        check_encoding::<StandardVariant, _>(
+            wots_c::fallback::fixture::<WotsCBlake3W16, TreeLayout<2, 2>, PrivateKey, _>(
+                &mut rng,
+                NAMESPACE,
+                EPOCH,
+                wots_c::fallback::Policy::Assigned,
+                4,
+                4,
+            ),
+            0,
+        );
+        check_encoding::<StandardVariant, _>(
+            quasi::fixture::<QuasiWots, PrivateKey, _>(&mut rng, NAMESPACE, EPOCH, 4, 4, 4),
+            0,
+        );
+        check_encoding::<StandardVariant, _>(
+            quasi::fixture::<QuasiSugar, PrivateKey, _>(&mut rng, NAMESPACE, EPOCH, 5, 5, 5),
+            0,
+        );
+        check_encoding::<StandardVariant, _>(
+            quasi::fixture::<QuasiWots, PrivateKey, _>(&mut rng, NAMESPACE, EPOCH, 4, 2, 2),
             0,
         );
         check_encoding::<StandardVariant, _>(
@@ -459,50 +456,6 @@ mod tests {
             assert_eq!(buffer, expected);
             assert_eq!(widest.1, n);
         }
-    }
-
-    /// Checks that certificates from the WOTS+C fallback scheme and the QUASI suites, including
-    /// hybrid ones, fit their declared bounds.
-    #[test]
-    fn epoch_bound_fallback_certificate_overhead() {
-        let mut rng = test_rng();
-        let epoch = Epoch::new(7);
-
-        // View 1 uses one-time keys. Views 5 and 20 are past the 4-view layouts and use fallback
-        // keys.
-        let rounds = [(epoch, 1), (epoch, 5), (epoch, 20)];
-
-        // Every validator registers one-time roots and a fallback key.
-        check_encoding_rounds::<StandardVariant, _>(
-            wots_c::fallback::fixture::<WotsCBlake3W16, TreeLayout<2, 2>, PrivateKey, _>(
-                &mut rng,
-                NAMESPACE,
-                epoch,
-                wots_c::fallback::Policy::Assigned,
-                4,
-                4,
-            ),
-            0,
-            &rounds,
-        );
-        check_encoding_rounds::<StandardVariant, _>(
-            quasi::fixture::<QuasiWots, PrivateKey, _>(&mut rng, NAMESPACE, epoch, 4, 4, 4),
-            0,
-            &rounds,
-        );
-        check_encoding_rounds::<StandardVariant, _>(
-            quasi::fixture::<QuasiSugar, PrivateKey, _>(&mut rng, NAMESPACE, epoch, 5, 5, 5),
-            0,
-            &rounds,
-        );
-
-        // Partial registrations (2 of 4 per role, quorum = 3) produce both HybridNotarize and
-        // HybridDecision certificates.
-        check_encoding_rounds::<StandardVariant, _>(
-            quasi::fixture::<QuasiWots, PrivateKey, _>(&mut rng, NAMESPACE, epoch, 4, 2, 2),
-            0,
-            &rounds,
-        );
     }
 
     #[test]
