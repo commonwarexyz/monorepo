@@ -3,7 +3,7 @@
 use super::fixtures::{
     Harness, TEST_RESOURCES, TestMachine, attestation, digest, drive_unanimous_votes,
     durable_effect, genesis_tip_history, leader, leader_artifact, lqc, no_vote, observe,
-    start_profile, symbolic_da_certificate, view_vote, vqc,
+    start_profile, symbolic_da_certificate, symbolic_nullification, view_vote, vqc, vqc_variant,
 };
 use crate::{
     Epochable as _, Viewable as _,
@@ -12,7 +12,10 @@ use crate::{
         machine::{
             capability::{Capability, CryptoJob, ResolverCommand},
             durability::{Change, DurableEffect, PersistDirective, SignRequest},
-            finality::{FinalityError, FinalityOutput, FinalityState, LqcAggregateCompletion},
+            finality::{
+                FinalityError, FinalityOutput, FinalityState, FinalityUpdate,
+                LqcAggregateCompletion,
+            },
             input::{CryptoCompletion, Input, ObservationStatus, Step, StepError, StepStatus},
             job::Generation,
             scheduler::WorkKey,
@@ -1386,6 +1389,262 @@ fn retiring_pending_finality_claim_releases_later_certificate() {
             && *observation == later_observation
             && certificate.as_ref() == later.as_ref()
     ));
+}
+
+#[test]
+fn retiring_view_emits_already_validated_parked_lqc() {
+    let profile = Harness::observer().participants(6).profile();
+    let (machine, _) = start_profile(profile.clone());
+
+    // Case 1: same-view pending blocker and a later unretired L-QC for the same owner.
+    let mut finality = FinalityState::new(&profile);
+    let view1_leader = leader(&machine, 1);
+    let view7_leader = leader(&machine, 7);
+    let owner = profile.protocol().leader(View::new(1));
+    assert_eq!(owner, profile.protocol().leader(View::new(7)));
+
+    let pending_block = Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
+        view1_leader.clone(),
+        attestation(owner.get()),
+    )));
+    let lqc1_votes = (0..5)
+        .map(|signer| view_vote(&machine, &view1_leader, signer))
+        .collect::<Vec<_>>();
+    let lqc1 = Arc::new(Artifact::Lqc(lqc(&machine, view1_leader, &lqc1_votes)));
+    let lqc7_votes = (0..5)
+        .map(|signer| view_vote(&machine, &view7_leader, signer))
+        .collect::<Vec<_>>();
+    let lqc7 = Arc::new(Artifact::Lqc(lqc(&machine, view7_leader, &lqc7_votes)));
+
+    let pending_id = pending_block.id::<Sha256>();
+    let lqc1_id = lqc1.id::<Sha256>();
+    let lqc7_id = lqc7.id::<Sha256>();
+    let obs_pending = Observation::new(1, 0);
+    let obs_lqc1 = Observation::new(2, 0);
+    let obs_lqc7 = Observation::new(3, 0);
+    for (id, obs, art) in [
+        (pending_id, obs_pending, Arc::clone(&pending_block)),
+        (lqc1_id, obs_lqc1, Arc::clone(&lqc1)),
+        (lqc7_id, obs_lqc7, Arc::clone(&lqc7)),
+    ] {
+        finality
+            .claim_finality::<Sha256>(id, obs, art, &profile)
+            .unwrap();
+    }
+
+    // Both L-QCs verify while the earlier proposal claim is still pending.
+    assert!(
+        finality
+            .validate_finality_claim::<Sha256>(lqc1_id, obs_lqc1, &lqc1, &profile, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        finality
+            .validate_finality_claim::<Sha256>(lqc7_id, obs_lqc7, &lqc7, &profile, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(finality.drain_updates().is_empty());
+
+    // Retiring view 1 must emit the already-validated retired L-QC before draining view 7.
+    let released = finality
+        .retire_through::<Sha256>(&profile, View::new(1))
+        .unwrap();
+    assert_eq!(released.len(), 2);
+    assert_eq!(released[0].certificate.id::<Sha256>(), lqc1_id);
+    assert_eq!(released[0].observation, obs_lqc1);
+    assert_eq!(released[1].certificate.id::<Sha256>(), lqc7_id);
+    assert_eq!(released[1].observation, obs_lqc7);
+
+    let updates = finality.drain_updates();
+    assert!(updates.iter().any(|update| matches!(
+        update,
+        FinalityUpdate::Certified(fact, _) if fact.id() == FinalityId::Lqc(lqc1_id.certificate())
+    )));
+
+    // Case 2: future-view pending blocker remains pending across retirement of view 1.
+    let mut finality = FinalityState::new(&profile);
+    let future_leader = leader(&machine, 13);
+    assert_eq!(owner, profile.protocol().leader(View::new(13)));
+    let future_block = Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
+        future_leader,
+        attestation(owner.get()),
+    )));
+    let future_id = future_block.id::<Sha256>();
+    finality
+        .claim_finality::<Sha256>(future_id, obs_pending, Arc::clone(&future_block), &profile)
+        .unwrap();
+    finality
+        .claim_finality::<Sha256>(lqc1_id, obs_lqc1, Arc::clone(&lqc1), &profile)
+        .unwrap();
+    assert!(
+        finality
+            .validate_finality_claim::<Sha256>(lqc1_id, obs_lqc1, &lqc1, &profile, None)
+            .unwrap()
+            .is_empty()
+    );
+
+    let released = finality
+        .retire_through::<Sha256>(&profile, View::new(1))
+        .unwrap();
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].certificate.id::<Sha256>(), lqc1_id);
+    let updates = finality.drain_updates();
+    assert!(matches!(
+        updates.as_slice(),
+        [FinalityUpdate::Certified(fact, _)] if fact.id() == FinalityId::Lqc(lqc1_id.certificate())
+    ));
+
+    // Completing the future blocker afterward does not re-emit lqc1.
+    let after = finality
+        .validate_finality_claim::<Sha256>(future_id, obs_pending, &future_block, &profile, None)
+        .unwrap();
+    assert!(after.is_empty());
+}
+
+#[test]
+fn machine_retire_through_advances_signing_floor_for_parked_lqc() {
+    let profile = Harness::observer()
+        .participants(6)
+        .retention(ViewDelta::new(1))
+        .profile();
+    let (mut machine, started) = start_profile(profile);
+    machine.drain_persisting(started);
+
+    let null1_artifact =
+        Artifact::Nullification(symbolic_nullification(&machine, View::new(1), 10));
+    let null1 = observe(&mut machine, null1_artifact);
+    let step = machine.verify(&null1, true, Until::CursorAdvance);
+    machine.drain_persisting(step);
+    assert_eq!(machine.view(), View::new(2));
+    assert_eq!(machine.retention_floor(), View::zero());
+
+    let leader1 = leader(&machine, 1);
+    let owner = machine.profile().protocol().leader(View::new(1));
+    let pending_job = observe(
+        &mut machine,
+        Artifact::LeaderBlock(SignedLeaderBlock::new(
+            leader1.clone(),
+            attestation(owner.get()),
+        )),
+    );
+    let votes = (0..5)
+        .map(|signer| view_vote(&machine, &leader1, signer))
+        .collect::<Vec<_>>();
+    let lqc1_artifact = Artifact::Lqc(lqc(&machine, leader1, &votes));
+    let lqc1_job = observe(&mut machine, lqc1_artifact);
+
+    // Complete L-QC verification while the earlier leader block for the same owner is pending.
+    let step_lqc = machine.verify(&lqc1_job, true, Until::CursorAdvance);
+    let mut proven_seen = step_lqc
+        .activities()
+        .iter()
+        .any(|activity| matches!(activity, Activity::Proven { .. }));
+    machine.drain_persisting(step_lqc);
+    assert!(machine.durable.state.signing_floor.is_none());
+
+    // Advancing to view 3 retires view 1 and must advance signing_floor and report Activity::Proven.
+    let null2_artifact =
+        Artifact::Nullification(symbolic_nullification(&machine, View::new(2), 20));
+    let null2 = observe(&mut machine, null2_artifact);
+    let step_null2 = machine.verify(&null2, true, Until::CursorAdvance);
+    proven_seen |= step_null2
+        .activities()
+        .iter()
+        .any(|activity| matches!(activity, Activity::Proven { .. }));
+    machine.drain_persisting(step_null2);
+
+    let step_pending = machine.verify(&pending_job, true, Until::CursorAdvance);
+    proven_seen |= step_pending
+        .activities()
+        .iter()
+        .any(|activity| matches!(activity, Activity::Proven { .. }));
+    machine.drain_persisting(step_pending);
+
+    assert_eq!(
+        machine
+            .durable
+            .state
+            .signing_floor
+            .as_ref()
+            .and_then(|artifact| artifact.view()),
+        Some(View::new(1))
+    );
+    assert!(proven_seen);
+}
+
+#[test]
+fn evicting_a_parked_verified_lqc_still_emits_its_finality() {
+    let resources = TEST_RESOURCES
+        .with_max_future_artifacts(NZUsize!(4))
+        .with_max_inflight_verifications(NZUsize!(8));
+    let (mut machine, started) = Harness::validator(0)
+        .participants(6)
+        .resources(resources)
+        .start();
+    machine.drain_persisting(started);
+
+    // Hold a view-1 leader verification pending for owner(1) == owner(7).
+    let leader1 = leader(&machine, 1);
+    let owner = machine.profile().protocol().leader(View::new(1));
+    assert_eq!(machine.profile().protocol().leader(View::new(7)), owner);
+    let blocker = observe(
+        &mut machine,
+        Artifact::LeaderBlock(SignedLeaderBlock::new(leader1, attestation(owner.get()))),
+    );
+
+    // Verify a future L-QC for view 7 while the view-1 same-owner claim is still pending.
+    let leader7 = leader(&machine, 7);
+    let votes7 = (0..5)
+        .map(|signer| view_vote(&machine, &leader7, signer))
+        .collect::<Vec<_>>();
+    let lqc7 = Artifact::Lqc(lqc(&machine, leader7, &votes7));
+    let lqc7_job = observe(&mut machine, lqc7);
+    let step_lqc = machine.verify(&lqc7_job, true, Until::CursorAdvance);
+    machine.drain_persisting(step_lqc);
+    assert!(machine.durable.state.signing_floor.is_none());
+
+    // Flood future cache with forged view-8 V-QCs to evict L-QC 7 before the blocker settles.
+    let leader8 = leader(&machine, 8);
+    let mut proven_seen = false;
+    let mut forged = Vec::new();
+    for coins in 0..4 {
+        let exit = vqc_variant(&machine, &leader8, coins);
+        let step = machine.step(cohort::<Sha256, _>(vec![exit])).unwrap();
+        proven_seen |= step
+            .activities()
+            .iter()
+            .any(|activity| matches!(activity, Activity::Proven { .. }));
+        let job = step.verify_job();
+        machine.drain_persisting(step);
+        forged.push(job);
+    }
+    for job in forged {
+        let step = machine.verify(&job, false, Until::CursorAdvance);
+        proven_seen |= step
+            .activities()
+            .iter()
+            .any(|activity| matches!(activity, Activity::Proven { .. }));
+        machine.drain_persisting(step);
+    }
+    let step_blocker = machine.verify(&blocker, false, Until::CursorAdvance);
+    proven_seen |= step_blocker
+        .activities()
+        .iter()
+        .any(|activity| matches!(activity, Activity::Proven { .. }));
+    machine.drain_persisting(step_blocker);
+
+    assert!(proven_seen);
+    assert_eq!(
+        machine
+            .durable
+            .state
+            .signing_floor
+            .as_ref()
+            .and_then(|artifact| artifact.view()),
+        Some(View::new(7))
+    );
 }
 
 #[test]

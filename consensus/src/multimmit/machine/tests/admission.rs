@@ -1164,6 +1164,39 @@ fn an_evicted_future_certificate_leaves_no_record() {
     );
 }
 
+/// A verified vote for a leader block the node does not hold reserves that leader's finality
+/// pool. When the vote makes room for later exits, the pool goes, and its slot with it.
+#[test]
+fn an_evicted_future_vote_releases_its_finality_pool() {
+    let resources = TEST_RESOURCES.with_max_future_artifacts(NZUsize!(4));
+    let (machine, _) = Harness::validator(0)
+        .participants(6)
+        .resources(resources)
+        .start();
+    let profile = machine.profile().clone();
+    let certificate = view_one_vqc(&machine);
+    let lone = leader_extending_vqc(&machine, 3, &certificate).0;
+    let unrelated = leader(&machine, 4);
+    let vote = Artifact::Vote(view_vote(&machine, &lone, 5));
+    let [with, without] = [Some(vote), None].map(|vote| {
+        let (mut machine, _) = start_profile(profile.clone());
+        admit(&mut machine, Artifact::Vqc(certificate.clone()));
+        if let Some(vote) = vote {
+            let before = machine.finality.retained_pools();
+            admit(&mut machine, vote);
+            assert_eq!(machine.finality.retained_pools(), before + 1);
+        }
+        for coins in 0..4 {
+            let exit = vqc_variant(&machine, &unrelated, coins);
+            admit(&mut machine, exit);
+        }
+        assert_eq!(machine.inspect().future_artifacts(), 4);
+        machine.assert_artifact_indices();
+        machine.finality.retained_pools()
+    });
+    assert_eq!(with, without);
+}
+
 /// The view records keep nothing of a verified artifact that made room for later exits. A leader block
 /// that one of those exits also designates stays recorded through that exit.
 #[test]

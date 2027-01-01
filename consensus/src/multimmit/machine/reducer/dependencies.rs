@@ -391,6 +391,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             return Ok(false);
         };
         let entry = &self.store.artifacts[&id];
+        let evict_ready_lqc = matches!(entry.state, ArtifactState::Ready)
+            && matches!(entry.artifact.as_ref(), Artifact::Lqc(_));
         if matches!(entry.state, ArtifactState::Ready)
             && !self.finality.pins_vqc(id)
             && matches!(
@@ -402,6 +404,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 artifact: Arc::clone(&entry.artifact),
                 validated: None,
             });
+        }
+        if evict_ready_lqc && let Some(outputs) = self.finality.evict_verified_lqc::<H>(id)? {
+            self.apply_finality_outputs(outputs)?;
         }
         self.remove_terminal_artifact(id)?;
         Ok(true)
