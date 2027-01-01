@@ -193,16 +193,19 @@ where
                 debug!("context shutdown, stopping ingress");
             },
             Some(event) = verifier.next() else break => verifier.handle(event, completions)?,
-            Some(message) = self.mailbox.recv() else break => {
-                match message {
-                    Message::Consumed(cohorts) => ingress.consume(cohorts)?,
-                }
+            Some(message) = self.mailbox.recv() else break => match message {
+                Message::Consumed(cohorts) => ingress.consume(cohorts)?,
             },
             Some(first) = ingress.recv() else break => {
                 ingress.drain_ready(first, budget, &self.metrics)?;
-                self.metrics.buffered_items.record_peak(ingress.lanes.items());
-                self.metrics.buffered_bytes.record_peak(ingress.lanes.bytes());
-                self.metrics.peaks(ingress.lanes.lane_peak, ingress.lanes.peer_peak);
+                self.metrics
+                    .buffered_items
+                    .record_peak(ingress.lanes.items());
+                self.metrics
+                    .buffered_bytes
+                    .record_peak(ingress.lanes.bytes());
+                self.metrics
+                    .peaks(ingress.lanes.lane_peak, ingress.lanes.peer_peak);
             },
             on_end => {
                 // Forward buffered artifacts while observation credit remains. Cohorts draw on
@@ -210,7 +213,9 @@ where
                 ingress.flush(self.context.as_ref(), observations, &self.metrics)?;
                 self.metrics.buffered_items.observe(ingress.lanes.items());
                 self.metrics.buffered_bytes.observe(ingress.lanes.bytes());
-                self.metrics.inflight_cohorts.observe(ingress.inflight, ingress.capacity);
+                self.metrics
+                    .inflight_cohorts
+                    .observe(ingress.inflight, ingress.capacity);
             },
         }
         Ok(())

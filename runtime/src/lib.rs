@@ -80,9 +80,8 @@ stability_scope!(BETA {
     pub use iobuf::{Builder as IoBufsBuilder, IoBuf, IoBufMut, IoBufs, IoBufsMut};
 
     pub mod utils;
-    pub use utils::*;
-
     pub use storage::Removal;
+    pub use utils::*;
 
     pub mod telemetry;
 
@@ -540,10 +539,16 @@ stability_scope!(BETA {
         fn current(&self) -> SystemTime;
 
         /// Sleep for the given duration.
-        fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static + use<Self>;
+        fn sleep(
+            &self,
+            duration: Duration,
+        ) -> impl Future<Output = ()> + Send + 'static + use<Self>;
 
         /// Sleep until the given deadline.
-        fn sleep_until(&self, deadline: SystemTime) -> impl Future<Output = ()> + Send + 'static + use<Self>;
+        fn sleep_until(
+            &self,
+            deadline: SystemTime,
+        ) -> impl Future<Output = ()> + Send + 'static + use<Self>;
 
         /// Await a future with a timeout, returning `Error::Timeout` if it expires.
         ///
@@ -1329,7 +1334,9 @@ stability_scope!(BETA {
             let (index, buf) = read?;
             *bufs.get_mut(index).ok_or(Error::ReadFailed)? = Some(buf);
         }
-        bufs.into_iter().map(|buf| buf.ok_or(Error::ReadFailed)).collect()
+        bufs.into_iter()
+            .map(|buf| buf.ok_or(Error::ReadFailed))
+            .collect()
     }
 
     /// Join reads started one range at a time into one [`Blob::start_read_many`] handle that
@@ -1641,7 +1648,9 @@ mod tests {
                 // The source task's independent timeout detects a missing destination wakeup.
                 select! {
                     result = moved => result.unwrap(),
-                    _ = context.sleep(Duration::from_secs(2)) => panic!("moved {kind} did not complete"),
+                    _ = context.sleep(Duration::from_secs(2)) => {
+                        panic!("moved {kind} did not complete")
+                    },
                 }
 
                 // Changing tasks must preserve the operation's deadline.

@@ -8573,7 +8573,7 @@ pub fn late_notarized_reply_reuses_verified_block<H: TestHarness>() {
                 }
                 select! {
                     _ = mailbox.get_processed() => panic!("recovery advanced before durability"),
-                    _ = context.sleep(Duration::from_secs(1)) => {}
+                    _ = context.sleep(Duration::from_secs(1)) => {},
                 }
                 sync.release.send(Ok(())).unwrap();
             }

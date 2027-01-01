@@ -17,7 +17,7 @@ stability_scope!(ALPHA, cfg(all(not(target_arch = "wasm32"), any(test, feature =
 
 stability_scope!(BETA {
     use commonware_codec::{Encode, Read};
-    use commonware_cryptography::{Digestible, Digested};
+    use commonware_cryptography::{Digested, Digestible};
     use std::sync::Arc;
 
     pub mod simplex;
@@ -318,8 +318,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         fn prepare(
             &mut self,
             _context: Self::Context,
-        ) -> impl Future<Output = oneshot::Receiver<Handoff<Self::Digest>>> + Send
-        {
+        ) -> impl Future<Output = oneshot::Receiver<Handoff<Self::Digest>>> + Send {
             #[allow(clippy::async_yields_async)]
             async move {
                 let (sender, receiver) = oneshot::channel();

@@ -3247,9 +3247,7 @@ mod tests {
             );
             loop {
                 let message = select! {
-                    message = voter_receiver.recv() => {
-                        message.expect("voter receiver closed")
-                    },
+                    message = voter_receiver.recv() => message.expect("voter receiver closed"),
                     _ = context.sleep(Duration::from_millis(100)) => {
                         panic!("timed out waiting for recovered certificate")
                     },

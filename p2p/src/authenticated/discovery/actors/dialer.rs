@@ -402,10 +402,7 @@ mod tests {
                                 next_query_at: Some(context.current()),
                             });
                         }
-                        Some(tracker::Message::Dial {
-                            name,
-                            reservation,
-                        }) => {
+                        Some(tracker::Message::Dial { name, reservation }) => {
                             dial_count += 1;
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
@@ -567,10 +564,7 @@ mod tests {
                                 next_query_at: None,
                             });
                         }
-                        Some(tracker::Message::Dial {
-                            name,
-                            reservation,
-                        }) => {
+                        Some(tracker::Message::Dial { name, reservation }) => {
                             dial_count += 1;
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();

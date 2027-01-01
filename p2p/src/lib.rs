@@ -32,12 +32,11 @@ stability_scope!(BETA {
         ordered::{Map, Set},
     };
     use std::{
-        error::Error as StdError, fmt::Debug, future::Future, num::NonZeroUsize,
-        time::SystemTime,
+        error::Error as StdError, fmt::Debug, future::Future, num::NonZeroUsize, time::SystemTime,
     };
 
-    mod sizing;
     pub mod authenticated;
+    mod sizing;
     pub mod types;
     pub mod utils;
 
@@ -265,9 +264,8 @@ stability_scope!(BETA {
         type Name: Array;
 
         /// Receive a message from an arbitrary recipient.
-        fn recv(
-            &mut self,
-        ) -> impl Future<Output = Result<Message<Self::Name>, Self::Error>> + Send;
+        fn recv(&mut self)
+        -> impl Future<Output = Result<Message<Self::Name>, Self::Error>> + Send;
 
         /// Returns how many messages this receiver holds before it may drop arrivals.
         ///
@@ -697,9 +695,7 @@ stability_scope!(BETA {
         /// `latest` reflects how [`Manager::track`] stored the set: a peer listed in
         /// both roles appears only under `latest.primary`. The `all` field aggregates
         /// across tracked sets with the same rule (secondary excludes peers present as primary).
-        fn subscribe(
-            &mut self,
-        ) -> impl Future<Output = PeerSetSubscription<Self::Name>> + Send;
+        fn subscribe(&mut self) -> impl Future<Output = PeerSetSubscription<Self::Name>> + Send;
     }
 
     /// Interface for managing peer set membership (where peer addresses are not known).

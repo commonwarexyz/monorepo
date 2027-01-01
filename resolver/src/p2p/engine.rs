@@ -200,13 +200,11 @@ where
                 }
             },
             // Handle blocked-set updates
-            blocked = blocked_update => {
-                match blocked {
-                    Some(blocked) => self.fetcher.set_blocked(blocked),
-                    None => {
-                        debug!("blocked subscription closed");
-                        blocked_subscription = None;
-                    }
+            blocked = blocked_update => match blocked {
+                Some(blocked) => self.fetcher.set_blocked(blocked),
+                None => {
+                    debug!("blocked subscription closed");
+                    blocked_subscription = None;
                 }
             },
             // Handle active deadline
@@ -227,23 +225,21 @@ where
             Some(msg) = self.mailbox.recv() else {
                 error!("mailbox closed");
                 return;
-            } => {
-                match msg {
-                    Message::Fetch(fetches) => {
-                        for fetch in fetches {
-                            self.add_fetch(fetch);
-                        }
+            } => match msg {
+                Message::Fetch(fetches) => {
+                    for fetch in fetches {
+                        self.add_fetch(fetch);
                     }
-                    Message::Retain { predicate } => {
-                        trace!("mailbox: retain");
+                }
+                Message::Retain { predicate } => {
+                    trace!("mailbox: retain");
 
-                        self.subscribers
-                            .retain(|key, subscriber| predicate(key, subscriber));
-                        let subscribers = &self.subscribers;
-                        self.fetcher.retain(|key| subscribers.contains(key));
-                        let count = self.inflight.retain(|key| subscribers.contains(key)) as u64;
-                        self.record_cancellations(count);
-                    }
+                    self.subscribers
+                        .retain(|key, subscriber| predicate(key, subscriber));
+                    let subscribers = &self.subscribers;
+                    self.fetcher.retain(|key| subscribers.contains(key));
+                    let count = self.inflight.retain(|key| subscribers.contains(key)) as u64;
+                    self.record_cancellations(count);
                 }
             },
             // Wake the loop when pending work becomes ready. The send is

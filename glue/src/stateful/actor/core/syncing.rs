@@ -137,12 +137,15 @@ where
                 debug!("mailbox closed, shutting down processor");
                 break;
             } => match message {
-                Message::Propose(ProposalRequest {
-                    span,
-                    context,
-                    proposal,
-                    ..
-                }, _) => {
+                Message::Propose(
+                    ProposalRequest {
+                        span,
+                        context,
+                        proposal,
+                        ..
+                    },
+                    _,
+                ) => {
                     span.in_scope(|| {
                         debug!(epoch = %context.epoch(), view = %context.view(), "proposal rejected: state sync in progress");
                         proposal.decline();
@@ -224,10 +227,9 @@ where
 
         let outcome = select! {
             _ = self.context.stopped() => None,
-            outcome = self.syncer.retarget(
-                Anchor::from_block(&newest),
-                A::sync_targets(newest.inner()),
-            ) => outcome,
+            outcome = self
+                .syncer
+                .retarget(Anchor::from_block(&newest), A::sync_targets(newest.inner()),) => outcome,
         };
 
         match outcome {

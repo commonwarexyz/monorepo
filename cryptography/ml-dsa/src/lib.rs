@@ -162,8 +162,10 @@ commonware_macros::stability_scope!(BETA, cfg(any(
     mod rustcrypto;
 
     mod scheme;
-    pub use scheme::{PrivateKey, PublicKey, Signature, Variant};
-
-    #[cfg(any(feature = "std", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(any(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     pub use scheme::{MlDsa44, MlDsa65, MlDsa87};
+    pub use scheme::{PrivateKey, PublicKey, Signature, Variant};
 });

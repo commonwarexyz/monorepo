@@ -462,7 +462,10 @@ where
                 debug!("mailbox closed, stopping orchestrator");
                 break;
             } => {
-                assert!(finalized.height <= last, "marshal skipped the epoch boundary");
+                assert!(
+                    finalized.height <= last,
+                    "marshal skipped the epoch boundary"
+                );
                 if finalized.height == last {
                     return Some(finalized.acknowledgement);
                 }

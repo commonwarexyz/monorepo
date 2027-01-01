@@ -126,7 +126,11 @@ fn broadcast_parent_proposal(case: ParentCase) {
         let seed = 79;
         let committee = Committee::<FnDsa>::builder(seed, 6).build();
         let oracle = start_network(&context, committee.identities.clone(), 1024 * 1024).await;
-        let proposal_view = View::new(if matches!(case, ParentCase::Live) { 2 } else { 3 });
+        let proposal_view = View::new(if matches!(case, ParentCase::Live) {
+            2
+        } else {
+            3
+        });
         let participant = committee.config.leader(proposal_view);
         let role = Role::Validator(participant);
         let application = MockApplication::new();
@@ -228,11 +232,9 @@ fn broadcast_parent_proposal(case: ParentCase) {
             // Forwarding the nullification retires the original V-QC broadcast.
             certificate_tx.send(
                 Recipients::One(node.me.clone()),
-                node.envelope(
-                    CertificateMessage::<FnDsa, Sha256Digest>::Nullification(
-                        committee.nullification(View::new(2)),
-                    ),
-                )
+                node.envelope(CertificateMessage::<FnDsa, Sha256Digest>::Nullification(
+                    committee.nullification(View::new(2)),
+                ))
                 .encode(),
                 true,
             );
@@ -245,12 +247,11 @@ fn broadcast_parent_proposal(case: ParentCase) {
                 result = consensus_rx.recv() => result.expect("the network must stay up"),
                 result = certificate_rx.recv() => {
                     let (_, bytes) = result.expect("the network must stay up");
-                    let envelope =
-                        Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
-                            bytes,
-                            &node.envelope_cfg(node.committee.codec()),
-                        )
-                        .expect("the node must emit canonical certificate envelopes");
+                    let envelope = Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
+                        bytes,
+                        &node.envelope_cfg(node.committee.codec()),
+                    )
+                    .expect("the node must emit canonical certificate envelopes");
                     if let CertificateMessage::Vqc(certificate) = envelope.into_payload()
                         && certificate.view() == View::new(1)
                     {
@@ -258,7 +259,9 @@ fn broadcast_parent_proposal(case: ParentCase) {
                     }
                     continue;
                 },
-                () = context.sleep_until(deadline) => panic!("the proposal for view {proposal_view} must arrive"),
+                () = context.sleep_until(deadline) => {
+                    panic!("the proposal for view {proposal_view} must arrive")
+                },
             };
             let envelope = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
@@ -275,7 +278,10 @@ fn broadcast_parent_proposal(case: ParentCase) {
             let Some(updated) = &updated else {
                 assert_eq!(block.block().parent(), published.id::<Sha256>());
                 if matches!(case, ParentCase::Live) {
-                    assert!(parent.is_none(), "the proposal must omit a parent whose exact broadcast is still live");
+                    assert!(
+                        parent.is_none(),
+                        "the proposal must omit a parent whose exact broadcast is still live"
+                    );
                 } else {
                     assert_eq!(parent.as_deref(), Some(&published));
                 }
@@ -475,7 +481,9 @@ fn recovery_ready_waits_for_the_exact_drain_acknowledgement() {
         // Neither readiness nor a recovered publication escapes while the drain is held.
         select! {
             result = &mut ready => panic!("ready must wait for the recovery drain: {result:?}"),
-            result = data_rx.recv() => panic!("a recovered publication must wait for ready: {result:?}"),
+            result = data_rx.recv() => {
+                panic!("a recovered publication must wait for ready: {result:?}")
+            },
             () = context.sleep(RECOVERY_DELAY) => {},
         }
 

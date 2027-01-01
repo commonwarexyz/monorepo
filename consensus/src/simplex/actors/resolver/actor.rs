@@ -195,7 +195,8 @@ impl<
                 if message.response_closed() {
                     continue;
                 }
-                self.handle_resolver(message, &mut voter, &mut resolver).await;
+                self.handle_resolver(message, &mut voter, &mut resolver)
+                    .await;
             },
         }
     }
@@ -1306,9 +1307,7 @@ mod tests {
             requester_mailbox.resolve(View::new(3), View::new(2), Kind::Notarization, None);
 
             let recovered = select! {
-                message = requester_voter_receiver.recv() => {
-                    message.expect("voter mailbox closed")
-                },
+                message = requester_voter_receiver.recv() => message.expect("voter mailbox closed"),
                 _ = context.sleep(Duration::from_secs(5)) => {
                     panic!("missing parent was not fetched from an available validator");
                 },
@@ -1857,9 +1856,7 @@ mod tests {
             )
             .await;
             let first = select! {
-                message = requester_voter_receiver.recv() => {
-                    message.expect("voter mailbox closed")
-                },
+                message = requester_voter_receiver.recv() => message.expect("voter mailbox closed"),
                 _ = context.sleep(Duration::from_secs(2)) => {
                     panic!("notarization was not fetched");
                 },
@@ -1901,9 +1898,7 @@ mod tests {
                 Some(participants[2].clone()),
             );
             let recovered = select! {
-                message = requester_voter_receiver.recv() => {
-                    message.expect("voter mailbox closed")
-                },
+                message = requester_voter_receiver.recv() => message.expect("voter mailbox closed"),
                 _ = context.sleep(Duration::from_secs(2)) => {
                     panic!("unresolved delivery blocked ancestry repair");
                 },

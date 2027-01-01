@@ -879,10 +879,15 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
             // due traffic, so only arm a timer when the router needs to wait.
             _ = async {
                 let next = self.transport.next_event();
-                while alarms.last().is_some_and(|(at, _)| next.is_none_or(|when| *at < when)) {
+                while alarms
+                    .last()
+                    .is_some_and(|(at, _)| next.is_none_or(|when| *at < when))
+                {
                     alarms.pop();
                 }
-                if let Some(when) = next && alarms.last().is_none_or(|(at, _)| *at != when) {
+                if let Some(when) = next
+                    && alarms.last().is_none_or(|(at, _)| *at != when)
+                {
                     // Cuts and rate changes can supersede saved timers. Bound the cache by
                     // one arrival per directed pair plus the next transmission.
                     let n = self.peers.len();

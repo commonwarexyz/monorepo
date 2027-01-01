@@ -500,86 +500,81 @@ impl<E: Clock + Rng + Spawner, H: Hasher, N: Array> Application<E, H, N> {
             on_stopped => {
                 debug!("context shutdown, stopping application");
             },
-            Some(message) = self.mailbox.recv() else break => {
-                match message {
-                    Message::Prepare {
-                        context,
-                        response,
-                    } => {
-                        if let Some(observer) = &self.propose_observer {
-                            observer(context.clone());
-                        }
-                        let decision = self.handoff;
-                        if decision.is_wait() {
-                            response.send_lossy(Handoff::Wait);
-                            continue;
-                        }
-                        if self.stall_proposals {
-                            self.pending_prepares.push(response);
-                            continue;
-                        }
-                        if self.drop_proposals {
-                            continue;
-                        }
-                        let round = context.round;
-                        let digest = self.propose(context).await;
-                        let proposal = decision.map(|()| digest);
-                        if let Some(controller) = &self.handoff_controller {
-                            controller(round, proposal, response);
-                        } else {
-                            response.send_lossy(proposal);
-                        }
+            Some(message) = self.mailbox.recv() else break => match message {
+                Message::Prepare { context, response } => {
+                    if let Some(observer) = &self.propose_observer {
+                        observer(context.clone());
                     }
-                    Message::Propose { context, response } => {
-                        if let Some(observer) = &self.propose_observer {
-                            observer(context.clone());
-                        }
-                        if self.stall_proposals {
-                            self.pending_proposes.push(response);
-                            continue;
-                        }
-                        if self.drop_proposals {
-                            continue;
-                        }
-                        let digest = self.propose(context).await;
-                        response.send_lossy(digest);
+                    let decision = self.handoff;
+                    if decision.is_wait() {
+                        response.send_lossy(Handoff::Wait);
+                        continue;
                     }
-                    Message::Verify {
-                        context,
-                        payload,
-                        response,
-                    } => {
-                        if let Some(observer) = &self.verify_observer {
-                            observer(context.clone(), payload);
-                        }
-                        if self.drop_verifications {
-                            continue;
-                        }
-                        if let Some(holder) = &self.verify_holder {
-                            holder(context, response);
-                            continue;
-                        }
-                        if let Some(contents) = self.seen.get(&payload) {
-                            let verified = self.verify(context, payload, contents.clone()).await;
-                            response.send_lossy(verified);
-                        } else {
-                            waiters
-                                .entry(payload)
-                                .or_default()
-                                .push((context, response));
-                        }
+                    if self.stall_proposals {
+                        self.pending_prepares.push(response);
+                        continue;
                     }
-                    Message::Certify {
-                        round,
-                        payload,
-                        response,
-                    } => {
-                        let contents = self.seen.get(&payload).cloned().unwrap_or_default();
-                        self.certify(round, payload, contents, response).await;
+                    if self.drop_proposals {
+                        continue;
                     }
-                    Message::Broadcast { payload, plan } => {
-                        self.broadcast(payload, plan);
+                    let round = context.round;
+                    let digest = self.propose(context).await;
+                    let proposal = decision.map(|()| digest);
+                    if let Some(controller) = &self.handoff_controller {
+                        controller(round, proposal, response);
+                    } else {
+                        response.send_lossy(proposal);
                     }
+                }
+                Message::Propose { context, response } => {
+                    if let Some(observer) = &self.propose_observer {
+                        observer(context.clone());
+                    }
+                    if self.stall_proposals {
+                        self.pending_proposes.push(response);
+                        continue;
+                    }
+                    if self.drop_proposals {
+                        continue;
+                    }
+                    let digest = self.propose(context).await;
+                    response.send_lossy(digest);
+                }
+                Message::Verify {
+                    context,
+                    payload,
+                    response,
+                } => {
+                    if let Some(observer) = &self.verify_observer {
+                        observer(context.clone(), payload);
+                    }
+                    if self.drop_verifications {
+                        continue;
+                    }
+                    if let Some(holder) = &self.verify_holder {
+                        holder(context, response);
+                        continue;
+                    }
+                    if let Some(contents) = self.seen.get(&payload) {
+                        let verified = self.verify(context, payload, contents.clone()).await;
+                        response.send_lossy(verified);
+                    } else {
+                        waiters
+                            .entry(payload)
+                            .or_default()
+                            .push((context, response));
+                    }
+                }
+                Message::Certify {
+                    round,
+                    payload,
+                    response,
+                } => {
+                    let contents = self.seen.get(&payload).cloned().unwrap_or_default();
+                    self.certify(round, payload, contents, response).await;
+                }
+                Message::Broadcast { payload, plan } => {
+                    self.broadcast(payload, plan);
                 }
             },
             Some((digest, contents)) = self.broadcast.recv() else break => {

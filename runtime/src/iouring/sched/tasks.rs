@@ -34,7 +34,10 @@ use std::{num::NonZeroU64, ptr::NonNull, sync::atomic::AtomicU64, thread};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
-        use loom::sync::{Mutex, MutexGuard, atomic::{AtomicBool, Ordering}};
+        use loom::sync::{
+            Mutex, MutexGuard,
+            atomic::{AtomicBool, Ordering},
+        };
     } else {
         use commonware_utils::sync::{Mutex, MutexGuard};
         use std::sync::atomic::{AtomicBool, Ordering};

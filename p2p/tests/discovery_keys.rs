@@ -814,7 +814,9 @@ impl Net {
             sink,
         );
         select! {
-            dialed = dial => dialed.map(|(own, _, _)| own).map_err(|err| format!("{err:?}")),
+            dialed = dial => dialed
+                .map(|(own, _, _)| own)
+                .map_err(|err| format!("{err:?}")),
             _ = self.context.sleep(Duration::from_secs(30)) => Err("timed out".into()),
         }
     }

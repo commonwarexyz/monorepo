@@ -1103,7 +1103,7 @@ mod tests {
                     early = &mut verdict => {
                         panic!("certification completed before the block sync with {early:?}")
                     },
-                    _ = context.sleep(Duration::from_secs(1)) => {}
+                    _ = context.sleep(Duration::from_secs(1)) => {},
                 }
                 held.release.send(Ok(())).unwrap();
                 assert!(verdict.await.unwrap());

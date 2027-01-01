@@ -424,7 +424,10 @@ commonware_macros::stability_scope!(BETA {
         /// Sends messages in order, preserving each message's boundary.
         ///
         /// An empty batch succeeds without sending data.
-        fn send_many<I>(&mut self, messages: I) -> impl Future<Output = Result<(), Self::Error>> + Send
+        fn send_many<I>(
+            &mut self,
+            messages: I,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send
         where
             I: IntoIterator + Send,
             I::Item: Into<IoBufs> + Send,
@@ -701,7 +704,10 @@ commonware_macros::stability_scope!(BETA {
                 stream: I,
                 sink: O,
             ) -> impl Future<
-                Output = Result<(Self::Suite, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>,
+                Output = Result<
+                    (Self::Suite, Self::Sender<I, O>, Self::Receiver<I, O>),
+                    Self::Error,
+                >,
             > + Send
             where
                 C: Clock + CryptoRng,
@@ -809,10 +815,13 @@ commonware_macros::stability_scope!(BETA {
                     }
                     assert_eq!(
                         *received.lock(),
-                        vec![HandshakeParameters {
-                            namespace,
-                            max_message_size,
-                        }; 4]
+                        vec![
+                            HandshakeParameters {
+                                namespace,
+                                max_message_size,
+                            };
+                            4
+                        ]
                     );
                 }
             });
@@ -843,7 +852,9 @@ commonware_macros::stability_scope!(BETA {
                                     stream,
                                     sink,
                                 )
-                                .map(|result| result.map(|(_, sender, receiver)| (sender, receiver))),
+                                .map(|result| {
+                                    result.map(|(_, sender, receiver)| (sender, receiver))
+                                }),
                         )
                     } else {
                         Either::Right(
@@ -856,7 +867,9 @@ commonware_macros::stability_scope!(BETA {
                                     stream,
                                     sink,
                                 )
-                                .map(|result| result.map(|(_, _, _, sender, receiver)| (sender, receiver))),
+                                .map(|result| {
+                                    result.map(|(_, _, _, sender, receiver)| (sender, receiver))
+                                }),
                         )
                     };
                     let mut attempt = Box::pin(attempt);
@@ -888,8 +901,10 @@ commonware_macros::stability_scope!(BETA {
                             |context| async move {
                                 let (sink, mut peer_stream) = mocks::Channel::init();
                                 let (mut peer_sink, stream) = mocks::Channel::init();
-                                let handshake =
-                                    Timeout::new(OpaqueHandshake::new(outcome), NZDuration!(duration));
+                                let handshake = Timeout::new(
+                                    OpaqueHandshake::new(outcome),
+                                    NZDuration!(duration),
+                                );
                                 let start = context.current();
                                 let result = if dialer {
                                     let attempt = handshake.dial(
@@ -905,7 +920,9 @@ commonware_macros::stability_scope!(BETA {
                                     if expired {
                                         context.sleep(duration).await;
                                     }
-                                    attempt.await.map(|(_, sender, receiver)| (sender, receiver))
+                                    attempt
+                                        .await
+                                        .map(|(_, sender, receiver)| (sender, receiver))
                                 } else {
                                     let attempt = handshake.listen(
                                         context.child("handshake"),
@@ -930,7 +947,8 @@ commonware_macros::stability_scope!(BETA {
                                     )),
                                     Outcome::Pending => {
                                         assert!(matches!(result, Err(TimeoutError::Timeout)));
-                                        let elapsed = context.current().duration_since(start).unwrap();
+                                        let elapsed =
+                                            context.current().duration_since(start).unwrap();
                                         assert!(
                                             elapsed >= duration
                                                 && elapsed < duration + Duration::from_millis(1)

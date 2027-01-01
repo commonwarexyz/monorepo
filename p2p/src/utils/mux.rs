@@ -155,7 +155,11 @@ impl<E: Spawner, S: Sender, R: Receiver<Name = S::Name>> Muxer<E, S, R> {
                 Control::Deregister { subchannel } => {
                     // A frame can retire the closed route before this request arrives.
                     // A live receiver belongs to a newer registration.
-                    if self.routes.get(&subchannel).is_some_and(mpsc::Sender::is_closed) {
+                    if self
+                        .routes
+                        .get(&subchannel)
+                        .is_some_and(mpsc::Sender::is_closed)
+                    {
                         self.routes.remove(&subchannel);
                     }
                 }

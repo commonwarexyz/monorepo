@@ -747,18 +747,28 @@ mod tests {
 
             // A verification of a block that never arrives fills marshal's subscription table.
             let remote = harness.context(1);
-            let first = harness.mailbox.verify(remote, Sha256::hash(&[b"missing"])).await;
+            let first = harness
+                .mailbox
+                .verify(remote, Sha256::hash(&[b"missing"]))
+                .await;
             context.sleep(Duration::from_millis(10)).await;
 
             // A second verification stays pending while the table is busy.
-            let block = Arc::new(Block::from_context(remote, Body::junk(11, remote, BODY_SIZE)));
-            let mut verdict = harness.mailbox.verify(remote, block.header().body_digest()).await;
+            let block = Arc::new(Block::from_context(
+                remote,
+                Body::junk(11, remote, BODY_SIZE),
+            ));
+            let mut verdict = harness
+                .mailbox
+                .verify(remote, block.header().body_digest())
+                .await;
             select! {
-                _ = &mut verdict => panic!("a busy subscriber table must leave verification pending"),
+                _ = &mut verdict => {
+                    panic!("a busy subscriber table must leave verification pending")
+                },
                 _ = context.sleep(Duration::from_millis(50)) => {},
             }
             assert!(metric(&context, "marshal_ledger_waiters_busy_total") > 0);
-
 
             // Once the first subscription ends, the retry subscribes and the block arrives.
             drop(first);

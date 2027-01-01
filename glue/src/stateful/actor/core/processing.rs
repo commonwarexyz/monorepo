@@ -290,7 +290,8 @@ where
                         &mut durability,
                         &mut verifications,
                         &mut self.processor,
-                    ).await
+                    )
+                    .await
                 {
                     return;
                 }
@@ -303,7 +304,9 @@ where
                 // scheduled prune, so keep driving its barrier until the prune can run.
                 let next = if let Some(prune) = pending_prune.take_if(|_| prune_ready) {
                     Either::Left(ready(Some(Step::Prune(prune))))
-                } else if durability.barrier.is_none() && let Ok(message) = self.mailbox.try_recv() {
+                } else if durability.barrier.is_none()
+                    && let Ok(message) = self.mailbox.try_recv()
+                {
                     Either::Left(ready(Some(Step::Message(message))))
                 } else {
                     let pruning = pending_prune.is_some();
@@ -369,7 +372,10 @@ where
                             break;
                         };
                         let _process = process.enter();
-                        debug!(height = block.height().get(), "applied finalized database batch");
+                        debug!(
+                            height = block.height().get(),
+                            "applied finalized database batch"
+                        );
 
                         // Acknowledge once a barrier covers this height, so marshal's processed
                         // height never passes durable state and a restart replays the unsynced
@@ -395,7 +401,10 @@ where
                         "prune must wait for a completed barrier covering its target",
                     );
                     let pruned = verifications.drive(self.processor.prune(prune, &self.marshal));
-                    if until_stopped(self.context.as_present(), pruned).await.is_none() {
+                    if until_stopped(self.context.as_present(), pruned)
+                        .await
+                        .is_none()
+                    {
                         return;
                     }
 
@@ -403,7 +412,10 @@ where
                     // publishes the view when it starts.
                     if !durability.needs_barrier() {
                         let published = verifications.drive(self.processor.publish_snapshot());
-                        if until_stopped(self.context.as_present(), published).await.is_none() {
+                        if until_stopped(self.context.as_present(), published)
+                            .await
+                            .is_none()
+                        {
                             return;
                         }
                     }

@@ -655,7 +655,10 @@ commonware_macros::stability_scope!(BETA {
     /// Panic unless `count` slots of `stride` bytes, each starting with a `len`-byte message,
     /// exactly fill a buffer of `buffer_len` bytes.
     pub(crate) fn check_strided(buffer_len: usize, stride: usize, len: usize, count: usize) {
-        assert!(len <= stride, "message length {len} exceeds stride {stride}");
+        assert!(
+            len <= stride,
+            "message length {len} exceeds stride {stride}"
+        );
         assert!(
             count.checked_mul(stride) == Some(buffer_len),
             "buffer of {buffer_len} bytes does not hold {count} slots of {stride} bytes"

@@ -557,9 +557,13 @@ cfg_if::cfg_if! {
             CreationAttempted,
             #[error("invalid tag (must match [A-Za-z0-9_-]+): {0}")]
             InvalidTag(String),
-            #[error("invalid instance name (must match [A-Za-z0-9_-]+ and not be `monitoring`): {0}")]
+            #[error(
+                "invalid instance name (must match [A-Za-z0-9_-]+ and not be `monitoring`): {0}"
+            )]
             InvalidInstanceName(String),
-            #[error("invalid instance profile name in {INSTANCE_PROFILE_ENV} (must match [A-Za-z0-9+=,.@_-]{{1,128}}): {0:?}")]
+            #[error(
+                "invalid instance profile name in {INSTANCE_PROFILE_ENV} (must match [A-Za-z0-9+=,.@_-]{{1,128}}): {0:?}"
+            )]
             InvalidInstanceProfile(String),
             #[error("invalid storage class for {target}: {storage_class}")]
             InvalidStorageClass {

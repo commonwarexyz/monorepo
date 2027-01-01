@@ -32,11 +32,7 @@ commonware_macros::stability_scope!(BETA {
         /// Enqueues `request` for a set of [Recipients]. Each recipient the request is sent to
         /// joins the collection for its commitment. [Feedback] indicates whether the request was
         /// accepted for processing, not whether any recipient received it.
-        fn send(
-            &mut self,
-            recipients: Recipients<Self::Name>,
-            request: Self::Request,
-        ) -> Feedback;
+        fn send(&mut self, recipients: Recipients<Self::Name>, request: Self::Request) -> Feedback;
 
         /// Enqueues cancellation of the collection for `commitment`.
         ///

@@ -550,7 +550,11 @@ impl Blob {
                             io_slices_len as i32,
                             position,
                             flags.unwrap_or(0)
-                                | if attempted_dont_cache { libc::RWF_DONTCACHE } else { 0 },
+                                | if attempted_dont_cache {
+                                    libc::RWF_DONTCACHE
+                                } else {
+                                    0
+                                },
                         )
                     };
                 } else {
@@ -795,7 +799,7 @@ impl crate::Blob for Blob {
                 let flags = (sync
                     && bufs.chunk_count() <= IOVEC_BATCH_SIZE
                     && libc::off_t::try_from(end).is_ok())
-                    .then_some(libc::RWF_DSYNC);
+                .then_some(libc::RWF_DSYNC);
             } else {
                 let _ = end;
                 let flags = None;

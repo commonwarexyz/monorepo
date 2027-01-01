@@ -623,9 +623,8 @@ where
                 self.floor_waiters.retain(|waiter| !waiter.is_closed());
 
                 // An empty pool must stay pending until more work arrives.
-                let next_sync = OptionFuture::from(
-                    (!syncs.is_empty()).then(|| syncs.select_next_some()),
-                );
+                let next_sync =
+                    OptionFuture::from((!syncs.is_empty()).then(|| syncs.select_next_some()));
             },
             on_stopped => {
                 debug!("context shutdown, stopping marshal");
