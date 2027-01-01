@@ -301,14 +301,18 @@ async fn run_epoch<S: Fixture>(
         cluster.crash(i).await;
     }
 
-    // Every accepted DA vote and certificate carries the original block, and only the last
-    // epoch certifies it. Collect the distinct closing L-QCs.
+    // Every DA vote a member casts and every certificate carries the original block, and only the
+    // last epoch certifies it. Collect the distinct closing L-QCs.
     let mut closings = BTreeMap::new();
+    let mut voted = false;
     let mut certified = false;
     for event in events.activities() {
         match event {
             Activity::ProtocolAccepted { artifact, .. } => match artifact.as_ref() {
-                Artifact::DaVote(vote) => assert_eq!(vote.header().original(), *original),
+                Artifact::DaVote(vote) => {
+                    assert_eq!(vote.header().original(), *original);
+                    voted = true;
+                }
                 Artifact::DaCertificate(cert) => {
                     assert_eq!(cert.epoch(), c.config.epoch());
                     assert_eq!(cert.header().original(), *original);
@@ -322,6 +326,7 @@ async fn run_epoch<S: Fixture>(
             _ => {}
         }
     }
+    assert!(voted);
     assert_eq!(certified, last);
     if last {
         return;

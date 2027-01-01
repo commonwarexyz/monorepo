@@ -171,7 +171,7 @@ fn participant_count(participants: usize) -> Result<NonZeroU32, Error> {
 /// let payments = PathLimits::new(0, 0).with_pipeline_window(8)?;
 /// let parameters = Parameters::new(Epoch::new(1), b"_EXAMPLE", 6, producers, pipelined)?
 ///     .with_chain_limits(vec![payments, pipelined, pipelined])?
-///     .with_payments(true);
+///     .with_payments(true)?;
 /// assert_eq!(parameters.limits(), pipelined);
 /// assert!(parameters.payment_chain(ChainId::new(0)));
 /// assert!(!parameters.payment_chain(ChainId::new(1)));
@@ -232,11 +232,10 @@ impl Parameters {
     ///
     /// # Errors
     ///
-    /// Returns an error unless `limits` names exactly one entry per producer chain.
+    /// Returns an error unless `limits` names exactly one entry per producer chain, and once a
+    /// closing view is set.
     pub fn with_chain_limits(mut self, limits: Vec<PathLimits>) -> Result<Self, Error> {
-        if self.codec_config.closing_view().is_some() || self.codec_config.successor {
-            return Err(Error::EpochConfiguration);
-        }
+        self.ensure_open()?;
         if limits.len() != self.producers.len() {
             return Err(Error::ChainLimits {
                 expected: self.producers.len(),
@@ -246,6 +245,15 @@ impl Parameters {
         self.chain_limits = ChainLimits::new(limits)?;
         self.codec_config = self.codec_config.with_limits(self.chain_limits.max());
         Ok(self)
+    }
+
+    /// Returns an error once the epoch's closing reports are sized. Their bound covers the payment
+    /// chains and their windows, so neither may change afterwards.
+    const fn ensure_open(&self) -> Result<(), Error> {
+        if self.codec_config.closing_view().is_some() || self.codec_config.successor {
+            return Err(Error::EpochConfiguration);
+        }
+        Ok(())
     }
 
     /// Enables the paper's closing views, starting at `first`. Set all chain limits and payments
@@ -355,9 +363,14 @@ impl Parameters {
     /// With payments on, every chain with `d = 0` and `e = 0` is a payment chain (see
     /// [`Self::payment_chain`]). With payments off, such a chain is an ordinary certified-only
     /// chain, and the epoch behaves exactly as one without the toggle.
-    pub const fn with_payments(mut self, payments: bool) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error once a closing view is set.
+    pub fn with_payments(mut self, payments: bool) -> Result<Self, Error> {
+        self.ensure_open()?;
         self.payments = payments;
-        self
+        Ok(self)
     }
 
     /// Replaces the round-robin default with an explicit deterministic schedule.
@@ -739,7 +752,10 @@ impl<D: Digest> Epochable for Protocol<D> {
 mod tests {
     use super::*;
     use crate::{
-        multimmit::types::{BlockRef, CertificateId, ChainId},
+        multimmit::{
+            mocks::FnDsa,
+            types::{BlockRef, CertificateId, ChainId},
+        },
         types::Height,
     };
     use commonware_cryptography::{Hasher, Sha256, sha256::Digest as Sha256Digest};
@@ -980,7 +996,7 @@ mod tests {
         assert!(chains().all(|chain| !parameters.payment_chain(chain)));
 
         // On: only the chain with d = 0 and e = 0 is a payment chain.
-        let parameters = parameters.with_payments(true);
+        let parameters = parameters.with_payments(true).unwrap();
         assert!(parameters.payments());
         assert_eq!(
             chains()
@@ -989,6 +1005,26 @@ mod tests {
             [true, false, false]
         );
         assert!(!parameters.payment_chain(ChainId::new(3)));
+    }
+
+    #[test]
+    fn a_closing_view_fixes_the_chain_layout() {
+        let namespace = b"_COMMONWARE_CONSENSUS_MULTIMMIT_CLOSING_LAYOUT_TEST";
+        let limits = PathLimits::new(0, 0);
+        let parameters = Parameters::new(Epoch::new(1), namespace, 6, producers(3), limits)
+            .unwrap()
+            .with_closing_view::<FnDsa, Sha256Digest>(commonware_utils::NZU64!(5))
+            .unwrap();
+
+        // Either change would leave the bound of the closing reports behind.
+        assert_eq!(
+            parameters.clone().with_payments(true),
+            Err(Error::EpochConfiguration)
+        );
+        assert_eq!(
+            parameters.with_chain_limits(vec![limits; 3]),
+            Err(Error::EpochConfiguration)
+        );
     }
 
     #[test]

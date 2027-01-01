@@ -226,7 +226,8 @@ impl TestConfig {
             PathLimits::new(self.pipeline_depth, self.extension_bound),
         )
         .expect("test configuration must be valid")
-        .with_payments(self.payments);
+        .with_payments(self.payments)
+        .expect("the epoch has no closing view yet");
         if let Some(limits) = self.chain_limits {
             parameters = parameters
                 .with_chain_limits(limits)

@@ -545,7 +545,18 @@ fn resume_rejects_mismatched_parameters_and_suite_confusion() {
         Err(Error::Configuration)
     );
 
-    let wrong_payments = c.config.parameters().as_ref().clone().with_payments(true);
+    let wrong_payments = Parameters::new(
+        c.config.epoch(),
+        c.config.parameters().namespace(),
+        6,
+        vec![Participant::new(0), Participant::new(1)],
+        PathLimits::new(2, 1),
+    )
+    .unwrap()
+    .with_payments(true)
+    .unwrap()
+    .with_closing_view::<Old, D>(NonZeroU64::new(5).unwrap())
+    .unwrap();
     assert_eq!(
         Protocol::resume(Arc::new(wrong_payments), cp.clone()),
         Err(Error::Configuration)

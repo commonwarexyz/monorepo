@@ -12,7 +12,7 @@ use crate::{
         mocks::{Committee, FnDsa, MockApplication, cluster::start_network},
         testing::{SpanRecorder, expect_before, expect_within},
         types::{
-            ChainId, DaVote, LeaderBlock, PathLimits, SignedTransactionBlock,
+            Activity, Artifact, ChainId, DaVote, LeaderBlock, PathLimits, SignedTransactionBlock,
             TransactionBlockHeader,
         },
         wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope},
@@ -690,6 +690,64 @@ fn application_eventual_validity_restores_correct_chain_liveness() {
                 context.current() < deadline,
                 "an eventually valid remote chain must certify"
             );
+            context.sleep(Duration::from_millis(10)).await;
+        }
+    });
+}
+
+#[test_traced]
+fn a_forged_da_share_is_not_reported() {
+    DeterministicRunner::timed(Duration::from_secs(10)).start(|context| async move {
+        let attachments = Attachments::<FnDsa>::default();
+        let reporter = attachments.reporter.clone();
+        let node = NodeBuilder::new(116, Role::Validator(Participant::new(0)), "forged_share")
+            .attachments(attachments)
+            .start(&context)
+            .await;
+        let (mut culprit, mut data_rx) = node.peer(1, 0).await;
+        let header = next_block(&node, &mut data_rx).await;
+
+        // Participant one signs another header, and the rest of the committee signs this one. The
+        // reporter refuses an artifact that does not authenticate.
+        let other = node
+            .committee
+            .transaction_header(ChainId::new(0), Sha256::hash(&[b"other"]));
+        let forged = DaVote::<FnDsa, _>::new(
+            header.clone(),
+            node.committee
+                .da_vote(Participant::new(1), other)
+                .attestation()
+                .clone(),
+        );
+        culprit.send(
+            Recipients::One(node.me.clone()),
+            node.envelope(DataMessage::DaVote(forged)).encode(),
+            false,
+        );
+        for signer in 2..6 {
+            let (mut peer, _) = node.peer(signer, 0).await;
+            let vote = node
+                .committee
+                .da_vote(Participant::from_usize(signer), header.clone());
+            peer.send(
+                Recipients::One(node.me.clone()),
+                node.envelope(DataMessage::DaVote(vote)).encode(),
+                false,
+            );
+        }
+
+        // The producer reports the certificate the honest shares form.
+        let certified = |activity: &Activity<FnDsa, Sha256Digest>| {
+            matches!(
+                activity,
+                Activity::ProtocolAccepted { artifact, .. }
+                    if matches!(
+                        artifact.as_ref(),
+                        Artifact::DaCertificate(certificate) if certificate.header() == &header
+                    )
+            )
+        };
+        while !reporter.activities().iter().any(certified) {
             context.sleep(Duration::from_millis(10)).await;
         }
     });
