@@ -5,9 +5,8 @@ use super::{
     TransactionBlockHeader,
     artifact::{ArtifactKind, artifact_digest},
     bounds::{
-        MAX_U64_VARINT_SIZE, VARINT_BOUNDARIES, checked_product, checked_sum, encoded_len,
-        largest_index_width_sum, max_bundle_size, max_da_certificate_size, max_nullification_size,
-        read_bundle,
+        VARINT_BOUNDARIES, checked_product, checked_sum, encoded_len, largest_index_width_sum,
+        max_bundle_size, max_da_certificate_size, max_nullification_size, read_bundle,
     },
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,7 +23,8 @@ use crate::{
 };
 use bytes::BufMut;
 use commonware_codec::{
-    Buf, Encode as _, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write,
+    Buf, Encode as _, EncodeSize, Error as CodecError, MaxEncodeSize as _, RangeCfg, Read, ReadExt,
+    Write,
 };
 use commonware_cryptography::{Digest, Hasher, certificate::Signers};
 
@@ -132,10 +132,7 @@ impl<S: Scheme> Nullification<S> {
 
     /// Returns the largest encoding of a nullification.
     pub(super) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
-        checked_sum(&[
-            checked_product(2, MAX_U64_VARINT_SIZE)?,
-            max_nullification_size::<S>(codec)?,
-        ])
+        checked_sum(&[Round::MAX_ENCODE_SIZE, max_nullification_size::<S>(codec)?])
     }
 }
 

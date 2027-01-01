@@ -390,7 +390,6 @@ pub(super) async fn read_link<E: Context>(
         context,
         format!("{prefix}_link_{}", old.get()),
         (bound, bound),
-        None,
     )
     .await?;
     Ok(link.get()?.cloned())
@@ -448,7 +447,6 @@ impl<E: Context, D: Digest> Handoff<E, D> {
                 RangeCfg::from(1..=candidate.proof_limit),
                 RangeCfg::from(1..=selected.witness_limit),
             ),
-            None,
         )
         .await?;
         match link.get()? {
@@ -465,7 +463,6 @@ impl<E: Context, D: Digest> Handoff<E, D> {
             context.child("progress"),
             format!("{prefix}_progress_{epoch}"),
             (),
-            None,
         )
         .await?;
         let candidate_id = candidate.id().get();

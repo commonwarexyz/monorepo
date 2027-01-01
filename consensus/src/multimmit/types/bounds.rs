@@ -10,16 +10,18 @@ use super::{
     CodecConfig, DaCertificate, DaVote, Lqc, NoVote, Nullification, Nullify, SignedLeaderBlock,
     SignedTransactionBlock, TipRecord, Vote, Vqc,
 };
-use crate::multimmit::scheme::{BundleOf, Scheme};
-use commonware_codec::{Buf, EncodeSize as _, Error as CodecError, Read, varint::UInt};
+use crate::{
+    multimmit::scheme::{BundleOf, Scheme},
+    types::Epoch,
+};
+use commonware_codec::{
+    Buf, EncodeSize as _, Error as CodecError, MaxEncodeSize as _, Read, varint::UInt,
+};
 use commonware_cryptography::{
     Digest,
     certificate::{Bundler, Verifier},
 };
 use std::num::NonZeroUsize;
-
-/// Largest encoding of a `u64` varint.
-pub(super) const MAX_U64_VARINT_SIZE: usize = 10;
 
 /// Values at or above each boundary need one more varint byte than values below it.
 pub(super) const VARINT_BOUNDARIES: [usize; 4] = [1 << 7, 1 << 14, 1 << 21, 1 << 28];
@@ -82,7 +84,7 @@ impl CodecConfig {
     /// Computes encoded upper bounds for this epoch's bounded protocol objects.
     pub(crate) fn encoded_bounds<S: Scheme, D: Digest>(self) -> Option<EncodedBounds> {
         let sizes = ProtocolSizes::new::<S, D>(self)?;
-        let envelope = checked_sum(&[1, MAX_U64_VARINT_SIZE])?;
+        let envelope = checked_sum(&[1, Epoch::MAX_ENCODE_SIZE])?;
 
         let max_artifact_bytes = sizes.max_artifact();
         let proposal_group = checked_sum(&[sizes.vqc, sizes.signed_leader])?;
@@ -268,7 +270,7 @@ mod tests {
                 Tally, TransactionBlockHeader, VoteBody, Vqc,
             },
         },
-        types::{Epoch, Height, Participant, Round, View},
+        types::{Height, Participant, Round, View},
     };
     use commonware_codec::Encode;
     use commonware_cryptography::{

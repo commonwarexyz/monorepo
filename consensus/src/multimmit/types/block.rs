@@ -3,8 +3,8 @@
 use super::{
     Attestation, BlockRef, CertificateId, ChainId, DaAttestation, Error, TipRecord,
     bounds::{
-        MAX_U64_VARINT_SIZE, checked_product, checked_sum, encoded_index_sum, encoded_len,
-        encoded_vec, max_da_certificate_size, max_index_width,
+        checked_product, checked_sum, encoded_index_sum, encoded_len, encoded_vec,
+        max_da_certificate_size, max_index_width,
     },
     canonical_digest,
     certificate::DaCertificate,
@@ -308,11 +308,12 @@ impl<D: Digest> TransactionBlockHeader<D> {
     pub(super) fn max_encode_size_without_chain(codec: CodecConfig) -> Option<usize> {
         checked_sum(&[
             if codec.successor || codec.closing_view().is_some() {
-                2 + D::SIZE.max(MAX_U64_VARINT_SIZE + 5)
+                2 + D::SIZE.max(Epoch::MAX_ENCODE_SIZE + ChainId::MAX_ENCODE_SIZE)
             } else {
                 0
             },
-            checked_product(2, MAX_U64_VARINT_SIZE)?,
+            Epoch::MAX_ENCODE_SIZE,
+            Height::MAX_ENCODE_SIZE,
             checked_product(2, D::SIZE)?,
         ])
     }
@@ -1169,7 +1170,7 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
             proposals
         };
         checked_sum(&[
-            checked_product(2, MAX_U64_VARINT_SIZE)?,
+            Round::MAX_ENCODE_SIZE,
             checked_product(if codec.successor { 3 } else { 2 }, D::SIZE)?,
             payload,
         ])

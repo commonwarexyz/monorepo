@@ -190,7 +190,7 @@ impl<E: Context, D: Digest> Meta<E, D> {
         chains: usize,
         initial: State<D>,
     ) -> Result<Self, Error> {
-        let mut record = DurableRecord::init(context, partition, chains, None).await?;
+        let mut record = DurableRecord::init(context, partition, chains).await?;
         let durable = match record.get()?.cloned() {
             Some(state) => state,
             None => {
