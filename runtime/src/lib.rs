@@ -1406,10 +1406,13 @@ stability_scope!(BETA, cfg(feature = "external") {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telemetry::metrics::{
-        EncodeLabelKey, EncodeLabelSetTrait as EncodeLabelSet,
-        EncodeLabelValueTrait as EncodeLabelValue, LabelSetEncoder, count_running_tasks,
-        raw::{Counter, Family},
+    use crate::{
+        mocks::{DelayedSyncBlob, next_pending_sync},
+        telemetry::metrics::{
+            EncodeLabelKey, EncodeLabelSetTrait as EncodeLabelSet,
+            EncodeLabelValueTrait as EncodeLabelValue, LabelSetEncoder, count_running_tasks,
+            raw::{Counter, Family},
+        },
     };
     use commonware_macros::select;
     use commonware_parallel::Strategy as _;
@@ -1666,6 +1669,30 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[rstest]
+    #[case::deterministic(deterministic::Runner::default())]
+    #[case::tokio(tokio::Runner::default())]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
+    fn test_sync_at_root_return<R: Runner>(#[case] runner: R)
+    where
+        R::Context: Spawner + Storage,
+    {
+        // Return from the root with a child waiting for a sync.
+        let (task, release) = runner.start(|context| async move {
+            let (blob, _) = context.open("pending", b"blob").await.unwrap();
+            let (blob, pending) = DelayedSyncBlob::new(blob);
+            let sync = blob.start_sync().await;
+            let gate = next_pending_sync(&pending);
+            let task = context.child("writer").spawn(move |_| sync);
+            gate.blocked.await.unwrap();
+            (task, gate.release)
+        });
+
+        // A child that observed a sync error would return Ok(Err(_)).
+        assert!(matches!(task.now_or_never(), Some(Err(Error::Closed))));
+        assert!(release.send(Ok(())).is_err());
     }
 
     #[rstest]
@@ -2458,6 +2485,38 @@ mod tests {
             let result = join!(before, after);
             assert!(result.0.is_ok());
             assert!(result.1.is_ok());
+        });
+    }
+
+    #[rstest]
+    #[case::deterministic(deterministic::Runner::default())]
+    #[case::tokio(tokio::Runner::default())]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
+    fn test_sync_during_graceful_stop<R: Runner>(#[case] runner: R)
+    where
+        R::Context: Spawner + Storage,
+    {
+        runner.start(|context| async move {
+            // Keep the signal until the final sync completes.
+            let (blob, _) = context.open("graceful", b"blob").await.unwrap();
+            blob.write_at(0, b"last", WriteOptions::default())
+                .await
+                .unwrap();
+            let mut signal = context.stopped();
+            let task = context.child("writer").spawn(move |_| async move {
+                (&mut signal).await.unwrap();
+                blob.start_sync().await.await.unwrap();
+                drop(blob);
+                drop(signal);
+            });
+
+            // The same runtime can reopen the synced blob after stop returns.
+            context.child("stop").stop(0, None).await.unwrap();
+            task.await.unwrap();
+            let (blob, len) = context.open("graceful", b"blob").await.unwrap();
+            assert_eq!(len, 4);
+            let bytes = blob.read_at(0, 4, ReadOptions::default()).await.unwrap();
+            assert_eq!(bytes.coalesce(), b"last".as_slice());
         });
     }
 
