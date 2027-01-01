@@ -46,7 +46,6 @@ use crate::{
 use commonware_codec::{Decode, Encode};
 use commonware_cryptography::{Sha256, sha256::Digest};
 use commonware_utils::NZUsize;
-use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 #[test]
@@ -388,8 +387,7 @@ fn full_outbox_exit_replacement_uses_the_retired_slot() {
     let resources = TEST_RESOURCES
         .with_max_cached_artifacts(NZUsize!(16))
         .with_max_inflight_verifications(NZUsize!(3))
-        .with_max_outbox_effects(NZUsize!(1))
-        .with_max_forwarded_certificates(NonZeroUsize::new(16).unwrap());
+        .with_max_outbox_effects(NZUsize!(1));
     let profile = Harness::observer()
         .participants(6)
         .resources(resources)

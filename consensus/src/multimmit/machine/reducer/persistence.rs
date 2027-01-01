@@ -109,7 +109,7 @@ impl<S: Scheme, D: Digest> PendingPersistence<S, D> {
         self.job
             .events()
             .iter()
-            .any(|event| matches!(event.change(), Change::GenerationAdvanced(_)))
+            .any(|event| matches!(event.change(), Change::GenerationAdvanced { .. }))
     }
 }
 
@@ -316,6 +316,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.scheduler
                 .enqueue(WorkKey::Drive(ProtocolComponent::Finality));
         }
+        if self.durable.state.view > view_before {
+            // Only the View component acts in a view, and a finality floor enters one without it.
+            self.scheduler
+                .enqueue(WorkKey::Drive(ProtocolComponent::View));
+        }
         if matches!(event.change(), Change::FinalityFloorAdvanced { .. }) {
             // Advancing the durable finality floor can trim the ordinary carry ledger and open
             // carry horizon room for queued DA votes and producer builds.
@@ -340,7 +345,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     ) -> StagedRelease<S, H::Digest> {
         match event.change() {
             // Only the generation acknowledgement can reissue the recovered outbox.
-            Change::GenerationAdvanced(_) => StagedRelease::Urgent,
+            Change::GenerationAdvanced { .. } => StagedRelease::Urgent,
             Change::SignedArtifacts { publication, .. } => {
                 self.pipeline.own_exposure = event.cursor();
                 self.pipeline.defer(DeferredRelease::Outbox(*publication));
@@ -391,7 +396,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             Change::DaCertificateAdvanced {
                 publication: None, ..
             }
-            | Change::ViewAdvanced { .. } => StagedRelease::Coalesce,
+            | Change::ViewAdvanced { .. }
+            | Change::ViewSkipped { .. }
+            | Change::RunExtended { .. } => StagedRelease::Coalesce,
         }
     }
 
@@ -406,7 +413,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         // timer for it would push out the deadline the running view already earned.
         let entered = matches!(
             event.change(),
-            Change::ViewAdvanced { .. } | Change::GenerationAdvanced(_)
+            Change::ViewAdvanced { .. }
+                | Change::ViewSkipped { .. }
+                | Change::GenerationAdvanced { .. }
         ) || (matches!(event.change(), Change::FinalityFloorAdvanced { .. })
             && self.durable.state.view != view_before);
         if entered {
@@ -550,7 +559,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     retention.push(Arc::clone(artifact));
                     retirements.extend(retired);
                 }
-                Change::ViewCertificateCreated { .. } => {}
+                Change::GenerationAdvanced { .. }
+                | Change::ViewCertificateCreated { .. }
+                | Change::RunExtended { .. } => {}
                 Change::ArtifactForwarded {
                     retired_publications: retired,
                     artifact,
@@ -561,16 +572,19 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         usize::from(matches!(artifact.as_ref(), Artifact::Nullification(_)));
                 }
                 Change::ViewAdvanced {
-                    retired_publications: retired,
+                    retired_publications,
                     ..
-                } => retirements.extend(retired),
-                Change::FinalityFloorAdvanced {
+                }
+                | Change::ViewSkipped {
+                    retired_publications,
+                    ..
+                }
+                | Change::FinalityFloorAdvanced {
                     retired_publications,
                     ..
                 } => {
                     retirements.extend(retired_publications);
                 }
-                Change::GenerationAdvanced(_) => {}
             }
         }
         retirements.sort_unstable();

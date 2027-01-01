@@ -12,7 +12,7 @@ use crate::{
     Epochable, Viewable,
     multimmit::{
         config::{Profile, Role},
-        machine::view::{ViewSlotSnapshot, ViewStance, ViewTransition},
+        machine::view::{ViewSlotSnapshot, ViewStance},
         scheme::Scheme,
         types::{Artifact, ArtifactKind, BlockRef},
     },
@@ -204,7 +204,8 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         if self.epoch != profile.protocol().epoch() || self.role != profile.role() {
             return Err(ReplayError::Context);
         }
-        let projection = ViewSnapshot::from_durable::<H>(self.epoch, self.role, &self.state)
+        self.check_exits()?;
+        let projection = ViewSnapshot::from_durable(self.epoch, self.role, &self.state)
             .map_err(|_| invalid(SnapshotReason::View))?;
         self.check_bounds::<H>(profile)?;
         self.check_opening_state(profile)?;
@@ -213,7 +214,6 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         self.check_effects::<H>(profile)?;
         self.check_obligations()?;
         self.check_forwarded(profile)?;
-        self.check_exits()?;
         self.check_proposal_anchor(profile)?;
         let safe_ordered = self
             .state
@@ -223,7 +223,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         Ok((projection, safe_ordered))
     }
 
-    /// Checks entry counts, effect ownership, artifact occupancy, and produced height.
+    /// Checks artifact occupancy, entry counts, effect ownership, and produced height.
     fn check_bounds<H: Hasher<Digest = D>>(
         &self,
         profile: &Profile<H::Digest>,
@@ -232,13 +232,14 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         let chains = profile.codec().chains();
         let initial_produced_height = initial_produced_height(self.role, profile);
         let state = &self.state;
-        if state.local.len() > resources.max_cached_artifacts()
-            || state.effect_count() > resources.max_outbox_effects()
+        if state.artifact_occupancy::<H>() > resources.max_cached_artifacts() {
+            return Err(invalid(SnapshotReason::ArtifactCapacity));
+        }
+        if state.effect_count() > resources.max_outbox_effects()
             || state
                 .signing_reservations
                 .keys()
                 .any(|id| state.outbox.contains_key(id))
-            || state.artifact_occupancy::<H>() > resources.max_cached_artifacts()
             || state.produced_height < initial_produced_height
             || matches!(self.role, Role::Observer) && !state.produced_height.is_zero()
             || state.certified_tips.len() != chains
@@ -406,7 +407,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         Ok(())
     }
 
-    /// Checks forwarded certificates: kind, view, epoch, size, and the forwarding history bound.
+    /// Checks forwarded certificates: kind, view, epoch, and size.
     fn check_forwarded(&self, profile: &Profile<D>) -> Result<(), ReplayError> {
         let resources = profile.resources();
         let forwarded_maps = [
@@ -430,53 +431,28 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
                 }
             }
         }
-        if self.state.forwarded_count() > resources.max_forwarded_certificates() {
-            return Err(invalid(SnapshotReason::Forwarded));
-        }
         Ok(())
     }
 
-    /// Checks that the retired view lies below the current one and that exits cover every retained
-    /// view below the current one, each with a forwarded exit certificate for its view.
+    /// Checks that the retired view lies below the current one, and that this node forwarded every
+    /// nullification it left a view through. It left the other retained views through a forwarded
+    /// V-QC or skipped them, and it skips views only to one whose exit it retains.
     ///
     /// A snapshot written under a larger retention retains more views, so the retired view is
     /// checked only against the current view. Replay applies the floor each journaled view exit
-    /// recorded, and the first exit staged after restore compacts to this profile's floor.
+    /// recorded, and the generation that starts after restore compacts to this profile's floor.
     fn check_exits(&self) -> Result<(), ReplayError> {
         let state = &self.state;
-        if state.retired_view >= state.view {
-            return Err(invalid(SnapshotReason::Exits));
-        }
-        let mut expected = state
-            .retired_view
-            .get()
-            .checked_add(1)
-            .ok_or(invalid(SnapshotReason::Exits))?;
-        let contiguous = !state.view.is_zero()
-            && state.exits.keys().all(|view| {
-                if view.get() != expected {
-                    return false;
-                }
-                let Some(next) = expected.checked_add(1) else {
-                    return false;
-                };
-                expected = next;
-                true
-            })
-            && expected == state.view.get();
-        if !contiguous
-            || state.exits.iter().any(|(view, proof)| {
-                proof.view() != Some(*view)
-                    || !matches!(
-                        proof.as_ref(),
-                        Artifact::Vqc(_) | Artifact::Nullification(_)
-                    )
-                    || state
-                        .forwarded_vqcs
-                        .get(view)
-                        .into_iter()
-                        .chain(state.forwarded_nullifications.get(view))
-                        .all(|forwarded| forwarded.as_ref() != proof.as_ref())
+        let retained = |view: &View| state.retired_view < *view && *view < state.view;
+        if state.retired_view >= state.view
+            || !state
+                .nullified_exits
+                .iter()
+                .all(|view| retained(view) && state.nullification_forwarded(*view))
+            || state.exited().last().is_some_and(|last| {
+                !state.nullified_exits.contains(&last)
+                    && !state.vqc_forwarded(last)
+                    && !state.holds_exit(state.view)
             })
         {
             return Err(invalid(SnapshotReason::Exits));
@@ -484,7 +460,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         Ok(())
     }
 
-    /// Checks the signing floor, the proposal anchor, and the nullified suffix above it.
+    /// Checks the signing floor, the proposal anchor, and the nullified views.
     fn check_proposal_anchor(&self, profile: &Profile<D>) -> Result<(), ReplayError> {
         let max_artifact_bytes = profile.resources().max_artifact_bytes();
         let state = &self.state;
@@ -512,11 +488,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
             Some(_) => return Err(invalid(SnapshotReason::ProposalAnchor)),
             None => View::zero(),
         };
-        if anchor_view < signing_floor_view
-            || state.proposal_nullified_through < anchor_view
-            || state.proposal_nullified_through > state.view
-            || state.proposal_nullified_through == state.view && anchor_view != state.view
-        {
+        if anchor_view < signing_floor_view || !state.nullified.valid(state.view) {
             return Err(invalid(SnapshotReason::ProposalAnchor));
         }
         if signing_floor_view == anchor_view
@@ -705,9 +677,13 @@ pub enum SnapshotReason {
     /// The view projection derived from the state is inconsistent.
     #[error("view projection is inconsistent")]
     View,
-    /// Entry counts, effect ownership, artifact occupancy, or produced height exceed their bounds.
+    /// Entry counts, effect ownership, or produced height exceed their bounds.
     #[error("state exceeds its bounds")]
     Bounds,
+    /// The retained artifacts exceed the artifact cache, which
+    /// [`Tuning::view_retention`](crate::multimmit::config::Tuning::view_retention) sizes.
+    #[error("retained artifacts exceed the artifact cache, view_retention is too small for them")]
+    ArtifactCapacity,
     /// A locally held artifact is out of bounds, misidentified, or not locally constructible.
     #[error("local artifact is invalid")]
     LocalArtifact,
@@ -720,10 +696,10 @@ pub enum SnapshotReason {
     /// A queued publication's discharges do not match its items.
     #[error("publication obligation is invalid")]
     Obligation,
-    /// A forwarded certificate is invalid or the forwarding history exceeds its bound.
+    /// A forwarded certificate is invalid.
     #[error("forwarded certificate is invalid")]
     Forwarded,
-    /// The exits do not cover the retained views with forwarded exit certificates.
+    /// A retained view's exit names a certificate this node did not forward.
     #[error("view exits are invalid")]
     Exits,
     /// The signing floor, proposal anchor, or nullified suffix is inconsistent.
@@ -818,7 +794,7 @@ impl<S: Scheme, D: Digest> ViewSnapshot<S, D> {
         Ok(())
     }
 
-    fn from_durable<H: Hasher<Digest = D>>(
+    fn from_durable(
         epoch: Epoch,
         role: Role,
         state: &DurableState<S, D>,
@@ -855,20 +831,10 @@ impl<S: Scheme, D: Digest> ViewSnapshot<S, D> {
             snapshot.observe_artifact(artifact, role, state.retired_view)?;
         }
 
-        // Every exit lies between the retired and current views.
-        for (view, proof) in &state.exits {
-            if *view <= state.retired_view || *view >= state.view {
-                return Err(ReplayError::Transition(TransitionReason::ViewState));
-            }
-            snapshot.slot_mut(*view)?.observe_exit(proof.id::<H>());
+        for view in state.exited() {
+            snapshot.slot_mut(view)?.observe_exit();
         }
-
-        // The projection is well formed, and every view below the current one has exited.
-        if !snapshot.structurally_valid(epoch)
-            || snapshot.slots.iter().any(|(view, slot)| {
-                matches!(slot.transition, ViewTransition::Active) && *view < state.view
-            })
-        {
+        if !snapshot.structurally_valid(epoch) {
             return Err(ReplayError::Transition(TransitionReason::ViewState));
         }
         Ok(snapshot)

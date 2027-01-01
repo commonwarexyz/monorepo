@@ -2,18 +2,18 @@
 
 use super::fixtures::{
     Harness, TestConfig, TestMachine, active_machine, attestation, digest, durable_effect,
-    enqueue_due_batch_controls, genesis_tip_history, leader, leader_artifact,
-    leader_extending_view_one_vqc, lqc, no_vote, observe, offer_eligible,
-    proposal_request_with_parent, queued_effect_id, record_protocol_acceptances, role_attestation,
-    route_blocks, sign_job, sign_request, start_profile, symbolic_da_certificate,
-    symbolic_nullification, validate_block, view_messages, view_one_vqc, view_vote, vqc,
+    enqueue_due_batch_controls, genesis_tip_history, leader, leader_artifact, leader_extending_vqc,
+    lqc, no_vote, observe, offer_eligible, proposal_request_with_parent, queued_effect_id,
+    record_protocol_acceptances, role_attestation, route_blocks, sign_job, sign_request,
+    start_profile, symbolic_da_certificate, symbolic_nullification, validate_block, view_messages,
+    view_one_vqc, view_vote, vqc,
 };
 use crate::{
     Epochable as _, Viewable as _,
     multimmit::{
         config::{LeaderSchedule, Profile, ResourceLimits, Role, Tuning},
         machine::{
-            ProposalParent, ResolutionCompletion, ResolutionJob, ViewRequirement,
+            ProposalParent, Refusal, ResolutionCompletion, ResolutionJob, ViewRequirement,
             artifact::Dependency,
             capability::{Capability, ResolverCommand, TimerCommand},
             core_state::{CoreState, CoreTurn},
@@ -21,11 +21,12 @@ use crate::{
                 Change, DurableEffect, PersistDirective, SignEffect, SignRequest, SigningCompletion,
             },
             input::{Input, Step},
+            nullified::NullifiedViews,
             reducer::machine::Machine,
             scheduler,
             testing::{
-                CapabilitiesExt as _, Drive as _, EffectExt, MachineExt as _, Until,
-                VerifyJobExt as _, cohort,
+                CapabilitiesExt as _, Drive as _, EffectExt, MachineExt as _, SymbolicPersistence,
+                Until, VerifyJobExt as _, cohort,
             },
             view::ViewState,
             vote_body::{VoteBodyProgress, VoteBuild, VoteBuildStats, VoteBuilds},
@@ -84,19 +85,13 @@ fn a_skipped_view_must_be_nullified_even_after_retirement() {
     let (machine, _) = start_profile(profile.clone());
     let mut views = ViewState::<FnDsa, Digest>::new::<Sha256>(&profile);
 
-    // Adjacent views leave no gap.
-    assert!(views.gap_is_nullified(View::new(1), View::new(2)));
-
-    // View 1 is retired without ever being nullified. A view-2 proposal parented at genesis skips
-    // view 1, and a view-3 proposal parented at view 1 skips view 2.
+    // View 1 exits with a V-QC and retires. A view-2 proposal parented at genesis skips it.
+    views.observe_nullified(NullifiedViews::starting(View::new(2)), View::new(2));
     views.retire_transitions_through(View::new(1));
+    assert!(views.gap_is_nullified(View::new(1)));
     assert!(
-        !views.gap_is_nullified(View::zero(), View::new(2)),
+        !views.gap_is_nullified(View::zero()),
         "a retired view that was never nullified must not be skippable"
-    );
-    assert!(
-        !views.gap_is_nullified(View::new(1), View::new(3)),
-        "a live view that was never nullified must not be skippable"
     );
 
     // Once view 1's nullification is durably forwarded, skipping it is allowed even though the
@@ -106,9 +101,11 @@ fn a_skipped_view_must_be_nullified_even_after_retirement() {
         View::new(1),
         7,
     )));
-    assert!(views.gap_is_nullified(View::zero(), View::new(2)));
+    assert!(views.gap_is_nullified(View::zero()));
+    views.observe_nullified(NullifiedViews::starting(View::new(3)), View::new(3));
+    assert!(views.gap_is_nullified(View::new(2)));
     assert!(
-        !views.gap_is_nullified(View::zero(), View::new(3)),
+        !views.gap_is_nullified(View::new(1)),
         "view 2 must stay unskippable until it is nullified"
     );
 }
@@ -378,10 +375,7 @@ fn proposal_frontier_survives_retention_and_restart() {
 
     assert_eq!(machine.inspect().view(), target);
     assert_eq!(machine.retired_view(), View::new(3));
-    assert_eq!(
-        machine.durable.state.proposal_nullified_through,
-        View::new(5)
-    );
+    assert_eq!(machine.durable.state.nullified.reach(), View::new(2));
     assert!(matches!(machine.anchor_vqc(),
         Some(Artifact::Vqc(certificate)) if certificate.id::<Sha256>() == anchor_id));
     assert!(
@@ -400,6 +394,69 @@ fn proposal_frontier_survives_retention_and_restart() {
             Some(SignRequest::LeaderBlock(_))
         )
     }));
+}
+
+/// A leader exits view one with one V-QC and proposes on another, at once or past a nullified
+/// view. The checkpoint after its signature restores.
+#[test]
+fn a_proposal_on_another_vqc_than_the_exit_leaves_a_restorable_checkpoint() {
+    for target in [2, 3].map(View::new) {
+        let me = LeaderSchedule::round_robin(6).unwrap().leader(target);
+        let (mut machine, _) = Harness::builder(Role::Validator(me))
+            .participants(6)
+            .start();
+        let block = leader(&machine, 1);
+        let [first, fuller] = [&[3, 4][..], &[3, 4, 5]].map(|abstaining| {
+            let messages = view_messages(&machine, &block, &[0, 1, 2], abstaining);
+            Artifact::Vqc(vqc(&machine, block.clone(), &messages))
+        });
+        let fuller_id = fuller.id::<Sha256>();
+
+        // Both certificates verify before the view exits, and the first one is forwarded.
+        let jobs = [first, fuller].map(|certificate| observe(&mut machine, certificate));
+        let steps = jobs.map(|job| machine.verify(&job, true, Until::Step).into_capabilities());
+        let mut effects = machine.drain(
+            &mut SymbolicPersistence,
+            steps.into_iter().flatten(),
+            Until::CursorAdvance,
+        );
+        for view in 2..target.get() {
+            let exit = symbolic_nullification(&machine, View::new(view), view);
+            let exit = observe(&mut machine, Artifact::Nullification(exit));
+            let step = machine.verify(&exit, true, Until::CursorAdvance);
+            effects.extend(machine.drain_persisting(step));
+        }
+        assert_eq!(machine.view(), target);
+        let forwarded = &machine.durable.state.forwarded_vqcs[&View::new(1)];
+        assert_ne!(forwarded.id::<Sha256>(), fuller_id);
+        machine.assert_cut_restores();
+
+        // The proposal attaches the V-QC with more messages.
+        let (signing, request) = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Capability::Released(job) => match job.request().sign_one() {
+                    Some(SignRequest::LeaderBlock(request)) => {
+                        Some((job.issued(), request.block().clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the leader must reserve its proposal");
+        let signed = SignedLeaderBlock::new(request, attestation(me.get()));
+        let step = machine
+            .step(Input::SigningCompleted(SigningCompletion::new(
+                signing,
+                vec![Arc::new(Artifact::LeaderBlock(signed))],
+            )))
+            .unwrap();
+        machine.drain_persisting(step);
+        let forwarded = &machine.durable.state.forwarded_vqcs[&View::new(1)];
+        assert_eq!(forwarded.id::<Sha256>(), fuller_id);
+        assert!(machine.checkpoint_cut().is_some());
+        machine.assert_cut_restores();
+    }
 }
 
 #[test]
@@ -789,7 +846,6 @@ fn maximum_verified_batch_resumes_at_real_item_boundaries() {
         batch_items as u64,
         NonZeroUsize::new(batch_items).unwrap(),
         NonZeroUsize::new(batch_items).unwrap(),
-        NonZeroUsize::new(batch_items * 4).unwrap(),
         NonZeroUsize::new(batch_items * 4).unwrap(),
     );
     let profile = Harness::observer()
@@ -1507,7 +1563,7 @@ fn proposal_accepts_exact_lower_parent_with_complete_gap() {
     // A view-four proposal extends the view-one V-QC, so it waits for nullifications of views two
     // and three.
     let parent = view_one_vqc(&machine);
-    let (proposal, _) = leader_extending_view_one_vqc(&machine, 4, &parent);
+    let (proposal, _) = leader_extending_vqc(&machine, 4, &parent);
 
     let verification = observe(&mut machine, Artifact::Vqc(parent));
     let admitted = machine.verify(&verification, true, Until::CursorAdvance);
@@ -1523,7 +1579,7 @@ fn proposal_accepts_exact_lower_parent_with_complete_gap() {
     );
     let admitted = machine.verify(&verification, true, Until::CursorAdvance);
     let blocked = machine.drain_persisting(admitted);
-    let gap = gap_job(&blocked, View::new(2));
+    let gap = gap_job(&blocked, View::new(3));
     assert!(blocked.iter().all(|effect| {
         !matches!(
             durable_effect(effect).and_then(EffectExt::sign_one),
@@ -1531,14 +1587,13 @@ fn proposal_accepts_exact_lower_parent_with_complete_gap() {
         )
     }));
 
-    // A rejected gap proof is requested again. Once both gaps resolve, the machine votes for the
+    // The request outlives a rejected gap proof. Once both gaps resolve, the machine votes for the
     // proposal.
     let resolve = |machine: &mut TestMachine, job: ResolutionJob, nonce| {
         let proof = symbolic_nullification(machine, job.view(), nonce);
         machine
             .step(Input::ResolutionCompleted(ResolutionCompletion::new(
-                job.issued(),
-                job.view(),
+                job,
                 ViewProof::Nullification(Box::new(proof)),
             )))
             .unwrap()
@@ -1547,14 +1602,12 @@ fn proposal_accepts_exact_lower_parent_with_complete_gap() {
     let verification = resolve(&mut machine, gap, 41);
     let rejected = machine.verify(&verification, false, Until::CursorAdvance);
     assert!(rejected.has(
-        |effect| matches!(effect, Capability::Resolver(ResolverCommand::Reject(job)) if *job == gap)
+        |effect| matches!(effect, Capability::Resolver(ResolverCommand::Reject(job, Refusal::Invalid)) if *job == gap)
     ));
-    let retry = gap_job(rejected.effects(), gap.view());
-    assert_ne!(retry.issued(), gap.issued());
-    let verification = resolve(&mut machine, retry, 42);
+    let verification = resolve(&mut machine, gap, 42);
     let admitted = machine.verify(&verification, true, Until::CursorAdvance);
     let pending = machine.drain_persisting(admitted);
-    let last = gap_job(&pending, View::new(3));
+    let last = gap_job(&pending, View::new(2));
     let verification = resolve(&mut machine, last, 43);
     let admitted = machine.verify(&verification, true, Until::CursorAdvance);
     let effects = machine.drain_persisting(admitted);

@@ -81,6 +81,7 @@ mod eligibility;
 mod finality;
 mod input;
 mod job;
+mod nullified;
 mod placement;
 mod producer;
 mod publication;
@@ -134,7 +135,8 @@ pub(crate) use reducer::{
     MAX_BATCH_BYTES, MAX_BATCH_EVENTS, MAX_INFLIGHT_BARRIERS, MAX_STAGED_BARRIERS,
 };
 pub(crate) use resolution::{
-    CertificateCompletion, CertificateJob, ResolutionCompletion, ResolutionJob, ViewRequirement,
+    CertificateCompletion, CertificateJob, Refusal, ResolutionCompletion, ResolutionJob,
+    ViewRequirement,
 };
 pub(crate) use scheduler::Lane;
 pub use verification::JobId;

@@ -3,7 +3,7 @@
 use super::custody::{Change, Custody};
 use crate::{
     multimmit::{
-        machine::{CertificateJob, ResolutionJob},
+        machine::{CertificateJob, Refusal, ResolutionJob},
         scheme::Scheme,
         types::{ChainId, DaCertificate, ViewProof},
     },
@@ -51,8 +51,11 @@ pub(crate) enum Message<S: Scheme, D: Digest> {
     ///
     /// Peer deliveries still awaiting the machine's verdict on this job settle as valid.
     Cancel { job: ResolutionJob },
-    /// Reject content returned by the queried peer.
-    Reject { job: ResolutionJob },
+    /// Refuse the proof the job received. The job stays open for another answer.
+    Reject {
+        job: ResolutionJob,
+        refusal: Refusal,
+    },
     /// Retain one machine-verified view proof for peers.
     Retain { proof: ViewProof<S, D> },
     /// Retire the retained exits at or below `through`.
@@ -61,29 +64,63 @@ pub(crate) enum Message<S: Scheme, D: Digest> {
     ResolveCertificate(CertificateRequest),
     /// Retract one machine-owned DA-certificate request, as [`Message::Cancel`] describes.
     CancelCertificate { job: CertificateJob },
-    /// Reject a DA certificate returned by the queried peer.
-    RejectCertificate { job: CertificateJob },
+    /// Refuse the DA certificate the job received, as [`Message::Reject`] describes.
+    RejectCertificate {
+        job: CertificateJob,
+        refusal: Refusal,
+    },
     /// Serve one durable DA certificate to peers, replacing any lower one of its chain.
     RetainCertificate { certificate: DaCertificate<S, D> },
 }
 
-/// Coalesced Retain/Prune messages queued between two job messages.
+/// Reliable overflow that coalesces every Retain/Prune message and keeps the jobs the resolver
+/// still has to hear about.
 ///
-/// Job messages delimit the deltas because moving retention across a resolve or cancellation can
-/// change whether that job is served locally. Within one delta, the [`Custody`] rules make
-/// retention monotone, so only the final projection is forwarded.
-pub(super) type RetentionDelta<S, D> = Custody<S, D, ViewProof<S, D>>;
+/// Retention is monotone under the [`Custody`] rules, so only its final projection is forwarded.
+/// It goes first: a job then sees the newest retained proofs, whichever was queued first.
+pub(crate) struct ControlOverflow<S: Scheme, D: Digest> {
+    /// The coalesced Retain/Prune messages.
+    pub(super) retention: Custody<S, D, ViewProof<S, D>>,
+    /// Job messages in arrival order.
+    pub(super) jobs: VecDeque<Message<S, D>>,
+    /// The highest queued DA certificate to retain per chain.
+    certificates: BTreeMap<ChainId, DaCertificate<S, D>>,
+}
 
-impl<S: Scheme, D: Digest> RetentionDelta<S, D> {
-    /// Forwards the delta as a Prune followed by Retains, stopping at the first message `push`
-    /// hands back.
+impl<S: Scheme, D: Digest> ControlOverflow<S, D> {
+    /// Queues a cancellation, or drops the request it cancels if the resolver never saw it.
     ///
-    /// Returns `false`, keeping the unsent remainder, when `push` hands a message back.
-    fn forward<F>(&mut self, push: &mut F) -> bool
+    /// Requests can change faster than a stalled resolver drains them, so a queued request that
+    /// ends must leave nothing behind.
+    fn cancel(&mut self, cancellation: Message<S, D>, request: impl Fn(&Message<S, D>) -> bool) {
+        if let Some(index) = self.jobs.iter().rposition(request) {
+            self.jobs.remove(index);
+        } else {
+            self.jobs.push_back(cancellation);
+        }
+    }
+}
+
+impl<S: Scheme, D: Digest> Default for ControlOverflow<S, D> {
+    fn default() -> Self {
+        Self {
+            retention: Custody::empty(),
+            jobs: VecDeque::new(),
+            certificates: BTreeMap::new(),
+        }
+    }
+}
+
+impl<S: Scheme, D: Digest> Overflow<Message<S, D>> for ControlOverflow<S, D> {
+    fn is_empty(&self) -> bool {
+        self.retention.is_empty() && self.jobs.is_empty() && self.certificates.is_empty()
+    }
+
+    fn drain<F>(&mut self, mut push: F)
     where
         F: FnMut(Message<S, D>) -> Option<Message<S, D>>,
     {
-        self.drain(|change| {
+        let retained = self.retention.drain(|change| {
             let message = match change {
                 Change::Prune(through) => Message::Prune { through },
                 Change::Retain(proof) => Message::Retain { proof },
@@ -93,77 +130,15 @@ impl<S: Scheme, D: Digest> RetentionDelta<S, D> {
                 Message::Retain { proof } => Some(Change::Retain(proof)),
                 _ => None,
             }
-        })
-    }
-}
-
-/// One job message, or the coalesced Retain/Prune messages queued before it.
-pub(super) enum OverflowChunk<S: Scheme, D: Digest> {
-    Job(Message<S, D>),
-    Retention(RetentionDelta<S, D>),
-}
-
-/// Reliable overflow that keeps every job message and coalesces the Retain/Prune messages queued
-/// between two job messages.
-pub(crate) struct ControlOverflow<S: Scheme, D: Digest> {
-    /// Job messages and the retention deltas between them, in arrival order.
-    pub(super) chunks: VecDeque<OverflowChunk<S, D>>,
-    /// Retain/Prune messages queued after the last job message.
-    tail: Option<RetentionDelta<S, D>>,
-    /// The highest queued DA certificate to retain per chain.
-    ///
-    /// A certificate request is never served from local retention, so certificates need no
-    /// ordering against job messages, and a higher one replaces a lower one of its chain.
-    certificates: BTreeMap<ChainId, DaCertificate<S, D>>,
-}
-
-impl<S: Scheme, D: Digest> ControlOverflow<S, D> {
-    /// Returns the delta that coalesces Retain/Prune messages queued after the last job message.
-    fn back_delta(&mut self) -> &mut RetentionDelta<S, D> {
-        self.tail.get_or_insert_with(RetentionDelta::empty)
-    }
-}
-
-impl<S: Scheme, D: Digest> Default for ControlOverflow<S, D> {
-    fn default() -> Self {
-        Self {
-            chunks: VecDeque::new(),
-            tail: None,
-            certificates: BTreeMap::new(),
-        }
-    }
-}
-
-impl<S: Scheme, D: Digest> Overflow<Message<S, D>> for ControlOverflow<S, D> {
-    fn is_empty(&self) -> bool {
-        self.chunks.is_empty() && self.tail.is_none() && self.certificates.is_empty()
-    }
-
-    fn drain<F>(&mut self, mut push: F)
-    where
-        F: FnMut(Message<S, D>) -> Option<Message<S, D>>,
-    {
-        while let Some(chunk) = self.chunks.pop_front() {
-            match chunk {
-                OverflowChunk::Job(message) => {
-                    if let Some(message) = push(message) {
-                        self.chunks.push_front(OverflowChunk::Job(message));
-                        return;
-                    }
-                }
-                OverflowChunk::Retention(mut delta) => {
-                    if !delta.forward(&mut push) {
-                        self.chunks.push_front(OverflowChunk::Retention(delta));
-                        return;
-                    }
-                }
-            }
-        }
-        if let Some(mut delta) = self.tail.take()
-            && !delta.forward(&mut push)
-        {
-            self.tail = Some(delta);
+        });
+        if !retained {
             return;
+        }
+        while let Some(message) = self.jobs.pop_front() {
+            if let Some(message) = push(message) {
+                self.jobs.push_front(message);
+                return;
+            }
         }
         while let Some((chain, certificate)) = self.certificates.pop_first() {
             if let Some(Message::RetainCertificate { certificate }) =
@@ -182,18 +157,19 @@ impl<S: Scheme, D: Digest> Policy for Message<S, D> {
     fn handle(overflow: &mut Self::Overflow, message: Self) {
         match message {
             Self::Resolve(_)
-            | Self::Cancel { .. }
             | Self::Reject { .. }
             | Self::ResolveCertificate(_)
-            | Self::CancelCertificate { .. }
-            | Self::RejectCertificate { .. } => {
-                if let Some(delta) = overflow.tail.take() {
-                    overflow.chunks.push_back(OverflowChunk::Retention(delta));
-                }
-                overflow.chunks.push_back(OverflowChunk::Job(message));
-            }
-            Self::Retain { proof } => overflow.back_delta().retain(proof),
-            Self::Prune { through } => overflow.back_delta().prune(through),
+            | Self::RejectCertificate { .. } => overflow.jobs.push_back(message),
+            Self::Cancel { job } => overflow.cancel(
+                message,
+                |queued| matches!(queued, Self::Resolve(request) if request.job == job),
+            ),
+            Self::CancelCertificate { job } => overflow.cancel(
+                message,
+                |queued| matches!(queued, Self::ResolveCertificate(request) if request.job == job),
+            ),
+            Self::Retain { proof } => overflow.retention.retain(proof),
+            Self::Prune { through } => overflow.retention.prune(through),
             Self::RetainCertificate { certificate } => {
                 let chain = certificate.header().chain();
                 let higher = overflow
@@ -259,9 +235,9 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
         self.control.enqueue(Message::Cancel { job })
     }
 
-    /// Rejects the content a peer returned for one request.
-    pub(crate) fn reject(&self, job: ResolutionJob) -> Feedback {
-        self.control.enqueue(Message::Reject { job })
+    /// Refuses the proof one request received, as [`Message::Reject`] describes.
+    pub(crate) fn reject(&self, job: ResolutionJob, refusal: Refusal) -> Feedback {
+        self.control.enqueue(Message::Reject { job, refusal })
     }
 
     /// Retains one machine-verified view proof for peers.
@@ -284,9 +260,10 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
         self.control.enqueue(Message::CancelCertificate { job })
     }
 
-    /// Rejects the DA certificate a peer returned for one request.
-    pub(crate) fn reject_certificate(&self, job: CertificateJob) -> Feedback {
-        self.control.enqueue(Message::RejectCertificate { job })
+    /// Refuses the DA certificate one request received.
+    pub(crate) fn reject_certificate(&self, job: CertificateJob, refusal: Refusal) -> Feedback {
+        self.control
+            .enqueue(Message::RejectCertificate { job, refusal })
     }
 
     /// Serves one durable DA certificate to peers.

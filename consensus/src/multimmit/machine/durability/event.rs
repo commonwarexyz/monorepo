@@ -3,7 +3,7 @@
 use super::{BatchId, Cursor, DurableEffect, DurableJob, EffectId, SnapshotReason};
 use crate::{
     multimmit::{
-        machine::job::Generation,
+        machine::{job::Generation, nullified::NullifiedViews},
         scheme::Scheme,
         types::{Artifact, ArtifactBatch, ArtifactId},
     },
@@ -50,7 +50,13 @@ impl<S: Scheme, D: Digest> DomainEvent<S, D> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Change<S: Scheme, D: Digest> {
     /// Starts a new process generation after startup or recovery.
-    GenerationAdvanced(Generation),
+    GenerationAdvanced {
+        /// The generation that starts.
+        generation: Generation,
+        /// The greatest view this process stops retaining. It can lie above the recorded one when
+        /// the view retention was lowered.
+        floor: View,
+    },
     /// Adds one stable external action to the durable outbox.
     OutboxQueued {
         /// Stable action identifier.
@@ -107,6 +113,24 @@ pub(crate) enum Change<S: Scheme, D: Digest> {
         /// Own-message obligations ended by the new retention floor.
         retired_publications: Vec<EffectId>,
     },
+    /// Enters the view of a later exit and retains that exit. The node never signs in the views it
+    /// skips.
+    ViewSkipped {
+        /// Authenticated V-QC or nullification of the entered view.
+        exit: Arc<Artifact<S, D>>,
+        /// The retention floor the transition applied.
+        floor: View,
+        /// Own-message obligations ended by the new retention floor.
+        retired_publications: Vec<EffectId>,
+    },
+    /// Records that the current run of nullified views reaches further down, and that it reaches
+    /// the proposal anchor.
+    RunExtended {
+        /// The later V-QC the node builds on from here, if the run reached one.
+        anchor: Option<Arc<Artifact<S, D>>>,
+        /// The views now proven nullified.
+        nullified: NullifiedViews,
+    },
     /// Raises the signing view through an independently authenticated finalization.
     FinalityFloorAdvanced {
         /// L-QC proving finality at the skipped-through view.
@@ -119,6 +143,15 @@ pub(crate) enum Change<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> Change<S, D> {
+    /// Returns the start of `generation` that retires nothing.
+    #[cfg(test)]
+    pub(crate) const fn generation(generation: Generation) -> Self {
+        Self::GenerationAdvanced {
+            generation,
+            floor: View::zero(),
+        }
+    }
+
     /// Returns the outbox effect this change queues, if any.
     #[cfg(test)]
     pub(crate) const fn queued_effect(&self) -> Option<EffectId> {
@@ -127,8 +160,10 @@ impl<S: Scheme, D: Digest> Change<S, D> {
             Self::SignedArtifacts { publication, .. }
             | Self::ArtifactForwarded { publication, .. } => Some(*publication),
             Self::DaCertificateAdvanced { publication, .. } => *publication,
-            Self::GenerationAdvanced(_)
+            Self::GenerationAdvanced { .. }
             | Self::ViewAdvanced { .. }
+            | Self::ViewSkipped { .. }
+            | Self::RunExtended { .. }
             | Self::FinalityFloorAdvanced { .. }
             | Self::ViewCertificateCreated { .. } => None,
         }
@@ -136,13 +171,15 @@ impl<S: Scheme, D: Digest> Change<S, D> {
 
     pub(crate) const fn kind(&self) -> ChangeKind {
         match self {
-            Self::GenerationAdvanced(_) => ChangeKind::GenerationAdvanced,
+            Self::GenerationAdvanced { .. } => ChangeKind::GenerationAdvanced,
             Self::OutboxQueued { .. } => ChangeKind::OutboxQueued,
             Self::SignedArtifacts { .. } => ChangeKind::SignedArtifacts,
             Self::ViewCertificateCreated { .. } => ChangeKind::ViewCertificateCreated,
             Self::DaCertificateAdvanced { .. } => ChangeKind::DaCertificateAdvanced,
             Self::ArtifactForwarded { .. } => ChangeKind::ArtifactForwarded,
             Self::ViewAdvanced { .. } => ChangeKind::ViewAdvanced,
+            Self::ViewSkipped { .. } => ChangeKind::ViewSkipped,
+            Self::RunExtended { .. } => ChangeKind::RunExtended,
             Self::FinalityFloorAdvanced { .. } => ChangeKind::FinalityFloorAdvanced,
         }
     }
@@ -165,6 +202,10 @@ pub(crate) enum ChangeKind {
     ArtifactForwarded,
     /// [`Change::ViewAdvanced`].
     ViewAdvanced,
+    /// [`Change::ViewSkipped`].
+    ViewSkipped,
+    /// [`Change::RunExtended`].
+    RunExtended,
     /// [`Change::FinalityFloorAdvanced`].
     FinalityFloorAdvanced,
 }
@@ -179,6 +220,8 @@ impl fmt::Display for ChangeKind {
             Self::DaCertificateAdvanced => "DA certificate advance",
             Self::ArtifactForwarded => "artifact forward",
             Self::ViewAdvanced => "view advance",
+            Self::ViewSkipped => "view skip",
+            Self::RunExtended => "nullified run extension",
             Self::FinalityFloorAdvanced => "finality floor advance",
         })
     }
@@ -328,12 +371,10 @@ pub enum TransitionReason {
     /// The durable outbox would exceed its ceiling.
     #[error("durable outbox is full")]
     OutboxFull,
-    /// Durably retained artifacts would exceed the artifact cache.
-    #[error("durable artifacts exceed the artifact cache")]
+    /// The retained artifacts would exceed the artifact cache, which
+    /// [`Tuning::view_retention`](crate::multimmit::config::Tuning::view_retention) sizes.
+    #[error("retained artifacts exceed the artifact cache, view_retention is too small for them")]
     ArtifactCapacity,
-    /// The forwarding history would exceed its ceiling.
-    #[error("forwarding history is full")]
-    ForwardingFull,
     /// The local profile cannot authorize the effect.
     #[error("profile cannot authorize the effect")]
     Unauthorized,

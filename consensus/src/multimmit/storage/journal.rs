@@ -622,7 +622,7 @@ mod tests {
         DomainEvent::new(
             epoch,
             Cursor::new(cursor),
-            Change::GenerationAdvanced(Generation::new(generation)),
+            Change::generation(Generation::new(generation)),
         )
     }
 

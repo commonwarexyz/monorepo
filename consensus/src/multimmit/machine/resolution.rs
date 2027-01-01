@@ -21,50 +21,51 @@ use crate::{
     types::{Height, View},
 };
 use commonware_cryptography::Digest;
-use core::mem::take;
+use core::mem::{replace, take};
 use std::collections::BTreeMap;
 
-/// A completion correlated to one resolution request.
+/// An answer correlated to the request it was fetched for.
 #[derive(Clone, Debug)]
-pub(crate) struct ResolutionCompletion<S: Scheme, D: Digest> {
-    issued: Issued<ResolutionId>,
-    view: View,
-    proof: ViewProof<S, D>,
+pub(crate) struct Completion<J, V> {
+    job: J,
+    value: V,
 }
 
-impl<S: Scheme, D: Digest> ResolutionCompletion<S, D> {
+impl<J: Copy, V> Completion<J, V> {
     /// Creates a completion for one machine-issued request.
-    pub(crate) const fn new(
-        issued: Issued<ResolutionId>,
-        view: View,
-        proof: ViewProof<S, D>,
-    ) -> Self {
-        Self {
-            issued,
-            view,
-            proof,
-        }
+    pub(crate) const fn new(job: J, value: V) -> Self {
+        Self { job, value }
     }
 
     /// Returns the request this completes.
-    pub(crate) const fn issued(&self) -> Issued<ResolutionId> {
-        self.issued
+    pub(crate) const fn job(&self) -> J {
+        self.job
     }
 
-    /// Returns the requested view.
-    pub(crate) const fn view(&self) -> View {
-        self.view
+    /// Returns the decoded answer.
+    pub(crate) const fn value(&self) -> &V {
+        &self.value
     }
 
-    /// Returns the decoded proof.
-    pub(crate) const fn proof(&self) -> &ViewProof<S, D> {
-        &self.proof
+    /// Returns the decoded answer, consuming the completion.
+    pub(crate) fn into_value(self) -> V {
+        self.value
     }
+}
 
-    /// Returns the decoded proof, consuming the completion.
-    pub(crate) fn into_proof(self) -> ViewProof<S, D> {
-        self.proof
-    }
+/// A completion of one view-proof request.
+pub(crate) type ResolutionCompletion<S, D> = Completion<ResolutionJob, ViewProof<S, D>>;
+
+/// A completion of one DA-certificate request.
+pub(crate) type CertificateCompletion<S, D> = Completion<CertificateJob, DaCertificate<S, D>>;
+
+/// Why the machine refused an answer. The request stays open for another peer's answer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// The answer fails a check that every correct peer makes before it serves one.
+    Invalid,
+    /// The answer may be sound, but this node cannot use it.
+    Unusable,
 }
 
 /// Identifies one volatile resolution request within a process generation.
@@ -91,8 +92,8 @@ pub(crate) enum ViewRequirement {
     Exit,
     /// A nullification or covering L-QC. A V-QC does not satisfy it.
     Nullification,
-    /// Ask a peer for its floor using the ordinary exit query. A peer behind that floor may return
-    /// an exact exit, ending this view's probe.
+    /// Ask a peer for its floor using the ordinary exit query. A peer whose floor is no higher
+    /// returns an exact exit, which ends this view's probe without earning the peer credit.
     FloorProbe,
 }
 
@@ -136,35 +137,6 @@ impl ResolutionJob {
     /// Returns the view to resolve.
     pub(crate) const fn view(self) -> View {
         self.view
-    }
-}
-
-/// A completion correlated to one DA-certificate request.
-#[derive(Clone, Debug)]
-pub(crate) struct CertificateCompletion<S: Scheme, D: Digest> {
-    job: CertificateJob,
-    certificate: DaCertificate<S, D>,
-}
-
-impl<S: Scheme, D: Digest> CertificateCompletion<S, D> {
-    /// Creates a completion for one machine-issued request.
-    pub(crate) const fn new(job: CertificateJob, certificate: DaCertificate<S, D>) -> Self {
-        Self { job, certificate }
-    }
-
-    /// Returns the request this completes.
-    pub(crate) const fn job(&self) -> CertificateJob {
-        self.job
-    }
-
-    /// Returns the decoded certificate.
-    pub(crate) const fn certificate(&self) -> &DaCertificate<S, D> {
-        &self.certificate
-    }
-
-    /// Returns the decoded certificate, consuming the completion.
-    pub(crate) fn into_certificate(self) -> DaCertificate<S, D> {
-        self.certificate
     }
 }
 
@@ -217,33 +189,96 @@ impl CertificateJob {
     }
 }
 
-/// Where one DA-certificate request stands.
+/// Where one request stands.
 #[derive(Clone, Debug)]
-enum CertificateStatus<S: Scheme, D: Digest> {
+enum Status<V, D: Digest> {
     /// Waiting for a peer to answer.
     InFlight,
-    /// The returned certificate is being verified.
+    /// The answer is being verified.
     Verifying(ArtifactId<D>),
-    /// The returned certificate waits for local admission capacity.
-    Held(DaCertificate<S, D>),
+    /// The answer waits for local admission capacity.
+    Held(V),
 }
 
-#[derive(Clone, Debug)]
-struct CertificateRecord<S: Scheme, D: Digest> {
-    job: CertificateJob,
-    status: CertificateStatus<S, D>,
-}
+/// The open requests of one kind, at most one per key.
+///
+/// A request and its fetch stay open until the machine no longer needs an answer. A refused
+/// answer puts the request back in flight, so a faulty peer cannot end it.
+pub(crate) struct Requests<K, J, V, D: Digest>(BTreeMap<K, (J, Status<V, D>)>);
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ResolutionStatus<D: Digest> {
-    InFlight,
-    Verifying(ArtifactId<D>),
-}
+impl<K: Copy + Ord, J: Copy + PartialEq, V, D: Digest> Requests<K, J, V, D> {
+    /// Returns the open request for `key`.
+    pub(crate) fn job(&self, key: K) -> Option<J> {
+        self.0.get(&key).map(|(job, _)| *job)
+    }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct ResolutionRecord<D: Digest> {
-    job: ResolutionJob,
-    status: ResolutionStatus<D>,
+    /// Returns the keys with an open request.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = K> + '_ {
+        self.0.keys().copied()
+    }
+
+    /// Returns the number of open requests.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns whether `job` is the open request for `key` and waits for an answer.
+    pub(crate) fn awaits(&self, key: K, job: J) -> bool {
+        self.0
+            .get(&key)
+            .is_some_and(|(open, status)| *open == job && matches!(status, Status::InFlight))
+    }
+
+    /// Marks the request for `key` as waiting on verification of the returned `artifact`.
+    pub(crate) fn verify(&mut self, key: K, artifact: ArtifactId<D>) {
+        if let Some((_, status)) = self.0.get_mut(&key) {
+            *status = Status::Verifying(artifact);
+        }
+    }
+
+    /// Keeps the answer for `key` until local admission has room for it.
+    pub(crate) fn hold(&mut self, key: K, value: V) {
+        if let Some((_, status)) = self.0.get_mut(&key) {
+            *status = Status::Held(value);
+        }
+    }
+
+    /// Takes the held answers to admit again, marking their requests in flight.
+    pub(crate) fn take_held(&mut self) -> Vec<(K, V)> {
+        self.0
+            .iter_mut()
+            .filter_map(
+                |(key, (_, status))| match replace(status, Status::InFlight) {
+                    Status::Held(value) => Some((*key, value)),
+                    other => {
+                        *status = other;
+                        None
+                    }
+                },
+            )
+            .collect()
+    }
+
+    /// Returns the keys whose answer is `artifact`.
+    pub(crate) fn answered_by(&self, artifact: ArtifactId<D>) -> Vec<K> {
+        self.0
+            .iter()
+            .filter(|(_, (_, status))| matches!(status, Status::Verifying(id) if *id == artifact))
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
+    /// Puts the request for `key` back in flight and returns it.
+    pub(crate) fn reopen(&mut self, key: K) -> Option<J> {
+        let (job, status) = self.0.get_mut(&key)?;
+        *status = Status::InFlight;
+        Some(*job)
+    }
+
+    /// Removes and returns the request for `key`.
+    pub(crate) fn close(&mut self, key: K) -> Option<J> {
+        self.0.remove(&key).map(|(job, _)| job)
+    }
 }
 
 /// A view-proof request the machine could not issue.
@@ -255,14 +290,11 @@ pub(crate) enum ResolutionError {
 }
 
 /// Outstanding view-proof and DA-certificate requests.
-///
-/// A request keeps its slot by view or chain through the fetch and verification. A retry gets
-/// a fresh identifier so a late response cannot complete the new job.
 pub(crate) struct ResolutionState<S: Scheme, D: Digest> {
     /// View-proof requests, at most one per view.
-    records: BTreeMap<View, ResolutionRecord<D>>,
+    pub(super) views: Requests<View, ResolutionJob, ViewProof<S, D>, D>,
     /// DA-certificate requests, at most one per chain.
-    certificates: BTreeMap<ChainId, CertificateRecord<S, D>>,
+    pub(super) certificates: Requests<ChainId, CertificateJob, DaCertificate<S, D>, D>,
     /// The view in which each chain was first seen placed above every certificate this node
     /// holds. A request waits one view, so a certificate already arriving with the placing leader
     /// block is not fetched again.
@@ -282,8 +314,8 @@ impl<S: Scheme, D: Digest> ResolutionState<S, D> {
     /// Creates state with no outstanding requests.
     pub(super) const fn new() -> Self {
         Self {
-            records: BTreeMap::new(),
-            certificates: BTreeMap::new(),
+            views: Requests(BTreeMap::new()),
+            certificates: Requests(BTreeMap::new()),
             lagging: BTreeMap::new(),
             carried: BTreeMap::new(),
             ids: IdSequence::new(),
@@ -300,90 +332,20 @@ impl<S: Scheme, D: Digest> ResolutionState<S, D> {
         requirement: ViewRequirement,
         limit: usize,
     ) -> Result<Option<ResolutionJob>, ResolutionError> {
-        if self.records.contains_key(&view) || self.records.len() >= limit {
+        if self.views.0.contains_key(&view) || self.views.len() >= limit {
             return Ok(None);
         }
-        let id = self
-            .ids
-            .issue()
-            .ok_or(ResolutionError::IdentifierExhausted)?;
         let job = ResolutionJob {
-            issued: Issued::new(id, generation),
+            issued: self.issue(generation)?,
             view,
             requirement,
         };
-        self.records.insert(
-            view,
-            ResolutionRecord {
-                job,
-                status: ResolutionStatus::InFlight,
-            },
-        );
+        self.views.0.insert(view, (job, Status::InFlight));
         Ok(Some(job))
     }
 
-    /// Returns whether `completion` answers the in-flight request for its view.
-    pub(crate) fn matches(&self, completion: &ResolutionCompletion<S, D>) -> bool {
-        self.records.get(&completion.view()).is_some_and(|record| {
-            record.status == ResolutionStatus::InFlight
-                && record.job.issued() == completion.issued()
-        })
-    }
-
     pub(super) fn requirement(&self, view: View) -> Option<ViewRequirement> {
-        self.records.get(&view).map(|record| record.job.requirement)
-    }
-
-    /// Marks the request for `view` as waiting on verification of the returned `artifact`.
-    pub(crate) fn begin_verification(&mut self, view: View, artifact: ArtifactId<D>) {
-        if let Some(record) = self.records.get_mut(&view) {
-            record.status = ResolutionStatus::Verifying(artifact);
-        }
-    }
-
-    /// Returns the views whose returned proof is `artifact`, once it has passed verification.
-    pub(crate) fn verification_ready(&mut self, artifact: ArtifactId<D>) -> Vec<View> {
-        self.records
-            .iter()
-            .filter_map(|(key, record)| {
-                matches!(record.status, ResolutionStatus::Verifying(verifying) if verifying == artifact)
-                    .then_some(*key)
-            })
-            .collect()
-    }
-
-    /// Removes and returns the requests whose returned proof `artifact` failed verification, so
-    /// their views can be requested again.
-    pub(crate) fn verification_failed(&mut self, artifact: ArtifactId<D>) -> Vec<ResolutionJob> {
-        let failed = self
-            .records
-            .iter()
-            .filter_map(|(key, record)| match record.status {
-                ResolutionStatus::Verifying(verifying) if verifying == artifact => {
-                    Some((*key, record.job))
-                }
-                ResolutionStatus::InFlight | ResolutionStatus::Verifying(_) => None,
-            })
-            .collect::<Vec<_>>();
-        for (key, _) in &failed {
-            self.records.remove(key);
-        }
-        failed.into_iter().map(|(_, job)| job).collect()
-    }
-
-    /// Removes and returns the request for `view`.
-    pub(crate) fn resolved(&mut self, view: View) -> Option<ResolutionJob> {
-        self.records.remove(&view).map(|record| record.job)
-    }
-
-    /// Returns the views with an outstanding request.
-    pub(crate) fn keys(&self) -> impl Iterator<Item = View> + '_ {
-        self.records.keys().copied()
-    }
-
-    /// Returns the number of outstanding requests.
-    pub(crate) fn len(&self) -> usize {
-        self.records.len()
+        self.views.job(view).map(|job| job.requirement)
     }
 
     /// Issues the DA-certificate request for `chain` above `after`, unless one is outstanding.
@@ -393,115 +355,20 @@ impl<S: Scheme, D: Digest> ResolutionState<S, D> {
         chain: ChainId,
         after: Height,
     ) -> Result<Option<CertificateJob>, ResolutionError> {
-        if self.certificates.contains_key(&chain) {
+        if self.certificates.0.contains_key(&chain) {
             return Ok(None);
         }
+        let job = CertificateJob::new(self.issue(generation)?, chain, after);
+        self.certificates.0.insert(chain, (job, Status::InFlight));
+        Ok(Some(job))
+    }
+
+    fn issue(&mut self, generation: Generation) -> Result<Issued<ResolutionId>, ResolutionError> {
         let id = self
             .ids
             .issue()
             .ok_or(ResolutionError::IdentifierExhausted)?;
-        let job = CertificateJob::new(Issued::new(id, generation), chain, after);
-        self.certificates.insert(
-            chain,
-            CertificateRecord {
-                job,
-                status: CertificateStatus::InFlight,
-            },
-        );
-        Ok(Some(job))
-    }
-
-    /// Returns the chains with an outstanding DA-certificate request.
-    pub(crate) fn certificate_chains(&self) -> impl Iterator<Item = ChainId> + '_ {
-        self.certificates.keys().copied()
-    }
-
-    /// Returns the outstanding DA-certificate request for `chain`.
-    pub(crate) fn certificate_job(&self, chain: ChainId) -> Option<CertificateJob> {
-        self.certificates.get(&chain).map(|record| record.job)
-    }
-
-    /// Returns whether `completion` answers the in-flight request for its chain.
-    pub(crate) fn certificate_matches(&self, completion: &CertificateCompletion<S, D>) -> bool {
-        self.certificates
-            .get(&completion.job().chain())
-            .is_some_and(|record| {
-                matches!(record.status, CertificateStatus::InFlight)
-                    && record.job == completion.job()
-            })
-    }
-
-    /// Marks the request for `chain` as waiting on verification of the returned `artifact`.
-    pub(crate) fn begin_certificate_verification(
-        &mut self,
-        chain: ChainId,
-        artifact: ArtifactId<D>,
-    ) {
-        if let Some(record) = self.certificates.get_mut(&chain) {
-            record.status = CertificateStatus::Verifying(artifact);
-        }
-    }
-
-    /// Keeps the returned `certificate` for `chain` until local admission has room for it.
-    pub(crate) fn hold_certificate(&mut self, chain: ChainId, certificate: DaCertificate<S, D>) {
-        if let Some(record) = self.certificates.get_mut(&chain) {
-            record.status = CertificateStatus::Held(certificate);
-        }
-    }
-
-    /// Takes the held certificates to admit again, marking their requests in flight.
-    pub(crate) fn take_held_certificates(&mut self) -> Vec<(ChainId, DaCertificate<S, D>)> {
-        let mut held = Vec::new();
-        for (chain, record) in &mut self.certificates {
-            if matches!(record.status, CertificateStatus::Held(_)) {
-                let CertificateStatus::Held(certificate) =
-                    core::mem::replace(&mut record.status, CertificateStatus::InFlight)
-                else {
-                    unreachable!("the status must be held, as matched above");
-                };
-                held.push((*chain, certificate));
-            }
-        }
-        held
-    }
-
-    /// Returns the chains whose returned certificate is `artifact`, once it has passed
-    /// verification.
-    pub(crate) fn certificate_verification_ready(&self, artifact: ArtifactId<D>) -> Vec<ChainId> {
-        self.certificates
-            .iter()
-            .filter_map(|(chain, record)| {
-                matches!(record.status, CertificateStatus::Verifying(verifying) if verifying == artifact)
-                    .then_some(*chain)
-            })
-            .collect()
-    }
-
-    /// Removes and returns the requests whose returned certificate `artifact` failed
-    /// verification, so they can be requested again.
-    pub(crate) fn certificate_verification_failed(
-        &mut self,
-        artifact: ArtifactId<D>,
-    ) -> Vec<CertificateJob> {
-        let failed = self
-            .certificates
-            .iter()
-            .filter_map(|(chain, record)| match record.status {
-                CertificateStatus::Verifying(verifying) if verifying == artifact => {
-                    Some((*chain, record.job))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        for (chain, _) in &failed {
-            self.certificates.remove(chain);
-        }
-        failed.into_iter().map(|(_, job)| job).collect()
-    }
-
-    /// Removes and returns the DA-certificate request for `chain`.
-    pub(crate) fn resolved_certificate(&mut self, chain: ChainId) -> Option<CertificateJob> {
-        self.certificates.remove(&chain).map(|record| record.job)
+        Ok(Issued::new(id, generation))
     }
 
     /// Takes the resolver capabilities issued since the last call.

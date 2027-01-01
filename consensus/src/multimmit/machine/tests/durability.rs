@@ -18,12 +18,13 @@ use crate::{
             durability::{
                 BarrierAck, BatchId, Change, ChangeKind, Cursor, Discharge, DischargeKind,
                 DomainEvent, DurableEffect, DurableJob, DurableState, EffectId, OutboxEntry,
-                PersistDirective, PersistJob, ProposalPublication, Publication, SendRequest,
-                SignEffect, SignRequest, SigningCompletion, Snapshot, SnapshotCodecConfig,
-                SnapshotReason, TransitionReason,
+                PersistDirective, PersistJob, ProposalPublication, Publication, ReplayError,
+                SendRequest, SignEffect, SignRequest, SigningCompletion, Snapshot,
+                SnapshotCodecConfig, SnapshotReason, TransitionReason,
             },
             input::{Input, StepError, StepStatus},
             job::Generation,
+            nullified::NullifiedViews,
             reducer::{DeferredRelease, machine::Machine},
             scheduler::CORE_BUDGET,
             testing::{
@@ -170,7 +171,6 @@ fn durable_custody_and_references_share_one_retained_set() {
     state
         .forwarded_nullifications
         .insert(View::new(1), Arc::clone(&exit));
-    state.exits.insert(View::new(1), Arc::clone(&exit));
 
     // A proposal carries its block and parent.
     let leader_block = Artifact::LeaderBlock(block);
@@ -199,7 +199,7 @@ fn durable_custody_and_references_share_one_retained_set() {
         ViewProof::Vqc(proof) if proof.as_ref() == &parent
     )));
 
-    // References count the same set, less exits and blocks awaiting a vote.
+    // References count the same set, less blocks awaiting a vote.
     let references = state.artifact_references::<Sha256>();
     assert_eq!(references.get(&leader_block.id::<Sha256>()), Some(&1));
     assert_eq!(references.get(&parent_vqc.id::<Sha256>()), Some(&1));
@@ -1057,7 +1057,6 @@ fn deferred_view_certificate_scan_survives_current_view_drives() {
         NonZeroUsize::new(512).unwrap(),
         NonZeroUsize::new(8).unwrap(),
         NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(64).unwrap(),
     );
     let profile = Harness::observer()
         .participants(PARTICIPANTS)
@@ -1662,45 +1661,6 @@ fn replay_bounds_forwarded_certificate_outbox_growth() {
 }
 
 #[test]
-fn replay_accepts_reordered_future_exit_forwarding() {
-    let limits = TEST_RESOURCES
-        .with_max_cached_artifacts(NZUsize!(9))
-        .with_max_inflight_verifications(NZUsize!(3))
-        .with_max_outbox_effects(NZUsize!(16));
-    let profile = Harness::observer()
-        .participants(6)
-        .resources(limits)
-        .profile();
-    let machine = Machine::<Sha256, FnDsa>::new(profile.clone());
-    let mut restored = Machine::restore(profile, machine.live_snapshot_for_test()).unwrap();
-    let mut cursor = Cursor::zero();
-
-    // Future certificates can finish verification before the current view. Every publication
-    // remains within the global outbox, artifact, and forwarding-history bounds.
-    for view in [3, 2, 1] {
-        cursor = cursor.next().unwrap();
-        let artifact = Arc::new(Artifact::Nullification(symbolic_nullification(
-            &restored,
-            View::new(view),
-            0,
-        )));
-        restored
-            .replay(DomainEvent::new(
-                restored.profile().protocol().epoch(),
-                cursor,
-                Change::ArtifactForwarded {
-                    publication: EffectId::from_cursor(cursor),
-                    retired_publications: Vec::new(),
-                    artifact,
-                },
-            ))
-            .unwrap();
-    }
-
-    assert_eq!(restored.inspect().outbox().len(), 3);
-}
-
-#[test]
 fn successor_forwarding_reuses_retired_artifact_capacity() {
     let limits = TEST_RESOURCES
         .with_max_cached_artifacts(NZUsize!(9))
@@ -1836,8 +1796,10 @@ fn checkpoint_cut_retained_artifacts_list_each_holder_and_dedupe_by_id() {
         symbolic_nullification(&machine, view, 0),
     ));
 
-    // The same certificate is both forwarded and the view's exit proof, held by separate
-    // allocations as it is after a snapshot decode.
+    let id = nullification.id::<Sha256>();
+
+    // The same certificate is both forwarded and held locally, in separate allocations as it is
+    // after a snapshot decode.
     machine
         .durable
         .state
@@ -1846,10 +1808,9 @@ fn checkpoint_cut_retained_artifacts_list_each_holder_and_dedupe_by_id() {
     machine
         .durable
         .state
-        .exits
-        .insert(view, Arc::new(nullification.as_ref().clone()));
+        .local
+        .insert(id, Arc::new(nullification.as_ref().clone()));
 
-    let id = nullification.id::<Sha256>();
     let cut = machine
         .checkpoint_cut()
         .expect("a fresh machine must be quiescent");
@@ -1938,7 +1899,7 @@ fn replay_and_restore_count_signing_reservations_with_retained_artifacts() {
     );
     assert_eq!(
         snapshot_reason(Machine::<Sha256, FnDsa>::restore(profile, snapshot)),
-        SnapshotReason::Bounds
+        SnapshotReason::ArtifactCapacity
     );
 }
 
@@ -2042,10 +2003,8 @@ fn replay_rejects_a_vote_after_a_local_nullify() {
         view,
         view.get(),
     )));
-    exited
-        .forwarded_nullifications
-        .insert(view, Arc::clone(&exit));
-    exited.exits.insert(view, exit);
+    exited.forwarded_nullifications.insert(view, exit);
+    exited.nullified_exits.insert(view);
     exited.view = view.next();
     Machine::<Sha256, FnDsa>::restore(profile, Snapshot::new(epoch, role, exited)).unwrap();
 }
@@ -2190,7 +2149,7 @@ fn snapshot_checks_the_signing_floor_against_the_proposal_anchor() {
     let mut state = TestMachine::new(profile.clone()).durable.state;
     state.view = View::new(3);
     state.retired_view = View::new(2);
-    state.proposal_nullified_through = View::new(2);
+    state.nullified = NullifiedViews::starting(View::new(2));
     state.proposal_anchor = Some(Arc::new(Artifact::Vqc(
         certificate.derive_vqc(profile.codec()).unwrap(),
     )));
@@ -2204,16 +2163,16 @@ fn snapshot_checks_the_signing_floor_against_the_proposal_anchor() {
     };
     restore(state.clone()).unwrap();
 
-    // A floor newer than the anchor, or a nullified-through view inconsistent with them, fails.
+    // A floor newer than the anchor, or a nullified range beyond the current view, fails.
     let mut newer_floor = state.clone();
     newer_floor.signing_floor = Some(Arc::new(Artifact::Lqc(committee.lqc(View::new(2)))));
     assert_eq!(
         snapshot_reason(restore(newer_floor)),
         SnapshotReason::ProposalAnchor
     );
-    for through in [0, 3, 4] {
+    for from in [0, 4] {
         let mut inconsistent = state.clone();
-        inconsistent.proposal_nullified_through = View::new(through);
+        inconsistent.nullified = NullifiedViews::starting(View::new(from));
         assert_eq!(
             snapshot_reason(restore(inconsistent)),
             SnapshotReason::ProposalAnchor
@@ -2244,7 +2203,7 @@ fn snapshot_checks_the_signing_floor_against_the_proposal_anchor() {
 }
 
 #[test]
-fn snapshot_written_under_a_larger_retention_restores_and_compacts_on_exit() {
+fn recovery_compacts_a_snapshot_written_under_a_larger_retention() {
     let profile = Harness::observer()
         .participants(6)
         .retention(ViewDelta::new(2))
@@ -2253,42 +2212,29 @@ fn snapshot_written_under_a_larger_retention_restores_and_compacts_on_exit() {
     let mut state = machine.durable.state.clone();
     state.view = View::new(5);
     state.retired_view = View::new(1);
-    state.proposal_nullified_through = View::new(4);
     for view in (2..5).map(View::new) {
         let proof = Arc::new(Artifact::Nullification(symbolic_nullification(
             &machine, view, 0,
         )));
-        state
-            .forwarded_nullifications
-            .insert(view, Arc::clone(&proof));
-        state.exits.insert(view, proof);
+        state.forwarded_nullifications.insert(view, proof);
+        state.nullified_exits.insert(view);
     }
 
     // At view 5 a retention of 2 retires through view 2, one view above the snapshot's floor,
     // because the node that wrote it retained more views. The snapshot restores as written.
     assert_eq!(profile.retention_floor(View::new(5)), View::new(2));
     let snapshot = Snapshot::new(machine.profile().protocol().epoch(), Role::Observer, state);
-    let mut restored = Machine::restore(profile, snapshot).unwrap();
+    let mut restored = Machine::<Sha256, FnDsa>::restore(profile, snapshot).unwrap();
     assert_eq!(restored.retired_view(), View::new(1));
+
+    // Starting the next generation compacts through this profile's floor.
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
     restored.persist(&recovery.persist_job(), Until::CursorAdvance);
-
-    // The next exit compacts through the floor of the view it enters.
-    let exit = Artifact::Nullification(symbolic_nullification(&restored, View::new(5), 5));
-    let verification = observe(&mut restored, exit);
-    let admitted = restored.verify(&verification, true, Until::CursorAdvance);
-    restored.drain_persisting(admitted);
-    assert_eq!(restored.inspect().view(), View::new(6));
-    assert_eq!(restored.retired_view(), View::new(3));
+    assert_eq!(restored.inspect().view(), View::new(5));
+    assert_eq!(restored.retired_view(), View::new(2));
     assert_eq!(
-        restored
-            .durable
-            .state
-            .exits
-            .keys()
-            .copied()
-            .collect::<Vec<_>>(),
-        [View::new(4), View::new(5)]
+        restored.durable.state.exited().collect::<Vec<_>>(),
+        [View::new(3), View::new(4)]
     );
     assert!(
         restored
@@ -2296,13 +2242,87 @@ fn snapshot_written_under_a_larger_retention_restores_and_compacts_on_exit() {
             .state
             .forwarded_nullifications
             .keys()
-            .all(|view| *view > View::new(3))
+            .all(|view| *view > View::new(2))
     );
+}
+
+#[test]
+fn a_full_window_restores_under_a_smaller_retention() {
+    let profile = |retention: u64| {
+        let protocol = Harness::observer()
+            .participants(6)
+            .profile()
+            .protocol()
+            .clone();
+        let tuning = Tuning {
+            view_retention: ViewDelta::new(retention),
+            ..Tuning::default()
+        };
+        Profile::new::<FnDsa>(protocol, Role::Observer, tuning).unwrap()
+    };
+    let exit = |machine: &mut TestMachine, view: u64, journal: &mut Vec<_>| {
+        let proof = symbolic_nullification(machine, View::new(view), 0);
+        let verification = observe(machine, Artifact::Nullification(proof));
+        let verified = machine.verify(&verification, true, Until::CursorAdvance);
+        drive_journaled(machine, verified.into_capabilities(), journal);
+        assert_eq!(machine.inspect().view(), View::new(view + 1));
+    };
+
+    // The larger window may fill the smaller one's artifact cache to the last slot, but not exceed
+    // it. Replay forwards each exit before the view advance retires the oldest one.
+    let capacity = |retention| profile(retention).resources().max_cached_artifacts() as u64;
+    let limit = capacity(1);
+    for (old, new) in [(512, 64), (limit - 1, 1), (limit, 1), (limit + 1, 1)] {
+        // Fill the larger window. The journal suffix starts at an early checkpoint.
+        let (mut machine, _) = start_profile(profile(old));
+        let mut journal = Vec::new();
+        exit(&mut machine, 1, &mut journal);
+        let early = machine.checkpoint_cut().unwrap();
+        journal.clear();
+        let last = old + 10;
+        for view in 2..=last {
+            exit(&mut machine, view, &mut journal);
+        }
+        let full = machine.checkpoint_cut().unwrap();
+        assert_eq!(machine.durable.state.exited().count() as u64, old);
+
+        for (checkpoint, suffix) in [(full, &[][..]), (early, &journal[..])] {
+            let fits = old + u64::from(!suffix.is_empty()) <= capacity(new);
+            let restored = Machine::<Sha256, FnDsa>::restore(profile(new), checkpoint).and_then(
+                |mut machine| {
+                    for event in suffix {
+                        machine.replay(event.clone())?;
+                    }
+                    Ok(machine)
+                },
+            );
+            if !fits {
+                assert!(matches!(
+                    restored.err(),
+                    Some(
+                        ReplayError::Snapshot(SnapshotReason::ArtifactCapacity)
+                            | ReplayError::Transition(TransitionReason::ArtifactCapacity)
+                    )
+                ));
+                continue;
+            }
+
+            // Recovery retires what the smaller window does not cover, which leaves room for the
+            // next exit.
+            let mut restored = restored.unwrap();
+            let recovery = restored.step(Input::RecoveryComplete).unwrap();
+            restored.drain_persisting(recovery);
+            assert_eq!(restored.durable.state.exited().count() as u64, new);
+            exit(&mut restored, last + 1, &mut Vec::new());
+            assert_eq!(restored.durable.state.exited().count() as u64, new);
+            assert_eq!(restored.durable.state.forwarded_count() as u64, new);
+        }
+    }
 }
 
 /// Drives `capabilities` until the machine quiesces, acknowledging every persistence barrier in
 /// emission order and appending its events to `journal`. Returns every other capability.
-fn drive_journaled(
+pub(super) fn drive_journaled(
     machine: &mut TestMachine,
     capabilities: Vec<Capability<FnDsa, Digest>>,
     journal: &mut Vec<DomainEvent<FnDsa, Digest>>,
@@ -2314,7 +2334,7 @@ fn drive_journaled(
 }
 
 /// Returns the timer `effects` armed for `view`.
-fn view_timer(effects: &[Capability<FnDsa, Digest>], view: View) -> ViewTimer {
+pub(super) fn view_timer(effects: &[Capability<FnDsa, Digest>], view: View) -> ViewTimer {
     effects
         .iter()
         .rev()
@@ -2461,7 +2481,7 @@ fn validator_journal_written_under_a_larger_retention_replays_after_lowering_it(
     ));
 
     // Restored under the lowered retention, replay applies each journaled floor.
-    let mut restored = Machine::restore(lowered.clone(), cut).unwrap();
+    let mut restored = Machine::<Sha256, FnDsa>::restore(lowered.clone(), cut).unwrap();
     for event in tail {
         restored.replay(event.clone()).unwrap();
     }
@@ -2472,18 +2492,12 @@ fn validator_journal_written_under_a_larger_retention_replays_after_lowering_it(
         machine.live_snapshot_for_test()
     );
 
-    // The first exit staged after restore compacts to the lowered retention.
-    let recovery = restored.step(Input::RecoveryComplete).unwrap();
-    let mut ignored = Vec::new();
-    drive_journaled(&mut restored, recovery.into_capabilities(), &mut ignored);
-    let nullification = symbolic_nullification(&restored, View::new(9), 0);
-    let verification = observe(&mut restored, Artifact::Nullification(nullification));
-    let verified = restored.verify(&verification, true, Until::CursorAdvance);
-    drive_journaled(&mut restored, verified.into_capabilities(), &mut ignored);
-    assert_eq!(restored.inspect().view(), View::new(10));
+    // Starting the next generation compacts to the lowered retention.
+    restored.step(Input::RecoveryComplete).unwrap();
+    assert_eq!(restored.inspect().view(), View::new(9));
     assert_eq!(
         restored.retired_view(),
-        lowered.retention_floor(View::new(10))
+        lowered.retention_floor(View::new(9))
     );
 }
 
@@ -2540,11 +2554,14 @@ fn validator_publishing_every_timeout_restores_under_a_smaller_retention() {
         machine.live_snapshot_for_test()
     );
 
-    // The first publication staged after restore installs next to the writer's whole window.
+    // Starting the next generation compacts the window, and the publications of the live window
+    // still install.
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
     let mut live = Vec::new();
     let effects = drive_journaled(&mut restored, recovery.into_capabilities(), &mut live);
     let view = View::new(13);
+    assert_eq!(restored.retired_view(), lowered.retention_floor(view));
+    assert!(own_message_discharges(&restored) <= lowered_steady_state);
     let fired = restored
         .step(Input::TimerFired(view_timer(&effects, view)))
         .unwrap();
@@ -2557,14 +2574,6 @@ fn validator_publishing_every_timeout_restores_under_a_smaller_retention() {
         live.iter()
             .any(|event| event.change().kind() == ChangeKind::SignedArtifacts)
     );
-
-    // The next exit compacts the window to the lowered retention.
-    exit_view_by_vqc(&mut restored, view, &mut live);
-    assert_eq!(
-        restored.retired_view(),
-        lowered.retention_floor(View::new(14))
-    );
-    assert!(own_message_discharges(&restored) <= lowered_steady_state);
 }
 
 #[test]
@@ -2645,18 +2654,16 @@ fn snapshot_requires_contiguous_completed_view_exits() {
     )));
     let mut valid = machine.durable.state.clone();
     valid.view = View::new(2);
-    valid
-        .forwarded_nullifications
-        .insert(View::new(1), Arc::clone(&proof));
-    valid.exits.insert(View::new(1), proof);
+    valid.forwarded_nullifications.insert(View::new(1), proof);
+    valid.nullified_exits.insert(View::new(1));
     let snapshot =
         |state| Snapshot::new(machine.profile().protocol().epoch(), Role::Observer, state);
     Machine::<Sha256, FnDsa>::restore(profile.clone(), snapshot(valid.clone())).unwrap();
 
-    // A view zero, a missing exit, or an empty exit map fails.
+    // A view zero, a missing certificate, or an exit through the other certificate fails.
     let mut zero = valid.clone();
     zero.view = View::zero();
-    zero.exits.clear();
+    zero.nullified_exits.clear();
     assert_eq!(
         snapshot_reason(Machine::<Sha256, FnDsa>::restore(
             profile.clone(),
@@ -2676,7 +2683,7 @@ fn snapshot_requires_contiguous_completed_view_exits() {
     );
 
     let mut sparse = valid.clone();
-    sparse.exits.clear();
+    sparse.nullified_exits.clear();
     assert_eq!(
         snapshot_reason(Machine::<Sha256, FnDsa>::restore(
             profile.clone(),
@@ -2685,7 +2692,7 @@ fn snapshot_requires_contiguous_completed_view_exits() {
         SnapshotReason::Exits
     );
 
-    // An exit for the current view fails as a view error.
+    // An exit of the current view fails.
     let future_proof = Arc::new(Artifact::Nullification(symbolic_nullification(
         &machine,
         View::new(2),
@@ -2693,11 +2700,11 @@ fn snapshot_requires_contiguous_completed_view_exits() {
     )));
     valid
         .forwarded_nullifications
-        .insert(View::new(2), Arc::clone(&future_proof));
-    valid.exits.insert(View::new(2), future_proof);
+        .insert(View::new(2), future_proof);
+    valid.nullified_exits.insert(View::new(2));
     assert_eq!(
         snapshot_reason(Machine::<Sha256, FnDsa>::restore(profile, snapshot(valid))),
-        SnapshotReason::View
+        SnapshotReason::Exits
     );
 }
 
@@ -3081,7 +3088,6 @@ fn oversized_profile(role: Role) -> Profile<Digest> {
         NZUsize!(8),
         NZUsize!(8),
         NZUsize!(32),
-        NZUsize!(64),
     );
     Harness::builder(role)
         .participants(6)

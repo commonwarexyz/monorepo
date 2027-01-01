@@ -71,7 +71,7 @@ fn job(epoch: Epoch, barrier: u64, previous: u64, urgent: bool) -> TestJob {
         vec![DomainEvent::new(
             epoch,
             Cursor::new(previous + 1),
-            Change::GenerationAdvanced(Generation::new(generation + barrier)),
+            Change::generation(Generation::new(generation + barrier)),
         )],
         urgent,
     )

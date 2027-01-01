@@ -143,8 +143,8 @@ fn forwarding_one_certificate_class_does_not_suppress_the_other() {
     let profile = Harness::observer().participants(6).profile();
     let (mut machine, _) = start_profile(profile.clone());
 
-    // A view-two nullification is forwarded and retires nothing.
-    let view = View::new(2);
+    // The current view's nullification is forwarded and retires nothing.
+    let view = View::new(1);
     let certificate = symbolic_nullification(&machine, view, 0);
     let nullification_job = observe(&mut machine, Artifact::Nullification(certificate));
     let nullification_ready = machine.verify(&nullification_job, true, Until::CursorAdvance);
@@ -161,8 +161,8 @@ fn forwarding_one_certificate_class_does_not_suppress_the_other() {
     assert!(matches!(artifact.as_ref(), Artifact::Nullification(_)));
     machine.persist(&nullification_forwarding, Until::CursorAdvance);
 
-    // A V-QC for the same view is forwarded as well and retires nothing.
-    let proposed = leader(&machine, 2);
+    // A V-QC for the view it left is forwarded as well and retires nothing.
+    let proposed = leader(&machine, 1);
     let messages = vec![
         ViewMessage::Vote(view_vote(&machine, &proposed, 0)),
         ViewMessage::Vote(view_vote(&machine, &proposed, 1)),
@@ -217,7 +217,7 @@ fn forwarding_one_certificate_class_does_not_suppress_the_other() {
             .contains_key(vqc_publication)
     );
 
-    // The view-three exit retires both publications.
+    // The next view's exit retires both publications.
     let successor = Artifact::Nullification(symbolic_nullification(
         &machine,
         View::new(view.get() + 1),
