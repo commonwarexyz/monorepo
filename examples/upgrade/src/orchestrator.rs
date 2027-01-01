@@ -46,7 +46,7 @@
 use crate::tests::Cut;
 use crate::{
     application::{Application, CodingApplication},
-    config::{Dissemination, IO_BUFFER_SIZE, MAILBOX_SIZE, VIEWS_PER_SECTION},
+    config::{Dissemination, Era, IO_BUFFER_SIZE, MAILBOX_SIZE, VIEWS_PER_SECTION},
     epochs::Epochs,
     keys::{Entries, Network, Schemes, Suite},
     lift::{Certificates, Lift},
@@ -83,6 +83,7 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, Storage, buffer::paged::CacheRef, spawn_cell,
     utils::reschedule,
 };
+use commonware_storage::Error as _;
 #[cfg(test)]
 use commonware_utils::channel::oneshot;
 use commonware_utils::{
@@ -240,6 +241,16 @@ impl Drop for Active {
     }
 }
 
+/// Returns the next height to process, or `None` if the standard marshal stopped.
+pub(crate) async fn next_standard_height(marshal: &StandardMarshal) -> Option<Height> {
+    let floor = marshal.wait_for_floor().await?;
+    Some(
+        floor
+            .processed()
+            .map_or(Height::zero(), |position| position.height().next()),
+    )
+}
+
 /// Runs the consensus engine of the current epoch, as the [module docs](self) describe.
 pub struct Actor<E>
 where
@@ -340,11 +351,9 @@ where
         // Resume at the first height the standard marshal has yet to process.
         let mut channels = self.channels(votes, certificates, resolver);
         let epocher = self.network.plan.epocher();
-        let mut next = self
-            .standard_marshal
-            .get_processed()
-            .await
-            .map_or(Height::zero(), |position| position.height().next());
+        let Some(mut next) = next_standard_height(&self.standard_marshal).await else {
+            return;
+        };
         let mut start_coding = Some(start_coding);
         let mut coding_handle = OptionFuture::default();
         let mut active: Active;
@@ -388,9 +397,21 @@ where
                 coding_handle.replace(handle);
             }
 
+            // Persist the assignment before registering peers or starting the engine.
+            let era = self.network.plan.era(epoch);
+            self.epochs = match self.epochs.name(epoch, era).await {
+                Ok(epochs) => epochs,
+                Err(error) if error.is_closed_or_aborted() => return,
+                Err(error) => panic!("failed to record epoch {epoch}: {error}"),
+            };
+            #[cfg(test)]
+            if era.dissemination() == Dissemination::Coding {
+                self.pause_at(Cut::AfterName).await;
+            }
+
             // Replace the engine before acknowledging a boundary within the same marshal.
             let Some(engine) = self
-                .enter(epoch, starts_here, &epocher, &mut channels)
+                .enter(epoch, era, starts_here, &epocher, &mut channels)
                 .await
             else {
                 return;
@@ -550,19 +571,20 @@ where
     /// Waits until the standard marshal has durably recorded `height` as processed, returning
     /// `false` if the marshal stopped.
     async fn wait_standard_processed(&self, height: Height) -> bool {
-        loop {
-            match self.standard_marshal.get_processed().await {
-                Some(position) if position.height() >= height => return true,
-                None if self.standard_marshal.get_block(height).await.is_none() => return false,
-                _ => reschedule().await,
+        while let Some(next) = next_standard_height(&self.standard_marshal).await {
+            if next > height {
+                return true;
             }
+            reschedule().await;
         }
+        false
     }
 
-    /// Names the epoch, registers its peer sets, and starts its Simplex engine.
+    /// Registers the peer sets for a named epoch and starts its Simplex engine.
     async fn enter<S>(
         &mut self,
         epoch: Epoch,
+        era: Era,
         starts_here: bool,
         epocher: &FixedEpocher,
         channels: &mut Channels<S>,
@@ -571,18 +593,10 @@ where
         S: Sender<Name = PublicKey>,
     {
         let plan = self.network.plan;
-        let era = plan.era(epoch);
         let dissemination = era.dissemination();
         let parent = epoch
             .previous()
             .map(|previous| epocher.last(previous).expect("epocher covers every epoch"));
-
-        // Persist the epoch's era before starting its engine.
-        self.epochs.name(epoch, era).await;
-        #[cfg(test)]
-        if dissemination == Dissemination::Coding {
-            self.pause_at(Cut::AfterName).await;
-        }
 
         // Register the peer sets of the epoch in the order `Plan::peer_sets` returns them. A
         // node that starts here tracks nothing yet, so it registers every set it would track

@@ -37,9 +37,12 @@ use commonware_cryptography::certificate::indexed;
 use commonware_runtime::{BufMut, ReadOptions, buffer::paged::CacheRef};
 use commonware_storage::{
     Context,
-    journal::contiguous::{
-        Contiguous as _,
-        fixed::{self, Journal},
+    journal::{
+        self,
+        contiguous::{
+            Contiguous as _,
+            fixed::{self, Journal},
+        },
     },
 };
 use commonware_utils::NZU64;
@@ -90,13 +93,21 @@ pub struct Epochs<E: Context> {
     /// Era recorded for each entered epoch.
     eras: BTreeMap<Epoch, Era>,
 
-    /// Append-only journal of entered epochs. Empty while a write is in flight.
-    journal: Option<Journal<E, Entry>>,
+    /// Append-only journal of entered epochs.
+    journal: Journal<E, Entry>,
 }
 
 impl<E: Context> Epochs<E> {
     /// Opens the journal in `partition` and populates both schedules from every stored epoch.
-    pub async fn init(context: E, partition: String, page_cache: CacheRef) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal error if opening or replaying the assignments fails.
+    pub async fn init(
+        context: E,
+        partition: String,
+        page_cache: CacheRef,
+    ) -> Result<Self, journal::Error> {
         let journal = Journal::<E, Entry>::init(
             context,
             fixed::Config {
@@ -107,8 +118,7 @@ impl<E: Context> Epochs<E> {
                 replay_buffer: IO_BUFFER_SIZE,
             },
         )
-        .await
-        .expect("the epochs journal must open");
+        .await?;
 
         let standard = indexed::Index::new();
         let coding = indexed::Index::new();
@@ -116,12 +126,10 @@ impl<E: Context> Epochs<E> {
         {
             let stream = journal
                 .replay(journal.bounds(), IO_BUFFER_SIZE, ReadOptions::DONT_CACHE)
-                .await
-                .expect("the epochs journal must replay");
+                .await?;
             pin_mut!(stream);
             while let Some(batch) = stream.next().await {
-                let batch = batch.expect("stored epoch entries must decode");
-                for (_, entry) in batch {
+                for (_, entry) in batch? {
                     if let Some(previous) = eras.insert(entry.epoch, entry.era) {
                         assert_eq!(
                             previous, entry.era,
@@ -135,12 +143,12 @@ impl<E: Context> Epochs<E> {
                 }
             }
         }
-        Self {
+        Ok(Self {
             standard,
             coding,
             eras,
-            journal: Some(journal),
-        }
+            journal,
+        })
     }
 
     /// Returns the schedule the standard marshal verifies and decodes certificates with.
@@ -160,41 +168,32 @@ impl<E: Context> Epochs<E> {
 
     /// Names `epoch` as `era`, on disk and then in the schedule of `era.dissemination()`.
     ///
+    /// # Errors
+    ///
+    /// An interrupted or failed write consumes the journal and leaves the schedules unchanged.
+    ///
     /// # Panics
     ///
-    /// Panics if `epoch` is already named with a different era, if the write fails, or if an
-    /// earlier call was dropped during its write.
-    pub async fn name(&mut self, epoch: Epoch, era: Era) {
-        assert!(
-            self.journal.is_some(),
-            "an earlier call must not be dropped while it writes the epochs journal"
-        );
-
+    /// Panics if `epoch` is already named with a different era.
+    pub async fn name(mut self, epoch: Epoch, era: Era) -> Result<Self, journal::Error> {
         // Refuse another assignment before anything is written, so the disk keeps the first one.
         if let Some(&stored) = self.eras.get(&epoch) {
             assert_eq!(
                 stored, era,
                 "an epoch must keep the era it was first named with"
             );
-            return;
+            return Ok(self);
         }
 
-        let journal = self.journal.take().expect("checked above");
-        let entry = Entry { epoch, era };
-        let (journal, _) = journal
-            .append(&entry)
-            .await
-            .expect("the epoch assignment must be appended to the journal");
-        let journal = journal
-            .sync()
-            .await
-            .expect("the epoch assignment must be synced to disk");
-        self.journal = Some(journal);
+        // Publish the assignment only after its record is durable.
+        let (journal, _) = self.journal.append(&Entry { epoch, era }).await?;
+        self.journal = journal.sync().await?;
         self.eras.insert(epoch, era);
         match era.dissemination() {
             Dissemination::Standard => self.standard.set(epoch, era.committee()),
             Dissemination::Coding => self.coding.set(epoch, era.committee()),
         }
+        Ok(self)
     }
 }
 
@@ -203,9 +202,14 @@ mod tests {
     use super::*;
     use crate::config::{PAGE_CACHE_SIZE, PAGE_SIZE};
     use commonware_runtime::{
-        Blob as _, Metrics as _, Runner as _, Storage as _, Supervisor as _, WriteOptions,
-        buffer::paged::CHECKSUM_SIZE, deterministic,
+        Blob as _, Error as RuntimeError, Metrics as _, Runner as _, Storage as _, Supervisor as _,
+        WriteOptions,
+        buffer::paged::CHECKSUM_SIZE,
+        deterministic,
+        mocks::{DelayedSyncContext, PendingSyncs, next_pending_sync},
     };
+    use commonware_storage::Error as _;
+    use std::net::Ipv4Addr;
 
     /// Parses one Prometheus counter from `context.encode()`.
     fn metric(encoded: &str, name: &str) -> u64 {
@@ -221,6 +225,53 @@ mod tests {
     /// Returns a fresh page cache matching the node configuration.
     fn page_cache() -> CacheRef {
         CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE)
+    }
+
+    async fn open<E: Context>(context: E) -> Epochs<E> {
+        Epochs::init(context, "epochs".into(), page_cache())
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn interrupted_epoch_open() {
+        deterministic::Runner::default().orchestrate(|world| async move {
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let context = host.context();
+            host.crash();
+            let result = Epochs::init(context, "epochs".into(), page_cache()).await;
+            assert!(result.is_err_and(|error| error.is_closed_or_aborted()));
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::closed(RuntimeError::Closed)]
+    #[case::aborted(RuntimeError::Aborted)]
+    #[case::failed(RuntimeError::WriteFailed)]
+    fn unconfirmed_epoch_assignment(#[case] error: RuntimeError) {
+        deterministic::Runner::default().start(|context| async move {
+            // Publish one assignment before interrupting the next sync.
+            let pending = PendingSyncs::default();
+            pending.unblock();
+            let storage = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let mut epochs = open(storage).await;
+            epochs = epochs.name(Epoch::zero(), Era::Classical).await.unwrap();
+            let schedule = epochs.standard_schedule();
+            pending.arm();
+            let gate = next_pending_sync(&pending);
+            let interrupted = error.is_closed_or_aborted();
+            gate.release.send(Err(error)).unwrap();
+            let result = epochs.name(Epoch::new(1), Era::Classical).await;
+            assert!(result.is_err_and(|error| error.is_closed_or_aborted() == interrupted));
+
+            // The marshal sees only assignments confirmed by the journal.
+            gate.blocked.await.unwrap();
+            assert_eq!(schedule.get(Epoch::zero()), Some(Committee::Classical));
+            assert_eq!(schedule.get(Epoch::new(1)), None);
+        });
     }
 
     /// Checks that a restart reads the era and schedule of every epoch back from disk, and that
@@ -241,15 +292,14 @@ mod tests {
                 (Era::MlKem1024, Dissemination::Coding, Committee::Rekeyed),
                 (Era::WotsC, Dissemination::Coding, Committee::WotsC),
             ];
-            let mut epochs =
-                Epochs::init(context.child("first"), "epochs".into(), page_cache()).await;
+            let mut epochs = open(context.child("first")).await;
             for (epoch, (era, _, _)) in (0..).map(Epoch::new).zip(named) {
-                epochs.name(epoch, era).await;
+                epochs = epochs.name(epoch, era).await.unwrap();
             }
             drop(epochs);
 
             // Open the journal again. Each schedule names the epochs of its marshal alone.
-            let epochs = Epochs::init(context.child("second"), "epochs".into(), page_cache()).await;
+            let epochs = open(context.child("second")).await;
             for (epoch, (era, dissemination, committee)) in (0..).map(Epoch::new).zip(named) {
                 let (own, other) = match dissemination {
                     Dissemination::Standard => {
@@ -269,25 +319,23 @@ mod tests {
     #[test]
     fn naming_same_epoch_twice_is_idempotent() {
         deterministic::Runner::default().start(|context| async move {
-            let mut epochs =
-                Epochs::init(context.child("first"), "epochs".into(), page_cache()).await;
-            epochs.name(Epoch::new(0), Era::Classical).await;
-            epochs.name(Epoch::new(1), Era::MlDsa).await;
+            let mut epochs = open(context.child("first")).await;
+            epochs = epochs.name(Epoch::new(0), Era::Classical).await.unwrap();
+            epochs = epochs.name(Epoch::new(1), Era::MlDsa).await.unwrap();
 
             // Repeating an already-named epoch writes nothing to storage.
             let before = metric(&context.encode(), "runtime_storage_write_bytes_total");
-            epochs.name(Epoch::new(0), Era::Classical).await;
-            epochs.name(Epoch::new(1), Era::MlDsa).await;
+            epochs = epochs.name(Epoch::new(0), Era::Classical).await.unwrap();
+            epochs = epochs.name(Epoch::new(1), Era::MlDsa).await.unwrap();
             let after = metric(&context.encode(), "runtime_storage_write_bytes_total");
             assert_eq!(after, before);
             drop(epochs);
 
             // Reopening and naming the same epochs again also writes nothing.
-            let mut epochs =
-                Epochs::init(context.child("second"), "epochs".into(), page_cache()).await;
+            let mut epochs = open(context.child("second")).await;
             let before = metric(&context.encode(), "runtime_storage_write_bytes_total");
-            epochs.name(Epoch::new(0), Era::Classical).await;
-            epochs.name(Epoch::new(1), Era::MlDsa).await;
+            epochs = epochs.name(Epoch::new(0), Era::Classical).await.unwrap();
+            epochs = epochs.name(Epoch::new(1), Era::MlDsa).await.unwrap();
             let after = metric(&context.encode(), "runtime_storage_write_bytes_total");
             assert_eq!(after, before);
             assert_eq!(epochs.era(Epoch::new(0)), Some(Era::Classical));
@@ -301,14 +349,12 @@ mod tests {
     #[should_panic(expected = "an epoch must keep the era it was first named with")]
     fn naming_same_epoch_with_different_era_panics() {
         deterministic::Runner::default().start(|context| async move {
-            let mut epochs =
-                Epochs::init(context.child("first"), "epochs".into(), page_cache()).await;
-            epochs.name(Epoch::new(10), Era::Rekeyed).await;
+            let mut epochs = open(context.child("first")).await;
+            epochs = epochs.name(Epoch::new(10), Era::Rekeyed).await.unwrap();
             drop(epochs);
 
-            let mut epochs =
-                Epochs::init(context.child("second"), "epochs".into(), page_cache()).await;
-            epochs.name(Epoch::new(10), Era::MlKem1024).await;
+            let epochs = open(context.child("second")).await;
+            epochs.name(Epoch::new(10), Era::MlKem1024).await.unwrap();
         });
     }
 
@@ -322,14 +368,13 @@ mod tests {
                 (Epoch::new(9), Era::FnDsa),
                 (Epoch::new(20), Era::MlKem1024),
             ];
-            let mut epochs =
-                Epochs::init(context.child("first"), "epochs".into(), page_cache()).await;
+            let mut epochs = open(context.child("first")).await;
             for (epoch, era) in sparse {
-                epochs.name(epoch, era).await;
+                epochs = epochs.name(epoch, era).await.unwrap();
             }
             drop(epochs);
 
-            let epochs = Epochs::init(context.child("second"), "epochs".into(), page_cache()).await;
+            let epochs = open(context.child("second")).await;
             for (epoch, era) in sparse {
                 assert_eq!(epochs.era(epoch), Some(era));
                 assert_eq!(epochs.coding_schedule().get(epoch), Some(era.committee()));
@@ -348,15 +393,14 @@ mod tests {
     #[test]
     fn torn_tail_recovers_earlier_entries() {
         deterministic::Runner::default().start(|context| async move {
-            let mut epochs =
-                Epochs::init(context.child("first"), "epochs".into(), page_cache()).await;
+            let mut epochs = open(context.child("first")).await;
             let initial = [
                 (Epoch::new(0), Era::Classical),
                 (Epoch::new(1), Era::Classical),
                 (Epoch::new(2), Era::MlDsa),
             ];
             for (epoch, era) in initial {
-                epochs.name(epoch, era).await;
+                epochs = epochs.name(epoch, era).await.unwrap();
             }
             drop(epochs);
 
@@ -372,15 +416,14 @@ mod tests {
             drop(blob);
 
             // Recovery truncates the torn tail and preserves every earlier synced epoch.
-            let mut epochs =
-                Epochs::init(context.child("second"), "epochs".into(), page_cache()).await;
+            let mut epochs = open(context.child("second")).await;
             for (epoch, era) in initial {
                 assert_eq!(epochs.era(epoch), Some(era));
             }
-            epochs.name(Epoch::new(3), Era::FnDsa).await;
+            epochs = epochs.name(Epoch::new(3), Era::FnDsa).await.unwrap();
             drop(epochs);
 
-            let epochs = Epochs::init(context.child("third"), "epochs".into(), page_cache()).await;
+            let epochs = open(context.child("third")).await;
             assert_eq!(epochs.era(Epoch::new(3)), Some(Era::FnDsa));
         });
     }
@@ -390,8 +433,7 @@ mod tests {
     #[test]
     fn write_cost_is_constant() {
         deterministic::Runner::default().start(|context| async move {
-            let mut epochs =
-                Epochs::init(context.child("first"), "epochs".into(), page_cache()).await;
+            let mut epochs = open(context.child("first")).await;
 
             // Measure the bytes and write operations of naming one epoch at three depths:
             // early in blob 0, after crossing multiple pages, and in blob 1 after a rollover.
@@ -406,7 +448,7 @@ mod tests {
                 } else {
                     Era::MlDsa
                 };
-                epochs.name(Epoch::new(epoch), era).await;
+                epochs = epochs.name(Epoch::new(epoch), era).await.unwrap();
                 if sample_epochs.contains(&epoch) {
                     let encoded = context.encode();
                     let delta_bytes =
@@ -437,7 +479,7 @@ mod tests {
 
             // All named epochs replay cleanly across the blob boundary.
             drop(epochs);
-            let epochs = Epochs::init(context.child("second"), "epochs".into(), page_cache()).await;
+            let epochs = open(context.child("second")).await;
             for epoch in 0..total {
                 let expected = if epoch < 2 {
                     Era::Classical
