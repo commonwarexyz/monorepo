@@ -287,7 +287,8 @@ pub struct Noisy {
 /// Four bytes in a row of a compared word do not count if a position of a public value has them for
 /// every secret, and if they have at least [PUBLIC_VALUES] different values. Single bytes of a public
 /// point can have fewer. A part that is public at another position counts, because the choice of the
-/// position can be the secret. Four bytes that are missing for one of the secrets excuse nothing.
+/// position can be the secret. Four bytes that are missing for one of the secrets, or that change
+/// between runs with one secret, excuse nothing.
 pub fn residue_in_noise(
     public: impl Fn(Seed) -> Vec<Vec<u8>>,
     run: impl Fn(Seed) + Sync,
@@ -310,8 +311,13 @@ pub fn residue_in_noise(
         depends(column)
             && !bytes.contains(&column)
             && !starts.any(|start| {
-                let column = array::from_fn(|index| part(first[index].get(block)?, start));
-                column.iter().all(Option::is_some) && parts.contains(&column)
+                // They can reach into a word that changes.
+                let [column, others @ ..] = passes
+                    .each_ref()
+                    .map(|pass| array::from_fn(|index| part(pass[index].get(block)?, start)));
+                others.iter().all(|other| *other == column)
+                    && column.iter().all(Option::is_some)
+                    && parts.contains(&column)
             })
     };
     let mut noisy = Noisy {
@@ -906,6 +912,36 @@ fn check_finds_short_secrets_beside_missing_public_values() {
         let part = if index(&secret) < 5 { 0..4 } else { 32..33 };
         black_box(secret[part].to_vec());
     });
+}
+
+/// Four bytes that reach from a secret flag into a word that changes are public in some passes only.
+#[test]
+fn noise_finds_a_flag_beside_a_skipped_word() {
+    fn public(seed: Seed) -> Vec<Vec<u8>> {
+        let index = index(&bytes(seed)) as u8;
+        vec![vec![index & 1, index, 0, 0]]
+    }
+    for first in [0, 1] {
+        let runs = AtomicUsize::new(0);
+        let found = residue_in_noise(public, |seed| {
+            let index = index(&bytes(seed)) as u8;
+            let mut block = vec![0; 16];
+            block[7] = index & 1;
+            if (earlier_passes(&runs) + first) % 2 == 1 {
+                block[8] = index;
+            }
+            black_box(block);
+        });
+        let expected = Noisy {
+            found: vec![Residue { size: 16, bytes: 1 }],
+            skipped: vec![Skipped {
+                size: 16,
+                offset: 8,
+                kind: Kind::Address,
+            }],
+        };
+        assert_eq!(found, Ok(expected), "{first}");
+    }
 }
 
 /// The top byte of a coordinate can have few values. It is public with the bytes beside it.
