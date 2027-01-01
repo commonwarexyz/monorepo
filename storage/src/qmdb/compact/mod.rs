@@ -34,6 +34,11 @@
 //! a compact-sync import has none: a crash that loses it leaves an interrupted import, which
 //! fails to open until a re-sync replaces it. The tip entry is never pruned.
 //!
+//! Durability assumes the [witness journal's storage model](variable#durability). If storage
+//! silently damages a committed witness, recovery can discard it as a torn write. An older
+//! witness can still verify. A caller with an independent record of the committed size can
+//! detect a rollback by checking whether the recovered size is smaller.
+//!
 //! # Inactivity floor
 //!
 //! Commits carry the inactivity floor so the compact db's commit leaves and root match the full

@@ -12,11 +12,19 @@
 //!
 //! # Durability
 //!
-//! Data blobs follow the same rollover pipeline as the fixed journal: filling the tail seals it
-//! and starts its fsync after awaiting the previous rollover's fsync, so only the tail and its
-//! predecessor can ever hold non-durable data. Recovery forward-validates those two blobs for
-//! interior fsync holes (skipping any wholly covered by the acknowledged floor), and the
-//! offsets journal only advances after the data it indexes is durable.
+//! Data becomes durable when [`Journal::commit`] succeeds or the handle returned by
+//! [`Journal::start_sync`] reports success. The offsets watermark can lag behind, so recovery
+//! may need to rebuild offsets for committed items. [`Journal::sync`] also brings the watermark
+//! up to date.
+//!
+//! Each rollover waits for the previous sealed blob to sync before starting the next sync.
+//! Only the newest two blobs can contain torn writes. Recovery scans these blobs for holes,
+//! skipping any fully covered by the watermark or pruning boundary. It discards the suffix
+//! starting at the first hole.
+//!
+//! This relies on the [crash guarantees of `Blob`](commonware_runtime::Blob#durability). If
+//! storage silently changes committed bytes above the watermark, recovery can mistake the
+//! damage for a torn write.
 
 use super::{
     Batch, Contiguous, Decoded, Many, Mutable, Payload, blob_first_position,
