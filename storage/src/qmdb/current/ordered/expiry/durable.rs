@@ -35,6 +35,14 @@ use std::{collections::VecDeque, future::poll_fn, num::NonZeroU64, sync::Arc};
 type Publisher<E> = Metadata<E, U64, Bytes>;
 const KEY: U64 = U64::new(0);
 
+// Small test sections let short histories fill and delete them.
+const OPERATIONS_PER_SECTION: NonZeroU64 = if cfg!(test) {
+    NZU64!(8)
+} else {
+    NZU64!(1 << 20)
+};
+const DIFFS_PER_SECTION: NonZeroU64 = if cfg!(test) { NZU64!(4) } else { NZU64!(256) };
+
 async fn persist<J: Mutable>(journal: J, items: &[J::Item]) -> Result<J, crate::journal::Error> {
     let (journal, _) = journal.append_many(Many::Flat(items)).await?;
     journal.commit().await
@@ -108,13 +116,13 @@ fn ops_config(name: &str) -> Config<((), RangeCfg<usize>)> {
     // Share the same layout across bitmap widths and proof policies.
     config(
         format!("{name}-log"),
-        NZU64!(1 << 20),
+        OPERATIONS_PER_SECTION,
         ((), (0..=MAX_VALUE).into()),
     )
 }
 
 fn diff_config(name: &str) -> Config<RangeCfg<usize>> {
-    config(format!("{name}-clears"), NZU64!(256), (0..).into())
+    config(format!("{name}-clears"), DIFFS_PER_SECTION, (0..).into())
 }
 
 async fn publisher<E: Context>(context: &E, name: &str) -> Result<Publisher<E>, Error> {
@@ -471,8 +479,343 @@ impl<E: Context, const N: usize> Store<E, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qmdb::current::ordered::expiry::{Action, Policy, Transaction};
-    use commonware_runtime::{Runner as _, deterministic};
+    use crate::qmdb::current::ordered::expiry::{Action, Archive, Policy, Transaction, Witness};
+    use commonware_runtime::{
+        Runner as _, Supervisor as _,
+        deterministic::{self, FaultConfig, PartialWriteMode, ResizeConfig, WriteConfig},
+        reschedule,
+    };
+    use commonware_utils::{Probability, TestRng, probability};
+    use rand::RngExt as _;
+    use std::{collections::BTreeSet, future::Future, pin::pin, task::Poll};
+
+    const SHORT: Policy = Policy {
+        renewal: 2,
+        lifetime: 4,
+        max_witness_bytes: 4 * 1024 * 1024,
+        short_witnesses_from: None,
+    };
+
+    fn random_block(rng: &mut TestRng) -> Vec<Transaction> {
+        (0..rng.random_range(0..3))
+            .map(|_| Transaction {
+                actions: (0..rng.random_range(1..7))
+                    .map(|_| {
+                        let key = Digest([rng.random_range(0..48); 32]);
+                        match rng.random_range(0..5) {
+                            0 => Action::Delete(key),
+                            1 | 2 => Action::Put(key, vec![1; rng.random_range(1..5)].into()),
+                            _ => Action::Read(key),
+                        }
+                    })
+                    .collect(),
+                revert: rng.random_bool(0.2),
+            })
+            .collect()
+    }
+
+    fn random_faults(rng: &mut TestRng) -> FaultConfig {
+        let rate = Probability::new(rng.random_range(0..=5), 100).unwrap();
+        FaultConfig::default()
+            .write(WriteConfig {
+                failure_rate: rate,
+                retention_rate: Probability::new(rng.random_range(0..=100), 100).unwrap(),
+                mode: if rng.random_bool(0.5) {
+                    PartialWriteMode::Prefix
+                } else {
+                    PartialWriteMode::Subset
+                },
+            })
+            .sync(rate)
+            .resize(ResizeConfig {
+                failure_rate: rate,
+                partial_rate: probability!(0.5),
+            })
+            .remove(rate)
+    }
+
+    /// Poll an operation at most `polls` times. `None` means it failed or was cut off, and the
+    /// store must be reopened.
+    async fn attempt<T>(
+        operation: impl Future<Output = Result<T, Error>>,
+        polls: u32,
+    ) -> Option<T> {
+        let mut operation = pin!(operation);
+        for _ in 0..polls {
+            if let Poll::Ready(result) = futures::poll!(&mut operation) {
+                return result.ok();
+            }
+            reschedule().await;
+        }
+        None
+    }
+
+    /// The blocks a store was given, kept across crashes.
+    struct History {
+        seed: u64,
+        rng: TestRng,
+        blocks: Vec<(Vec<Transaction>, Vec<Witness>)>,
+        /// The header at each height, starting with genesis.
+        tips: Vec<Header>,
+        /// Heights the next open may recover, starting with the last acknowledged commit.
+        candidates: Vec<u64>,
+        /// No published checkpoint is above this height.
+        oldest: u64,
+        /// Situations reached, so the test can require all of them.
+        reached: BTreeSet<&'static str>,
+    }
+
+    impl History {
+        fn new(seed: u64) -> Self {
+            Self {
+                seed,
+                rng: TestRng::new(seed),
+                blocks: vec![],
+                tips: vec![],
+                candidates: vec![],
+                oldest: 0,
+                reached: BTreeSet::new(),
+            }
+        }
+
+        /// Execute every block in memory.
+        fn replay<const N: usize>(&self) -> (Db<N>, Archive<N>) {
+            let mut db = Db::new(SHORT).unwrap();
+            let mut archive = Archive::new(&db).unwrap();
+            for (txs, witnesses) in &self.blocks {
+                let batch = db.prepare(txs, witnesses).unwrap();
+                archive.apply(&batch).unwrap();
+                db.apply(batch).unwrap();
+            }
+            (db, archive)
+        }
+
+        /// Open the store, sometimes at an earlier block and sometimes under faults, and compare
+        /// it with a replay of the blocks it should hold.
+        async fn open<const N: usize>(
+            &mut self,
+            context: &deterministic::Context,
+        ) -> Option<(Store<deterministic::Context, N>, Archive<N>)> {
+            let latest = *self.candidates.iter().min().unwrap();
+            let bound = self
+                .rng
+                .random_bool(0.25)
+                .then(|| self.rng.random_range(self.oldest..=latest));
+            let max_size = bound.map(|height| self.tips[height as usize].size);
+            self.candidates.extend(bound);
+            let open = Store::<_, N>::open(context.child("store"), "expiry".into(), max_size);
+            let store = if self.rng.random_bool(0.3) {
+                context.storage().set_config(random_faults(&mut self.rng));
+                let polls = self.rng.random_range(0..200);
+                let Some(store) = attempt(open, polls).await else {
+                    self.reached.insert("interrupted open");
+                    return None;
+                };
+                store
+            } else {
+                context.storage().set_config(FaultConfig::default());
+                open.await
+                    .unwrap_or_else(|err| panic!("seed {}: {err}", self.seed))
+            };
+
+            let header = store.db.header;
+            let height = header.height;
+            let seed = self.seed;
+            assert!(self.candidates.contains(&height), "seed {seed}");
+            assert!(bound.is_none_or(|bound| bound == height), "seed {seed}");
+            assert_eq!(header, self.tips[height as usize], "seed {seed}");
+            if bound.is_some() {
+                self.reached.insert("opened an earlier block");
+            } else if height > self.candidates[0] {
+                self.reached.insert("kept an unacknowledged commit");
+            }
+            self.tips.truncate(height as usize + 1);
+            self.blocks.truncate(height as usize);
+            self.candidates = vec![height];
+            self.oldest = store.manifest.checkpoint.header.height;
+
+            let (expected, archive) = self.replay();
+            assert_eq!(header, expected.header);
+            assert_eq!(store.db.summary.bits.len(), expected.summary.bits.len());
+            for loc in 0..header.size {
+                assert_eq!(
+                    store.db.summary.bits.get_bit(loc),
+                    expected.summary.bits.get_bit(loc),
+                    "seed {seed}, bit {loc} at height {height}"
+                );
+            }
+            assert_eq!(store.db.active_keys(), expected.active_keys());
+            assert_eq!(store.db.live_keys(), expected.live_keys());
+            Some((store, archive))
+        }
+
+        /// Open the store and use it under faults until an operation fails or is cut off.
+        async fn run<const N: usize>(&mut self, context: &deterministic::Context) -> Option<()> {
+            let (mut store, mut archive) = self.open::<N>(context).await?;
+            context.storage().set_config(random_faults(&mut self.rng));
+            let mut staged = None;
+            for remaining in (0..self.rng.random_range(5..40)).rev() {
+                let (polls, choices) = if remaining == 0 {
+                    (self.rng.random_range(0..25), 3)
+                } else {
+                    (u32::MAX, 8)
+                };
+                let (interrupted, result) = match (self.rng.random_range(0..choices), staged) {
+                    (0, None) => {
+                        let height = self.rng.random_range(self.oldest..=store.db.header.height);
+                        staged = Some(height);
+                        let header = self.tips[height as usize];
+                        (
+                            "interrupted stage",
+                            attempt(store.stage_checkpoint(header), polls).await,
+                        )
+                    }
+                    (0, Some(height)) => {
+                        staged = None;
+                        self.oldest = height;
+                        (
+                            "interrupted publish",
+                            attempt(store.publish_checkpoint(), polls).await,
+                        )
+                    }
+                    (1, _) => ("interrupted prune", attempt(store.prune(), polls).await),
+                    _ => {
+                        let txs = random_block(&mut self.rng);
+                        let witnesses = store.db.build(&txs, &archive).unwrap();
+                        if !witnesses.is_empty() {
+                            self.reached.insert("cleared a cold bit");
+                        }
+                        let batch = store.db.prepare(&txs, &witnesses).unwrap();
+                        archive.apply(&batch).unwrap();
+                        let height = batch.header.height;
+                        self.tips.push(batch.header);
+                        self.blocks.push((txs, witnesses));
+                        self.candidates.push(height);
+                        let result = attempt(store.commit(batch), polls).await;
+                        if result.is_some() {
+                            self.candidates = vec![height];
+                        }
+                        ("interrupted commit", result)
+                    }
+                };
+                let Some(next) = result else {
+                    self.reached.insert(interrupted);
+                    return None;
+                };
+                store = next;
+                if store.diffs.bounds().start > 0 {
+                    self.reached.insert("deleted diffs");
+                }
+                if store.log.bounds().start > 0 {
+                    self.reached.insert("deleted operations");
+                }
+            }
+            Some(())
+        }
+    }
+
+    /// Crash and reopen one store repeatedly. Returns the situations reached.
+    fn crash_repeatedly<const N: usize>(seed: u64) -> BTreeSet<&'static str> {
+        let config = deterministic::Config::default().with_seed(seed);
+        let (mut history, mut checkpoint) =
+            deterministic::Runner::new(config).start_and_recover(|context| async move {
+                let mut history = History::new(seed);
+                let db = Db::<N>::new(SHORT).unwrap();
+                history.tips.push(db.header);
+                history.candidates.push(0);
+                Store::create(context, "expiry".into(), db).await.unwrap();
+                history
+            });
+        for _ in 0..12 {
+            (history, checkpoint) =
+                deterministic::Runner::from(checkpoint).start_and_recover(|context| async move {
+                    history.run::<N>(&context).await;
+                    history
+                });
+        }
+        history.reached
+    }
+
+    #[test]
+    fn interruptions_preserve_every_activity_bit() {
+        let mut reached = BTreeSet::new();
+        for seed in 0..60 {
+            reached.append(&mut crash_repeatedly::<1>(seed));
+            reached.append(&mut crash_repeatedly::<2>(seed));
+        }
+        for situation in [
+            "cleared a cold bit",
+            "deleted diffs",
+            "deleted operations",
+            "interrupted commit",
+            "interrupted open",
+            "interrupted prune",
+            "interrupted publish",
+            "kept an unacknowledged commit",
+            "opened an earlier block",
+        ] {
+            assert!(reached.contains(situation), "never {situation}");
+        }
+    }
+
+    #[test]
+    fn interrupted_creation_can_be_retried() {
+        let mut outcomes = BTreeSet::new();
+        for seed in 0..200 {
+            let mut rng = TestRng::new(seed);
+            let [first, second] = [(); 2].map(|_| {
+                let mut db = Db::<1>::new(SHORT).unwrap();
+                let mut archive = Archive::new(&db).unwrap();
+                for _ in 0..rng.random_range(0..30) {
+                    let txs = random_block(&mut rng);
+                    let witnesses = db.build(&txs, &archive).unwrap();
+                    let batch = db.prepare(&txs, &witnesses).unwrap();
+                    archive.apply(&batch).unwrap();
+                    db.apply(batch).unwrap();
+                }
+                db
+            });
+            let (created, retried) = (first.header, second.header);
+            let config = deterministic::Config::default()
+                .with_seed(seed)
+                .with_storage_fault_config(random_faults(&mut rng));
+            let polls = rng.random_range(0..120);
+            let (finished, checkpoint) =
+                deterministic::Runner::new(config).start_and_recover(|context| async move {
+                    let create = Store::create(context, "expiry".into(), first);
+                    attempt(create, polls).await.is_some()
+                });
+            // The retry writes different state over whatever the first attempt left behind.
+            let (expected, checkpoint) =
+                deterministic::Runner::from(checkpoint).start_and_recover(|context| async move {
+                    context.storage().set_config(FaultConfig::default());
+                    let open =
+                        Store::<_, 1>::open(context.child("open"), "expiry".into(), None).await;
+                    match open {
+                        Ok(store) => {
+                            assert_eq!(store.db.header, created);
+                            created
+                        }
+                        Err(Error::Storage("no published tip")) => {
+                            assert!(!finished);
+                            Store::create(context.child("retry"), "expiry".into(), second)
+                                .await
+                                .unwrap();
+                            retried
+                        }
+                        Err(err) => panic!("seed {seed}: {err}"),
+                    }
+                });
+            outcomes.insert(finished);
+            deterministic::Runner::from(checkpoint).start(|context| async move {
+                let store = Store::<_, 1>::open(context, "expiry".into(), None)
+                    .await
+                    .unwrap();
+                assert_eq!(store.db.header, expected);
+            });
+        }
+        assert_eq!(outcomes, [false, true].into());
+    }
 
     #[test]
     fn unpublished_journal_tails_never_change_the_tip() {
