@@ -9,6 +9,7 @@ use commonware_cryptography_keccak::{
     self as keccak, SHAKE128, SHAKE256, Sponge, WORDS as KECCAK_WORDS,
 };
 use commonware_simd::{ArmV9, Operation, Simd, dispatch};
+use core::cell::RefCell;
 pub(crate) use h1::shake_h1_batch;
 use zeroize::{Zeroize, optimization_barrier};
 
@@ -870,17 +871,39 @@ pub(crate) fn h5_batch_verifier(
     });
 }
 
+/// Working values of [GrindCtx].
+#[cfg_attr(test, derive(PartialEq))]
+pub(crate) struct GrindScratch {
+    /// State that absorbed the prefix, with the domain and the padding.
+    base: [u64; KECCAK_WORDS],
+    states: [[u64; STREAMS]; KECCAK_WORDS],
+    scalar: [u64; KECCAK_WORDS],
+}
+
+impl GrindScratch {
+    pub(crate) const fn blank() -> Self {
+        Self {
+            base: [0; KECCAK_WORDS],
+            states: [[0; STREAMS]; KECCAK_WORDS],
+            scalar: [0; KECCAK_WORDS],
+        }
+    }
+}
+
 /// Pre-absorbed prefix state for batched `H2_3` challenge grinding.
-pub(crate) struct GrindCtx {
-    base_padded: [u64; KECCAK_WORDS],
+///
+/// Only a signer searches for a counter. It wipes the scratch, because the prefix has proof values
+/// that the signature does not contain.
+pub(crate) struct GrindCtx<'a> {
+    scratch: &'a mut GrindScratch,
     ctr_word: usize,
     lambda: usize,
 }
 
-impl GrindCtx {
+impl<'a> GrindCtx<'a> {
     /// Absorbs the fixed prefix. It must end on a word boundary with room for the four-byte
     /// counter, domain byte and SHAKE padding in the final block.
-    pub(crate) fn new(prefix: &[u8], lambda: usize) -> Self {
+    pub(crate) fn new(scratch: &'a mut GrindScratch, prefix: &[u8], lambda: usize) -> Self {
         let rate = shake_rate(lambda);
         let rate_words = rate / 8;
         let full_blocks = prefix.len() / rate;
@@ -888,14 +911,15 @@ impl GrindCtx {
         assert!(rem.is_multiple_of(8) && rem + 6 <= rate);
 
         // Absorb all complete blocks once for the entire counter search.
-        let mut base = [0u64; KECCAK_WORDS];
+        let base = &mut scratch.base;
+        base.fill(0);
         for blk in 0..full_blocks {
             let off = blk * rate;
             for w in 0..rate_words {
                 base[w] ^=
                     u64::from_le_bytes(prefix[off + w * 8..off + (w + 1) * 8].try_into().unwrap());
             }
-            keccak::permute(&mut base);
+            keccak::permute(base);
         }
 
         let tail = &prefix[full_blocks * rate..];
@@ -912,7 +936,7 @@ impl GrindCtx {
         base[(rate - 1) >> 3] ^= 0x80u64 << (((rate - 1) & 7) * 8);
 
         Self {
-            base_padded: base,
+            scratch,
             ctr_word: rem >> 3,
             lambda,
         }
@@ -920,12 +944,12 @@ impl GrindCtx {
 
     /// Returns the first challenge with the required zero bits whose opening fits.
     pub(crate) fn find_opening(
-        &self,
+        self,
         zero_start_bit: usize,
         open: impl FnMut(&[u8]) -> bool,
     ) -> (u32, [u8; MAX_LAMBDA_BYTES]) {
         struct GrindSearchOp<'a, F> {
-            ctx: &'a GrindCtx,
+            ctx: GrindCtx<'a>,
             zero_start_bit: usize,
             open: F,
         }
@@ -937,14 +961,24 @@ impl GrindCtx {
             fn portable(mut self, simd: S) -> Self::Output {
                 let lb = self.ctx.lambda / 8;
                 let batch = simd.execute(BatchStreams);
+                let GrindScratch {
+                    base,
+                    states,
+                    scalar,
+                } = self.ctx.scratch;
+                let mut vectors = StateVectors::blank(simd);
+                let mut vectors = WipeOnDrop::new(&mut vectors);
+
+                // One closure fills the states and the other reads them.
+                let states = RefCell::new(states);
                 find_counter(
                     0..=u32::MAX,
                     batch,
                     #[inline(always)]
                     |first, count| {
                         // All states share the padded prefix up to the counter.
-                        let mut states = [[0u64; STREAMS]; keccak::WORDS];
-                        for (row, &word) in states.iter_mut().zip(&self.ctx.base_padded) {
+                        let mut states = states.borrow_mut();
+                        for (row, &word) in states.iter_mut().zip(base.iter()) {
                             *row = [word; STREAMS];
                         }
                         let counters = &mut states[self.ctx.ctr_word][..count];
@@ -953,17 +987,17 @@ impl GrindCtx {
                         }
                         simd.execute(PermuteStreams {
                             states: &mut states,
-                            vectors: &mut StateVectors::blank(simd),
-                            scalar: &mut [0; KECCAK_WORDS],
+                            vectors: &mut vectors,
+                            scalar,
                             count,
                         });
-                        Some(states)
+                        Some(())
                     },
                     #[inline(always)]
-                    |states, lane| {
+                    |(), lane| {
                         // A rejected opening leaves the other lanes available.
                         let mut challenge = [0; MAX_LAMBDA_BYTES];
-                        extract_lane_bytes(states, lane, &mut challenge[..lb]);
+                        extract_lane_bytes(&states.borrow(), lane, &mut challenge[..lb]);
                         (check_trailing_zero_bits(&challenge, self.zero_start_bit, lb)
                             && (self.open)(&challenge[..lb]))
                         .then_some(challenge)
@@ -1009,7 +1043,8 @@ mod tests {
         // With no grinding bits every counter reaches the opening check.
         let prefix = [0x37; 192];
         for lambda in [128, 192, 256] {
-            let grind = GrindCtx::new(&prefix, lambda);
+            let mut scratch = GrindScratch::blank();
+            let grind = GrindCtx::new(&mut scratch, &prefix, lambda);
             let mut next = 0u32;
             let (counter, _) = grind.find_opening(lambda, |candidate| {
                 let mut hash = ShakeCtx::new(lambda);

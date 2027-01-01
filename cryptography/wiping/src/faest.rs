@@ -4,14 +4,13 @@
 
 use crate::{
     owners::{assert_clean, case},
-    recorder::freed,
-    residue::{Seed, bytes, residue_beside},
+    residue::{Seed, bytes, nothing, residue_beside},
 };
 use commonware_codec::{Copying, DecodeExt as _, Encode as _, FixedSize as _, Write as _};
-use commonware_cryptography::{Signer as _, Verifier as _};
+use commonware_cryptography::Signer as _;
 use commonware_cryptography_faest::{
     Faest128f, Faest128s, Faest192f, Faest192s, Faest256f, Faest256s, FaestEm128f, FaestEm128s,
-    FaestEm192f, FaestEm192s, FaestEm256f, FaestEm256s, PrivateKey, PublicKey, Signature, Variant,
+    FaestEm192f, FaestEm192s, FaestEm256f, FaestEm256s, PrivateKey, Signature, Variant,
 };
 use commonware_math::algebra::Random as _;
 use commonware_utils::TestRng;
@@ -26,32 +25,21 @@ fn public_key<V: Variant>(seed: Seed) -> Vec<Vec<u8>> {
     vec![PrivateKey::<V>::random(seed).public_key().encode().to_vec()]
 }
 
-/// Returns the public key and the blocks that a verifier frees. A signature makes them public.
-fn verified<V: Variant>(
-    key: PublicKey<V>,
-    message: &[u8],
-    signature: &Signature<V>,
-) -> Vec<Vec<u8>> {
-    let mut public = freed(|| assert!(key.verify(NAMESPACE, message, signature)));
-    public.push(key.encode().to_vec());
-    public
-}
-
-/// Signs with a secret key.
-fn secret_key<V: Variant>(seed: Seed) -> (PublicKey<V>, Signature<V>) {
-    let key = PrivateKey::<V>::random(seed);
-    (key.public_key(), key.sign(NAMESPACE, MESSAGE))
-}
-
 /// Signs a secret message.
 fn secret_message<V: Variant>(seed: Seed) -> Signature<V> {
     PrivateKey::<V>::random(TestRng::new(0)).sign(NAMESPACE, &bytes(seed)[..])
 }
 
+/// Signs with a secret key.
+fn secret_key<V: Variant>(seed: Seed) -> Signature<V> {
+    PrivateKey::<V>::random(seed).sign(NAMESPACE, MESSAGE)
+}
+
 /// Checks a key with its encoding and a clone, and signatures.
 ///
-/// A signature is published, but a counter in it takes too few values for a list of public values
-/// to excuse it. The check therefore takes out one block that equals the signature.
+/// The signer frees one block that equals the signature, and the check takes that one out. Nothing
+/// else that follows from a signature is excused. A verifier can free a copy of a secret message
+/// too, so its blocks do not show that a block of the signer is public.
 fn operations<V: Variant>(name: &'static str) {
     assert_clean([
         case(name, public_key::<V>, |seed| {
@@ -65,11 +53,8 @@ fn operations<V: Variant>(name: &'static str) {
         (
             name,
             residue_beside(
-                |seed| vec![secret_key::<V>(seed).1.to_vec()],
-                |seed| {
-                    let (key, signature) = secret_key::<V>(seed);
-                    verified(key, MESSAGE, &signature)
-                },
+                |seed| vec![secret_key::<V>(seed).to_vec()],
+                public_key::<V>,
                 |seed| {
                     black_box(secret_key::<V>(seed));
                 },
@@ -79,12 +64,7 @@ fn operations<V: Variant>(name: &'static str) {
             name,
             residue_beside(
                 |seed| vec![secret_message::<V>(seed).to_vec()],
-                |seed| {
-                    let message = bytes(seed);
-                    let key = PrivateKey::<V>::random(TestRng::new(0));
-                    let signature = key.sign(NAMESPACE, &message[..]);
-                    verified(key.public_key(), &message[..], &signature)
-                },
+                nothing,
                 |seed| {
                     black_box(secret_message::<V>(seed));
                 },

@@ -174,10 +174,10 @@ impl<Bf: BinaryField> Zeroize for ProverScratch<Bf> {
 }
 
 #[inline(always)]
-fn f256_conjugates_byte_1<Bf: BinaryField>(y: &mut [Bf; 8], state: u8, p: &mut Products) {
+fn f256_conjugates_byte_1<Bf: BinaryField>(y: &mut [Bf; 8], state: u8) {
     y[0] = Bf::byte_combine_bits(state);
     for j in 1..8 {
-        y[j] = y[j - 1].square(p);
+        y[j] = y[j - 1].square();
     }
 }
 
@@ -191,11 +191,12 @@ fn f256_conjugates_byte<Bf: BinaryField, S: Simd>(
     simd: S,
 ) {
     y[0] = Bf::byte_combine(state, p, simd);
-    x.copy_from_slice(&state[..8]);
-    for yj in &mut y[1..8] {
-        Bf::sq_bit_inplace(x);
+    Bf::sq_bit(x, state);
+    for yj in &mut y[1..7] {
         *yj = Bf::byte_combine(x, p, simd);
+        Bf::sq_bit_inplace(x);
     }
+    y[7] = Bf::byte_combine(x, p, simd);
 }
 
 #[inline(always)]
@@ -248,7 +249,7 @@ fn sbox_eval_prover<Bf: BinaryField, S: Simd>(
     } = scratch;
     let n_st_bytes = n_st * 4;
     for j in 0..n_st_bytes {
-        f256_conjugates_byte_1(state_conj, state_bits[j], p);
+        f256_conjugates_byte_1(state_conj, state_bits[j]);
         let tags = &state_bits_tag[j * 8..j * 8 + 8];
         f256_conjugates_byte(state_conj_tag, squares, tags, p, simd);
 
@@ -313,8 +314,8 @@ fn sbox_eval_verifier<Bf: BinaryField, S: Simd>(
     let n_st_bytes = n_st * 4;
     let zeta_delta = Bf::SBOX_C[8].mul(delta_i[6], p, simd);
 
+    let (mut conj, mut squares) = ([Bf::zero(); 8], [Bf::zero(); 8]);
     for j in 0..n_st_bytes {
-        let (mut conj, mut squares) = ([Bf::zero(); 8], [Bf::zero(); 8]);
         let keys = &state_bits_key[j * 8..j * 8 + 8];
         f256_conjugates_byte(&mut conj, &mut squares, keys, p, simd);
         let mut p1 = [Bf::zero(); 4];
@@ -611,7 +612,7 @@ fn inverse_sbox_eval_prover<Bf: BinaryField, S: Simd>(
     } = scratch;
     for j in 0..(n_st * 4) {
         let s = inverse_affine_byte_prover(s_tag, s_dd[j], &s_dd_tag[j * 8..j * 8 + 8]);
-        f256_conjugates_byte_1(conj, s, p);
+        f256_conjugates_byte_1(conj, s);
         f256_conjugates_byte(conj_tag, squares, s_tag, p, simd);
         b_deg[j][0] = conj_tag[1];
         b_deg[j][1] = conj[1];
@@ -638,9 +639,9 @@ fn inverse_sbox_eval_verifier<Bf: BinaryField, S: Simd>(
     p: &mut Products,
     simd: S,
 ) {
+    let (mut conj_tag, mut squares) = ([Bf::zero(); 8], [Bf::zero(); 8]);
     for j in 0..(n_st * 4) {
         let s_tag = inverse_affine_byte_verifier(&s_dd_key[j * 8..j * 8 + 8], delta_i[0]);
-        let (mut conj_tag, mut squares) = ([Bf::zero(); 8], [Bf::zero(); 8]);
         f256_conjugates_byte(&mut conj_tag, &mut squares, &s_tag, p, simd);
         let mut acc = conj_tag[1];
         for &ct in &conj_tag[2..8] {
@@ -742,9 +743,9 @@ fn keyexp_constraints_prover<Bf: BinaryField, S: Simd>(
             };
             let k_off = iwd + 8 * r_prime;
             let k_hat = Bf::byte_combine_bits(k[k_off / 8]);
-            let k_hat_sq = k_hat.square(p);
+            let k_hat_sq = k_hat.square();
             let w_hat = Bf::byte_combine_bits(w_flat);
-            let w_hat_sq = w_hat.square(p);
+            let w_hat_sq = w_hat.square();
 
             let k_hat_tag = Bf::byte_combine(&k_tag[k_off..k_off + 8], p, simd);
             let k_hat_tag_sq = Bf::byte_combine_sq(&k_tag[k_off..k_off + 8], squares, p, simd);
@@ -1066,7 +1067,7 @@ fn aes_prover_generic<Bf: BinaryField, S: Simd>(
     // Enforce `w * (1 - w) = 0` for every witness bit. In characteristic two the linear coefficient
     // of `(v + wX)(v + (w + 1)X)` is `v`, the bit tag.
     for tag in &*w_tag {
-        hasher.raise_and_update(tag.square(p), *tag, p, simd);
+        hasher.raise_and_update(tag.square(), *tag, p, simd);
     }
 
     // The first two key bits cannot both be set.
@@ -1174,11 +1175,11 @@ fn aes_verifier_generic<Bf: BinaryField, S: Simd>(
     // Reuse the first seven powers of the challenge across constraints.
     let mut delta_i = [Bf::zero(); D_ZK];
     delta_i[0] = Bf::load(&delta[..nb]);
-    delta_i[1] = delta_i[0].square(p);
+    delta_i[1] = delta_i[0].square();
     delta_i[2] = delta_i[1].mul(delta_i[0], p, simd);
-    delta_i[3] = delta_i[1].square(p);
+    delta_i[3] = delta_i[1].square();
     delta_i[4] = delta_i[3].mul(delta_i[0], p, simd);
-    delta_i[5] = delta_i[2].square(p);
+    delta_i[5] = delta_i[2].square();
     delta_i[6] = delta_i[5].mul(delta_i[0], p, simd);
 
     // Correct the VOLE keys with the masked witness, eight bits at a time.
@@ -1533,7 +1534,7 @@ mod tests {
 
     /// Runs the prover on inputs that no statement holds for. A witness that ends too early stops
     /// it in the last rounds.
-    fn check<Bf: BinaryField + PartialEq>(params: &Params) {
+    fn check<Bf: BinaryField>(params: &Params) {
         let lb = params.lambda_bytes();
         let rows = vec![0x5a; params.ell * lb];
         let witness = vec![0x3c; params.ell_bytes()];

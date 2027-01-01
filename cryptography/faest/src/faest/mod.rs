@@ -68,7 +68,9 @@ use commonware_cryptography_aes::{
 };
 use params::{D_ZK, IV_SIZE, MAX_LAMBDA_BYTES, MAX_TAU, N_MASK, Params};
 use quicksilver::{aes_prove, aes_verify};
-use ro::{DOMAIN_H2_0, DOMAIN_H2_1, DOMAIN_H2_2, DOMAIN_H2_3, GrindCtx, ShakeCtx, h4};
+use ro::{
+    DOMAIN_H2_0, DOMAIN_H2_1, DOMAIN_H2_2, DOMAIN_H2_3, GrindCtx, GrindScratch, ShakeCtx, h4,
+};
 use vole::{
     CommitScratch, decode_all_chall_3, transpose_matrix, vole_commit, vole_reconstruct, xor_slice,
 };
@@ -187,9 +189,13 @@ pub(crate) struct SignScratch {
     commit: CommitScratch,
     /// Last block of a transposition.
     block: [u64; 64],
-    /// Proof values that the verifier recomputes from the finished signature.
+    /// First challenge.
+    chall_1: [u8; 8 * MAX_LAMBDA_BYTES + 8],
+    /// Hash of the VOLE rows. The signature binds it and does not contain it.
     v_tilde: [u8; MAX_LAMBDA_BYTES * 4],
-    a0_tilde: [u8; MAX_LAMBDA_BYTES],
+    /// Input of the last challenge up to the counter.
+    prefix: [u8; 10 * MAX_LAMBDA_BYTES + 8],
+    grind: GrindScratch,
 }
 
 impl SignScratch {
@@ -200,8 +206,10 @@ impl SignScratch {
             root_key: [0; MAX_LAMBDA_BYTES],
             commit: CommitScratch::blank(),
             block: [0; 64],
+            chall_1: [0; 8 * MAX_LAMBDA_BYTES + 8],
             v_tilde: [0; MAX_LAMBDA_BYTES * 4],
-            a0_tilde: [0; MAX_LAMBDA_BYTES],
+            prefix: [0; 10 * MAX_LAMBDA_BYTES + 8],
+            grind: GrindScratch::blank(),
         }
     }
 }
@@ -217,7 +225,8 @@ impl Zeroize for SignScratch {
 /// return and unwind.
 ///
 /// ```text
-///     on the stack   SignScratch     hash state, mu, root key, words of the commitment
+///     on the stack   SignScratch     hash state, mu, root key, words of the commitment,
+///                                    challenges, grinding state
 ///                    ProverScratch   state of the QuickSilver prover
 ///     on the heap    Buffer          seed tree, VOLE correlations, field elements
 ///                    sig             holds masks until this returns
@@ -251,8 +260,10 @@ pub(crate) fn sign_with_randomness(
         root_key,
         commit,
         block,
+        chall_1,
         v_tilde,
-        a0_tilde,
+        prefix,
+        grind,
     } = &mut *scratch;
     let mu = &mut mu[..2 * lb];
     *hash = ShakeCtx::new(lambda);
@@ -297,15 +308,14 @@ pub(crate) fn sign_with_randomness(
     drop(v_col);
 
     // Bind the message, commitment, corrections and IV input in the first challenge.
-    let mut chall_1 = [0u8; 8 * MAX_LAMBDA_BYTES + 8];
-    let chall_1_len = 8 * lb + 8;
+    let chall_1 = &mut chall_1[..8 * lb + 8];
     *hash = ShakeCtx::new(lambda);
     hash.update(mu);
     hash.update(&bavc.h[..2 * lb]);
     hash.update(&sig[off.c_start..off.c_mult_start]);
     hash.update(&sig[off.c_mult_start..off.c_mult_start + c_mult_bytes]);
     hash.update(&iv_pre);
-    hash.finalize_domain(DOMAIN_H2_1, &mut chall_1[..chall_1_len]);
+    hash.finalize_domain(DOMAIN_H2_1, chall_1);
 
     // Expand each bit of u into a field element before hashing it with the extra mask rows.
     let uh_0_bytes = lb * (ell + D_ZK - 1);
@@ -316,7 +326,7 @@ pub(crate) fn sign_with_randomness(
     uh[ell * lb..].copy_from_slice(&v_row[(ell + N_MASK) * lb..(ell + N_MASK + D_ZK - 1 + 4) * lb]);
     vole_hash(
         &mut sig[off.u_tilde_start..off.u_tilde_start + 4 * lb],
-        &chall_1[..chall_1_len],
+        chall_1,
         &uh,
         ell,
         lambda,
@@ -325,48 +335,42 @@ pub(crate) fn sign_with_randomness(
 
     // Bind both VOLE hashes and the masked witness in the second challenge.
     *hash = ShakeCtx::new(lambda);
-    hash.update(&chall_1[..chall_1_len]);
+    hash.update(chall_1);
     hash.update(&sig[off.u_tilde_start..off.u_tilde_start + 4 * lb]);
-    vole_hash(
-        &mut v_tilde[..4 * lb],
-        &chall_1[..chall_1_len],
-        &v_row,
-        ell,
-        lambda,
-    );
+    vole_hash(&mut v_tilde[..4 * lb], chall_1, &v_row, ell, lambda);
     hash.update(&v_tilde[..4 * lb]);
 
     xor_slice(&mut sig[off.d_start..off.d_start + ell_bytes], witness, &u);
     hash.update(&sig[off.d_start..off.d_start + ell_bytes]);
 
-    let mut chall_2 = [0u8; 3 * MAX_LAMBDA_BYTES + 8];
-    let chall_2_len = 3 * lb + 8;
-    hash.finalize_domain(DOMAIN_H2_2, &mut chall_2[..chall_2_len]);
+    // The second challenge and the proof follow each other in the input of the last challenge.
+    //
+    //     prefix   [chall_2 (3 lb + 8) | a0_tilde (lb) | a1toi_tilde (6 lb)]
+    let a1_len = (D_ZK - 1) * lb;
+    let prefix = &mut prefix[..3 * lb + 8 + lb + a1_len];
+    let (chall_2, rest) = prefix.split_at_mut(3 * lb + 8);
+    let (a0_tilde, a1toi_tilde) = rest.split_at_mut(lb);
+    hash.finalize_domain(DOMAIN_H2_2, chall_2);
 
     // Prove the cipher constraints against the second challenge.
     aes_prove(
-        &mut a0_tilde[..lb],
-        &mut sig[off.a1toi_start..off.a1toi_start + (D_ZK - 1) * lb],
+        a0_tilde,
+        &mut sig[off.a1toi_start..off.a1toi_start + a1_len],
         witness,
         &v_row[..ell * lb],
         &v_row[(ell + N_MASK) * lb..(ell + 2 * N_MASK) * lb],
         &v_row[ell * lb..(ell + N_MASK) * lb],
         owf_input,
         owf_output,
-        &chall_2[..chall_2_len],
+        chall_2,
         params,
     );
     drop(v_row);
     drop(u);
+    a1toi_tilde.copy_from_slice(&sig[off.a1toi_start..off.a1toi_start + a1_len]);
 
-    // All counters share this prefix. Only the final SHAKE block varies.
-    let mut prefix = [0u8; 10 * MAX_LAMBDA_BYTES + 8];
-    let a1_len = (D_ZK - 1) * lb;
-    prefix[..chall_2_len].copy_from_slice(&chall_2[..chall_2_len]);
-    prefix[chall_2_len..chall_2_len + lb].copy_from_slice(&a0_tilde[..lb]);
-    prefix[chall_2_len + lb..chall_2_len + lb + a1_len]
-        .copy_from_slice(&sig[off.a1toi_start..off.a1toi_start + a1_len]);
-    let grind = GrindCtx::new(&prefix[..chall_2_len + lb + a1_len], lambda);
+    // All counters share the prefix. Only the final SHAKE block varies.
+    let grind = GrindCtx::new(grind, prefix, lambda);
 
     // Use the first counter that satisfies both the grinding bits and the opening size limit. The
     // result must be independent of the number of lanes.
@@ -530,7 +534,8 @@ mod tests {
     ];
 
     /// Signs with a fixed key and returns whether it panicked, with the sizes of the buffers that
-    /// it dropped. The stack must be clean in both cases.
+    /// it dropped. The signature is one of them. The stack and every buffer must be blank in both
+    /// cases.
     fn sign(keys: &Params, params: &Params) -> (bool, Vec<usize>) {
         let sk = vec![0x11; keys.sk_size];
         let mut pk = vec![0; keys.pk_size];
@@ -538,13 +543,12 @@ mod tests {
         expand_sk(&sk, &mut pk, &mut witness, keys);
 
         let mut scratch = SignScratch::blank();
-        let mut sig = vec![0; keys.sig_size];
         let mut panicked = false;
         let sizes = dropped(|| {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 sign_with_randomness(
                     &mut scratch,
-                    &mut sig,
+                    &mut Buffer::new(keys.sig_size),
                     &[b"message"],
                     &witness,
                     &pk[..keys.owf_input_size],
@@ -594,9 +598,11 @@ mod tests {
             let (panicked, sizes) = sign(&keys, &params);
             assert!(panicked);
 
-            // The commitment holds the seeds of all nodes and of the leaves, and the commitments.
+            // The signature already holds masks. The commitment holds the seeds of all nodes and of
+            // the leaves, and the commitments.
             let lb = keys.lambda_bytes();
             for size in [
+                keys.sig_size,
                 (2 * keys.l - 1) * lb,
                 keys.l * lb,
                 keys.l * keys.com_size(),

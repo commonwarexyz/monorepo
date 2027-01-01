@@ -87,56 +87,71 @@ fn generate_seeds(root_seed: &[u8], iv: &[u8; IV_SIZE], params: &Params) -> Buff
 }
 
 /// Computes `count` FAEST (non-EM) leaf hashes and seed extractions inside one SIMD dispatch.
-fn leaf_hash_batch(
-    words: &mut LeafWords,
-    sd_out: &mut [u8],
-    com_out: &mut [u8],
-    prg_buf: &[u8],
-    uhash: &[u8],
+///
+/// A verifier dispatches this. The words of a hash are a local then, which the compiler can keep in
+/// registers. A signer dispatches [SecretLeafHashBatch] and wipes the words.
+struct LeafHashBatch<'a> {
+    sd_out: &'a mut [u8],
+    com_out: &'a mut [u8],
+    prg_buf: &'a [u8],
+    uhash: &'a [u8],
     count: usize,
     lambda: usize,
-) {
-    struct LeafHashBatch<'a> {
-        words: &'a mut LeafWords,
-        sd_out: &'a mut [u8],
-        com_out: &'a mut [u8],
-        prg_buf: &'a [u8],
-        uhash: &'a [u8],
-        count: usize,
-        lambda: usize,
-    }
+}
 
-    impl<S: Simd> Operation<S> for LeafHashBatch<'_> {
-        type Output = ();
-
-        #[inline(always)]
-        fn portable(self, simd: S) {
-            let lb = self.lambda / 8;
-            let com_size = 3 * lb;
-            let prg_stride = 4 * lb;
-            for j in 0..self.count {
-                let buf = &self.prg_buf[j * prg_stride..(j + 1) * prg_stride];
-                let com = &mut self.com_out[j * com_size..(j + 1) * com_size];
-                match self.lambda {
-                    128 => leaf_hash_128_with(com, self.uhash, buf, self.words, simd),
-                    192 => leaf_hash_192_with(com, self.uhash, buf, self.words, simd),
-                    256 => leaf_hash_256_with(com, self.uhash, buf, self.words, simd),
-                    _ => unreachable!(),
-                }
-                self.sd_out[j * lb..(j + 1) * lb].copy_from_slice(&buf[..lb]);
+impl LeafHashBatch<'_> {
+    #[inline(always)]
+    fn run<const LAMBDA: usize, S: Simd>(self, words: &mut LeafWords, simd: S) {
+        let lb = LAMBDA / 8;
+        let com_size = 3 * lb;
+        let prg_stride = 4 * lb;
+        for j in 0..self.count {
+            let buf = &self.prg_buf[j * prg_stride..(j + 1) * prg_stride];
+            let com = &mut self.com_out[j * com_size..(j + 1) * com_size];
+            match LAMBDA {
+                128 => leaf_hash_128_with(com, self.uhash, buf, words, simd),
+                192 => leaf_hash_192_with(com, self.uhash, buf, words, simd),
+                256 => leaf_hash_256_with(com, self.uhash, buf, words, simd),
+                _ => unreachable!(),
             }
+            self.sd_out[j * lb..(j + 1) * lb].copy_from_slice(&buf[..lb]);
         }
     }
+}
 
-    dispatch(LeafHashBatch {
-        words,
-        sd_out,
-        com_out,
-        prg_buf,
-        uhash,
-        count,
-        lambda,
-    });
+impl<S: Simd> Operation<S> for LeafHashBatch<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        match self.lambda {
+            128 => self.run::<128, S>(&mut LeafWords::blank(), simd),
+            192 => self.run::<192, S>(&mut LeafWords::blank(), simd),
+            256 => self.run::<256, S>(&mut LeafWords::blank(), simd),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// A [LeafHashBatch] over secret seeds. The caller wipes the words.
+struct SecretLeafHashBatch<'a> {
+    words: &'a mut LeafWords,
+    batch: LeafHashBatch<'a>,
+}
+
+impl<S: Simd> Operation<S> for SecretLeafHashBatch<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        let Self { words, batch } = self;
+        match batch.lambda {
+            128 => batch.run::<128, S>(words, simd),
+            192 => batch.run::<192, S>(words, simd),
+            256 => batch.run::<256, S>(words, simd),
+            _ => unreachable!(),
+        }
+    }
 }
 
 /// Commits to all `L` leaves of the BAVC tree.
@@ -209,15 +224,17 @@ pub(crate) fn bavc_commit(
             );
             let sd_slice = &mut sd[offset * lb..(offset + n_i) * lb];
             let com_slice = &mut com[offset * com_size..(offset + n_i) * com_size];
-            leaf_hash_batch(
+            dispatch(SecretLeafHashBatch {
                 words,
-                sd_slice,
-                com_slice,
-                &prg_buf[..n_i * 4 * lb],
-                &uhash[..3 * lb],
-                n_i,
-                lambda,
-            );
+                batch: LeafHashBatch {
+                    sd_out: sd_slice,
+                    com_out: com_slice,
+                    prg_buf: &prg_buf[..n_i * 4 * lb],
+                    uhash: &uhash[..3 * lb],
+                    count: n_i,
+                    lambda,
+                },
+            });
             offset += n_i;
         }
     }
@@ -473,7 +490,6 @@ pub(crate) fn bavc_reconstruct(
         let mut uhash = [0u8; MAX_LAMBDA_BYTES * 3];
         compute_uhash(&mut uhash[..3 * lb], iv, lambda);
         let mut prg_buf = vec![0u8; max_n * 4 * lb];
-        let mut words = LeafWords::blank();
 
         let mut leaf_off = 0usize;
         let mut com_off = 0usize;
@@ -494,15 +510,14 @@ pub(crate) fn bavc_reconstruct(
                 revealed,
                 lambda,
             );
-            leaf_hash_batch(
-                &mut words,
-                leaf_slice,
-                &mut dst[..revealed * com_size],
-                &prg_buf[..revealed * 4 * lb],
-                &uhash[..3 * lb],
-                revealed,
+            dispatch(LeafHashBatch {
+                sd_out: leaf_slice,
+                com_out: &mut dst[..revealed * com_size],
+                prg_buf: &prg_buf[..revealed * 4 * lb],
+                uhash: &uhash[..3 * lb],
+                count: revealed,
                 lambda,
-            );
+            });
             dst.copy_within(
                 hidden * com_size..revealed * com_size,
                 (hidden + 1) * com_size,

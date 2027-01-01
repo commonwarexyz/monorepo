@@ -8,9 +8,9 @@ use zeroize::optimization_barrier;
 ///
 /// It starts with zeros. One fill and one barrier wipe it, because a signature has megabytes of
 /// seeds and a store for each byte is slow.
-pub(crate) struct Buffer<T: Copy + Default>(Vec<T>);
+pub(crate) struct Buffer<T: Copy + Default + PartialEq>(Vec<T>);
 
-impl<T: Copy + Default> Buffer<T> {
+impl<T: Copy + Default + PartialEq> Buffer<T> {
     pub(crate) fn new(len: usize) -> Self {
         Self(vec![T::default(); len])
     }
@@ -21,7 +21,7 @@ impl<T: Copy + Default> Buffer<T> {
     }
 }
 
-impl<T: Copy + Default> Deref for Buffer<T> {
+impl<T: Copy + Default + PartialEq> Deref for Buffer<T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
@@ -29,13 +29,13 @@ impl<T: Copy + Default> Deref for Buffer<T> {
     }
 }
 
-impl<T: Copy + Default> DerefMut for Buffer<T> {
+impl<T: Copy + Default + PartialEq> DerefMut for Buffer<T> {
     fn deref_mut(&mut self) -> &mut [T] {
         &mut self.0
     }
 }
 
-impl<T: Copy + Default> Drop for Buffer<T> {
+impl<T: Copy + Default + PartialEq> Drop for Buffer<T> {
     fn drop(&mut self) {
         self.0.fill(T::default());
         optimization_barrier(self.0.as_slice());
@@ -51,19 +51,28 @@ pub(crate) mod tests {
     use std::{mem, thread_local};
 
     thread_local! {
-        /// Number of bytes of each buffer that the thread dropped.
-        static DROPPED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        /// Number of bytes of each buffer that the thread dropped, and whether it was blank then.
+        static DROPPED: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
     }
 
-    pub(super) fn record<T>(values: &[T]) {
-        DROPPED.with_borrow_mut(|sizes| sizes.push(size_of_val(values)));
+    /// Notes a buffer right before its memory is freed. It never panics, because a buffer can be
+    /// dropped during unwind.
+    pub(super) fn record<T: Default + PartialEq>(values: &[T]) {
+        let blank = values.iter().all(|value| *value == T::default());
+        DROPPED.with_borrow_mut(|buffers| buffers.push((size_of_val(values), blank)));
     }
 
     /// Returns the sizes of the buffers that `run` drops.
+    ///
+    /// # Panics
+    ///
+    /// Panics if one of them still held a value.
     pub(crate) fn dropped(run: impl FnOnce()) -> Vec<usize> {
         DROPPED.take();
         run();
-        DROPPED.take()
+        let buffers = DROPPED.take();
+        assert!(buffers.iter().all(|(_, blank)| *blank), "{buffers:?}");
+        buffers.into_iter().map(|(size, _)| size).collect()
     }
 
     #[test]

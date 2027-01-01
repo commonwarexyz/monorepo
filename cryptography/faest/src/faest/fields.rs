@@ -11,15 +11,12 @@ fn clmul64<S: Simd>(simd: S, a: u64, b: u64) -> (u64, u64) {
     (p as u64, (p >> 64) as u64)
 }
 
-/// Words of the products of field elements before their reduction.
+/// Memory for a product in GF(2^256) before its reduction. The smaller fields need no array.
 ///
-/// The caller owns them, so a prover can wipe them once after all of its products.
+/// The caller owns it, so a prover can wipe it once after all of its products.
 #[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Products {
-    /// The product that is reduced next.
     product: [u64; 8],
-    /// Sum of several products that share one reduction.
-    sum: [u64; 8],
     /// Results of [Clmul64x4].
     words: [u64; 8],
 }
@@ -28,7 +25,6 @@ impl Products {
     pub(crate) const fn blank() -> Self {
         Self {
             product: [0; 8],
-            sum: [0; 8],
             words: [0; 8],
         }
     }
@@ -114,8 +110,34 @@ fn reduce_pentanomial<
     }
 }
 
+/// Reduces `low + X^(64*N) high` modulo `X^(64*N) + X^S3 + X^S2 + X^S1 + 1`.
+///
+/// ```text
+///     word      0      N-1   N      2N-1
+///             [   low    ] [   high    ]
+///
+///     high[i] folds into words i and i + 1. The top word spills into high[0], which folds last.
+/// ```
+#[inline(always)]
+fn reduce_halves<const N: usize, const S1: u32, const S2: u32, const S3: u32>(
+    mut low: [u64; N],
+    mut high: [u64; N],
+) -> [u64; N] {
+    for i in (0..N).rev() {
+        let h = high[i];
+        low[i] ^= h ^ (h << S1) ^ (h << S2) ^ (h << S3);
+        let spill = (h >> (64 - S1)) ^ (h >> (64 - S2)) ^ (h >> (64 - S3));
+        if i + 1 < N {
+            low[i + 1] ^= spill;
+        } else {
+            high[0] ^= spill;
+        }
+    }
+    low
+}
+
 /// Operations on the FAEST binary extension fields GF(2^128), GF(2^192), and GF(2^256).
-pub(crate) trait BinaryField: Copy + Default {
+pub(crate) trait BinaryField: Copy + Default + PartialEq {
     /// Encoded width of one field element in bytes.
     const NUM_BYTES: usize;
 
@@ -147,20 +169,20 @@ pub(crate) trait BinaryField: Copy + Default {
     fn add(self, rhs: Self) -> Self;
     fn add_assign(&mut self, rhs: Self);
 
-    /// Writes the coefficients of a polynomial product to `p.product`.
-    fn product<S: Simd>(self, rhs: Self, p: &mut Products, simd: S);
+    /// Returns the low and the high half of a polynomial product.
+    fn product<S: Simd>(self, rhs: Self, p: &mut Products, simd: S) -> (Self, Self);
 
-    /// Reduces the coefficients in `c` modulo the field polynomial.
-    fn reduce(c: &mut [u64; 8]) -> Self;
+    /// Reduces a polynomial modulo the field polynomial.
+    fn reduce(low: Self, high: Self) -> Self;
 
     #[inline(always)]
     fn mul<S: Simd>(self, rhs: Self, p: &mut Products, simd: S) -> Self {
-        self.product(rhs, p, simd);
-        Self::reduce(&mut p.product)
+        let (low, high) = self.product(rhs, p, simd);
+        Self::reduce(low, high)
     }
 
     fn mul_64<S: Simd>(self, rhs: u64, p: &mut Products, simd: S) -> Self;
-    fn square(self, p: &mut Products) -> Self;
+    fn square(self) -> Self;
     fn mul_bit(self, bit: u8) -> Self;
 
     #[inline(always)]
@@ -180,15 +202,13 @@ pub(crate) trait BinaryField: Copy + Default {
     #[inline(always)]
     fn byte_combine<S: Simd>(x: &[Self], p: &mut Products, simd: S) -> Self {
         // Reduction is linear over GF(2), so all seven products share one reduction.
-        let words = Self::NUM_BYTES / 4;
-        p.sum = [0; 8];
+        let (mut low, mut high) = (Self::zero(), Self::zero());
         for (alpha, &xi) in Self::ALPHA.iter().zip(&x[1..8]) {
-            alpha.product(xi, p, simd);
-            for (word, term) in p.sum.iter_mut().zip(&p.product[..words]) {
-                *word ^= term;
-            }
+            let product = alpha.product(xi, p, simd);
+            low.add_assign(product.0);
+            high.add_assign(product.1);
         }
-        Self::reduce(&mut p.sum).add(x[0])
+        Self::reduce(low, high).add(x[0])
     }
 
     #[inline(always)]
@@ -222,11 +242,19 @@ pub(crate) trait BinaryField: Copy + Default {
         tag[7].add_assign(i6);
     }
 
+    /// Writes the squares of the bits in `src` to `out`.
+    #[inline(always)]
+    fn sq_bit(out: &mut [Self; 8], src: &[Self]) {
+        *out = [
+            src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+        ];
+        Self::sq_bit_inplace(out);
+    }
+
     /// Combines the squares of the bits in `x`, which it leaves in `sq`.
     #[inline(always)]
     fn byte_combine_sq<S: Simd>(x: &[Self], sq: &mut [Self; 8], p: &mut Products, simd: S) -> Self {
-        sq.copy_from_slice(&x[..8]);
-        Self::sq_bit_inplace(sq);
+        Self::sq_bit(sq, x);
         Self::byte_combine(sq, p, simd)
     }
 }
@@ -361,43 +389,32 @@ impl BinaryField for Bf128 {
     }
 
     #[inline(always)]
-    fn product<S: Simd>(self, rhs: Self, p: &mut Products, simd: S) {
+    fn product<S: Simd>(self, rhs: Self, _: &mut Products, simd: S) -> (Self, Self) {
         let p00 = clmul64(simd, self.0[0], rhs.0[0]);
         let p11 = clmul64(simd, self.0[1], rhs.0[1]);
         let pm = clmul64(simd, self.0[0] ^ self.0[1], rhs.0[0] ^ rhs.0[1]);
         let mid0 = pm.0 ^ p00.0 ^ p11.0;
         let mid1 = pm.1 ^ p00.1 ^ p11.1;
-        let c = &mut p.product;
-        c[0] = p00.0;
-        c[1] = p00.1 ^ mid0;
-        c[2] = p11.0 ^ mid1;
-        c[3] = p11.1;
+        (Self([p00.0, p00.1 ^ mid0]), Self([p11.0 ^ mid1, p11.1]))
     }
 
     #[inline(always)]
-    fn reduce(c: &mut [u64; 8]) -> Self {
-        reduce_pentanomial::<2, 4, 1, 2, 7>(c.first_chunk_mut().unwrap());
-        Self([c[0], c[1]])
+    fn reduce(low: Self, high: Self) -> Self {
+        Self(reduce_halves::<2, 1, 2, 7>(low.0, high.0))
     }
 
     #[inline(always)]
-    fn mul_64<S: Simd>(self, rhs: u64, p: &mut Products, simd: S) -> Self {
+    fn mul_64<S: Simd>(self, rhs: u64, _: &mut Products, simd: S) -> Self {
         let p0 = clmul64(simd, self.0[0], rhs);
         let p1 = clmul64(simd, self.0[1], rhs);
-        let c: &mut [u64; 3] = p.product.first_chunk_mut().unwrap();
-        c[0] = p0.0;
-        c[1] = p0.1 ^ p1.0;
-        c[2] = p1.1;
-        reduce_pentanomial::<2, 3, 1, 2, 7>(c);
-        Self([c[0], c[1]])
+        Self::reduce(Self([p0.0, p0.1 ^ p1.0]), Self([p1.1, 0]))
     }
 
     #[inline(always)]
-    fn square(self, p: &mut Products) -> Self {
-        let c = &mut p.product;
-        (c[0], c[1]) = square_expand_u64(self.0[0]);
-        (c[2], c[3]) = square_expand_u64(self.0[1]);
-        Self::reduce(c)
+    fn square(self) -> Self {
+        let (s0, s1) = square_expand_u64(self.0[0]);
+        let (s2, s3) = square_expand_u64(self.0[1]);
+        Self::reduce(Self([s0, s1]), Self([s2, s3]))
     }
 
     #[inline(always)]
@@ -531,7 +548,7 @@ impl BinaryField for Bf192 {
     }
 
     #[inline(always)]
-    fn product<S: Simd>(self, rhs: Self, p: &mut Products, simd: S) {
+    fn product<S: Simd>(self, rhs: Self, _: &mut Products, simd: S) -> (Self, Self) {
         let (a, b) = (&self.0, &rhs.0);
         let p00 = clmul64(simd, a[0], b[0]);
         let p01 = clmul64(simd, a[0], b[1]);
@@ -542,42 +559,39 @@ impl BinaryField for Bf192 {
         let p20 = clmul64(simd, a[2], b[0]);
         let p21 = clmul64(simd, a[2], b[1]);
         let p22 = clmul64(simd, a[2], b[2]);
-        let c = &mut p.product;
-        c[0] = p00.0;
-        c[1] = p00.1 ^ p01.0 ^ p10.0;
-        c[2] = p01.1 ^ p10.1 ^ p02.0 ^ p11.0 ^ p20.0;
-        c[3] = p02.1 ^ p11.1 ^ p20.1 ^ p12.0 ^ p21.0;
-        c[4] = p12.1 ^ p21.1 ^ p22.0;
-        c[5] = p22.1;
+        (
+            Self([
+                p00.0,
+                p00.1 ^ p01.0 ^ p10.0,
+                p01.1 ^ p10.1 ^ p02.0 ^ p11.0 ^ p20.0,
+            ]),
+            Self([
+                p02.1 ^ p11.1 ^ p20.1 ^ p12.0 ^ p21.0,
+                p12.1 ^ p21.1 ^ p22.0,
+                p22.1,
+            ]),
+        )
     }
 
     #[inline(always)]
-    fn reduce(c: &mut [u64; 8]) -> Self {
-        reduce_pentanomial::<3, 6, 1, 2, 7>(c.first_chunk_mut().unwrap());
-        Self([c[0], c[1], c[2]])
+    fn reduce(low: Self, high: Self) -> Self {
+        Self(reduce_halves::<3, 1, 2, 7>(low.0, high.0))
     }
 
     #[inline(always)]
-    fn mul_64<S: Simd>(self, rhs: u64, p: &mut Products, simd: S) -> Self {
+    fn mul_64<S: Simd>(self, rhs: u64, _: &mut Products, simd: S) -> Self {
         let p0 = clmul64(simd, self.0[0], rhs);
         let p1 = clmul64(simd, self.0[1], rhs);
         let p2 = clmul64(simd, self.0[2], rhs);
-        let c: &mut [u64; 4] = p.product.first_chunk_mut().unwrap();
-        c[0] = p0.0;
-        c[1] = p0.1 ^ p1.0;
-        c[2] = p1.1 ^ p2.0;
-        c[3] = p2.1;
-        reduce_pentanomial::<3, 4, 1, 2, 7>(c);
-        Self([c[0], c[1], c[2]])
+        Self::reduce(Self([p0.0, p0.1 ^ p1.0, p1.1 ^ p2.0]), Self([p2.1, 0, 0]))
     }
 
     #[inline(always)]
-    fn square(self, p: &mut Products) -> Self {
-        let c = &mut p.product;
-        (c[0], c[1]) = square_expand_u64(self.0[0]);
-        (c[2], c[3]) = square_expand_u64(self.0[1]);
-        (c[4], c[5]) = square_expand_u64(self.0[2]);
-        Self::reduce(c)
+    fn square(self) -> Self {
+        let (s0, s1) = square_expand_u64(self.0[0]);
+        let (s2, s3) = square_expand_u64(self.0[1]);
+        let (s4, s5) = square_expand_u64(self.0[2]);
+        Self::reduce(Self([s0, s1, s2]), Self([s3, s4, s5]))
     }
 
     #[inline(always)]
@@ -731,36 +745,44 @@ impl BinaryField for Bf256 {
     }
 
     #[inline(always)]
-    fn product<S: Simd>(self, rhs: Self, p: &mut Products, simd: S) {
-        p.product = [0; 8];
+    fn product<S: Simd>(self, rhs: Self, p: &mut Products, simd: S) -> (Self, Self) {
+        let Products { product: c, words } = p;
+        *c = [0; 8];
         for i in 0..4 {
-            add_products(simd, &mut p.product[i..], self.0[i], &rhs.0, &mut p.words);
+            add_products(simd, &mut c[i..], self.0[i], &rhs.0, words);
         }
+        (
+            Self([c[0], c[1], c[2], c[3]]),
+            Self([c[4], c[5], c[6], c[7]]),
+        )
     }
 
     #[inline(always)]
-    fn reduce(c: &mut [u64; 8]) -> Self {
-        reduce_pentanomial::<4, 8, 2, 5, 10>(c);
-        Self([c[0], c[1], c[2], c[3]])
+    fn reduce(low: Self, high: Self) -> Self {
+        Self(reduce_halves::<4, 2, 5, 10>(low.0, high.0))
     }
 
     #[inline(always)]
     fn mul_64<S: Simd>(self, rhs: u64, p: &mut Products, simd: S) -> Self {
-        let c: &mut [u64; 5] = p.product.first_chunk_mut().unwrap();
-        *c = [0; 5];
-        add_products(simd, c, rhs, &self.0, &mut p.words);
-        reduce_pentanomial::<4, 5, 2, 5, 10>(c);
-        Self([c[0], c[1], c[2], c[3]])
+        let w = &mut p.words;
+        simd.execute(Clmul64x4 {
+            a: rhs,
+            b: &self.0,
+            words: w,
+        });
+        Self::reduce(
+            Self([w[0], w[1] ^ w[2], w[3] ^ w[4], w[5] ^ w[6]]),
+            Self([w[7], 0, 0, 0]),
+        )
     }
 
     #[inline(always)]
-    fn square(self, p: &mut Products) -> Self {
-        let c = &mut p.product;
-        (c[0], c[1]) = square_expand_u64(self.0[0]);
-        (c[2], c[3]) = square_expand_u64(self.0[1]);
-        (c[4], c[5]) = square_expand_u64(self.0[2]);
-        (c[6], c[7]) = square_expand_u64(self.0[3]);
-        Self::reduce(c)
+    fn square(self) -> Self {
+        let (s0, s1) = square_expand_u64(self.0[0]);
+        let (s2, s3) = square_expand_u64(self.0[1]);
+        let (s4, s5) = square_expand_u64(self.0[2]);
+        let (s6, s7) = square_expand_u64(self.0[3]);
+        Self::reduce(Self([s0, s1, s2, s3]), Self([s4, s5, s6, s7]))
     }
 
     #[inline(always)]
@@ -775,6 +797,7 @@ impl BinaryField for Bf256 {
 /// A seed stays secret if the signature hides its leaf, so the signer wipes them.
 #[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct LeafWords {
+    /// Seed of 32 bytes. A shorter one is read into single words.
     seed: [u64; 4],
     product: [u64; 16],
     /// Results of [Clmul64x4].
@@ -800,10 +823,8 @@ pub(crate) fn leaf_hash_128_with<S: Simd>(
     words: &mut LeafWords,
     simd: S,
 ) {
-    let x0 = &mut words.seed;
-    for (word, bytes) in x0.iter_mut().zip(x[..16].as_chunks::<8>().0) {
-        *word = u64::from_le_bytes(*bytes);
-    }
+    let s0 = u64::from_le_bytes(x[0..8].try_into().unwrap());
+    let s1 = u64::from_le_bytes(x[8..16].try_into().unwrap());
     let c: &mut [u64; 8] = words.product.first_chunk_mut().unwrap();
     c.fill(0);
 
@@ -811,13 +832,13 @@ pub(crate) fn leaf_hash_128_with<S: Simd>(
     for (i, w) in u.iter_mut().enumerate() {
         *w = u64::from_le_bytes(uhash[i * 8..(i + 1) * 8].try_into().unwrap());
     }
-    let x0_sum = x0[0] ^ x0[1];
+    let s_sum = s0 ^ s1;
     for chunk in [0usize, 2, 4] {
         let u0 = u[chunk];
         let u1 = u[chunk + 1];
-        let p00 = clmul64(simd, u0, x0[0]);
-        let p11 = clmul64(simd, u1, x0[1]);
-        let pm = clmul64(simd, u0 ^ u1, x0_sum);
+        let p00 = clmul64(simd, u0, s0);
+        let p11 = clmul64(simd, u1, s1);
+        let pm = clmul64(simd, u0 ^ u1, s_sum);
         let mid0 = pm.0 ^ p00.0 ^ p11.0;
         let mid1 = pm.1 ^ p00.1 ^ p11.1;
         c[chunk] ^= p00.0;
@@ -840,10 +861,9 @@ pub(crate) fn leaf_hash_192_with<S: Simd>(
     words: &mut LeafWords,
     simd: S,
 ) {
-    let x0 = &mut words.seed;
-    for (word, bytes) in x0.iter_mut().zip(x[..24].as_chunks::<8>().0) {
-        *word = u64::from_le_bytes(*bytes);
-    }
+    let s0 = u64::from_le_bytes(x[0..8].try_into().unwrap());
+    let s1 = u64::from_le_bytes(x[8..16].try_into().unwrap());
+    let s2 = u64::from_le_bytes(x[16..24].try_into().unwrap());
     let c: &mut [u64; 12] = words.product.first_chunk_mut().unwrap();
     c.fill(0);
 
@@ -852,9 +872,9 @@ pub(crate) fn leaf_hash_192_with<S: Simd>(
         *w = u64::from_le_bytes(uhash[i * 8..(i + 1) * 8].try_into().unwrap());
     }
     for i in 0..9 {
-        let p0 = clmul64(simd, u[i], x0[0]);
-        let p1 = clmul64(simd, u[i], x0[1]);
-        let p2 = clmul64(simd, u[i], x0[2]);
+        let p0 = clmul64(simd, u[i], s0);
+        let p1 = clmul64(simd, u[i], s1);
+        let p2 = clmul64(simd, u[i], s2);
         c[i] ^= p0.0;
         c[i + 1] ^= p0.1 ^ p1.0;
         c[i + 2] ^= p1.1 ^ p2.0;
@@ -919,11 +939,22 @@ pub(crate) fn load_src_word(src: &[u8], word_idx: usize, rows: usize) -> u64 {
     if remaining_bits >= 64 {
         return u64::from_le_bytes(src[off..off + 8].try_into().unwrap());
     }
-    let bytes = &src[off..off + remaining_bits.div_ceil(8)];
-    let word = bytes
-        .iter()
-        .rev()
-        .fold(0, |word, &byte| (word << 8) | u64::from(byte));
+
+    // Read the last bytes as the upper part of a word that ends with them. A source of less than a
+    // word is read byte by byte.
+    //
+    //     src     [ ... b b b b b | t t t ]
+    //     word         [b b b b b | t t t]     the shift drops the bytes b of the word before
+    let rem_bytes = remaining_bits.div_ceil(8);
+    let src = &src[..off + rem_bytes];
+    let word = src.last_chunk().map_or_else(
+        || {
+            src.iter()
+                .rev()
+                .fold(0, |word, &byte| (word << 8) | u64::from(byte))
+        },
+        |word| u64::from_le_bytes(*word) >> (64 - 8 * rem_bytes),
+    );
     word & bit_word_mask(remaining_bits)
 }
 
@@ -936,6 +967,10 @@ fn xor_dst_word(dst: &mut [u8], word_idx: usize, dst_bits: usize, value: u64) {
     let value = value & bit_word_mask(word_bits);
     let off = word_idx * 8;
     let bytes = &mut dst[off..off + word_bits.div_ceil(8)];
+    if let Some(word) = bytes.first_chunk_mut() {
+        *word = (u64::from_le_bytes(*word) ^ value).to_le_bytes();
+        return;
+    }
     for (i, byte) in bytes.iter_mut().enumerate() {
         *byte ^= (value >> (8 * i)) as u8;
     }

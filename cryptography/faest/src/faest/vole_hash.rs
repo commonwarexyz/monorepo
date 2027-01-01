@@ -310,17 +310,25 @@ impl<Bf: BinaryField> ZkHash7<Bf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
+    /// Rows that end too early stop the hash after it evaluated them.
     #[test]
     fn prover_wipes_its_evaluations() {
-        fn check<Bf: BinaryField + PartialEq>() {
+        fn check<Bf: BinaryField>() {
             let (ell, nb) = (8, Bf::NUM_BYTES);
-            let mut evaluations = Evaluations::<Bf>::blank();
-            let mut out = vec![0; 4 * nb];
             let rows = vec![0x5a; (ell + D_ZK + 3) * nb];
-            vole_hash_with(&mut evaluations, &mut out, &[3; 264], &rows, ell);
-            assert!(out.iter().any(|&byte| byte != 0));
-            assert!(evaluations == Evaluations::blank());
+            for missing in [0, 1] {
+                let mut evaluations = Evaluations::<Bf>::blank();
+                let mut out = vec![0; 4 * nb];
+                let rows = &rows[..rows.len() - missing];
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    vole_hash_with(&mut evaluations, &mut out, &[3; 264], rows, ell);
+                }));
+                assert_eq!(result.is_err(), missing == 1);
+                assert!(out.iter().any(|&byte| byte != 0));
+                assert!(evaluations == Evaluations::blank());
+            }
         }
         check::<Bf128>();
         check::<Bf192>();

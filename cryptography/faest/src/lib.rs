@@ -48,12 +48,17 @@
 //!
 //! # Zeroization
 //!
-//! Clones of a private key share one allocation, and the last clone to drop zeroizes it.
+//! Clones of a private key share its witness, which starts with the OWF key. The last clone to drop
+//! zeroizes it.
 //!
-//! Key generation and signing zeroize the buffers that hold the OWF key, the witness, the seed
-//! tree, the VOLE masks, hash states and the values of the prover, on every way out. A message can
-//! be secret, so signing makes no copy of it and also zeroizes its hash. Everything that a verifier
-//! computes is public, so this crate does not clear it.
+//! Key generation and signing zeroize their copies of the seed of a key, the seed tree, the VOLE
+//! masks, the values of the prover, and the hash states that absorb the OWF key, the message or the
+//! proof. They do so on every way out. A message can be secret, so signing makes no copy of it and
+//! also zeroizes its hash. Verification treats the message as public and zeroizes nothing.
+//!
+//! Anyone with the message and the signature can compute the IV of the seed tree, the evaluation
+//! points of the VOLE hash and the hashes of the commitments. Signing does not zeroize the arrays
+//! that these are computed in.
 //!
 //! Field elements that are passed by value, vectors that a kernel works on, temporaries that the
 //! compiler spills on the stack and values left in registers are not cleared. The AES and Keccak
