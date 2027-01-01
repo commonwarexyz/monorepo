@@ -36,6 +36,7 @@ commonware-cryptography = { workspace = true, features = [ "mocks" ] }
 commonware-invariants.workspace = true
 commonware-macros = { workspace = true, features = [ "test-utils" ] }
 commonware-parallel.workspace = true
+commonware-simd = { workspace = true, features = [ "test-utils" ] }
 commonware-utils = { workspace = true, features = [ "std" ] }
 rstest.workspace = true
 

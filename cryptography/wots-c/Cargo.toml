@@ -40,6 +40,7 @@ commonware-invariants.workspace = true
 commonware-macros = { workspace = true, features = [ "test-utils" ] }
 commonware-math.workspace = true
 commonware-parallel = { workspace = true, features = [ "test-utils" ] }
+commonware-simd = { workspace = true, features = [ "test-utils" ] }
 commonware-utils = { workspace = true, features = [ "std" ] }
 rstest.workspace = true
 sha2.workspace = true
