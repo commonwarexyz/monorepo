@@ -2425,10 +2425,26 @@ pub mod aligned {
 
     /// A full node's aligned commitment to the committee. Produces [CertificateProof]s for
     /// certificates whose votes all fall in one chunk.
-    #[derive(Clone, Debug)]
     pub struct EpochSuperTree<P: IdentityPublicKey, V: Variant, E: EpochConfig> {
         core: AlignedSuperTreeCore<P, V::Hasher>,
         _phantom: PhantomData<E>,
+    }
+
+    impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> Clone for EpochSuperTree<P, V, E> {
+        fn clone(&self) -> Self {
+            Self {
+                core: self.core.clone(),
+                _phantom: PhantomData,
+            }
+        }
+    }
+
+    impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> fmt::Debug for EpochSuperTree<P, V, E> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("EpochSuperTree")
+                .field("commitment", &self.core.commitment())
+                .finish_non_exhaustive()
+        }
     }
 
     impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
