@@ -38,6 +38,9 @@ pub mod variable;
 
 pub use crate::qmdb::any::operation::{Ordered as Operation, update::Ordered as Update};
 
+/// Keep the scan within the small collector used by `try_join_all`.
+const SCAN_WIDTH: usize = 16;
+
 /// Type alias for a location and its associated key data.
 type LocatedKey<F, K, V> = Option<(Location<F>, Update<K, V>)>;
 
@@ -249,6 +252,22 @@ where
         &'a self,
         range: impl RangeBounds<K> + Send + 'a,
     ) -> impl Stream<Item = Result<(K, V::Value), crate::qmdb::Error<F>>> + Send + 'a {
+        self.scan(range, core::convert::identity)
+    }
+
+    /// Streams active keys in ascending order within `range`.
+    pub fn keys<'a>(
+        &'a self,
+        range: impl RangeBounds<K> + Send + 'a,
+    ) -> impl Stream<Item = Result<K, crate::qmdb::Error<F>>> + Send + 'a {
+        self.scan(range, drop).map_ok(|(key, ())| key)
+    }
+
+    fn scan<'a, T: Send + 'a>(
+        &'a self,
+        range: impl RangeBounds<K> + Send + 'a,
+        project: impl Fn(V::Value) -> T + Copy + Send + Sync + 'a,
+    ) -> impl Stream<Item = Result<(K, T), crate::qmdb::Error<F>>> + Send + 'a {
         let empty = match (range.start_bound(), range.end_bound()) {
             (Included(start), Included(end)) => start > end,
             (Included(start) | Excluded(start), Excluded(end))
@@ -258,101 +277,122 @@ where
         let cursor = if empty { Cursor::Done } else { Cursor::Start };
 
         stream::unfold(
-            (range, cursor, Vec::<Update<K, V>>::new()),
+            (range, cursor, Vec::new()),
             move |(range, mut cursor, mut pending)| async move {
                 loop {
-                    // Drain each collision bucket in ascending order before fetching another.
                     if let Some(item) = pending.pop() {
-                        return Some((Ok((item.key, item.value)), (range, cursor, pending)));
+                        return Some((Ok(item), (range, cursor, pending)));
                     }
 
                     // TODO(https://github.com/commonwarexyz/monorepo/issues/2527): fetch
                     // the following buckets concurrently with draining this one.
-                    let mut updates =
-                        match self.fetch_scan_bucket(&cursor, range.start_bound()).await {
-                            Ok(Some(updates)) => updates,
-                            Ok(None) => return None,
-                            // Keep the cursor unchanged so a later poll reads this bucket again.
-                            Err(e) => return Some((Err(e), (range, cursor, pending))),
-                        };
-
-                    // Save the largest key's successor before filtering: the starting bucket
-                    // may contain only keys below the lower bound.
-                    let last = updates.first().expect("index bucket has no locations");
-                    cursor = if last.next_key <= last.key
-                        || past_end(range.end_bound(), &last.next_key)
-                    {
-                        Cursor::Done
-                    } else {
-                        Cursor::Next(last.next_key.clone())
-                    };
-                    updates.retain(|item| range.contains(&item.key));
-                    pending = updates;
+                    // Advance only after the whole bucket succeeds. A later poll can
+                    // retry a failed bucket without duplicating any successful item.
+                    let bounds = (range.start_bound(), range.end_bound());
+                    let locations = self.scan_locations(&cursor, bounds)?;
+                    match self.fetch_all_updates(locations, bounds, project).await {
+                        Ok((next, items)) => {
+                            cursor = next;
+                            pending = items;
+                        }
+                        Err(e) => return Some((Err(e), (range, cursor, pending))),
+                    }
                 }
             },
         )
     }
 
-    /// Streams active keys in ascending order within `range`.
-    pub fn keys<'a>(
-        &'a self,
-        range: impl RangeBounds<K> + Send + 'a,
-    ) -> impl Stream<Item = Result<K, crate::qmdb::Error<F>>> + Send + 'a {
-        self.stream_range(range).map_ok(|(key, _)| key)
-    }
-
-    /// Fetches the cursor's bucket, or returns `None` when the scan has no further bucket.
-    async fn fetch_scan_bucket(
+    /// Select the next bucket. A known successor is already within the upper bound.
+    fn scan_locations(
         &self,
         cursor: &Cursor<K>,
-        start: Bound<&K>,
-    ) -> Result<Option<Vec<Update<K, V>>>, crate::qmdb::Error<F>> {
-        let updates = match cursor {
-            Cursor::Done => return Ok(None),
-            Cursor::Next(key) => {
-                self.fetch_all_updates(self.index.get(key.as_ref()).copied())
-                    .await?
+        (start, end): (Bound<&K>, Bound<&K>),
+    ) -> Option<Vec<Location<F>>> {
+        match cursor {
+            Cursor::Done => return None,
+            Cursor::Next(key) => return Some(self.index.get(key.as_ref()).copied().collect()),
+            Cursor::Start => {}
+        }
+
+        // The start bucket may contain keys on either side of either bound.
+        let locations: Vec<_> = match start {
+            Unbounded => self.index.first_translated_key()?.copied().collect(),
+            Included(start) | Excluded(start) => {
+                let mut own = self.index.get(start.as_ref()).peekable();
+                if own.peek().is_some() {
+                    return Some(own.copied().collect());
+                }
+                let (iter, wrapped) = self.index.next_translated_key(start.as_ref())?;
+                if wrapped {
+                    return None;
+                }
+                iter.copied().collect()
             }
-            Cursor::Start => match start {
-                Unbounded => {
-                    let Some(iter) = self.index.first_translated_key() else {
-                        return Ok(None);
-                    };
-                    self.fetch_all_updates(iter.copied()).await?
-                }
-                Included(start) | Excluded(start) => {
-                    // The bound's own bucket may hold keys below it. When no active key shares
-                    // its translated key, the following bucket starts.
-                    let mut locs = self.index.get(start.as_ref()).copied().peekable();
-                    if locs.peek().is_some() {
-                        self.fetch_all_updates(locs).await?
-                    } else {
-                        let Some((iter, false)) = self.index.next_translated_key(start.as_ref())
-                        else {
-                            return Ok(None);
-                        };
-                        self.fetch_all_updates(iter.copied()).await?
-                    }
-                }
-            },
         };
-        Ok(Some(updates))
+
+        // When both bounds fall in gaps, the same following bucket proves the
+        // range is empty. A live location belongs to exactly one bucket.
+        //
+        //    start     end     first candidate
+        //      |        |      [ a b c ]
+        //      +--------+--------^
+        if let Included(end) | Excluded(end) = end
+            && self.index.get(end.as_ref()).next().is_none()
+            && let Some((mut after, false)) = self.index.next_translated_key(end.as_ref())
+            && let Some(first) = after.next()
+            && locations.contains(first)
+        {
+            return None;
+        }
+        Some(locations)
     }
 
-    /// Fetches all update operations corresponding to the input locations, returning the result in
-    /// reverse order of the keys.
-    async fn fetch_all_updates(
+    /// Retain only the requested output and the successor of the bucket's largest key.
+    async fn fetch_all_updates<T: Send>(
         &self,
-        locs: impl Iterator<Item = Location<F>> + Send,
-    ) -> Result<Vec<Update<K, V>>, crate::qmdb::Error<F>> {
-        // Conflicting entries are independent, so their journal reads can run concurrently.
-        let futures = locs.map(|loc| self.read_update(loc));
-        let mut updates = try_join_all(futures).await?;
+        locations: Vec<Location<F>>,
+        bounds: (Bound<&K>, Bound<&K>),
+        project: impl Fn(V::Value) -> T + Copy + Send + Sync,
+    ) -> Result<(Cursor<K>, Vec<(K, T)>), crate::qmdb::Error<F>> {
+        // Only an unbounded scan is certain to return every item in the bucket.
+        let mut largest: Option<(K, K)> = None;
+        let mut items = if matches!(bounds, (Unbounded, Unbounded)) {
+            Vec::with_capacity(locations.len())
+        } else {
+            Vec::new()
+        };
 
-        // Descending order lets the stream emit ascending keys with constant-time pops.
-        updates.sort_unstable_by(|a, b| b.key.cmp(&a.key));
+        // Discard each unrequested value as its read completes.
+        for chunk in locations.chunks(SCAN_WIDTH) {
+            let reads = chunk.iter().map(|&loc| async move {
+                let Update {
+                    key,
+                    value,
+                    next_key,
+                } = self.read_update(loc).await?;
+                let item = bounds.contains(&key).then(|| project(value));
+                Ok::<_, crate::qmdb::Error<F>>((key, next_key, item))
+            });
+            for (key, next_key, item) in try_join_all(reads).await? {
+                if largest.as_ref().is_none_or(|(last, _)| key > *last) {
+                    largest = Some((key.clone(), next_key));
+                }
+                if let Some(item) = item {
+                    items.push((key, item));
+                }
+            }
+        }
 
-        Ok(updates)
+        // Even when the lower bound excluded the entire bucket, its last
+        // successor tells the scan where to resume. Descending order lets it pop.
+        let (last, next) = largest.expect("index bucket has no locations");
+        let cursor = if next <= last || past_end(bounds.1, &next) {
+            Cursor::Done
+        } else {
+            Cursor::Next(next)
+        };
+        items.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        Ok((cursor, items))
     }
 }
 
@@ -506,7 +546,7 @@ mod test {
         translator::{OneCap, TwoCap},
     };
     use bytes::Bytes;
-    use commonware_codec::Read;
+    use commonware_codec::{Buf, FixedSize, Read, Write};
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_macros::boxed;
     use commonware_parallel::Sequential;
@@ -526,7 +566,7 @@ mod test {
         ops::{Bound, Range},
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -1790,6 +1830,89 @@ mod test {
     );
 
     #[test]
+    fn bounded_live_collision_values() {
+        // Count simultaneously live values independently of journal and allocator caching.
+        static LIVE: AtomicUsize = AtomicUsize::new(0);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+        struct Value;
+        impl Value {
+            fn new() -> Self {
+                let live = LIVE.fetch_add(1, Ordering::Relaxed) + 1;
+                PEAK.fetch_max(live, Ordering::Relaxed);
+                Self
+            }
+        }
+        impl Clone for Value {
+            fn clone(&self) -> Self {
+                Self::new()
+            }
+        }
+        impl Drop for Value {
+            fn drop(&mut self) {
+                LIVE.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        impl FixedSize for Value {
+            const SIZE: usize = 1;
+        }
+        impl Write for Value {
+            fn write(&self, buf: &mut impl bytes::BufMut) {
+                buf.put_u8(1);
+            }
+        }
+        impl Read for Value {
+            type Cfg = ();
+            fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, commonware_codec::Error> {
+                assert_eq!(u8::read_cfg(buf, &())?, 1);
+                Ok(Self::new())
+            }
+        }
+
+        deterministic::Runner::default().start(|context| async move {
+            // All keys share one translated prefix.
+            type TestDb = any::ordered::fixed::Db<
+                mmr::Family,
+                Context,
+                Digest,
+                Value,
+                Sha256,
+                OneCap,
+                Sequential,
+            >;
+            let config = any::test::fixed_db_config::<OneCap>("live-values");
+            let cache = config.log.page_cache.clone();
+            let db = TestDb::init(context, config, None).await.unwrap();
+            let keys: Vec<_> = (0..128).map(|i| neighbor_key([10, i, 0])).collect();
+            let batch = keys.iter().fold(db.new_batch(), |batch, &key| {
+                batch.write(key, Some(Value::new()))
+            });
+            let batch = batch.merkleize(&db).await.unwrap();
+            let db = db.apply_batch(batch).await.unwrap().sync().await.unwrap();
+            assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+            PEAK.store(0, Ordering::Relaxed);
+            cache.clear();
+
+            // Misses, a narrow scan and a key-only scan can all release unrelated values.
+            let absent = neighbor_key([10, 200, 0]);
+            assert!(db.get_many(&[absent]).await.unwrap()[0].is_none());
+            let (_, values) = db.new_batch().stage(&[absent], &db).await.unwrap();
+            assert!(values[0].is_none());
+            let hits = db
+                .stream_range(keys[0]..=keys[0])
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, keys[0]);
+            drop(hits);
+            assert_eq!(db.keys(..).try_collect::<Vec<_>>().await.unwrap(), keys);
+            assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+            let peak = PEAK.load(Ordering::Relaxed);
+            assert!(peak <= crate::qmdb::candidate::READ_WIDTH, "peak={peak}");
+        });
+    }
+
+    #[test]
     fn test_stream_range_lazy_errors() {
         deterministic::Runner::default().start(|context| async move {
             type TestDb = any::ordered::fixed::Db<
@@ -1849,6 +1972,21 @@ mod test {
             // Empty ranges and completion at the upper bound need no further reads.
             cache.clear();
             context.storage().set_read_rate(Some(probability!(1.0)));
+            let gap = neighbor_key([12, 0, 0]);
+            assert!(
+                db.keys(gap..=gap)
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                db.stream_range(..neighbor_key([4, 0, 0]))
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             assert!(
                 db.stream_range(keys[1]..keys[0])
                     .try_collect::<Vec<_>>()
@@ -2234,21 +2372,23 @@ mod test {
     }
 
     #[rstest::rstest]
-    #[case(30)]
-    #[case(31)]
-    #[case(64)]
+    #[case(SCAN_WIDTH)]
+    #[case(SCAN_WIDTH + 1)]
+    #[case(4 * SCAN_WIDTH)]
     fn test_ordered_concurrent_reads(
         #[case] count: usize,
         #[values(Mode::Error, Mode::Cancel, Mode::Reorder)] mode: Mode,
     ) {
         deterministic::Runner::default().start(|context| async move {
-            // Both ordered indexes can return an unknown upper bound on a hit, which selects
-            // the unordered collector. An exact-size slice exercises both collectors here.
-            // The 30-location case uses the small collector and larger cases use the unordered
-            // one. Error and Reorder must finish before the timeout. Cancel must still be pending.
+            // Exercise a full group, a partial tail and several full groups.
+            // Error and Reorder must finish before the timeout. Cancel must stay pending.
             let keys: Vec<_> = (0..count).map(|i| bucket_key(0, i as u8)).collect();
             let (db, locs, state) = make_db(context.child("db"), &keys, mode).await;
-            let mut read = Box::pin(db.fetch_all_updates(locs.iter().copied()));
+            let mut read = Box::pin(db.fetch_all_updates(
+                locs.clone(),
+                (Unbounded, Unbounded),
+                core::convert::identity,
+            ));
             let result = commonware_macros::select! {
                 result = &mut read => Some(result),
                 _ = context.sleep(Duration::from_secs(1)) => None,
@@ -2260,11 +2400,8 @@ mod test {
             assert!(state.blocked_dropped.load(Ordering::SeqCst));
 
             // Updates come back in descending key order.
-            if let Some(updates) = updates {
-                let keys: Vec<_> = updates
-                    .iter()
-                    .map(|update| update.key.as_ref()[31])
-                    .collect();
+            if let Some((_, updates)) = updates {
+                let keys: Vec<_> = updates.iter().map(|(key, _)| key.as_ref()[31]).collect();
                 assert_eq!(keys, (0..count as u8).rev().collect::<Vec<_>>());
             }
         });
