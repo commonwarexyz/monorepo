@@ -92,8 +92,9 @@
 //! It leaves the others, which also cover earlier leaves, for [`UnmerkleizedBatch::merkleize`].
 //! An MMR range has at most one such node per height, covering its first leaf and earlier ones.
 //! An MMB range can have a second that covers only earlier leaves, since an MMB delays creating a
-//! node of height `h` until `2^(h-1) - 1` leaves after its last leaf. If a leaf is updated after
-//! `add_many` hashed its ancestors, `merkleize` hashes them again.
+//! node of height `h` until `2^(h-1) - 1` leaves after its last leaf. If the batch also updates a
+//! leaf, `merkleize` hashes every node the batch changes from the leaves up, including the nodes
+//! `add_many` hashed. To keep those hashes, update the leaf in a child batch.
 //!
 //! # Example (MMR)
 //!
@@ -127,8 +128,7 @@ use commonware_cryptography::Digest;
 #[cfg(feature = "std")]
 use commonware_cryptography::StridedLayout;
 use commonware_parallel::{Sequential, Strategy};
-use commonware_utils::bitmap::BitMap;
-use core::{iter::Peekable, num::NonZeroUsize, ops::Range};
+use core::{num::NonZeroUsize, ops::Range};
 
 /// Overwritten node digests keyed by position.
 pub(crate) type Overwrites<F, D> = hashbrown::HashMap<Position<F>, D, RandomState>;
@@ -154,102 +154,32 @@ fn push_node<F: Family>(levels: &mut Vec<Vec<Position<F>>>, height: u32, pos: Po
     levels[h].push(pos);
 }
 
-/// Return every internal node that needs hashing, once each, grouped by height.
-///
-/// `unhashed` lists new internal nodes that still need hashing, ascending within each height.
-/// `updated_leaves` lists each updated leaf once. Their ancestors need hashing too, unless
-/// `unhashed` already lists them.
-fn plan_hashes<F: Family>(
-    size: Position<F>,
-    parent_size: Position<F>,
-    mut updated_leaves: Vec<Location<F>>,
-    mut unhashed: Vec<Vec<Position<F>>>,
-) -> Vec<Vec<Position<F>>> {
-    if updated_leaves.is_empty() {
-        return unhashed;
-    }
-    updated_leaves.sort_unstable();
-    debug_assert!(updated_leaves.is_sorted_by(|a, b| a < b));
-    debug_assert!(
-        unhashed
-            .iter()
-            .all(|nodes| nodes.is_sorted_by(|a, b| a < b))
-    );
-
-    // Only new nodes can be unhashed, so skip the search for the parent's nodes.
-    let is_unhashed = |pos: Position<F>, height: u32| {
-        pos >= parent_size
-            && unhashed
-                .get(height as usize)
-                .is_some_and(|nodes| nodes.binary_search(&pos).is_ok())
-    };
-    let mut dirty = Vec::new();
-    let mut leaves = updated_leaves.into_iter().peekable();
-    let mut first_leaf = Location::new(0);
-    for (pos, height) in F::peaks(size) {
-        let Some(&next) = leaves.peek() else {
-            break;
-        };
-        let end = first_leaf + (1u64 << height);
-        if next < end {
-            mark_dirty_subtree(
-                &mut dirty,
-                &is_unhashed,
-                pos,
-                height,
-                first_leaf,
-                &mut leaves,
-            );
-        }
-        first_leaf = end;
-    }
-    assert!(leaves.peek().is_none(), "updated leaf outside the batch");
-
-    if unhashed.is_empty() {
-        return dirty;
-    }
-    if unhashed.len() < dirty.len() {
-        unhashed.resize_with(dirty.len(), Vec::new);
-    }
-    for (nodes, dirty) in unhashed.iter_mut().zip(dirty) {
-        // A level with nothing unhashed takes the dirty list whole.
-        if nodes.is_empty() {
-            *nodes = dirty;
-        } else {
-            nodes.extend(dirty);
-        }
-    }
-    unhashed
-}
-
-/// Push the updated leaves' ancestors within this subtree onto `dirty`, once each, skipping those
-/// `is_unhashed` reports. Advance `leaves` past those leaves.
-///
-/// `leaves` must be sorted and distinct, with its next leaf inside the subtree.
-fn mark_dirty_subtree<F: Family>(
-    dirty: &mut Vec<Vec<Position<F>>>,
-    is_unhashed: &impl Fn(Position<F>, u32) -> bool,
-    pos: Position<F>,
-    height: u32,
-    first_leaf: Location<F>,
-    leaves: &mut Peekable<impl Iterator<Item = Location<F>>>,
+/// Run `f` over `items` in whole groups of `unit`, using `strategy`. Each call also receives the
+/// matching range of `out`, which holds one slot per item.
+fn run_chunks<S: Strategy, T: Sync, U: Send>(
+    strategy: &S,
+    unit: usize,
+    items: &[T],
+    out: &mut [U],
+    f: impl Fn(&[T], &mut [U]) + Send + Sync,
 ) {
-    if height == 0 {
-        leaves.next();
-        return;
-    }
-    if !is_unhashed(pos, height) {
-        push_node(dirty, height, pos);
-    }
-    let (left, right) = F::children(pos, height);
-    let mid = first_leaf + (1u64 << (height - 1));
-    if leaves.peek().is_some_and(|loc| *loc < mid) {
-        mark_dirty_subtree(dirty, is_unhashed, left, height - 1, first_leaf, leaves);
-    }
-    let end = first_leaf + (1u64 << height);
-    if leaves.peek().is_some_and(|loc| *loc < end) {
-        mark_dirty_subtree(dirty, is_unhashed, right, height - 1, mid, leaves);
-    }
+    let units = items.len().div_ceil(unit);
+    strategy.run_batches(units, NonZeroUsize::MIN, unit, |batches| {
+        // The ranges cover the units in order, so each takes its slots off the front.
+        let mut rest = &mut *out;
+        batches.map_collect_vec(
+            |ranges| {
+                ranges.into_iter().map(move |range| {
+                    let items = &items[unit * range.start..items.len().min(unit * range.end)];
+                    let out = rest
+                        .split_off_mut(..items.len())
+                        .expect("range ends within the level");
+                    (items, out)
+                })
+            },
+            |(items, out)| f(items, out),
+        );
+    });
 }
 
 /// Maximum internal nodes gathered on the stack before falling back to a heap scratch buffer.
@@ -552,17 +482,13 @@ fn build_range<F: Family, D: Digest, Item: Write>(
 pub struct UnmerkleizedBatch<F: Family, D: Digest, S: Strategy> {
     parent: Arc<MerkleizedBatch<F, D, S>>,
     appended: Vec<D>,
-    /// Nodes this batch overwrites, by position. Every key is below the parent's size, and nodes at
-    /// or above it are in `appended`. Until [`Self::merkleize`] hashes internal nodes, the map
-    /// holds only overwritten parent leaves.
+    /// Updated digests of the parent's leaves, keyed by position. An updated leaf that this batch
+    /// appended is in `appended`.
     overwrites: Overwrites<F, D>,
     /// New internal nodes not yet hashed, grouped by height and ascending within each.
     unhashed_nodes: Vec<Vec<Position<F>>>,
-    /// The first leaf `add_many` added to this batch. Only new leaves from here on can have
-    /// ancestors this batch has already hashed.
-    add_many_start: Option<Location<F>>,
-    /// Bit `i` is set if leaf `add_many_start + i` was updated.
-    updated_new_leaves: BitMap,
+    /// Whether this batch updated a leaf.
+    updated: bool,
 }
 
 impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
@@ -573,8 +499,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
             appended: Vec::new(),
             overwrites: Overwrites::default(),
             unhashed_nodes: Vec::new(),
-            add_many_start: None,
-            updated_new_leaves: BitMap::new(),
+            updated: false,
         }
     }
 
@@ -628,37 +553,10 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         }
     }
 
-    /// Store an updated leaf digest. If `add_many` may have hashed the leaf's ancestors, record it
-    /// so `merkleize` rehashes them.
-    fn store_leaf(&mut self, loc: Location<F>, pos: Position<F>, digest: D) {
+    /// Store an updated leaf digest.
+    fn store_leaf(&mut self, pos: Position<F>, digest: D) {
         self.store_node(pos, digest);
-        if let Some(start) = self.add_many_start
-            && loc >= start
-        {
-            let bit = *loc - *start;
-            self.updated_new_leaves.extend_to(bit + 1);
-            self.updated_new_leaves.set(bit, true);
-        }
-    }
-
-    /// Return every internal node this batch must hash, once each, grouped by height.
-    fn hash_plan(&mut self) -> Vec<Vec<Position<F>>> {
-        let mut updated_leaves: Vec<_> = self
-            .overwrites
-            .keys()
-            .map(|&pos| {
-                Location::try_from(pos).expect("only leaves are overwritten before merkleize")
-            })
-            .collect();
-        if let Some(start) = self.add_many_start {
-            updated_leaves.extend(self.updated_new_leaves.ones_iter().map(|bit| start + bit));
-        }
-        plan_hashes(
-            self.size(),
-            self.parent.size(),
-            updated_leaves,
-            core::mem::take(&mut self.unhashed_nodes),
-        )
+        self.updated = true;
     }
 
     /// Add a pre-computed leaf digest.
@@ -737,7 +635,6 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
             return self;
         }
         let first = self.leaves();
-        self.add_many_start.get_or_insert(first);
         let end = first
             .checked_add(items.len() as u64)
             .expect("leaf count overflow");
@@ -814,7 +711,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     ) -> Result<Self, Error<F>> {
         let pos = self.validate_loc(loc)?;
         let digest = hasher.leaf_digest(pos, element);
-        self.store_leaf(loc, pos, digest);
+        self.store_leaf(pos, digest);
         Ok(self)
     }
 
@@ -822,7 +719,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     #[cfg(any(feature = "std", test))]
     pub fn update_leaf_digest(mut self, loc: Location<F>, digest: D) -> Result<Self, Error<F>> {
         let pos = self.validate_loc(loc)?;
-        self.store_leaf(loc, pos, digest);
+        self.store_leaf(pos, digest);
         Ok(self)
     }
 
@@ -835,7 +732,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         }
         for (loc, digest) in updates {
             let pos = Position::try_from(*loc).expect("validated above");
-            self.store_leaf(*loc, pos, *digest);
+            self.store_leaf(pos, *digest);
         }
         Ok(self)
     }
@@ -861,16 +758,10 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         base: &Mem<F, D>,
         hasher: &impl Hasher<F, Digest = D>,
     ) -> Arc<MerkleizedBatch<F, D, S>> {
-        let levels = self.hash_plan();
-
-        // Dirty nodes below the parent's size land in `overwrites`, so size it once instead of
-        // rehashing as it grows.
-        let parent_size = self.parent.size();
-        let overwritten: usize = levels
-            .iter()
-            .map(|level| level.iter().filter(|pos| **pos < parent_size).count())
-            .sum();
-        self.overwrites.reserve(overwritten);
+        if self.updated {
+            return self.merkleize_updated(base, hasher);
+        }
+        let levels = core::mem::take(&mut self.unhashed_nodes);
 
         // Every level computes its digests into the front of the same buffer, sized for the
         // longest level.
@@ -886,7 +777,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
 
         // Record the peaks of the state this batch represents. A batch without changes shares
         // its parent's.
-        let tip_peaks: Arc<[D]> = if self.appended.is_empty() && self.overwrites.is_empty() {
+        let tip_peaks: Arc<[D]> = if self.appended.is_empty() {
             Arc::clone(&self.parent.tip_peaks)
         } else {
             shared_peaks(F::peaks(self.size()).map(|(pos, _)| {
@@ -901,7 +792,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
             data: Arc::new(BatchData {
                 parent_size: self.parent.size(),
                 appended: self.appended,
-                overwrites: self.overwrites,
+                overwrites: Replacements(Vec::new()),
                 parent_peaks: Arc::clone(&self.parent.tip_peaks),
             }),
             tip_peaks,
@@ -909,6 +800,31 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
             ancestors,
             strategy: self.parent.strategy.clone(),
         })
+    }
+
+    /// Merkleize a batch that updated a leaf. Hashes every node the batch changes from the leaves
+    /// up, including new nodes that are already hashed.
+    fn merkleize_updated(
+        self,
+        base: &Mem<F, D>,
+        hasher: &impl Hasher<F, Digest = D>,
+    ) -> Arc<MerkleizedBatch<F, D, S>> {
+        let parent_size = self.parent.size();
+        let mut changes: Vec<_> = self
+            .overwrites
+            .iter()
+            .map(|(&pos, &digest)| {
+                let loc = Location::try_from(pos).expect("only leaves are updated");
+                (loc, digest)
+            })
+            .collect();
+        changes.sort_unstable_by_key(|&(loc, _)| loc);
+        changes.extend((*self.parent.leaves()..*self.leaves()).map(|loc| {
+            let loc = Location::new(loc);
+            let index = (*F::location_to_position(loc) - *parent_size) as usize;
+            (loc, self.appended[index])
+        }));
+        self.parent.merkleize_sorted(base, hasher, changes)
     }
 
     /// Fetch the child digests of the node at `pos`.
@@ -991,28 +907,195 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         let unit = hasher
             .node_layout()
             .map_or(2, |layout| layout.width().get());
-        let units = positions.len().div_ceil(unit);
-        self.parent
-            .strategy
-            .run_batches(units, NonZeroUsize::MIN, unit, |batches| {
-                // The ranges cover the units in order, so each takes its digests off the front.
-                let mut rest = &mut *digests;
-                batches.map_collect_vec(
-                    |ranges| {
-                        ranges.into_iter().map(move |range| {
-                            let positions = &positions
-                                [unit * range.start..positions.len().min(unit * range.end)];
-                            let digests = rest
-                                .split_off_mut(..positions.len())
-                                .expect("range ends within the level");
-                            (positions, digests)
-                        })
-                    },
-                    |(positions, digests)| self.zip_nodes(base, hasher, positions, height, digests),
-                );
-            });
+        run_chunks(
+            &self.parent.strategy,
+            unit,
+            positions,
+            digests,
+            |positions, digests| self.zip_nodes(base, hasher, positions, height, digests),
+        );
         for (pos, digest) in positions.iter().zip(digests.iter()) {
             self.store_node(*pos, *digest);
+        }
+    }
+}
+
+/// Overwritten nodes in a retained record, grouped by height and ascending by position within
+/// each.
+#[derive(Debug)]
+pub(super) struct Replacements<F: Family, D: Digest>(Vec<Vec<(Position<F>, D)>>);
+
+impl<F: Family, D: Digest> Replacements<F, D> {
+    const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The replaced nodes at `height`, ascending by position.
+    fn level(&self, height: u32) -> &[(Position<F>, D)] {
+        self.0.get(height as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// The digest that replaces the node at `pos`, which is at `height`.
+    fn get(&self, height: u32, pos: &Position<F>) -> Option<&D> {
+        let level = self.level(height);
+        let i = level.binary_search_by_key(pos, |&(p, _)| p).ok()?;
+        Some(&level[i].1)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (Position<F>, D)> + '_ {
+        self.0.iter().flatten().copied()
+    }
+}
+
+/// Ordinal i at height h covers the aligned subtree beginning at leaf i * 2^h.
+fn level_position<F: Family>(i: u64, h: u32) -> Position<F> {
+    F::subtree_root_position(Location::new(i << h), h)
+}
+
+/// MMB may create the root of an aligned interval after its last leaf.
+fn level_len<F: Family>(leaves: u64, h: u32) -> u64 {
+    leaves
+        .checked_sub(F::birth_offset(h))
+        .map_or(0, |last| (last >> h) + 1)
+}
+
+/// A record and its overwrites at one height that are still ahead of an ascending scan.
+struct RecordCursor<'a, F: Family, D: Digest> {
+    data: &'a BatchData<F, D>,
+    remaining: &'a [(Position<F>, D)],
+}
+
+impl<F: Family, D: Digest> RecordCursor<'_, F, D> {
+    /// The digest that replaces the node at `pos`, which must not be below an earlier `pos`.
+    ///
+    /// Doubles its stride until it passes `pos`, so the cost depends on how many overwrites it
+    /// skips and not on how many remain.
+    fn overwrite(&mut self, pos: Position<F>) -> Option<D> {
+        let mut stride = 1;
+        while self
+            .remaining
+            .get(stride - 1)
+            .is_some_and(|&(p, _)| p < pos)
+        {
+            self.remaining = &self.remaining[stride..];
+            stride *= 2;
+        }
+        let end = stride.min(self.remaining.len());
+        let skipped = self.remaining[..end].partition_point(|&(p, _)| p < pos);
+        self.remaining = &self.remaining[skipped..];
+        self.remaining
+            .first()
+            .filter(|&&(p, _)| p == pos)
+            .map(|&(_, d)| d)
+    }
+}
+
+/// Reads a batch's nodes at one height in ascending order.
+///
+/// Every record keeps its overwrites at a height in the same order, so each search of a record
+/// continues from where the previous one ended.
+struct AscendingReader<'a, F: Family, D: Digest> {
+    base: &'a Mem<F, D>,
+    /// The batch's own record, then its retained ancestors from newest to oldest.
+    records: Vec<RecordCursor<'a, F, D>>,
+}
+
+impl<'a, F: Family, D: Digest> AscendingReader<'a, F, D> {
+    fn new<S: Strategy>(
+        batch: &'a MerkleizedBatch<F, D, S>,
+        base: &'a Mem<F, D>,
+        height: u32,
+    ) -> Self {
+        let records = core::iter::once(&batch.data)
+            .chain(batch.ancestors.iter().rev())
+            .map(|data| RecordCursor {
+                data,
+                remaining: data.overwrites.level(height),
+            })
+            .collect();
+        Self { base, records }
+    }
+
+    /// The node at `pos`, which must be above every position already read.
+    fn read(&mut self, pos: Position<F>) -> D {
+        for record in &mut self.records {
+            let parent_size = record.data.parent_size;
+            if pos >= parent_size {
+                return record.data.appended[(*pos - *parent_size) as usize];
+            }
+            if let Some(digest) = record.overwrite(pos) {
+                return digest;
+            }
+        }
+        self.base.get_node(pos).expect("missing sibling")
+    }
+}
+
+/// Compute a consecutive range of the dirty parents. Both lists are ordered,
+/// so after one search each changed child is next in the worker's slice.
+/// Other children come from `read`, which is called in ascending order.
+fn hash_sorted_range<F: Family, D: Digest>(
+    height: u32,
+    children: &[u64],
+    previous: &[(Position<F>, D)],
+    parents: &[u64],
+    out: &mut [(Position<F>, D)],
+    mut read: impl FnMut(Position<F>) -> D,
+    hasher: &impl Hasher<F, Digest = D>,
+) {
+    let mut at = children.partition_point(|&n| n < 2 * parents[0]);
+    let mut child = |n| {
+        if children.get(at) == Some(&n) {
+            let d = previous[at].1;
+            at += 1;
+            d
+        } else {
+            read(level_position(n, height - 1))
+        }
+    };
+    let mut node = |n| (level_position(n, height), child(2 * n), child(2 * n + 1));
+
+    // Use the hasher's wide groups when the range fills one.
+    if let Some(layout) = hasher
+        .node_layout()
+        .filter(|layout| parents.len() >= layout.min_width().get())
+    {
+        let width = layout.width().get();
+        let scratch_len = width.min(parents.len());
+        let mut stack_req = [(Position::new(0), D::EMPTY, D::EMPTY); STACK_NODES];
+        let mut stack_digests = [D::EMPTY; STACK_NODES];
+        let (mut heap_req, mut heap_digests);
+        let (req, digests) = if scratch_len <= STACK_NODES {
+            (
+                &mut stack_req[..scratch_len],
+                &mut stack_digests[..scratch_len],
+            )
+        } else {
+            heap_req = vec![(Position::new(0), D::EMPTY, D::EMPTY); scratch_len];
+            heap_digests = vec![D::EMPTY; scratch_len];
+            (heap_req.as_mut_slice(), heap_digests.as_mut_slice())
+        };
+        for (ids, slots) in parents.chunks(width).zip(out.chunks_mut(width)) {
+            let (req, digests) = (&mut req[..ids.len()], &mut digests[..ids.len()]);
+            for (slot, &n) in req.iter_mut().zip(ids) {
+                *slot = node(n);
+            }
+            hasher.node_digest_many(req, digests);
+            for (slot, (req, digest)) in slots.iter_mut().zip(req.iter().zip(digests.iter())) {
+                *slot = (req.0, *digest);
+            }
+        }
+        return;
+    }
+    for (ids, slot) in parents.chunks(2).zip(out.chunks_mut(2)) {
+        let (a, al, ar) = node(ids[0]);
+        if let [_, b] = ids {
+            let (b, bl, br) = node(*b);
+            let (x, y) = hasher.node_digest_pair([(a, &al, &ar), (b, &bl, &br)]);
+            slot[0] = (a, x);
+            slot[1] = (b, y);
+        } else {
+            slot[0] = (a, hasher.node_digest(a, &al, &ar));
         }
     }
 }
@@ -1024,9 +1107,9 @@ pub(super) struct BatchData<F: Family, D: Digest> {
     pub(super) parent_size: Position<F>,
     /// Nodes this batch appends after `parent_size`.
     pub(super) appended: Vec<D>,
-    /// Nodes this batch overwrites, by position. Every key is below `parent_size`, and nodes at or
+    /// Nodes this batch overwrites. Every position is below `parent_size`, and nodes at or
     /// above it are in `appended`.
-    pub(super) overwrites: Overwrites<F, D>,
+    pub(super) overwrites: Replacements<F, D>,
     /// Peak digests of the state before this batch's changes.
     pub(super) parent_peaks: Arc<[D]>,
 }
@@ -1037,7 +1120,7 @@ impl<F: Family, D: Digest> BatchData<F, D> {
         Position::new(*self.parent_size + self.appended.len() as u64)
     }
 
-    fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.appended.is_empty() && self.overwrites.is_empty()
     }
 }
@@ -1102,6 +1185,117 @@ impl<F: Family, D: Digest> MerkleizedBatch<F, D, Sequential> {
 }
 
 impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
+    /// Merkleize ordered, distinct leaf replacements and a contiguous run of
+    /// appended leaves.
+    ///
+    /// Keep level ordinals only while finding and hashing parents. Retain the
+    /// actual node positions, so applying the result needs no tree arithmetic.
+    pub(crate) fn merkleize_sorted<L: Copy + Into<Location<F>>>(
+        self: &Arc<Self>,
+        base: &Mem<F, D>,
+        hasher: &impl Hasher<F, Digest = D>,
+        changes: Vec<(L, D)>,
+    ) -> Arc<Self> {
+        let leaf = |loc: L| *loc.into();
+        let old = *self.leaves();
+        assert!(changes.is_sorted_by(|a, b| leaf(a.0) < leaf(b.0)));
+        assert!(
+            changes
+                .first()
+                .is_some_and(|&(i, _)| leaf(i) >= *self.pruning_boundary)
+        );
+        let existing = changes.partition_point(|&(i, _)| leaf(i) < old);
+        let new = old
+            .checked_add((changes.len() - existing) as u64)
+            .expect("leaf count overflow");
+        assert!(
+            new <= *F::MAX_LEAVES
+                && (existing == changes.len() || leaf(changes.last().unwrap().0) == new - 1)
+        );
+        let size = F::location_to_position(Location::new(new));
+        let mut children: Vec<_> = changes.iter().map(|&(i, _)| leaf(i)).collect();
+        let mut parents = Vec::with_capacity(children.len());
+        let leaves: Vec<_> = changes
+            .into_iter()
+            .map(|(i, d)| (F::location_to_position(i.into()), d))
+            .collect();
+        let mut levels = vec![leaves];
+        let unit = hasher
+            .node_layout()
+            .map_or(2, |layout| layout.width().get());
+        for h in 1..=new.ilog2() {
+            let previous = levels.last().expect("leaf level exists");
+            let first = level_len::<F>(old, h);
+            let end = level_len::<F>(new, h);
+            // Rewrite each affected existing parent exactly once. A new
+            // parent can have two old, unchanged children (a delayed merge),
+            // so always include the complete interval of new parents.
+            parents.clear();
+            for &c in &children {
+                let p = c >> 1;
+                if p >= first {
+                    break;
+                }
+                if parents.last() != Some(&p) {
+                    parents.push(p);
+                }
+            }
+            parents.extend(first..end);
+            let mut level = vec![(Position::new(0), D::EMPTY); parents.len()];
+            if !parents.is_empty() {
+                run_chunks(&self.strategy, unit, &parents, &mut level, |ids, out| {
+                    let mut siblings = AscendingReader::new(self, base, h - 1);
+                    let read = |pos| siblings.read(pos);
+                    hash_sorted_range(h, &children, previous, ids, out, read, hasher)
+                });
+            }
+            core::mem::swap(&mut children, &mut parents);
+            levels.push(level);
+        }
+        // New positions are a suffix of every level. Move them to the usual
+        // contiguous append buffer shared by application and proof generation.
+        let parent_size = self.size();
+        let mut appended = vec![D::EMPTY; (*size - *parent_size) as usize];
+        let mut written = 0;
+        for level in &mut levels {
+            let start = level.partition_point(|&(p, _)| p < parent_size);
+            for &(p, d) in &level[start..] {
+                appended[(*p - *parent_size) as usize] = d;
+                written += 1;
+            }
+            level.truncate(start);
+        }
+        assert_eq!(written, appended.len());
+        while levels.last().is_some_and(Vec::is_empty) {
+            levels.pop();
+        }
+        let overwrites = Replacements(levels);
+        let tip_peaks = shared_peaks(F::peaks(size).map(|(p, h)| {
+            if p >= parent_size {
+                appended[(*p - *parent_size) as usize]
+            } else {
+                overwrites
+                    .get(h, &p)
+                    .copied()
+                    .or_else(|| self.get_node(p))
+                    .or_else(|| base.get_node(p))
+                    .expect("missing peak")
+            }
+        }));
+        Arc::new(Self {
+            data: Arc::new(BatchData {
+                parent_size,
+                appended,
+                overwrites,
+                parent_peaks: Arc::clone(&self.tip_peaks),
+            }),
+            tip_peaks,
+            pruning_boundary: base.pruning_boundary(),
+            ancestors: collect_ancestor_batches(self, base),
+            strategy: self.strategy.clone(),
+        })
+    }
+
     /// Create a root batch representing the committed state of `mem`, using `strategy`
     /// for merkleization.
     pub fn from_mem_with_strategy(mem: &Mem<F, D>, strategy: S) -> Arc<Self> {
@@ -1110,7 +1304,7 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
             data: Arc::new(BatchData {
                 parent_size: mem.size(),
                 appended: Vec::new(),
-                overwrites: Overwrites::default(),
+                overwrites: Replacements(Vec::new()),
                 parent_peaks: Arc::clone(&peaks),
             }),
             tip_peaks: peaks,
@@ -1140,13 +1334,19 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
             return None;
         }
 
-        // A record's overwrites only hold positions below its parent's size.
+        // A record's overwrites only hold positions below its parent's size. They are grouped by
+        // height, which is found at most once and only for a record that has overwrites.
+        let mut height = None;
         for data in core::iter::once(&self.data).chain(self.ancestors.iter().rev()) {
             if pos >= data.parent_size {
                 let i = (*pos - *data.parent_size) as usize;
                 return data.appended.get(i).copied();
             }
-            if let Some(d) = data.overwrites.get(&pos) {
+            if data.overwrites.is_empty() {
+                continue;
+            }
+            let height = *height.get_or_insert_with(|| F::pos_to_height(pos));
+            if let Some(d) = data.overwrites.get(height, &pos) {
                 return Some(*d);
             }
         }
@@ -1179,19 +1379,15 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
     /// Iterate the nodes this batch appended or overwrote relative to its parent batch.
     #[cfg(feature = "std")]
     pub(crate) fn local_nodes(&self) -> impl Iterator<Item = (Position<F>, D)> + '_ {
-        self.data
-            .overwrites
-            .iter()
-            .map(|(&pos, &digest)| (pos, digest))
-            .chain(
-                self.data
-                    .appended
-                    .iter()
-                    .enumerate()
-                    .map(|(index, &digest)| {
-                        (Position::new(*self.data.parent_size + index as u64), digest)
-                    }),
-            )
+        self.data.overwrites.iter().chain(
+            self.data
+                .appended
+                .iter()
+                .enumerate()
+                .map(|(index, &digest)| {
+                    (Position::new(*self.data.parent_size + index as u64), digest)
+                }),
+        )
     }
 
     /// Compute the root digest after this batch's mutations using `inactive_peaks` and the bagging
@@ -1350,6 +1546,208 @@ mod tests {
         };
         mem.apply_batch(&batch).unwrap();
         mem
+    }
+
+    /// Compare every node, the accumulated chains and applying the tip, with the batch API and
+    /// with an append-only rebuild of the same leaves.
+    /// A delayed MMB merge can have two old, unchanged children.
+    #[cfg(feature = "std")]
+    fn sorted_chain<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        for n in [0, 1, 2, 3, 4, 5, 7, 11, 15, 31, 60, 100, 255, 1000] {
+            for salt in 0..5 {
+                let mut db = build_reference::<F>(&hasher, n);
+                let mut expected = build_reference::<F>(&hasher, n);
+                let mut parent = MerkleizedBatch::from_mem_with_strategy(&db, split_strategy(4));
+                let mut control = MerkleizedBatch::from_mem(&expected);
+                let mut leaves: Vec<D> = (0..n)
+                    .map(|i| {
+                        db.get_node(F::location_to_position(Location::new(i)))
+                            .unwrap()
+                    })
+                    .collect();
+                for (step, adds) in [1u64, 0, 1, 2, 0, 14, 34, 0].into_iter().enumerate() {
+                    let old = *parent.leaves();
+                    let skip = 1 + salt * 3;
+                    let changes: Vec<_> = (0..old + adds)
+                        .filter(|&i| {
+                            i >= old || i == old - 1 || (i + step as u64).is_multiple_of(skip)
+                        })
+                        .map(|i| (i as usize, Sha256::fill((i as u8).wrapping_add(step as u8))))
+                        .collect();
+                    let mut batch = control.new_batch();
+                    for &(slot, d) in &changes {
+                        batch = if (slot as u64) < old {
+                            batch
+                                .update_leaf_digest(Location::new(slot as u64), d)
+                                .unwrap()
+                        } else {
+                            batch.add_leaf_digest(d)
+                        };
+                    }
+                    control = batch.merkleize(&expected, &hasher);
+                    leaves.resize((old + adds) as usize, D::EMPTY);
+                    for &(slot, d) in &changes {
+                        leaves[slot] = d;
+                    }
+                    let updates: Vec<_> = changes.iter().map(|&(slot, _)| slot as u64).collect();
+                    parent = parent.merkleize_sorted(&db, &hasher, changes);
+                    assert_rebuilt(&parent, &db, &hasher, &leaves, updates);
+                    assert_eq!(
+                        parent.root(&hasher, 0).unwrap(),
+                        control.root(&hasher, 0).unwrap()
+                    );
+                    assert_eq!(parent.size(), control.size());
+                    assert_eq!(parent.data.appended, control.data.appended);
+                    assert_eq!(
+                        parent.local_nodes().collect::<Overwrites<_, _>>(),
+                        control.local_nodes().collect::<Overwrites<_, _>>()
+                    );
+                    for pos in 0..*control.size() {
+                        assert_eq!(
+                            parent.get_node(Position::new(pos)),
+                            control.get_node(Position::new(pos))
+                        );
+                    }
+                    if step == 2 || step == 7 {
+                        db.apply_batch(&parent).unwrap();
+                        expected.apply_batch(&control).unwrap();
+                        assert_eq!(mem_root(&db, &hasher), mem_root(&expected, &hasher));
+                        for pos in 0..*control.size() {
+                            assert_eq!(
+                                db.get_node(Position::new(pos)),
+                                expected.get_node(Position::new(pos))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn merkleize_sorted_mmb() {
+        sorted_chain::<crate::mmb::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn merkleize_sorted_mmr() {
+        sorted_chain::<crate::mmr::Family>();
+    }
+
+    // Check the ordered path against the public batch API through pruning and proofs.
+    #[cfg(feature = "std")]
+    fn sorted_prune_and_prove<F: Family>() {
+        let hash: H = Standard::new(ForwardFold);
+        for n in [4u64, 5, 8, 15, 16, 31, 64, 69, 127, 240] {
+            for floor in [0, n / 3, n - 1] {
+                let mut a = build_reference::<F>(&hash, n);
+                let mut b = build_reference::<F>(&hash, n);
+                a.prune(Location::new(floor)).unwrap();
+                b.prune(Location::new(floor)).unwrap();
+                let mut x = MerkleizedBatch::from_mem_with_strategy(&a, split_strategy(3));
+                let mut y = MerkleizedBatch::from_mem(&b);
+                let mut values: Vec<_> = (0..n).map(|i| hash.digest(&i.to_be_bytes())).collect();
+                for (step, adds) in [1, 0, 3, 1, 12, 0, 17].into_iter().enumerate() {
+                    let old = *x.leaves();
+                    let mut changes = Vec::new();
+                    let mut control = y.new_batch();
+                    let mut generic = x.new_batch();
+                    for i in floor..old + adds {
+                        if i < old
+                            && (step == 0
+                                || i != floor
+                                    && i != old - 1
+                                    && !(i + 3 * step as u64).is_multiple_of(9))
+                        {
+                            continue;
+                        }
+                        let loc = Location::<F>::new(i);
+                        let element = Sha256::fill((i as u8).wrapping_add(step as u8));
+                        let digest = hash.leaf_digest(F::location_to_position(loc), &element);
+                        changes.push((i as usize, digest));
+                        if i < old {
+                            values[i as usize] = element;
+                            control = control.update_leaf(&hash, loc, &element).unwrap();
+                            generic = generic.update_leaf(&hash, loc, &element).unwrap();
+                        } else {
+                            values.push(element);
+                            control = control.add(&hash, &element);
+                            generic = generic.add(&hash, &element);
+                        }
+                    }
+                    x = if step == 3 {
+                        generic.merkleize(&a, &hash)
+                    } else {
+                        x.merkleize_sorted(&a, &hash, changes)
+                    };
+                    y = control.merkleize(&b, &hash);
+                    let root = x.root(&hash, 0).unwrap();
+                    assert_eq!(root, y.root(&hash, 0).unwrap());
+
+                    // An unpruned tree built by appending the same elements.
+                    let mut rebuilt = Mem::<F, D>::new();
+                    let mut batch = rebuilt.new_batch();
+                    for value in &values {
+                        batch = batch.add(&hash, value);
+                    }
+                    let batch = batch.merkleize(&rebuilt, &hash);
+                    rebuilt.apply_batch(&batch).unwrap();
+                    assert_eq!(root, mem_root(&rebuilt, &hash));
+                    for i in floor..*x.leaves() {
+                        let loc = Location::new(i);
+                        let proof = x.proof(&a, &hash, loc, 0).unwrap();
+                        assert_eq!(proof.digests, y.proof(&b, &hash, loc, 0).unwrap().digests);
+                        assert_eq!(
+                            proof.digests,
+                            batch.proof(&rebuilt, &hash, loc, 0).unwrap().digests
+                        );
+                        assert!(proof.verify_element_inclusion(
+                            &hash,
+                            loc,
+                            &values[i as usize],
+                            &root
+                        ));
+                    }
+                    if step == 1 {
+                        a.apply_batch(&x).unwrap();
+                        b.apply_batch(&y).unwrap();
+                    }
+                }
+                // Prune past some of the old replacements on just one side
+                // before applying the chain. Both orders must preserve its tip.
+                let through = Location::new(n);
+                a.prune(through).unwrap();
+                a.apply_batch(&x).unwrap();
+                b.apply_batch(&y).unwrap();
+                b.prune(through).unwrap();
+                assert_eq!(
+                    a.node_digests_to_pin(through),
+                    b.node_digests_to_pin(through)
+                );
+                assert_eq!(mem_root(&a, &hash), mem_root(&b, &hash));
+                for pos in 0..*a.size() {
+                    assert_eq!(
+                        a.get_node(Position::new(pos)),
+                        b.get_node(Position::new(pos))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn sorted_pruned_mmb() {
+        sorted_prune_and_prove::<crate::mmb::Family>();
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn sorted_pruned_mmr() {
+        sorted_prune_and_prove::<crate::mmr::Family>();
     }
 
     fn consistency_with_reference<F: Family>() {
@@ -1857,6 +2255,28 @@ mod tests {
             }
             let expected = expected.merkleize(&base, &hasher);
 
+            let changes = items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let loc = first + i as u64;
+                    let digest =
+                        hasher.leaf_digest(F::location_to_position(loc), &item.to_be_bytes());
+                    (*loc as usize, digest)
+                })
+                .collect();
+            let sorted = MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(3))
+                .merkleize_sorted(&base, &hasher, changes);
+            assert_eq!(
+                sorted.data.appended, expected.data.appended,
+                "first={first}"
+            );
+            assert_eq!(
+                sorted.root(&hasher, 0).unwrap(),
+                expected.root(&hasher, 0).unwrap(),
+                "first={first}"
+            );
+
             assert_eq!(batch.data.appended, expected.data.appended, "first={first}");
             assert_eq!(
                 batch.root(&hasher, 0).unwrap(),
@@ -1866,9 +2286,8 @@ mod tests {
         }
     }
 
-    /// Repeated `add_many` calls on real worker threads, interleaved with `add` and `update_leaf`
-    /// on a pruned base, match the same operations one leaf at a time in a child of a merkleized
-    /// parent batch.
+    /// Repeated `add_many` calls on real worker threads, interleaved with `add` on a pruned base,
+    /// match the same leaves added one at a time in a child of a merkleized parent batch.
     #[cfg(feature = "std")]
     fn add_many_mixed_operations<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
@@ -1893,12 +2312,6 @@ mod tests {
                 actual = actual.add_many(&hasher, &items);
                 for item in &items {
                     expected = expected.add(&hasher, &item.to_be_bytes());
-                }
-                // Leaf 63 is new in `actual` but a parent leaf in `expected`.
-                for loc in [63, *actual.leaves() / 2 + 32, *actual.leaves() - 1] {
-                    let loc = Location::new(loc);
-                    actual = actual.update_leaf(&hasher, loc, b"update").unwrap();
-                    expected = expected.update_leaf(&hasher, loc, b"update").unwrap();
                 }
             }
             let actual = actual.merkleize(&base, &hasher);
@@ -1981,8 +2394,8 @@ mod tests {
         }
     }
 
-    /// Updates to committed and new leaves, then an append, after `add_many` match the same
-    /// operations after `add`.
+    /// Updates to committed and new leaves, then an append, after `add_many` match an append-only
+    /// rebuild. So does an update to a new leaf alone.
     #[cfg(feature = "std")]
     fn add_many_then_mutate<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
@@ -1992,27 +2405,23 @@ mod tests {
         let mut batch = MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(4))
             .new_batch()
             .add_many(&hasher, &items);
-        let mut expected = base.new_batch();
-        for item in &items {
-            expected = expected.add(&hasher, &item.to_be_bytes());
-        }
         for loc in [3, 47, 629] {
             batch = batch
                 .update_leaf(&hasher, Location::new(loc), b"updated")
                 .unwrap();
-            expected = expected
-                .update_leaf(&hasher, Location::new(loc), b"updated")
-                .unwrap();
         }
-        let batch = batch.add(&hasher, b"extra").merkleize(&base, &hasher);
-        let expected = expected.add(&hasher, b"extra").merkleize(&base, &hasher);
+        let batch = batch.add(&hasher, b"extra");
+        assert_matches_rebuild(batch, &base, &hasher, &[3, 47, 629]);
 
-        assert_eq!(batch.data.appended, expected.data.appended);
-        assert_eq!(batch.data.overwrites, expected.data.overwrites);
-        assert_eq!(
-            batch.root(&hasher, 0).unwrap(),
-            expected.root(&hasher, 0).unwrap()
-        );
+        // Updating only a new leaf overwrites no node of the parent, but still replaces the
+        // nodes `add_many` hashed above it.
+        let batch = MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(4))
+            .new_batch()
+            .add_many(&hasher, &items)
+            .update_leaf(&hasher, Location::new(47), b"updated")
+            .unwrap();
+        assert!(batch.overwrites.is_empty());
+        assert_matches_rebuild(batch, &base, &hasher, &[47]);
     }
 
     /// `add_many` on one range hashes every new node whose leaves all lie in the range.
@@ -2048,57 +2457,6 @@ mod tests {
         let pinned = F::nodes_to_pin(first).map(|_| D::EMPTY).collect();
         let base = Mem::<F, D>::from_components(Vec::new(), first, pinned).unwrap();
         let _ = base.new_batch().add_many(&hasher, &[0u64, 1]);
-    }
-
-    /// Updates are recorded once per leaf, and only from the first leaf `add_many` added, since
-    /// earlier leaves have no ancestors that `add_many` hashed.
-    #[cfg(feature = "std")]
-    fn add_many_records_updates_once<F: Family>() {
-        let hasher: H = Standard::new(ForwardFold);
-        let base = build_reference::<F>(&hasher, 31);
-
-        // Without `add_many`, no update is recorded.
-        let mut batch = base
-            .new_batch()
-            .add_leaf_digests((0..64u8).map(Sha256::fill));
-        let updates: Vec<u64> = (31..95).collect();
-        for &loc in &updates {
-            batch = batch
-                .update_leaf_digest(Location::new(loc), Sha256::fill(0xAA))
-                .unwrap();
-        }
-        assert!(batch.updated_new_leaves.is_empty());
-        assert_plan_is_exact(batch, &updates);
-
-        let items: Vec<u64> = (0..100).collect();
-        let mut batch = MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(3))
-            .new_batch()
-            .add(&hasher, b"before")
-            // Starts at leaf 32, so its first leaf has ancestors `add_many` hashes.
-            .add_many(&hasher, &items)
-            .add(&hasher, b"after");
-        let updates = [31, 32, 80, 131, 132, 80];
-        for &loc in &updates {
-            batch = batch
-                .update_leaf_digest(Location::new(loc), Sha256::fill(0xAA))
-                .unwrap();
-        }
-        assert_plan_is_exact(batch, &updates);
-
-        // Alternating updates to two leaves record each once.
-        let mut batch = MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(2))
-            .new_batch()
-            .add(&hasher, b"before")
-            .add_many(&hasher, &items[..2]);
-        for i in 0..1000u16 {
-            let loc = Location::new(32 + u64::from(i % 2));
-            batch = batch
-                .update_leaf_digest(loc, Sha256::fill(i as u8))
-                .unwrap();
-        }
-        assert_eq!(batch.updated_new_leaves.len(), 2);
-        assert_eq!(batch.updated_new_leaves.count_ones(), 2);
-        assert_plan_is_exact(batch, &[32, 33]);
     }
 
     /// Compare roots with a tree built only by appending.
@@ -2165,8 +2523,9 @@ mod tests {
         }
     }
 
-    /// Check that the plan contains exactly the required internal nodes, with no duplicates.
-    fn hash_plan_is_exact<F: Family>() {
+    /// Updates and appends in one batch match an append-only rebuild, and the batch overwrites
+    /// exactly the required nodes, with no duplicates.
+    fn updates_overwrite_exact_nodes<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
         let mut base = Mem::<F, D>::new();
         let mut batch = base.new_batch();
@@ -2195,89 +2554,87 @@ mod tests {
                 batch = batch.add_leaf_digest(Sha256::fill(0xBB + i));
             }
 
-            assert_plan_is_exact(batch, updates);
+            assert_matches_rebuild(batch, &base, &hasher, updates);
         }
     }
 
-    /// Check that after `add_many`, the plan holds the nodes it left unhashed and the ancestors of
-    /// leaves updated before or after it, once each.
-    #[cfg(feature = "std")]
-    fn add_many_hash_plan_is_exact<F: Family>() {
-        let hasher: H = Standard::new(ForwardFold);
-        let base = build_reference::<F>(&hasher, 37);
-        let items: Vec<u64> = (0..300).collect();
-        let cases: [&[u64]; 5] = [
-            &[],
-            &[40],
-            // A parent leaf, a new leaf updated twice, and the last leaf.
-            &[36, 37, 337, 37],
-            &[0, 100, 101, 200, 336],
-            // Leaves under nodes left for `merkleize` and under nodes `add_many` hashed.
-            &[5, 50, 150, 237, 238, 250, 300],
-        ];
-        for parallelism in [1, 2, 3, 8] {
-            for updates in cases {
-                // Update a parent leaf first, so `add_many` runs on a batch with overwrites.
-                let mut batch =
-                    MerkleizedBatch::from_mem_with_strategy(&base, split_strategy(parallelism))
-                        .new_batch()
-                        .update_leaf_digest(Location::new(20), Sha256::fill(0xBB))
-                        .unwrap()
-                        .add_many(&hasher, &items[..200])
-                        .add(&hasher, b"between")
-                        .add_many(&hasher, &items[200..]);
-                for &loc in updates {
-                    batch = batch
-                        .update_leaf_digest(Location::new(loc), Sha256::fill(0xAA))
-                        .unwrap();
-                }
-                let updates: Vec<u64> = updates.iter().copied().chain([20]).collect();
-                assert_plan_is_exact(batch, &updates);
-            }
+    /// Build a tree by appending `leaves`, which hashes each internal node once from its children.
+    fn rebuild<F: Family>(hasher: &H, leaves: &[D]) -> Mem<F, D> {
+        let mut mem = Mem::new();
+        let mut batch = mem.new_batch();
+        for &leaf in leaves {
+            batch = batch.add_leaf_digest(leaf);
         }
+        let batch = batch.merkleize(&mem, hasher);
+        mem.apply_batch(&batch).unwrap();
+        mem
     }
 
-    /// Check that the plan holds every new internal node not yet hashed and every ancestor of the
-    /// `updates` leaves, once each.
-    fn assert_plan_is_exact<F: Family, S: Strategy>(
-        mut batch: UnmerkleizedBatch<F, D, S>,
-        updates: &[u64],
+    /// Check `batch` against a tree built by appending `leaves`: the root, every node, and that
+    /// the batch overwrites exactly the `updates` leaves of its parent and their ancestors below
+    /// the parent's size, once each.
+    fn assert_rebuilt<F: Family, S: Strategy>(
+        batch: &MerkleizedBatch<F, D, S>,
+        base: &Mem<F, D>,
+        hasher: &H,
+        leaves: &[D],
+        updates: impl IntoIterator<Item = u64>,
     ) {
-        // New internal nodes hold placeholders until they are hashed.
-        let mut expected = BTreeSet::new();
-        for (pos, digest) in (*batch.parent.size()..).zip(&batch.appended) {
-            let pos = Position::<F>::new(pos);
-            if Location::try_from(pos).is_err() && *digest == D::EMPTY {
-                expected.insert((F::pos_to_height(pos), pos));
-            }
+        let rebuilt = rebuild::<F>(hasher, leaves);
+        assert_eq!(batch.size(), rebuilt.size());
+        assert_eq!(batch.root(hasher, 0).unwrap(), mem_root(&rebuilt, hasher));
+        for pos in (0..*rebuilt.size()).map(Position::new) {
+            assert_eq!(
+                batch.get_node(pos).or_else(|| base.get_node(pos)),
+                rebuilt.get_node(pos),
+                "pos={pos}"
+            );
         }
-        for &loc in updates {
+
+        let parent_size = batch.data.parent_size;
+        let mut expected = BTreeSet::new();
+        for loc in updates {
             let loc = Location::new(loc);
+            let leaf = F::location_to_position(loc);
+            if leaf >= parent_size {
+                continue;
+            }
+            expected.insert(leaf);
             let mut first_leaf = Location::new(0);
             for (peak, height) in F::peaks(batch.size()) {
                 let end = first_leaf + (1u64 << height);
                 if loc < end {
-                    for (parent, _, h) in path::Iterator::new(peak, height, first_leaf, loc) {
-                        expected.insert((h, parent));
+                    for (parent, _, _) in path::Iterator::new(peak, height, first_leaf, loc) {
+                        if parent < parent_size {
+                            expected.insert(parent);
+                        }
                     }
                     break;
                 }
                 first_leaf = end;
             }
         }
+        let actual: Vec<_> = batch.data.overwrites.iter().map(|(pos, _)| pos).collect();
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual.into_iter().collect::<BTreeSet<_>>(), expected);
+    }
 
-        let levels = batch.hash_plan();
-        let actual: Vec<_> = levels
-            .iter()
-            .enumerate()
-            .flat_map(|(h, positions)| positions.iter().map(move |&pos| (h as u32, pos)))
+    /// Merkleize `batch`, whose `updates` leaves were updated, and check it with
+    /// [`assert_rebuilt`] against its own leaves. `base` must retain every leaf.
+    fn assert_matches_rebuild<F: Family, S: Strategy>(
+        batch: UnmerkleizedBatch<F, D, S>,
+        base: &Mem<F, D>,
+        hasher: &H,
+        updates: &[u64],
+    ) {
+        let leaves: Vec<D> = (0..*batch.leaves())
+            .map(|loc| {
+                let pos = F::location_to_position(Location::new(loc));
+                batch.get_node(base, pos).expect("leaf is retained")
+            })
             .collect();
-        assert_eq!(actual.len(), expected.len(), "updates={updates:?}");
-        assert_eq!(
-            actual.into_iter().collect::<BTreeSet<_>>(),
-            expected,
-            "updates={updates:?}"
-        );
+        let batch = batch.merkleize(base, hasher);
+        assert_rebuilt(&batch, base, hasher, &leaves, updates.iter().copied());
     }
 
     /// Counts the paired and lone node hashes a merkleization performs.
@@ -2444,12 +2801,6 @@ mod tests {
 
     #[cfg(feature = "std")]
     #[test]
-    fn mmr_add_many_records_updates_once() {
-        add_many_records_updates_once::<crate::mmr::Family>();
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
     fn mmr_add_many_hashes_nodes_in_range() {
         add_many_hashes_nodes_in_range::<crate::mmr::Family>();
     }
@@ -2562,18 +2913,12 @@ mod tests {
         updates_match_append_only_rebuild::<crate::mmr::Family>();
     }
     #[test]
-    fn mmr_hash_plan_is_exact() {
-        hash_plan_is_exact::<crate::mmr::Family>();
+    fn mmr_updates_overwrite_exact_nodes() {
+        updates_overwrite_exact_nodes::<crate::mmr::Family>();
     }
     #[test]
     fn mmr_get_node_resolves_from_writing_batch() {
         get_node_resolves_from_writing_batch::<crate::mmr::Family>();
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn mmr_add_many_hash_plan_is_exact() {
-        add_many_hash_plan_is_exact::<crate::mmr::Family>();
     }
 
     #[cfg(feature = "std")]
@@ -2586,12 +2931,6 @@ mod tests {
     #[test]
     fn mmb_add_many_then_mutate() {
         add_many_then_mutate::<crate::mmb::Family>();
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn mmb_add_many_records_updates_once() {
-        add_many_records_updates_once::<crate::mmb::Family>();
     }
 
     #[cfg(feature = "std")]
@@ -2753,18 +3092,12 @@ mod tests {
         updates_match_append_only_rebuild::<crate::mmb::Family>();
     }
     #[test]
-    fn mmb_hash_plan_is_exact() {
-        hash_plan_is_exact::<crate::mmb::Family>();
+    fn mmb_updates_overwrite_exact_nodes() {
+        updates_overwrite_exact_nodes::<crate::mmb::Family>();
     }
     #[test]
     fn mmb_get_node_resolves_from_writing_batch() {
         get_node_resolves_from_writing_batch::<crate::mmb::Family>();
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn mmb_add_many_hash_plan_is_exact() {
-        add_many_hash_plan_is_exact::<crate::mmb::Family>();
     }
 
     #[cfg(feature = "std")]
@@ -3088,9 +3421,9 @@ mod tests {
         }
     }
 
-    /// Batched `zip_nodes` / `merkleize_level` matches unbatched updates for both stack-buffered
+    /// Updates hashed in wide groups match unbatched updates for both stack-buffered
     /// (`width <= 16`) and heap-buffered (`width > 16`) node layouts, sequentially and in parallel.
-    fn updates_batched_zip_nodes_matches_unbatched<F: Family>() {
+    fn updates_batched_nodes_match_unbatched<F: Family>() {
         fn apply_updates<F: Family, S: Strategy>(
             base: &Mem<F, D>,
             strategy: S,
@@ -3155,12 +3488,12 @@ mod tests {
     }
 
     #[test]
-    fn mmr_updates_batched_zip_nodes_matches_unbatched() {
-        updates_batched_zip_nodes_matches_unbatched::<crate::mmr::Family>();
+    fn mmr_updates_batched_nodes_match_unbatched() {
+        updates_batched_nodes_match_unbatched::<crate::mmr::Family>();
     }
 
     #[test]
-    fn mmb_updates_batched_zip_nodes_matches_unbatched() {
-        updates_batched_zip_nodes_matches_unbatched::<crate::mmb::Family>();
+    fn mmb_updates_batched_nodes_match_unbatched() {
+        updates_batched_nodes_match_unbatched::<crate::mmb::Family>();
     }
 }

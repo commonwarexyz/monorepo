@@ -14,6 +14,7 @@ use crate::{
     Context,
     merkle::{
         Family as _,
+        batch::MerkleizedBatch,
         hasher::Hasher,
         mmr::{
             self, Error, Location, Position, Proof,
@@ -534,32 +535,32 @@ impl<E: Context, D: Digest, const N: usize, S: Strategy> UnmerkleizedBitMap<E, D
         mut self,
         hasher: &impl Hasher<mmr::Family, Digest = D>,
     ) -> Result<MerkleizedBitMap<E, D, N, S>, Error> {
-        // Build a batch backed by the configured strategy.
-        let mut batch = self.mmr.new_batch_with_strategy(self.strategy.clone());
+        // Collect every chunk whose leaf changes, in order: the dirty chunks already in the MMR,
+        // then the chunks completed since.
         let start = *self.mmr.leaves() as usize;
         let end = self.complete_chunks();
-        for i in start..end {
-            batch = batch.add(hasher, self.bitmap.get_chunk(i));
+        let mut chunks: Vec<usize> = self.state.dirty_chunks.iter().copied().collect();
+        chunks.sort_unstable();
+        chunks.extend(start..end);
+
+        if !chunks.is_empty() {
+            // Hash the changed chunks into leaf digests.
+            let leaves = self.strategy.map_init_collect_vec(
+                chunks
+                    .into_iter()
+                    .map(|chunk| (chunk, self.bitmap.get_chunk(chunk))),
+                || hasher.clone(),
+                |h, (chunk, bytes)| {
+                    let pos = Position::try_from(Location::new(chunk as u64)).unwrap();
+                    (chunk, h.leaf_digest(pos, bytes.as_ref()))
+                },
+            );
+
+            // Merkleize and apply.
+            let batch = MerkleizedBatch::from_mem_with_strategy(&self.mmr, self.strategy.clone())
+                .merkleize_sorted(&self.mmr, hasher, leaves);
+            self.mmr.apply_batch(&batch)?;
         }
-
-        // Pre-hash dirty chunks into digests and update in the batch.
-        let updates = self.state.dirty_chunks.iter().map(|&chunk| {
-            let loc = Location::new(chunk as u64);
-            (loc, self.bitmap.get_chunk(chunk))
-        });
-        let dirty: Vec<(Location, D)> = self.strategy.map_init_collect_vec(
-            updates,
-            || hasher.clone(),
-            |h, (loc, chunk)| {
-                let pos = Position::try_from(loc).unwrap();
-                (loc, h.leaf_digest(pos, chunk.as_ref()))
-            },
-        );
-        batch = batch.update_leaf_batched(&dirty)?;
-
-        // Merkleize and apply.
-        let batch = batch.merkleize(&self.mmr, hasher);
-        self.mmr.apply_batch(&batch)?;
 
         // Compute the bitmap root.
         let mmr_root = self.mmr.root(hasher, 0)?;
