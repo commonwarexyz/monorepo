@@ -137,8 +137,8 @@ pub use light::{Checkpoint, LightCertificate, LightVerifier, Prover};
 #[cfg(feature = "mocks")]
 pub use mocks::fixture;
 use private::Engine as _;
-use proof::OneTime;
 pub use proof::{Certificate, Proof};
+use proof::{CertificateParts, OneTime};
 use rand_core::CryptoRng;
 pub use scheme::Scheme;
 
@@ -828,7 +828,7 @@ impl Route {
             S::DecisionLayout,
         >,
         fallback_signers: impl FnOnce(&'a F) -> &'a Signers,
-    ) -> Option<(Option<OneTime<&'a N, &'a D>>, Option<&'a F>)> {
+    ) -> Option<CertificateParts<&'a N, &'a D, &'a F>> {
         let (one_time, fb) = certificate.parts();
         let primary_signers = match (self, one_time) {
             (Self::Notarize(slot), Some(OneTime::Notarize(n))) => {

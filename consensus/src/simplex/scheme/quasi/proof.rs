@@ -135,9 +135,12 @@ pub enum Certificate<N, D, F> {
     HybridDecision(D, F),
 }
 
+/// Optional one-time and fallback parts of a [Certificate].
+pub(super) type CertificateParts<N, D, F> = (Option<OneTime<N, D>>, Option<F>);
+
 impl<N, D, F> Certificate<N, D, F> {
     /// Splits this certificate into its optional one-time and fallback parts.
-    pub(super) const fn parts(&self) -> (Option<OneTime<&N, &D>>, Option<&F>) {
+    pub(super) const fn parts(&self) -> CertificateParts<&N, &D, &F> {
         match self {
             Self::Notarize(n) => (Some(OneTime::Notarize(n)), None),
             Self::Decision(d) => (Some(OneTime::Decision(d)), None),
@@ -148,7 +151,7 @@ impl<N, D, F> Certificate<N, D, F> {
     }
 
     /// Consumes this certificate into its optional one-time and fallback parts.
-    pub(super) fn into_parts(self) -> (Option<OneTime<N, D>>, Option<F>) {
+    pub(super) fn into_parts(self) -> CertificateParts<N, D, F> {
         match self {
             Self::Notarize(n) => (Some(OneTime::Notarize(n)), None),
             Self::Decision(d) => (Some(OneTime::Decision(d)), None),

@@ -1066,9 +1066,121 @@ fn shrink_replaces_fallback_strips_surplus_and_reports_invalid<S: Suite>(
     assert!(matches!(shrunk, Certificate::Notarize(_)));
     assert!(!verifier.is_shrinkable(subj1, &shrunk));
     assert!(verifier.verify_certificate(&mut rng, subj1, &shrunk, &Sequential));
-    let shrunk_light = prover.prove(shrunk).unwrap();
+    let shrunk_light = prover.prove(shrunk.clone()).unwrap();
     assert!(matches!(shrunk_light, Certificate::Notarize(_)));
     assert!(light.verify_certificate(&mut rng, subj1, &shrunk_light, &Sequential));
+
+    // Repeat shrinking on the Decision route (Nullify at view 1) with both
+    // verified and pending Decision votes, an ignored pending fallback vote,
+    // and invalid pending votes (wrong slot and corrupted signature).
+    let null1 = timeout(1);
+    let fb_null_votes: Vec<_> = schemes[..q]
+        .iter()
+        .map(|s| fallback_attestation(s, null1))
+        .collect();
+    let fb_null = verifier
+        .assemble(non_empty![@fb_null_votes], &Sequential)
+        .unwrap();
+    assert!(matches!(fb_null, Certificate::Fallback(_)));
+    assert!(verifier.is_shrinkable(null1, &fb_null));
+
+    let dec_votes: Vec<_> = schemes[..q]
+        .iter()
+        .map(|s| s.sign_after(null1, 0).unwrap())
+        .collect();
+    let (partial_dec, partial_dec_bad) = verifier.shrink(
+        &mut rng,
+        null1,
+        fb_null.clone(),
+        empty(),
+        once(&dec_votes[0]),
+        &Sequential,
+    );
+    assert!(partial_dec_bad.is_empty());
+    assert!(matches!(partial_dec, Certificate::HybridDecision(_, _)));
+    assert!(verifier.is_shrinkable(null1, &partial_dec));
+    assert!(verifier.verify_certificate(&mut rng, null1, &partial_dec, &Sequential));
+    let dec_wire = partial_dec.encode();
+    assert_eq!(dec_wire.len(), partial_dec.encode_size());
+    assert_eq!(
+        <Scheme<ed25519::PublicKey, S, ed25519::PrivateKey> as Verifier>::Certificate::decode_cfg(
+            dec_wire,
+            &verifier.certificate_codec_config(),
+        )
+        .unwrap(),
+        partial_dec
+    );
+
+    // Pending Decision votes finish shrinking to pure Decision while ignoring a
+    // pending fallback vote and reporting wrong-slot and corrupted pending signers.
+    let bad_slot_dec = schemes[q].sign_after(timeout(3), 0).unwrap();
+    let bad_sig_dec = schemes[q]
+        .sign_after(
+            Subject::Finalize {
+                proposal: &wrong_p1,
+            },
+            0,
+        )
+        .unwrap();
+    let Proof::Decision(mut forged_dec_vote) = dec_votes[0].signature.get().unwrap().clone() else {
+        panic!("vote must be Proof::Decision");
+    };
+    let mut forged_bytes = forged_dec_vote.encode_mut();
+    let last = forged_bytes.len() - 1;
+    forged_bytes[last] ^= 0x01;
+    forged_dec_vote = DecodeExt::decode(forged_bytes.freeze()).unwrap();
+    let bad_dec_signer = bad_slot_dec.signer;
+    let forged_dec_att = Attestation::<Scheme<ed25519::PublicKey, S, ed25519::PrivateKey>> {
+        signer: bad_dec_signer,
+        signature: Proof::Decision(forged_dec_vote).into(),
+    };
+    let mut pending_dec = dec_votes[1..].to_vec();
+    pending_dec.push(fallback_attestation(&schemes[q], null1));
+    pending_dec.push(bad_slot_dec);
+    pending_dec.push(bad_sig_dec);
+    pending_dec.push(forged_dec_att);
+    let (shrunk_dec, dec_invalid) = verifier.shrink(
+        &mut rng,
+        null1,
+        fb_null.clone(),
+        pending_dec,
+        once(&dec_votes[0]),
+        &Sequential,
+    );
+    assert_eq!(dec_invalid, vec![bad_dec_signer]);
+    assert!(matches!(shrunk_dec, Certificate::Decision(_)));
+    assert!(!verifier.is_shrinkable(null1, &shrunk_dec));
+    assert!(verifier.verify_certificate(&mut rng, null1, &shrunk_dec, &Sequential));
+    let shrunk_dec_light = prover.prove(shrunk_dec).unwrap();
+    assert!(matches!(shrunk_dec_light, Certificate::Decision(_)));
+    assert!(light.verify_certificate(&mut rng, null1, &shrunk_dec_light, &Sequential));
+
+    // Wrong-epoch subjects and mismatched certificate variants leave the
+    // certificate untouched.
+    let wrong_epoch = Subject::<Hash>::Nullify {
+        round: Round::new(EPOCH.next(), View::new(1)),
+    };
+    assert!(!verifier.is_shrinkable(wrong_epoch, &fb_null));
+    let (untouched_epoch, bad_epoch) = verifier.shrink(
+        &mut rng,
+        wrong_epoch,
+        fb_null,
+        empty(),
+        empty(),
+        &Sequential,
+    );
+    assert!(bad_epoch.is_empty());
+    assert!(matches!(untouched_epoch, Certificate::Fallback(_)));
+    let (untouched_mismatch, bad_mismatch) = verifier.shrink(
+        &mut rng,
+        null1,
+        shrunk.clone(),
+        empty(),
+        empty(),
+        &Sequential,
+    );
+    assert!(bad_mismatch.is_empty());
+    assert_eq!(untouched_mismatch, shrunk);
 
     // Past the 4-view capacity, a Fallback certificate with all n signers
     // shrinks to exact quorum q.
@@ -1202,7 +1314,8 @@ fn construction_rejects_unsound_committees_duplicates_and_bad_keys() {
         Error::DuplicateRegistration
     );
 
-    // Validator 0's trees cannot be opened with validator 1's fallback key.
+    // Validator 0's trees cannot be opened with validator 1's fallback key,
+    // whether mismatched on Notarize or on Decision.
     let mut iter = built.keys.into_iter();
     let k0 = iter.next().unwrap();
     let k1 = iter.next().unwrap();
@@ -1214,6 +1327,20 @@ fn construction_rejects_unsound_committees_duplicates_and_bad_keys() {
             good_map.clone(),
             Keys {
                 notarize: Some(nt0),
+                decision: None,
+                fallback: fb1.clone(),
+            },
+        )
+        .unwrap_err(),
+        Error::InvalidKeys
+    );
+    assert_eq!(
+        Scheme::<ed25519::PublicKey, TestWots, ed25519::PrivateKey>::signer(
+            NS,
+            EPOCH,
+            good_map.clone(),
+            Keys {
+                notarize: None,
                 decision: Some(qt0),
                 fallback: fb1.clone(),
             },
@@ -1223,19 +1350,21 @@ fn construction_rejects_unsound_committees_duplicates_and_bad_keys() {
     );
 
     // Verifiers and signers both reject duplicate roots in either one-time role.
-    type Reg = Registration<TestWots, ed25519::PublicKey>;
-    let dup_roles: [(&str, fn(&mut [(_, Reg)])); 2] = [
-        ("notarize", |m| m[1].1.notarize = m[0].1.notarize.clone()),
-        ("decision", |m| m[1].1.decision = m[0].1.decision.clone()),
-    ];
-    for (dup_kind, duplicate_root) in dup_roles {
+    enum Role {
+        Notarize,
+        Decision,
+    }
+    for (dup_kind, role) in [("notarize", Role::Notarize), ("decision", Role::Decision)] {
         let mut modified: Vec<_> = good_map
             .keys()
             .iter()
             .cloned()
             .zip(good_map.values().iter().cloned())
             .collect();
-        duplicate_root(&mut modified);
+        match role {
+            Role::Notarize => modified[1].1.notarize = modified[0].1.notarize.clone(),
+            Role::Decision => modified[1].1.decision = modified[0].1.decision.clone(),
+        }
         let dup_role_map = Map::try_from_iter(modified).unwrap();
         assert_eq!(
             Scheme::<ed25519::PublicKey, TestWots, ed25519::PrivateKey>::verifier(
@@ -1462,6 +1591,62 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
         AssemblyError::MalformedSignature(v0.signer)
     );
 
+    // Decision assembly rejects mixed slots, out-of-range slots, undecodable
+    // signatures, unknown signers, and sub-quorum inputs.
+    let p3 = proposal(3);
+    let f3 = Subject::Finalize { proposal: &p3 };
+    let d1_slot4 = schemes[1].sign_after(f3, 0).unwrap();
+    assert_eq!(
+        verifier
+            .assemble(non_empty![q0.clone(), d1_slot4, v2.clone()], &Sequential)
+            .unwrap_err(),
+        AssemblyError::RecoveryFailed
+    );
+    let Proof::Decision(mut oob_dec) = q0.signature.get().unwrap().clone() else {
+        panic!("vote must be Proof::Decision");
+    };
+    oob_dec.slot = u32::try_from(DecisionLayout::SLOTS).unwrap();
+    let oob_dec_att = Attestation::<Scheme<ed25519::PublicKey, TestWots, ed25519::PrivateKey>> {
+        signer: q0.signer,
+        signature: Proof::Decision(oob_dec).into(),
+    };
+    assert_eq!(
+        verifier
+            .assemble(non_empty![oob_dec_att], &Sequential)
+            .unwrap_err(),
+        AssemblyError::MalformedSignature(q0.signer)
+    );
+    let unknown_att = Attestation::<Scheme<ed25519::PublicKey, TestWots, ed25519::PrivateKey>> {
+        signer: Participant::new(4),
+        signature: v0.signature.clone(),
+    };
+    assert_eq!(
+        verifier
+            .assemble(non_empty![unknown_att], &Sequential)
+            .unwrap_err(),
+        AssemblyError::UnknownSigner(Participant::new(4))
+    );
+    let mut bad_proof_wire = v0.encode_mut();
+    let slot_offset = v0.signer.encode_size() + 1;
+    bad_proof_wire[slot_offset..slot_offset + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    let undecodable_att =
+        Attestation::<Scheme<ed25519::PublicKey, TestWots, ed25519::PrivateKey>>::decode(
+            bad_proof_wire.freeze(),
+        )
+        .unwrap();
+    assert_eq!(
+        verifier
+            .assemble(non_empty![undecodable_att], &Sequential)
+            .unwrap_err(),
+        AssemblyError::MalformedSignature(v0.signer)
+    );
+    assert_eq!(
+        verifier
+            .assemble(non_empty![v0.clone(), v1.clone()], &Sequential)
+            .unwrap_err(),
+        AssemblyError::InsufficientAttestations(3, 2)
+    );
+
     // Tampering with either the checkpoint's roster digest or the carried
     // roster under an unchanged checkpoint rejects light fallback proofs.
     let mut bad_cp = cp;
@@ -1539,6 +1724,22 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
     };
     let corrupted_quasi_light = prover.prove(corrupted_quasi.clone()).unwrap();
 
+    // Corrupt the fallback signature inside a hybrid certificate while keeping
+    // the one-time part valid.
+    let corrupted_fb_hybrid = match hybrid_notarize.clone() {
+        Certificate::HybridNotarize(n_cert, f_cert) => {
+            let mut sigs = f_cert.signatures().to_vec();
+            let mut wire = sigs[0].encode_mut();
+            let last = wire.len() - 1;
+            wire[last] ^= 0x01;
+            sigs[0] = DecodeExt::decode(wire.freeze()).unwrap();
+            let bad_fb = individual::Certificate::new(f_cert.signers().clone(), sigs);
+            Certificate::HybridNotarize(n_cert, bad_fb)
+        }
+        other => panic!("certificate must be HybridNotarize, got {other:?}"),
+    };
+    let corrupted_fb_hybrid_light = prover.prove(corrupted_fb_hybrid.clone()).unwrap();
+
     let full_results = verifier.verify_certificates(
         &mut rng,
         &[
@@ -1547,10 +1748,11 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
             (t2, &pure_quasi),
             (t2, &corrupted_quasi),
             (s1, &fb_hybrid),
+            (s1, &corrupted_fb_hybrid),
         ],
         &Sequential,
     );
-    assert_eq!(full_results, vec![true, false, true, false, true]);
+    assert_eq!(full_results, vec![true, false, true, false, true, false]);
     let light_results = light.verify_certificates(
         &mut rng,
         &[
@@ -1559,13 +1761,15 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
             (t2, &pure_quasi_light),
             (t2, &corrupted_quasi_light),
             (s1, &fb_hybrid_light),
+            (s1, &corrupted_fb_hybrid_light),
         ],
         &Sequential,
     );
-    assert_eq!(light_results, vec![true, false, true, false, true]);
+    assert_eq!(light_results, vec![true, false, true, false, true, false]);
 
     // A failed optimistic assembly returns results for every pending vote,
-    // including fallback votes.
+    // including fallback votes. An out-of-epoch subject marks every pending
+    // signer invalid.
     let bad_v0 = Attestation {
         signer: v0.signer,
         signature: schemes[0].sign_after(s2, 0).unwrap().signature,
@@ -1582,6 +1786,21 @@ fn negative_boundaries_pooled_batches_shrink_and_bounds() {
     assert_eq!(opt_err.invalid, vec![v0.signer]);
     assert_eq!(opt_err.verified.len(), 1);
     assert_eq!(opt_err.verified[0].signer, v3.signer);
+
+    let wrong_epoch = Subject::<Hash>::Nullify {
+        round: Round::new(EPOCH.next(), View::new(1)),
+    };
+    let epoch_err = verifier
+        .optimistic_assemble(
+            &mut rng,
+            wrong_epoch,
+            vec![v0.clone(), v3.clone()],
+            empty(),
+            &Sequential,
+        )
+        .unwrap_err();
+    assert!(epoch_err.verified.is_empty());
+    assert_eq!(epoch_err.invalid, vec![v0.signer, v3.signer]);
 
     // A pending one-time vote replaces one fallback vote in HybridNotarize(1, 2)
     // to form HybridNotarize(2, 1). Only 2 validators registered Notarize roots,
@@ -1838,6 +2057,16 @@ fn lazy_framing_slh_dsa_fallback_and_unknown_tag_rejection() {
     assert!(matches!(
         SlhProof::decode(bad),
         Err(CodecError::InvalidEnum(3))
+    ));
+
+    // Tag 5 is unknown to Certificate decoding.
+    let bad_cert = Bytes::from_static(&[5u8; 32]);
+    assert!(matches!(
+        <SlhScheme as Verifier>::Certificate::decode_cfg(
+            bad_cert,
+            &verifier.certificate_codec_config(),
+        ),
+        Err(CodecError::InvalidEnum(5))
     ));
 
     // A fallback vote also round-trips inside a Vote.
