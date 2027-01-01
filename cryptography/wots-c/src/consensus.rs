@@ -3126,7 +3126,7 @@ macro_rules! impl_certificate_wots_c {
             }
 
             /// Batch-verifies unmodified [Certificate]($crate::consensus::Certificate)s paired
-            /// with borrowed [CertificateProof]($crate::consensus::CertificateProof)s.
+            /// with borrowed proofs.
             pub fn verify_proofs<'a, D, I>(
                 &self,
                 certificates: I,
@@ -3138,7 +3138,7 @@ macro_rules! impl_certificate_wots_c {
                     Item = (
                         <Self as $crate::consensus::__private::commonware_cryptography::certificate::Verifier>::Subject<'a, D>,
                         &'a $crate::consensus::Certificate<V, E>,
-                        &'a $crate::consensus::CertificateProof<P, V, E>,
+                        &'a $crate::$($scope)::+::CertificateProof<P, V, E>,
                     ),
                 >,
             {
