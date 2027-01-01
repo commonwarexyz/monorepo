@@ -959,8 +959,7 @@ where
 
     /// Returns the configuration of a segment's value journal.
     ///
-    /// Values are stored uncompressed, so a value's frame size is its encoded length plus the
-    /// fixed checksum trailer.
+    /// Values are stored uncompressed, so [`glob::value_size`] gives a value's encoded length.
     fn value_config(&self, segment: u64) -> glob::Config<V::Cfg> {
         glob::Config {
             partition: self.partition(VALUES, segment),

@@ -24,8 +24,10 @@ use commonware_codec::{
     Buf, EncodeSize as _, Error as CodecError, FixedSize, Read, ReadExt as _, Write,
 };
 use commonware_cryptography::{Digest, Hasher};
-use commonware_cryptography_crc as crc32;
-use commonware_storage::{Context, journal::segmented::oversized::Record};
+use commonware_storage::{
+    Context,
+    journal::segmented::{glob, oversized::Record},
+};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     num::{NonZeroU64, NonZeroUsize},
@@ -59,8 +61,7 @@ impl Stream {
 
 /// An index row: the fixed-width header and the location of the complete block.
 ///
-/// Values are stored uncompressed, so a frame's size is the encoded block length plus the CRC32
-/// trailer.
+/// Values are stored uncompressed, so [`glob::value_size`] gives the encoded block length.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Row<D: Digest> {
     header: TransactionBlockHeader<D>,
@@ -75,10 +76,10 @@ impl<D: Digest> Read for Row<D> {
         let header = TransactionBlockHeader::read_fixed(buf)?;
         let offset = u64::read(buf)?;
         let size = u32::read(buf)?;
-        if (size as usize) < crc32::Digest::SIZE {
+        if glob::value_size(size).is_none() {
             return Err(CodecError::Invalid(
                 "consensus::multimmit::marshal::blocks::Row",
-                "frame is smaller than its checksum",
+                "frame is too small to hold a value",
             ));
         }
         Ok(Self {
@@ -141,7 +142,8 @@ pub(crate) struct Held<D: Digest> {
 impl<D: Digest> Held<D> {
     /// Returns the encoded length of the complete block.
     pub(crate) fn encoded_len(&self) -> u64 {
-        u64::from(self.size) - crc32::Digest::SIZE as u64
+        let size = glob::value_size(self.size).expect("a stored frame must hold a value");
+        u64::from(size)
     }
 
     /// Returns the location of the block's frame in its segment.
@@ -817,10 +819,13 @@ mod tests {
 
         impl<'a> Arbitrary<'a> for Row<Sha256Digest> {
             fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+                let smallest = (0..=u32::MAX)
+                    .find(|&size| glob::value_size(size).is_some())
+                    .expect("some frame must hold a value");
                 Ok(Self {
                     header: u.arbitrary()?,
                     offset: u.arbitrary()?,
-                    size: u.int_in_range(crc32::Digest::SIZE as u32..=u32::MAX)?,
+                    size: u.int_in_range(smallest..=u32::MAX)?,
                 })
             }
         }

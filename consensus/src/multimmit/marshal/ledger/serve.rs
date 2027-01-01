@@ -23,9 +23,8 @@ use crate::{
     },
 };
 use bytes::Bytes;
-use commonware_codec::{EncodeSize as _, FixedSize as _};
+use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{Digest, Hasher};
-use commonware_cryptography_crc as crc32;
 use commonware_resolver::Resolver;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
@@ -75,10 +74,6 @@ impl<E: Context, S: Scheme, D: Digest> Source<E, Part<S, D>> {
             .ok_or_else(|| failed(Cause::Safety("a stored L-QC part is not an L-QC")))
     }
 }
-
-/// Bytes a stored record carries beyond its wire encoding: its own part tag and checksum. A wire
-/// response carries a single tag for the whole list.
-const RECORD_OVERHEAD: u64 = (u8::SIZE + crc32::Digest::SIZE) as u64;
 
 impl<E, H, S, B, P, R, V, A> Ledger<E, H, S, B, P, R, V, A>
 where
@@ -189,7 +184,7 @@ where
             let Some(entry) = self.proofs.index().record(&cursor).copied() else {
                 break;
             };
-            let size = u64::from(entry.stored.location.1).saturating_sub(RECORD_OVERHEAD);
+            let size = entry.encoded_len();
             let prefix = 1 + (sources.len() + 1).encode_size() as u64;
             if bytes + size + prefix > budget {
                 if sources.is_empty() {

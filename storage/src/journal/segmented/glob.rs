@@ -58,6 +58,15 @@ use zstd::zstd_safe::compress_bound;
 /// Physical overhead appended to every frame: the CRC32 of the frame's data.
 pub(crate) const CHECKSUM_SIZE: usize = crc32::Digest::SIZE;
 
+/// Returns the encoded length of a value stored without compression in a frame of `frame_size`
+/// bytes, the size [Glob::append] returned.
+///
+/// Returns `None` if no frame is that small.
+#[commonware_macros::stability(ALPHA)]
+pub const fn value_size(frame_size: u32) -> Option<u32> {
+    frame_size.checked_sub(CHECKSUM_SIZE as u32)
+}
+
 /// Configuration for blob storage.
 #[derive(Clone)]
 pub struct Config<C> {
@@ -966,6 +975,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_value_size_bounds() {
+        assert_eq!(value_size(0), None);
+        assert_eq!(value_size(CHECKSUM_SIZE as u32 - 1), None);
+        assert_eq!(value_size(CHECKSUM_SIZE as u32), Some(0));
+    }
+
     #[test_traced]
     fn test_append_many_empty() {
         deterministic::Runner::default().start(|context| async move {
@@ -990,8 +1006,13 @@ mod tests {
                     .await
                     .unwrap();
                 let (glob, _) = glob.append_many(0, values.iter().collect()).await.unwrap();
-                let (glob, _, _) = glob.append(0, &values[0]).await.unwrap();
+                let (glob, _, size) = glob.append(0, &values[0]).await.unwrap();
                 drop(glob.sync(0).await.unwrap());
+
+                // The frame of an uncompressed value gives back the value's encoded length.
+                if compression.is_none() {
+                    assert_eq!(value_size(size), Some(64));
+                }
 
                 let mut expected = Vec::new();
                 for value in [values[0], values[1], values[0]] {

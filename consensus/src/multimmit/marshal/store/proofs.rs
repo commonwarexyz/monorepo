@@ -33,7 +33,10 @@ use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt as _, Write,
 };
 use commonware_cryptography::Digest;
-use commonware_storage::{Context, journal::segmented::oversized::Record};
+use commonware_storage::{
+    Context,
+    journal::segmented::{glob, oversized::Record},
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     num::{NonZeroU64, NonZeroUsize},
@@ -50,6 +53,9 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    /// Encoded size of a kind, which leads every stored part and index row.
+    const SIZE: usize = u8::SIZE;
+
     const fn from_u8(value: u8) -> Option<Self> {
         match value {
             0 => Some(Self::Lqc),
@@ -101,7 +107,7 @@ impl<D: Digest> Write for Row<D> {
 }
 
 impl<D: Digest> FixedSize for Row<D> {
-    const SIZE: usize = u8::SIZE + 2 * D::SIZE + u64::SIZE + u64::SIZE + u32::SIZE;
+    const SIZE: usize = Kind::SIZE + 2 * D::SIZE + u64::SIZE + u64::SIZE + u32::SIZE;
 }
 
 impl<D: Digest> Read for Row<D> {
@@ -233,11 +239,12 @@ impl<S: Scheme, D: Digest> Write for Part<S, D> {
 
 impl<S: Scheme, D: Digest> EncodeSize for Part<S, D> {
     fn encode_size(&self) -> usize {
-        1 + match self {
-            Self::Lqc(artifact) => inner(artifact).encode_size(),
-            Self::Record(record) => record.encode_size(),
-            Self::Cut(cut) => cut.encode_size(),
-        }
+        Kind::SIZE
+            + match self {
+                Self::Lqc(artifact) => inner(artifact).encode_size(),
+                Self::Record(record) => record.encode_size(),
+                Self::Cut(cut) => cut.encode_size(),
+            }
     }
 }
 
@@ -275,6 +282,15 @@ pub(crate) struct RecordEntry<D: Digest> {
     pub(crate) parent: D,
     /// Where it is stored.
     pub(crate) stored: Stored,
+}
+
+impl<D: Digest> RecordEntry<D> {
+    /// Returns the encoded length of the record alone, without the kind its part leads with.
+    pub(crate) fn encoded_len(&self) -> u64 {
+        let (_, frame_size) = self.stored.location;
+        let part = glob::value_size(frame_size).unwrap_or(0);
+        u64::from(part).saturating_sub(Kind::SIZE as u64)
+    }
 }
 
 /// A stored L-QC.
@@ -1231,6 +1247,7 @@ mod tests {
             assert_eq!(connected, chain.iter().map(|(c, _)| *c).collect::<Vec<_>>());
             let entry = *proofs.index().record(&chain[1].0).unwrap();
             assert!(proofs.durable(entry.stored));
+            assert_eq!(entry.encoded_len(), chain[1].1.encode_size() as u64);
             assert_eq!(
                 read(&mut proofs, entry.stored).await,
                 Part::Record(chain[1].1.clone())
