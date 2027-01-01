@@ -624,6 +624,10 @@ pub(super) struct WorkerThread {
     /// The current job's tag. It selects the deque this worker pushes to.
     tag: Cell<Tag>,
 
+    /// Local sequence numbers distinguish a job's own submissions from older siblings.
+    next_job: Cell<u64>,
+    current_job: Cell<u64>,
+
     /// A weak random number generator.
     rng: XorShift64Star,
 
@@ -652,6 +656,8 @@ impl From<ThreadBuilder> for WorkerThread {
             // Code that runs on a worker outside any job, such as a thread taken over with
             // `use_current_thread`, places its jobs on the whole pool.
             tag: Cell::new(Tag::Wide),
+            next_job: Cell::new(0),
+            current_job: Cell::new(0),
             rng: XorShift64Star::new(),
             registry: thread.registry,
         }
@@ -708,6 +714,10 @@ impl WorkerThread {
     #[inline]
     pub(super) const fn index(&self) -> usize {
         self.index
+    }
+
+    pub(super) const fn job(&self) -> (usize, u64) {
+        (self.index, self.current_job.get())
     }
 
     /// Our group.
@@ -813,17 +823,41 @@ impl WorkerThread {
             return popped_job;
         }
 
-        if skip_empty && self.stealer.is_empty() {
+        Self::take_oldest(&self.stealer, skip_empty)
+    }
+
+    fn take_oldest(queue: &Stealer<JobRef>, skip_empty: bool) -> Option<JobRef> {
+        if skip_empty && queue.is_empty() {
             return None;
         }
-
         loop {
-            match self.stealer.steal() {
+            match queue.steal() {
                 Steal::Success(job) => return Some(job),
                 Steal::Empty => return None,
                 Steal::Retry => {}
             }
         }
+    }
+
+    /// Producers can be below an entire batch of consumers waiting for them.
+    /// Take from the steal end when waiting for an older sibling. A job waiting
+    /// for its own child still pops the new work it just queued.
+    ///
+    /// ```text
+    /// oldest                       newest
+    /// P0 P1 P2 C0 C1 C2   pop C2 -> wait for P2
+    /// ^                                |
+    /// +----- run P0, P1, P2 <----------+
+    /// ```
+    fn take_oldest_job(&self) -> Option<JobRef> {
+        let queues = &self.registry.thread_infos[self.index];
+        let (own, other) = match self.tag.get() {
+            Tag::Local => (&queues.local, &queues.wide),
+            Tag::Wide => (&queues.wide, &queues.local),
+        };
+        Self::take_oldest(own, true)
+            .or_else(|| Self::take_oldest(other, true))
+            .or_else(|| Self::take_oldest(&self.stealer, true))
     }
 
     fn has_injected_job(&self) -> bool {
@@ -840,12 +874,21 @@ impl WorkerThread {
         let latch = latch.as_core_latch();
         if !latch.probe() {
             // SAFETY: the caller upholds `wait_until`'s contract.
-            Context::suspend(|| unsafe { self.wait_until_cold(latch) });
+            Context::suspend(|| unsafe { self.wait_until_cold(latch, false) });
+        }
+    }
+
+    /// The polling worker owns the wake latch throughout the wait.
+    pub(super) fn wait_for_future(&self, latch: &OnceLatch, oldest_first: bool) {
+        let latch = latch.as_core_latch();
+        if !latch.probe() {
+            // SAFETY: this is the polling worker and its waker keeps the latch alive.
+            Context::suspend(|| unsafe { self.wait_until_cold(latch, oldest_first) });
         }
     }
 
     #[cold]
-    unsafe fn wait_until_cold(&self, latch: &CoreLatch) {
+    unsafe fn wait_until_cold(&self, latch: &CoreLatch, oldest_first: bool) {
         // the code below should swallow all panics and hence never
         // unwind; but if something does wrong, we want to abort,
         // because otherwise other code in the scheduler may assume that the
@@ -857,7 +900,12 @@ impl WorkerThread {
         'outer: while !latch.probe() {
             // Check for local work *before* we start marking ourself idle,
             // especially to avoid modifying shared sleep state.
-            if let Some(job) = self.take_own_job(true) {
+            let job = if oldest_first {
+                self.take_oldest_job()
+            } else {
+                self.take_own_job(true)
+            };
+            if let Some(job) = job {
                 // SAFETY: a job taken from a deque executes once, on a worker of its pool.
                 unsafe { self.execute(job) };
                 continue;
@@ -944,8 +992,8 @@ impl WorkerThread {
     ///   it, and each of them is running a job or searching. The waiting ancestor meanwhile helps
     ///   with any job its own group may take, including the `Wide` jobs a stolen child pushes.
     ///
-    /// Native future waits use the same search. Their completion also depends on the future's
-    /// producer, and the producer can depend on work outside the job tree.
+    /// A future can depend on a producer outside the job tree. The wait for a sibling
+    /// tries older queued work before entering this search.
     fn find_work(&self, skip_empty: bool) -> Option<JobRef> {
         self.take_own_job(skip_empty)
             .or_else(|| self.steal_local(skip_empty))
@@ -965,11 +1013,17 @@ impl WorkerThread {
     /// Executes `job` under the tag its queue stamped it with.
     #[inline]
     pub(super) unsafe fn execute(&self, job: JobRef) {
+        // A nested job restores its caller's submission order when it finishes.
+        // Wrapping can only change which end of a deque a wait tries first.
+        let id = self.next_job.get().wrapping_add(1);
+        self.next_job.set(id);
+        let previous = self.current_job.replace(id);
         self.run_as(job.tag(), || {
             // SAFETY: the caller took the job from a queue of this worker's pool, so it executes
             // once.
             unsafe { job.execute() }
         });
+        self.current_job.set(previous);
     }
 
     /// Try to steal a single job from the Local deque of one of our group-mates and return it.

@@ -154,9 +154,26 @@ impl ThreadPool {
     /// Jobs run on the caller's stack, so blocking waits within them must allow nesting.
     pub(crate) fn block_on_worker<F: Future + ?Sized>(
         &self,
+        future: Pin<&mut F>,
+    ) -> Option<F::Output> {
+        self.block_on_spawn(future, None)
+    }
+
+    /// A scheduling hint for futures submitted and polled on the same worker.
+    pub(crate) fn current_job(&self) -> Option<(usize, u64)> {
+        self.registry.current_thread().map(|worker| worker.job())
+    }
+
+    /// Prefer older work only if the producer was queued on this worker by
+    /// an earlier job. A child submitted by the caller is at the new end.
+    pub(crate) fn block_on_spawn<F: Future + ?Sized>(
+        &self,
         mut future: Pin<&mut F>,
+        submitter: Option<(usize, u64)>,
     ) -> Option<F::Output> {
         let worker = self.registry.current_thread()?;
+        let (index, job) = worker.job();
+        let oldest_first = submitter.is_some_and(|(owner, parent)| owner == index && parent < job);
         loop {
             // A future may retain a waker after it is polled again or completes.
             // Each poll owns its latch so those wakers remain valid independently.
@@ -168,11 +185,7 @@ impl ThreadPool {
             let waker = Waker::from(Arc::clone(&wake));
             match future.as_mut().poll(&mut Context::from_waker(&waker)) {
                 Poll::Ready(result) => return Some(result),
-                Poll::Pending => {
-                    // SAFETY: this is the calling worker, and the local Arc keeps its
-                    // latch alive until the scheduler returns from the wait.
-                    unsafe { worker.wait_until(&wake.latch) };
-                }
+                Poll::Pending => worker.wait_for_future(&wake.latch, oldest_first),
             }
         }
     }
