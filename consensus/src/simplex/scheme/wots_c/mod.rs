@@ -22,6 +22,7 @@ use commonware_cryptography_wots_c::impl_certificate_wots_c;
 use commonware_utils::N3f1;
 
 impl_certificate_wots_c!(Subject<'a, D>, Namespace, N3f1);
+impl_certificate_wots_c!(aligned AlignedLightVerifier, Subject<'a, D>, Namespace, N3f1);
 
 #[cfg(feature = "mocks")]
 pub use mocks::fixture;
