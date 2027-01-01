@@ -44,6 +44,8 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         span: Span,
         /// The identifier of the block to get the information of.
         identifier: Identifier<<V::Block as Digestible>::Digest>,
+        /// An ancestry walk must distinguish a confirmed miss from an interrupted read.
+        walk: bool,
         /// A channel to send the retrieved `(height, digest)`.
         response: oneshot::Sender<Option<(Height, <V::Block as Digestible>::Digest)>>,
     },
@@ -103,6 +105,15 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         /// Whether to request the block from peers when it is missing locally.
         fetch: bool,
         /// A channel to send the retrieved block.
+        response: oneshot::Sender<V::Block>,
+    },
+    /// A request to wait for a finalized block at a height.
+    AwaitFinalized {
+        /// The span carried with this request.
+        span: Span,
+        /// The height of the finalized block.
+        height: Height,
+        /// A channel to send the finalized block.
         response: oneshot::Sender<V::Block>,
     },
     /// A request to retrieve the verified block previously persisted for `round`.
@@ -240,6 +251,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             | Self::GetFinalization { span, .. }
             | Self::GetVerified { span, .. }
             | Self::Acquire { span, .. }
+            | Self::AwaitFinalized { span, .. }
             | Self::Forward { span, .. }
             | Self::Proposed { span, .. }
             | Self::Prepared { span, .. }
@@ -272,6 +284,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             } => "get_anchor_and_successor",
             Self::Acquire { fetch: true, .. } => "acquire",
             Self::Acquire { fetch: false, .. } => "subscribe",
+            Self::AwaitFinalized { .. } => "await_finalized",
             Self::HintFinalized { .. } => "hint_finalized",
             Self::GetVerified { .. } => "get_verified",
             Self::Forward { .. } => "forward",
@@ -292,9 +305,10 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             // Best-effort reads may be discarded below a requested prune height.
             Self::GetInfo {
                 identifier: Identifier::Height(height),
+                walk,
                 ..
-            }
-            | Self::GetBlock {
+            } => !walk && Some(*height) < current,
+            Self::GetBlock {
                 identifier: Identifier::Height(height),
                 ..
             }
@@ -314,6 +328,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             // Callers take a missing floor or anchor reply to mean that marshal stopped
             Self::GetFloor { .. } | Self::GetAnchor { .. } => false,
             Self::Acquire { .. }
+            | Self::AwaitFinalized { .. }
             | Self::GetVerified { .. }
             | Self::Forward { .. }
             | Self::Prepared { .. }
@@ -334,7 +349,9 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             Self::GetFinalization { response, .. } => response.is_closed(),
             Self::GetFloor { response, .. } => response.is_closed(),
             Self::GetAnchor { response, .. } => response.is_closed(),
-            Self::Acquire { response, .. } => response.is_closed(),
+            Self::Acquire { response, .. } | Self::AwaitFinalized { response, .. } => {
+                response.is_closed()
+            }
             Self::HintFinalized { .. }
             | Self::Forward { .. }
             | Self::Proposed { .. }
@@ -693,6 +710,7 @@ pub struct Mailbox<S: Verifier, V: Variant, N: Array = <S as Roster>::Name> {
     sender: Sender<Message<S, V, N>>,
     reader: Sender<reader::Message<S, V>>,
     max_pending_acks: usize,
+    pub(in crate::simplex::marshal) max_repair: NonZeroUsize,
 }
 
 impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
@@ -701,11 +719,13 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         sender: Sender<Message<S, V, N>>,
         reader: Sender<reader::Message<S, V>>,
         max_pending_acks: NonZeroUsize,
+        max_repair: NonZeroUsize,
     ) -> Self {
         Self {
             sender,
             reader,
             max_pending_acks: max_pending_acks.get(),
+            max_repair,
         }
     }
 
@@ -747,7 +767,18 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         &self,
         identifier: impl Into<Identifier<<V::Block as Digestible>::Digest>>,
     ) -> Option<(Height, <V::Block as Digestible>::Digest)> {
-        let identifier = identifier.into();
+        self.lookup_info(identifier.into(), false)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// A walk may follow a parent only after a confirmed miss. A closed reply stops the walk.
+    pub(in crate::simplex::marshal) async fn lookup_info(
+        &self,
+        identifier: Identifier<<V::Block as Digestible>::Digest>,
+        walk: bool,
+    ) -> Result<Option<(Height, <V::Block as Digestible>::Digest)>, oneshot::error::RecvError> {
         let span = info_span!("marshal.mailbox.get_info");
         if let Identifier::Height(height) = identifier
             && let Some(info) = self
@@ -756,18 +787,18 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
                     height,
                     response,
                 })
-                .await
-                .ok()?
+                .await?
         {
-            return Some(info);
+            return Ok(Some(info));
         }
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::GetInfo {
             span,
             identifier,
+            walk,
             response,
         });
-        receiver.await.ok().flatten()
+        receiver.await
     }
 
     /// A best-effort attempt to retrieve a given block from local
@@ -951,6 +982,24 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
             span: info_span!("marshal.mailbox.subscribe", commitment = %commitment),
             commitment,
             fetch: false,
+            response,
+        });
+        receiver
+    }
+
+    /// Wait for the finalized block at `height` to become available locally.
+    ///
+    /// This does not initiate a network request. Drop the receiver to cancel the wait. The
+    /// receiver closes without delivery if marshal shuts down, if a floor update skips the
+    /// height, or if the height is at or below the processed height and not stored.
+    pub(in crate::simplex::marshal) fn finalized(
+        &self,
+        height: Height,
+    ) -> oneshot::Receiver<V::Block> {
+        let (response, receiver) = oneshot::channel();
+        let _ = self.sender.enqueue(Message::AwaitFinalized {
+            span: info_span!("marshal.mailbox.finalized", height = height.traced()),
+            height,
             response,
         });
         receiver
@@ -1246,6 +1295,7 @@ mod tests {
         (
             TestMessage::GetInfo {
                 span: Span::none(),
+                walk: false,
                 identifier: Identifier::Height(Height::new(height)),
                 response,
             },
@@ -1448,19 +1498,25 @@ mod tests {
         let mut overflow = pending();
         let first = PrivateKey::from_seed(1).public_key();
         let second = PrivateKey::from_seed(2).public_key();
-        for target in [first.clone(), first.clone(), second.clone()] {
-            <TestMessage as Policy>::handle(
-                &mut overflow,
-                TestMessage::HintFinalized {
-                    span: Span::none(),
-                    height: Height::new(10),
-                    targets: NonEmptyVec::new(target),
-                },
-            );
+        let (read, _rx) = get_info(10);
+        let hint = |target| TestMessage::HintFinalized {
+            span: Span::none(),
+            height: Height::new(10),
+            targets: NonEmptyVec::new(target),
+        };
+        for message in [
+            hint(first.clone()),
+            read,
+            hint(first.clone()),
+            hint(second.clone()),
+        ] {
+            <TestMessage as Policy>::handle(&mut overflow, message);
         }
-        assert_eq!(overflow.messages.len(), 1);
+
+        // Merging targets preserves the first hint's place ahead of the read.
         let drained = drain(&mut overflow);
-        assert_eq!(drained.len(), 1);
+        assert_eq!(drained.len(), 2);
+        assert!(matches!(&drained[1], TestMessage::GetInfo { .. }));
         let TestMessage::HintFinalized {
             height, targets, ..
         } = &drained[0]
@@ -1471,6 +1527,31 @@ mod tests {
         assert_eq!(targets.len().get(), 2);
         assert!(targets.contains(&first));
         assert!(targets.contains(&second));
+    }
+
+    #[test]
+    fn prune_removes_covered_hints_but_keeps_the_boundary_read() {
+        // Hints at the boundary are obsolete. Reads there are still useful.
+        let mut overflow = pending();
+        let (read, _rx) = get_info(10);
+        <TestMessage as Policy>::handle(&mut overflow, read);
+        for height in 9..=11 {
+            <TestMessage as Policy>::handle(
+                &mut overflow,
+                TestMessage::HintFinalized {
+                    span: Span::none(),
+                    height: Height::new(height),
+                    targets: NonEmptyVec::new(PrivateKey::from_seed(1).public_key()),
+                },
+            );
+        }
+
+        // The peer sets and their queue markers must disappear together.
+        <TestMessage as Policy>::handle(&mut overflow, prune(10));
+        assert_eq!(overflow.hints.len(), 1);
+        assert!(overflow.hints.contains_key(&Height::new(11)));
+        assert_eq!(overflow.messages.len(), 2);
+        assert!(has_get_info(&overflow, 10));
     }
 
     #[test]
@@ -1954,5 +2035,53 @@ mod tests {
             Err(TryRecvError::Empty)
         ));
         assert!(matches!(last_receiver.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    /// Overflowed finalized-body waits survive a coalesced prune, including one below the prune
+    /// height, and drain after it unanswered, so the actor decides whether to answer or drop them.
+    /// A wait whose caller canceled is dropped.
+    #[test]
+    fn finalized_body_waits_preserve_actor_prune_decisions() {
+        // Queue waits at and below the prune height, one of them canceled.
+        let mut overflow = pending();
+        let (older_response, mut older_receiver) = oneshot::channel();
+        let (closed_response, closed_receiver) = oneshot::channel();
+        let (current_response, mut current_receiver) = oneshot::channel();
+        for (height, response) in [
+            (4, older_response),
+            (5, closed_response),
+            (5, current_response),
+        ] {
+            <TestMessage as Policy>::handle(
+                &mut overflow,
+                TestMessage::AwaitFinalized {
+                    span: Span::none(),
+                    height: Height::new(height),
+                    response,
+                },
+            );
+        }
+        drop(closed_receiver);
+        <TestMessage as Policy>::handle(&mut overflow, prune(5));
+
+        // Both open waits stay unanswered and drain after the prune. The canceled one is gone.
+        assert!(matches!(
+            older_receiver.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            current_receiver.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        let drained = drain(&mut overflow);
+        assert_eq!(drained.len(), 3);
+        assert!(matches!(
+            drained[1],
+            TestMessage::AwaitFinalized { height, .. } if height == Height::new(4)
+        ));
+        assert!(matches!(
+            drained[2],
+            TestMessage::AwaitFinalized { height, .. } if height == Height::new(5)
+        ));
     }
 }
