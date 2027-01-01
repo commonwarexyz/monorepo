@@ -28,6 +28,8 @@ pub mod mode_liveness;
 pub mod network;
 pub mod progress;
 pub mod reach;
+#[cfg(any(feature = "mocks", test))]
+pub mod release;
 pub mod rollback;
 pub mod seed_gen;
 pub mod simplex;

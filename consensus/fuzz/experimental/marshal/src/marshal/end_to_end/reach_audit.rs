@@ -48,6 +48,7 @@ use super::{
     knobs::{self, Stack},
     modes::{self, Variant},
     multi_epoch::{self, MarshalMultiEpochInput},
+    release,
     ring::fuzz_marshal_standard_inline_disrupter_ring_compound,
     rollback,
     runner::{
@@ -363,6 +364,14 @@ const INLINE_COMPOUND_EXECUTE: &[&str] = &[
     modes::INLINE_COMPOUND,
 ];
 
+/// The decode-time labels of the release-restart target: the partition its
+/// network takes until GST, connected on the baseline.
+const RELEASE_DECODE: &[&str] = &[mode::PARTITION_CONNECTED, mode::PARTITION_STATIC];
+
+/// The runtime labels of the release-restart target: its safety checks, then
+/// its liveness check.
+const RELEASE_EXECUTE: &[&str] = &[oracle::SAFETY_MEASURED, oracle::LIVENESS_CHECKED];
+
 /// The runtime labels of the deferred and coding rollback targets: their
 /// safety checks, their two liveness phases with the check that no validator
 /// blocked another, and the answer of the honest applications to the handoff
@@ -672,7 +681,7 @@ fn decode_twins(data: &[u8]) {
 }
 
 /// Every target the marshal `reach_audit` tool knows.
-pub const TARGETS: [Target; 26] = [
+pub const TARGETS: [Target; 27] = [
     Target {
         profile: profile(
             "exp_marshal_e2e_standard_deferred_cert_mock_disrupter",
@@ -1084,6 +1093,27 @@ pub const TARGETS: [Target; 26] = [
         execute: |data| {
             if let Some(input) = decode_input(data) {
                 fuzz_marshal_standard_scenarios::<SimplexCertificateMock>(input);
+            }
+        },
+    },
+    Target {
+        // The input is unframed: the network faults until GST, then the
+        // runtime tape.
+        profile: RequiredProfile {
+            target: "exp_marshal_e2e_standard_deferred_ed25519_release_restart",
+            prefix_len: None,
+            decode_required: RELEASE_DECODE,
+            execute_required: RELEASE_EXECUTE,
+            min_liveness_checked_pct: Some(90),
+        },
+        decode: |data| {
+            if let Some(input) = decode_input(data) {
+                commonware_consensus_fuzz_core::release::record_modes(&input);
+            }
+        },
+        execute: |data| {
+            if let Some(input) = decode_input(data) {
+                release::fuzz(input);
             }
         },
     },
@@ -1894,13 +1924,17 @@ mod tests {
     /// 8 on the multi-epoch one, 3 on the scenario one) and the 16-byte
     /// fault-plan slot of a compound, crash, clog, slow-link or multi-epoch
     /// target. A 1-byte input is short on every framed target, and the short
-    /// share counts it. The input of a gray-failure or rollback target is
-    /// unframed: it has no prefix, and no input is short.
+    /// share counts it. The input of a gray-failure, rollback or
+    /// release-restart target is unframed: it has no prefix, and no input
+    /// is short.
     #[test]
     fn a_one_byte_input_is_short_on_every_target() {
         for target in &TARGETS {
             let name = target.profile.target;
-            if name.ends_with("_rollback") || name.ends_with("_gray_failure") {
+            if name.ends_with("_rollback")
+                || name.ends_with("_gray_failure")
+                || name.ends_with("_release_restart")
+            {
                 assert_eq!(target.profile.prefix_len, None, "{name}");
                 let report = decode_report(target, &[vec![0u8]]);
                 assert_eq!(
@@ -1949,7 +1983,8 @@ mod tests {
     /// input. The byte of a rollback input draws one forwarding policy, which
     /// [`rollback::decode`] reads; that of a gray-failure input draws one
     /// forwarding policy, a term, a lookahead and one handoff, which
-    /// [`gray::decode`] reads. The engines of
+    /// [`gray::decode`] reads. A release-restart input takes one partition
+    /// until GST, so it misses the other. The engines of
     /// the BLS12-381 VRF target run the disrupter byte at single-view terms,
     /// no lookahead and `Wait`, so it misses the small scope and the knob
     /// labels its plan does not reach.
@@ -1958,6 +1993,28 @@ mod tests {
         let data = [0u8];
         for target in &TARGETS {
             let name = target.profile.target;
+            if name.ends_with("_release_restart") {
+                let input = decode_input(&data).expect("every input decodes");
+                let drawn = match commonware_consensus_fuzz_core::release::partition_of(&input) {
+                    commonware_consensus_fuzz_core::utils::Partition::Connected => {
+                        mode::PARTITION_CONNECTED
+                    }
+                    _ => mode::PARTITION_STATIC,
+                };
+                let missing: Vec<&str> = RELEASE_DECODE
+                    .iter()
+                    .copied()
+                    .filter(|label| *label != drawn)
+                    .collect();
+                assert_eq!(missing.len(), 1, "{name}");
+                let report = decode_report(target, &[data.to_vec()]);
+                assert_eq!(
+                    report.check_gate(target.profile.decode_required),
+                    Err(missing),
+                    "{name}"
+                );
+                continue;
+            }
             if name.ends_with("_rollback") || name.ends_with("_gray_failure") {
                 let rollback = name.ends_with("_rollback");
                 let (input, plan) = if rollback {

@@ -69,6 +69,7 @@ pub mod multi_epoch;
 pub mod poison_tape;
 pub(crate) mod processed_tap;
 pub mod reach_audit;
+pub mod release;
 mod ring;
 pub mod rollback;
 mod runner;

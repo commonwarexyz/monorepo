@@ -151,7 +151,7 @@ The fault-wrapped targets take a framed wrapper and run its `into_inner()`: `Fra
 | `scenario_standard_{deferred,inline}` | `MarshalScenarioPrefixInput`: `(MarshalScenarioPrefixExt,)` | 5 |
 | `standard_deferred_scenarios` | `NotarizationBlockSplitScenarioInput` | 3 and the actions |
 
-A ring input decodes its basic input from the same bytes as the basic target and keeps the whole input, at most `MAX_RAW_BYTES` bytes, as its ring stream, which it reads from byte 0. The gray-failure, rollback, poison-tape, actor-store and ancestry-stream targets keep their own decoders; a poison-tape input decodes its base configuration as `MarshalDisrupterInput` does.
+A ring input decodes its basic input from the same bytes as the basic target and keeps the whole input, at most `MAX_RAW_BYTES` bytes, as its ring stream, which it reads from byte 0. The gray-failure, rollback, poison-tape, release-restart, actor-store and ancestry-stream targets keep their own decoders; a poison-tape input decodes its base configuration as `MarshalDisrupterInput` does, and the release-restart input is the one the Simplex release-restart target decodes (`core/src/release.rs`, `FuzzInput`).
 
 ## 5. Degraded victim
 

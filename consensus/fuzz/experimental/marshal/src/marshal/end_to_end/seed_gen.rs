@@ -45,7 +45,7 @@ use super::{
         self, MAX_BOUNDARIES, MAX_EPOCH_LENGTH, MIN_EPOCH_LENGTH, MarshalMultiEpochExt,
         MarshalMultiEpochInput,
     },
-    poison_tape, reach_audit, rollback,
+    poison_tape, reach_audit, release, rollback,
     scenario::{
         DropRule, MAX_ACTIONS, MAX_ADVANCE_MILLIS, MAX_LATENCY_MILLIS, PreGstAction, Role,
         ScenarioTemplate,
@@ -74,6 +74,7 @@ use commonware_consensus_fuzz_core::{
         self, AxisValue, decode_input,
         labels::{fault, mode},
     },
+    release::{SEED_AXES as RELEASE_AXES, seed_summary as release_summary},
     rollback::RollbackInput,
     seed_gen::{
         CONSTRUCTED_MAX_BYTES, MAX_SEED_BYTES, MIN_SEED_BYTES, SeedRng, SeedSummary, SeedTarget,
@@ -1390,7 +1391,7 @@ fn twins_seeds(name: &str, count: usize) -> Vec<Vec<u8>> {
 }
 
 /// Every marshal fuzz target.
-pub const TARGETS: [SeedTarget; 47] = [
+pub const TARGETS: [SeedTarget; 48] = [
     guided(
         "exp_marshal_actor_standard_store_cert_mock",
         "Store",
@@ -2299,6 +2300,22 @@ pub const TARGETS: [SeedTarget; 47] = [
                 fuzz_marshal_scenario_prefix_inline::<SimplexCertificateMock>,
             )
         },
+    ),
+    guided(
+        "exp_marshal_e2e_standard_deferred_ed25519_release_restart",
+        "ReleaseRestart",
+        RELEASE_AXES,
+        |count| {
+            select(
+                "exp_marshal_e2e_standard_deferred_ed25519_release_restart",
+                count,
+                GUIDED_LENGTHS,
+                RELEASE_AXES,
+                release_summary,
+            )
+        },
+        |data| found(release_summary(data)),
+        |data| run(data, release::fuzz),
     ),
 ];
 

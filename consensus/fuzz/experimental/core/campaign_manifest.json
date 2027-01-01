@@ -41,7 +41,8 @@
     "exp_marshal_e2e_standard_deferred_cert_mock_gray_failure",
     "exp_marshal_e2e_coding_cert_mock_gray_failure",
     "exp_marshal_e2e_coding_app_cert_mock_twins",
-    "exp_marshal_e2e_standard_deferred_cert_mock_scenarios"
+    "exp_marshal_e2e_standard_deferred_cert_mock_scenarios",
+    "exp_marshal_e2e_standard_deferred_ed25519_release_restart"
   ],
   "targets": [
     {"suite": "simplex", "target": "exp_simplex_cert_mock_attributable_n7_audit", "corpus_dir": "exp_simplex_cert_mock_attributable_n7_audit", "joint": true},
@@ -84,7 +85,8 @@
     {"suite": "marshal", "target": "exp_marshal_e2e_standard_deferred_cert_mock_gray_failure", "corpus_dir": "exp_marshal_e2e_standard_deferred_cert_mock_gray_failure"},
     {"suite": "marshal", "target": "exp_marshal_e2e_coding_cert_mock_gray_failure", "corpus_dir": "exp_marshal_e2e_coding_cert_mock_gray_failure"},
     {"suite": "marshal", "target": "exp_marshal_e2e_coding_app_cert_mock_twins", "corpus_dir": "exp_marshal_e2e_coding_app_cert_mock_twins"},
-    {"suite": "marshal", "target": "exp_marshal_e2e_standard_deferred_cert_mock_scenarios", "corpus_dir": "exp_marshal_e2e_standard_deferred_cert_mock_scenarios"}
+    {"suite": "marshal", "target": "exp_marshal_e2e_standard_deferred_cert_mock_scenarios", "corpus_dir": "exp_marshal_e2e_standard_deferred_cert_mock_scenarios"},
+    {"suite": "marshal", "target": "exp_marshal_e2e_standard_deferred_ed25519_release_restart", "corpus_dir": "exp_marshal_e2e_standard_deferred_ed25519_release_restart"}
   ],
   "unaudited_targets": [
     "exp_simplex_bls12381_vrf_twins_mutator",
