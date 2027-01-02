@@ -51,6 +51,9 @@ use commonware_cryptography::{
     transcript::{Hasher, Transcript, Version},
 };
 use commonware_cryptography_ml_kem::MlKem768;
+use commonware_cryptography_wots_c::{
+    ChainSigner, ChainedSignature, Label, Variant, WotsCBlake3W16,
+};
 use commonware_math::algebra::Random as _;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock, Error as RuntimeError, IoBufs, Sink, Stream};
@@ -58,15 +61,18 @@ use commonware_stream::{
     Entry as _, SakeCups, SakeSips, Upgrader, cups,
     sake::{Identity, KeyedVersion, Sake},
 };
+use commonware_stream_wots_c::Chains;
 use commonware_utils::{TestRng, sync::Mutex};
 use rand_core::{CryptoRng, Rng as _, TryCryptoRng, TryRng};
 use std::{
     any::type_name,
-    collections::VecDeque,
+    cell::RefCell,
+    collections::{BTreeMap, VecDeque},
     convert::Infallible,
     fmt::Debug,
     future::{self, Future, poll_fn},
     hint::black_box,
+    iter,
     marker::PhantomData,
     mem,
     pin::Pin,
@@ -79,7 +85,7 @@ use zeroize::optimization_barrier;
 const NAMESPACE: &[u8] = b"wiping";
 
 /// Moves a value to another heap block and returns it.
-fn relocate<T>(value: T) -> T {
+pub fn relocate<T>(value: T) -> T {
     let mut values = Vec::with_capacity(1);
     values.push(value);
     values.reserve_exact(1);
@@ -92,22 +98,43 @@ fn memory<P: PublicKey>(key: P) -> Vec<Vec<u8>> {
     freed(|| drop(black_box(Box::new(key))))
 }
 
-/// Returns the stack below a function that decodes a public key. The working values of the decoder
-/// follow from the encoding alone.
-fn decoding<P: PublicKey>(encoded: &[u8]) -> Vec<u8> {
-    /// Size of a frame that keeps the values out of the reach of [read].
-    const FRAME: usize = 1 << 13;
+/// Runs a function on a cleared stack and returns what it leaves in the first `depth` bytes of it.
+///
+/// `run` has a frame of its own. In the frame of its caller, its values could be above the padding.
+///
+/// ```text
+///     call      | padding of 8 KiB |
+///     enter                        | frames of `run` ...     |
+///                                  ^ end       end - depth ^
+/// ```
+pub fn below(depth: usize, run: impl FnOnce()) -> Vec<u8> {
+    /// Keeps the values out of the reach of [read].
+    const PADDING: usize = 1 << 13;
 
     #[inline(never)]
-    fn decode<P: PublicKey>(encoded: &[u8]) -> usize {
-        let frame = black_box([0u8; FRAME]);
-        black_box(P::decode(Copying(encoded)).unwrap());
-        (&raw const frame).addr()
+    fn call(run: impl FnOnce()) -> usize {
+        let padding = black_box([0u8; PADDING]);
+        enter(run);
+        (&raw const *black_box(&padding)).addr()
     }
 
     clear_stack();
-    let end = decode::<P>(encoded);
-    read(end - FRAME, FRAME).unwrap()
+    let end = call(run);
+    read(end - depth, depth).unwrap()
+}
+
+/// Runs a part of a case in a frame of its own.
+#[inline(never)]
+fn enter<T>(run: impl FnOnce() -> T) -> T {
+    run()
+}
+
+/// Returns the stack below a function that decodes a public key. The working values of the decoder
+/// follow from the encoding alone.
+fn decoding<P: PublicKey>(encoded: &[u8]) -> Vec<u8> {
+    below(1 << 13, || {
+        black_box(P::decode(Copying(encoded)).unwrap());
+    })
 }
 
 /// Time and randomness of one side. Like the context of a runtime, it holds a pointer to its
@@ -405,6 +432,12 @@ trait Setup: 'static {
         }
     }
 
+    /// Returns public values of the two sides that no frame holds. `computed` says what their keys
+    /// did.
+    fn held(_contexts: [Local; 2], _computed: Computed) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
     /// Returns two nodes with these identities.
     fn nodes(dialer: ed25519::PrivateKey, listener: ed25519::PrivateKey) -> Nodes<Self::Upgrader>;
 }
@@ -485,7 +518,8 @@ impl<const LEAK: bool> Numbered<LEAK> {
     fn signature(key: &Digest, number: u64, namespace: &[u8], parts: &[&[u8]]) -> Digest {
         let length = (namespace.len() as u64).to_be_bytes();
         let message = parts.concat();
-        let signature = Sha3_256::hash(&[key, &number.to_be_bytes(), &length, namespace, &message]);
+        let signature =
+            openly(|| Sha3_256::hash(&[key, &number.to_be_bytes(), &length, namespace, &message]));
         clear_stack();
         signature
     }
@@ -534,27 +568,168 @@ impl<const LEAK: bool> Keys for Numbered<LEAK> {
     }
 }
 
-/// Peers that exchange signing keys and no shared secret.
-struct Signed<const LEAK: bool>;
+/// Record keys with public values that no frame holds.
+trait Held: Keys {
+    /// Returns these values for the two signers that [Keys::generate] makes of the contexts.
+    fn held(_contexts: [Local; 2], computed: Computed) -> Vec<Vec<u8>> {
+        computed.left
+    }
+}
 
-impl<const LEAK: bool> Setup for Signed<LEAK> {
+impl<const LEAK: bool> Held for Numbered<LEAK> {}
+
+/// What the keys of a connection did until it stopped.
+#[derive(Default)]
+struct Computed {
+    /// The label of each signer, and the position of the last key that it generated.
+    signers: BTreeMap<Label, u64>,
+    /// What [openly] found on the stack.
+    left: Vec<Vec<u8>>,
+}
+
+thread_local! {
+    /// Set while a list of public values is made. The runs of a case are on another thread, where
+    /// nothing is noted.
+    static COMPUTED: RefCell<Option<Computed>> = const { RefCell::new(None) };
+}
+
+/// Runs a connection for its list of public values.
+fn watch<T>(run: impl FnOnce() -> T) -> (T, Computed) {
+    COMPUTED.set(Some(Computed::default()));
+    let value = run();
+    (value, COMPUTED.take().unwrap())
+}
+
+/// Changes what a list of public values gets to see.
+fn computed(change: impl FnOnce(&mut Computed)) {
+    COMPUTED.with_borrow_mut(|computed| computed.as_mut().map(change));
+}
+
+/// Runs a computation that anyone can do, and tells [watch] what it leaves on the stack.
+///
+/// `run` must read public values only. All that it leaves becomes public, so a computation on a secret
+/// would excuse its working values.
+fn openly<T>(run: impl Fn() -> T) -> T {
+    computed(|computed| {
+        let left = below(1 << 15, || {
+            black_box(run());
+        });
+        computed.left.push(left);
+    });
+    run()
+}
+
+/// [Chains] that tells [watch] which keys a signer reached, and what a verifier left on the stack.
+///
+/// A verifier computes the nodes at the end of each chain. Anyone can do that with a signature, so
+/// they are public, but no function returns them.
+struct Chained<V>(PhantomData<V>);
+
+impl<V: Variant> Chained<V> {
+    fn generated(signer: &ChainSigner<V>, last: u64) {
+        computed(|computed| {
+            computed.signers.insert(signer.label(), last);
+        });
+    }
+}
+
+impl<V: Variant> Keys for Chained<V> {
+    const DOMAIN: &'static [u8] = Chains::<V>::DOMAIN;
+    const PARAMETERS: &'static [u8] = Chains::<V>::PARAMETERS;
+    type Signer = ChainSigner<V>;
+    type Verifier = <Chains<V> as Keys>::Verifier;
+    type Key = <Chains<V> as Keys>::Key;
+    type Signature = ChainedSignature<V>;
+
+    fn generate(rng: impl CryptoRng) -> (Self::Signer, Self::Key) {
+        let (signer, key) = Chains::<V>::generate(rng);
+        Self::generated(&signer, 1);
+        (signer, key)
+    }
+
+    fn verifier(key: Self::Key) -> Self::Verifier {
+        Chains::<V>::verifier(key)
+    }
+
+    fn sign(
+        signer: Self::Signer,
+        namespace: &[u8],
+        parts: &[&[u8]],
+    ) -> Option<(Self::Signer, Self::Signature)> {
+        let (signer, signature) = Chains::<V>::sign(signer, namespace, parts)?;
+        Self::generated(&signer, signer.counter());
+        Some((signer, signature))
+    }
+
+    fn prepare(signer: &mut Self::Signer) {
+        Chains::<V>::prepare(signer);
+        Self::generated(signer, signer.counter() + 1);
+    }
+
+    fn verify(
+        verifier: Self::Verifier,
+        namespace: &[u8],
+        message: &[u8],
+        signature: &Self::Signature,
+    ) -> Option<Self::Verifier> {
+        openly(|| Chains::<V>::verify(verifier.clone(), namespace, message, signature))
+    }
+}
+
+/// Returns the label of the chain that a context gives, and its public keys in order.
+fn chain<V: Variant>(context: Local) -> (Label, impl Iterator<Item = Vec<u8>>) {
+    let (mut signer, key) = Chains::<V>::generate(context);
+    let label = signer.label();
+    let next = iter::repeat_with(move || {
+        let signature = signer.sign_deferred(NAMESPACE, b"").unwrap();
+        signature.next_public_key().encode().to_vec()
+    });
+    (label, iter::once(key.encode().to_vec()).chain(next))
+}
+
+/// A chain signer holds the public keys that it generated and did not use.
+///
+/// ```text
+///     generate     0 1
+///     sign         0 1       the signature holds key 1
+///     prepare      0 1 2     only the signer holds key 2
+/// ```
+impl<V: Variant> Held for Chained<V> {
+    fn held(contexts: [Local; 2], computed: Computed) -> Vec<Vec<u8>> {
+        let mut held = computed.left;
+        for context in contexts {
+            let (label, keys) = chain::<V>(context);
+            if let Some(&last) = computed.signers.get(&label) {
+                held.extend(keys.take(last as usize + 1));
+            }
+        }
+        held
+    }
+}
+
+/// Peers that exchange signing keys and no shared secret.
+struct Signed<K>(PhantomData<K>);
+
+impl<K: Held> Setup for Signed<K> {
     type Hasher = Blake3;
-    type Upgrader = SakeSips<ed25519::PublicKey, ChaCha20Poly1305, Numbered<LEAK>>;
+    type Upgrader = SakeSips<ed25519::PublicKey, ChaCha20Poly1305, K>;
     const VERSION: handshake::Version = handshake::Version::V2(1);
     const TAG: usize = 0;
 
     fn bind(transcript: Transcript<Blake3>) -> Transcript<Blake3> {
         let mut transcript = transcript.fork(b"_COMMONWARE_CRYPTOGRAPHY_SAKE_AUTHENTICATION");
+        transcript.commit(K::DOMAIN).commit(K::PARAMETERS);
         transcript
-            .commit(Numbered::<LEAK>::DOMAIN)
-            .commit(Numbered::<LEAK>::PARAMETERS);
-        transcript
+    }
+
+    fn held(contexts: [Local; 2], computed: Computed) -> Vec<Vec<u8>> {
+        K::held(contexts, computed)
     }
 
     fn nodes(dialer: ed25519::PrivateKey, listener: ed25519::PrivateKey) -> Nodes<Self::Upgrader> {
         let [caller, name] = [&dialer, &listener].map(Signer::public_key);
         let [dialer, listener] = [dialer, listener].map(|key| {
-            let exchange = Authentication::<Numbered<LEAK>>::default();
+            let exchange = Authentication::<K>::default();
             let identity = Identity::new(key.public_key()).with::<Blake3>(key, exchange);
             Self::Upgrader::new(sake(identity))
         });
@@ -591,7 +766,7 @@ async fn exchange(
 
 /// Overwrites the stack below the caller.
 #[inline(never)]
-fn clear_stack() {
+pub fn clear_stack() {
     let below = black_box([0u8; 1 << 20]);
     optimization_barrier(&below);
 }
@@ -606,18 +781,13 @@ fn clear_stack() {
 ///     call           | padding of 1 KiB |
 ///     enter                             | frames of `run` ...
 /// ```
-fn on_clear_stack<T>(run: impl FnOnce() -> T) -> T {
+pub fn on_clear_stack<T>(run: impl FnOnce() -> T) -> T {
     #[inline(never)]
     fn call<T>(run: impl FnOnce() -> T) -> T {
         let padding = black_box([0u8; 1 << 10]);
         let value = enter(run);
         black_box(&padding);
         value
-    }
-
-    #[inline(never)]
-    fn enter<T>(run: impl FnOnce() -> T) -> T {
-        run()
     }
 
     clear_stack();
@@ -809,13 +979,23 @@ fn statements<S: Setup>(
     statements
 }
 
+/// Returns the stack below the check of an identity. Its working values follow from the key, the
+/// statement and the signature.
+fn verifying(key: &ed25519::PublicKey, statement: &[u8], signature: &[u8]) -> Option<Vec<u8>> {
+    let signature = ed25519::Signature::decode(Copying(signature)).ok()?;
+    Some(below(1 << 12, || {
+        black_box(Verifier::verify(key, b"", statement, &signature));
+    }))
+}
+
 /// Returns what a connection makes public until it stops after `limit` polls: the public keys, the
 /// frames that a side sent by then, and what follows from them.
 fn public<S: Setup>(seed: Seed, fault: Fault, limit: usize) -> Vec<Vec<u8>> {
     let seed = number(seed);
     let mut public = Vec::new();
     let keys = draw(seed).0.map(|key| key.public_key());
-    let [dialed, listened] = connect::<S>(seed, fault, limit).traces.map(|side| {
+    let (outcome, computed) = watch(|| connect::<S>(seed, fault, limit));
+    let [dialed, listened] = outcome.traces.map(|side| {
         let forms = side
             .frames
             .into_iter()
@@ -829,10 +1009,17 @@ fn public<S: Setup>(seed: Seed, fault: Fault, limit: usize) -> Vec<Vec<u8>> {
             .flatten()
             .map(|frame| Some(&frame[..]));
         for syn_ack in replies.chain([None]) {
-            public.extend(statements::<S>(&keys, syn, syn_ack));
+            let statements = statements::<S>(&keys, syn, syn_ack);
+            let signatures = [split(syn, 0)[2]].into_iter();
+            let signatures = signatures.chain(syn_ack.map(|frame| split(frame, S::TAG)[2]));
+            for ((key, statement), signature) in keys.iter().zip(&statements).zip(signatures) {
+                public.extend(verifying(key, statement, signature));
+            }
+            public.extend(statements);
         }
     }
     public.extend([dialed, listened].concat().concat());
+    public.extend(S::held(draw(seed).1, computed));
     for key in keys {
         let mut hash = Transcript::<S::Hasher>::new(b"_COMMONWARE_STREAM_SAKE_KEY", Version::V1);
         public.push(hash.commit(key.as_ref()).summarize().to_vec());
@@ -859,12 +1046,22 @@ fn dependent(
     public: impl Fn(Seed) -> Vec<Vec<u8>>,
     run: impl Fn(Seed) + Sync,
 ) -> Vec<Residue> {
+    dependent_within([ADDRESSES, HALVES], case, public, run)
+}
+
+/// Works like [dependent] with other bounds.
+pub fn dependent_within(
+    [most_addresses, most_halves]: [usize; 2],
+    case: impl Debug,
+    public: impl Fn(Seed) -> Vec<Vec<u8>>,
+    run: impl Fn(Seed) + Sync,
+) -> Vec<Residue> {
     let noisy = residue_in_noise(public, run).unwrap_or_else(|error| panic!("{case:?}: {error:?}"));
     let words = noisy.skipped.iter();
     let addresses = words.filter(|word| word.kind == Kind::Address).count();
     let halves = noisy.skipped.len() - addresses;
     assert!(
-        addresses <= ADDRESSES && halves <= HALVES,
+        addresses <= most_addresses && halves <= most_halves,
         "{case:?}: skipped {addresses} words with addresses and {halves} others: {:#?}",
         noisy.skipped
     );
@@ -955,7 +1152,8 @@ fn ml_kem_connections() {
 /// says nothing about a signer that keeps its secret inline.
 #[test]
 fn signed_connections() {
-    connections::<Signed<false>>();
+    connections::<Signed<Numbered<false>>>();
+    connections::<Signed<Chained<WotsCBlake3W16>>>();
 }
 
 /// A copy of the signer's secret in each signature. The dialer signs its proof and a record, and
@@ -964,9 +1162,9 @@ fn signed_connections() {
 fn check_finds_a_leaking_signer() {
     let found = dependent(
         "leaking signer",
-        |seed| public::<Signed<true>>(seed, HONEST, ALL),
+        |seed| public::<Signed<Numbered<true>>>(seed, HONEST, ALL),
         |seed| {
-            connect::<Signed<true>>(number(seed), HONEST, ALL);
+            connect::<Signed<Numbered<true>>>(number(seed), HONEST, ALL);
         },
     );
     let copies = [(); 3].map(|()| Residue {
@@ -974,6 +1172,37 @@ fn check_finds_a_leaking_signer() {
         bytes: 32,
     });
     assert_eq!(found, copies);
+}
+
+/// A key that a signer did not generate yet is not public.
+#[test]
+fn check_finds_a_key_that_was_not_generated() {
+    type Peers = Signed<Chained<WotsCBlake3W16>>;
+    let next: Vec<_> = (0..SECRETS as u64)
+        .map(|index| {
+            let seed = number(TestRng::new(index));
+            let (_, computed) = watch(|| connect::<Peers>(seed, HONEST, ALL));
+            let [dialer, _] = draw(seed).1;
+            let (label, mut keys) = chain::<WotsCBlake3W16>(dialer);
+            let last = computed.signers[&label];
+            (seed, keys.nth(last as usize + 1).unwrap())
+        })
+        .collect();
+    let found = dependent(
+        "next key",
+        |seed| public::<Peers>(seed, HONEST, ALL),
+        |seed| {
+            let seed = number(seed);
+            connect::<Peers>(seed, HONEST, ALL);
+            let (_, key) = next.iter().find(|(other, _)| *other == seed).unwrap();
+            black_box(key.clone());
+        },
+    );
+    let key = Residue {
+        size: 16,
+        bytes: 16,
+    };
+    assert_eq!(found, [key]);
 }
 
 /// The dialer has not made its Ack when both sides are dropped, so a copy of the tag in it is not

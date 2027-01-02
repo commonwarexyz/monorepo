@@ -1,8 +1,10 @@
 //! Hashes secrets with every secret hasher, and runs every operation of a transcript.
 //!
-//! The buffers that a snapshot is computed in live on the stack, where these cases do not see them.
+//! The buffers that a snapshot is computed in live on the stack. Only the case for extendable
+//! output reads it.
 
 use crate::{
+    handshake::below,
     owners::{assert_clean, case},
     recorder::freed,
     residue::{Seed, bytes, nothing},
@@ -26,7 +28,7 @@ use commonware_cryptography_sha2 as sha2;
 use commonware_parallel::Strategy;
 use commonware_utils::{NZU64, TestRng};
 use rand_core::{CryptoRng, Rng as _};
-use std::{cell::Cell, hint::black_box};
+use std::{cell::Cell, collections::HashSet, hint::black_box};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Runs a check for every transcript hasher.
@@ -63,6 +65,47 @@ fn hasher<H: SecretHasher>(name: &'static str) {
 fn hashers_wipe_their_state() {
     hasher::<sha2::Sha256>("sha256");
     transcript_hashers!(hasher);
+}
+
+/// Extendable output does not go through buffers that nothing wipes. A backend has such buffers for
+/// several blocks, and one of them holds the last block of the secret.
+///
+/// The compression function itself can leave a block. It does so where it keeps its vectors in memory.
+/// So the secret is compared with what a digest leaves, and the output with what one block of it leaves.
+#[test]
+fn extendable_output_leaves_no_more_than_one_block_does() {
+    /// Returns how many words of a value a run leaves on the stack, at any position.
+    fn left(value: &[u8], run: impl FnOnce()) -> usize {
+        let stack = below(1 << 15, run);
+        let held: HashSet<_> = stack.windows(4).collect();
+        let words = value.as_chunks::<4>().0.iter();
+        words.filter(|word| held.contains(&word[..])).count()
+    }
+
+    let secret = bytes(Seed::new(0));
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&secret[..]);
+    let mut state = blake3::Blake3::default();
+    state.update(&secret[..]);
+    let digest = left(&secret[..], || {
+        black_box(state.snapshot());
+    });
+
+    // The output goes to the heap, where the count does not see it.
+    let counts = |size| {
+        let mut output = vec![0; size];
+        hasher.snapshot_xof(&mut output);
+        let mut again = vec![0; size];
+        [&secret[..], &output].map(|value| left(value, || hasher.snapshot_xof(&mut again)))
+    };
+    let [_, block] = counts(64);
+    for size in [32, 64, 500, 512, 1024, 4096] {
+        let [secret, output] = counts(size);
+        assert!(
+            secret <= digest && output <= block,
+            "{secret} words of the secret and {output} of the output for {size} bytes"
+        );
+    }
 }
 
 /// Returns a transcript of the secret with an open packet.

@@ -76,7 +76,7 @@ impl<V: Variant> Keys for Chains<V> {
         let mut seed = Zeroizing::new([0u8; SEED_LEN]);
         rng.fill_bytes(&mut label);
         rng.fill_bytes(&mut *seed);
-        let signer = ChainSigner::new(*seed, label);
+        let signer = ChainSigner::new(&seed, label);
         let initial = signer.public_key();
         (signer, ChainKey { label, initial })
     }

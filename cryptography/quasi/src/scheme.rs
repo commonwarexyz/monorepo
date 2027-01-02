@@ -16,7 +16,7 @@ use commonware_codec::{
 };
 use commonware_cryptography::Hasher;
 use commonware_cryptography_wots_c::{
-    chains::{self, Job, MAX_N, tweak},
+    chains::{self, Job, MAX_N, Visibility, tweak},
     merkle::SuperTreeDomains,
 };
 use commonware_formatting::Hex;
@@ -652,7 +652,10 @@ impl<V: Variant> PreparedKey<V> {
             };
         }
         starts.zeroize();
-        chains::run::<V::Hash>(&mut jobs[..l], n, table.map(|t| (t, l)));
+        match table {
+            Some(table) => chains::fill_table::<V::Hash>(&mut jobs[..l], n, table, l),
+            None => chains::run::<V::Hash>(&mut jobs[..l], n, Visibility::Secret),
+        }
 
         // Commit the finished chain tips to the one-time public key.
         let mut tips = [[0u8; MAX_N]; MAX_L];
@@ -720,7 +723,7 @@ impl<V: Variant> PreparedKey<V> {
             }
         }
         starts.zeroize();
-        chains::run::<V::Hash>(&mut jobs, n, None);
+        chains::run::<V::Hash>(&mut jobs, n, Visibility::Secret);
 
         // Commit each key to its own run of chain tips.
         let mut out = Vec::with_capacity(count);
@@ -768,7 +771,7 @@ impl<V: Variant> PreparedKey<V> {
             };
         }
         starts.zeroize();
-        chains::run::<V::Hash>(&mut jobs[..l], n, None);
+        chains::run::<V::Hash>(&mut jobs[..l], n, Visibility::Secret);
 
         // Encode the revealed nodes, then erase the working copies.
         let mut raw = [0u8; MAX_L * MAX_N];
@@ -867,7 +870,7 @@ pub fn recover_public_key<V: Variant>(
             steps: V::max_pos(i) - pos,
         };
     }
-    chains::run::<V::Hash>(&mut jobs[..l], n, None);
+    chains::run::<V::Hash>(&mut jobs[..l], n, Visibility::Public);
 
     // Commit the recovered chain tips to a candidate public key.
     let mut tips = [[0u8; MAX_N]; MAX_L];
@@ -904,7 +907,7 @@ fn recover_keys_impl<'a, V: Variant>(
         }
     }
 
-    chains::run::<V::Hash>(&mut jobs, n, None);
+    chains::run::<V::Hash>(&mut jobs, n, Visibility::Public);
 
     // Commit each signature's run of recovered tips to a candidate key.
     let mut out = Vec::with_capacity(items.len());

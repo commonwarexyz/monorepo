@@ -429,12 +429,12 @@ pub struct EpochTree<V: QuorumVariant, E: EpochConfig> {
 
 impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
     /// Builds all subtrees sequentially.
-    pub fn build(seed: [u8; SEED_LEN], label: Label) -> Self {
+    pub fn build(seed: &[u8; SEED_LEN], label: Label) -> Self {
         Self::build_parallel(seed, label, &Sequential)
     }
 
     /// Builds all subtrees in parallel with `strategy`.
-    pub fn build_parallel(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
+    pub fn build_parallel(seed: &[u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
         Self {
             core: EpochTreeCore::build_parallel(seed, label, strategy),
         }
@@ -446,7 +446,7 @@ impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
     ///
     /// Panics if `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn build_prefix(
-        seed: [u8; SEED_LEN],
+        seed: &[u8; SEED_LEN],
         label: Label,
         active_roots: NonZeroUsize,
         strategy: &impl Strategy,
@@ -459,7 +459,7 @@ impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
     /// Restores a full tree from its seed and registered roots.
     ///
     /// Returns `None` under the same conditions as [EpochTree::from_roots_prefix].
-    pub fn from_roots(seed: [u8; SEED_LEN], roots: EpochRoots<V, E>) -> Option<Self> {
+    pub fn from_roots(seed: &[u8; SEED_LEN], roots: EpochRoots<V, E>) -> Option<Self> {
         Some(Self {
             core: EpochTreeCore::from_roots(seed, roots.label, roots.roots)?,
         })
@@ -474,7 +474,7 @@ impl<V: QuorumVariant, E: EpochConfig> EpochTree<V, E> {
     ///
     /// Panics if `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn from_roots_prefix(
-        seed: [u8; SEED_LEN],
+        seed: &[u8; SEED_LEN],
         roots: EpochRoots<V, E>,
         active_roots: NonZeroUsize,
     ) -> Option<Self> {
@@ -2424,7 +2424,7 @@ mod tests {
             .iter()
             .map(|(_, seed, label)| {
                 EpochTree::<V, E>::build_prefix(
-                    *seed,
+                    seed,
                     *label,
                     NonZeroUsize::new(active_roots).unwrap(),
                     strategy,
@@ -3018,7 +3018,7 @@ mod tests {
         // Register roots whose entry for slot 1 is corrupted.
         let seed = [0x44u8; SEED_LEN];
         let label = [0x88u8; LABEL_LEN];
-        let full = EpochTree::<QuasiBlake3Q16, Layout>::build(seed, label);
+        let full = EpochTree::<QuasiBlake3Q16, Layout>::build(&seed, label);
         let mut bad_roots = full.roots();
         let mut raw = bad_roots.roots[1].as_ref().to_vec();
         raw[0] ^= 0xff;
@@ -3036,7 +3036,7 @@ mod tests {
         pairs[0] = (id0, Some(bad_roots.clone()));
         p = Map::try_from(pairs).unwrap();
 
-        let restored = EpochTree::<QuasiBlake3Q16, Layout>::from_roots(seed, bad_roots)
+        let restored = EpochTree::<QuasiBlake3Q16, Layout>::from_roots(&seed, bad_roots)
             .expect("the first root must match the seed");
         let mut signer =
             SlotSigner::<EdPublicKey, QuasiBlake3Q16, Layout, TestNs>::new(ns, &p, restored)

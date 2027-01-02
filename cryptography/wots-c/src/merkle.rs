@@ -5,7 +5,7 @@
 use crate::{
     LABEL_LEN,
     consensus::EpochConfig,
-    scheme::{Label, SEED_LEN},
+    scheme::{Label, SEED_LEN, keep_seed},
 };
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
@@ -21,7 +21,7 @@ use commonware_codec::{
 use commonware_cryptography::{Digest, Hasher, PublicKey as IdentityPublicKey, Secret};
 use commonware_parallel::Strategy;
 #[cfg(feature = "std")]
-use commonware_utils::sync::Mutex;
+use commonware_utils::sync::{RwLock, RwLockWriteGuard};
 use commonware_utils::{Array, MAX_ALLOCATION_BYTES, Participant, Widen, bitmap::BitMap};
 #[cfg(feature = "std")]
 use core::mem::{replace, take};
@@ -363,6 +363,9 @@ fn compute_subtree_root<K: EpochKeyEngine, E: EpochConfig>(
 }
 
 /// One validator's secret seed and registered roots for an epoch.
+///
+/// The constructors borrow the seed, and the caller wipes its own copy. Everything else is public, as
+/// each leaf is a one-time public key.
 pub struct EpochTreeCore<K: EpochKeyEngine, E: EpochConfig> {
     /// Secret seed deriving every one-time key in the epoch.
     seed: Secret<[u8; SEED_LEN]>,
@@ -372,9 +375,12 @@ pub struct EpochTreeCore<K: EpochKeyEngine, E: EpochConfig> {
     roots: Vec<K::PublicKey>,
     /// Number of leading subtrees backed by real keys from `seed`.
     active_roots: usize,
-    /// Lets height-zero signing skip key recovery against `roots`. Non-zero-height subtrees always
-    /// verify their root whenever rebuilt.
-    verified_roots: bool,
+    /// Number of leading roots that construction derived from `seed`. At height zero, a signer
+    /// recovers the key of each later root from its signature. Higher subtrees verify their root
+    /// whenever they are rebuilt.
+    ///
+    /// A whole word leaves no padding behind it, which would take along old stack in a move.
+    verified_roots: usize,
     /// Cached first subtree built during construction or restoration.
     #[cfg(feature = "std")]
     initial_subtree: FlatSubtree<K, E>,
@@ -385,7 +391,7 @@ pub struct EpochTreeCore<K: EpochKeyEngine, E: EpochConfig> {
 
 impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
     /// Builds all subtrees, scheduling independent root computations through `strategy`.
-    pub fn build_parallel(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
+    pub fn build_parallel(seed: &[u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
         Self::build_roots(seed, label, E::NUM_ROOTS, strategy)
     }
 
@@ -395,7 +401,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
     ///
     /// Panics if `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn build_prefix(
-        seed: [u8; SEED_LEN],
+        seed: &[u8; SEED_LEN],
         label: Label,
         active_roots: NonZeroUsize,
         strategy: &impl Strategy,
@@ -405,7 +411,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
 
     /// Builds the first `active_roots` subtrees and pads the rest with empty commitments.
     fn build_roots(
-        seed: [u8; SEED_LEN],
+        seed: &[u8; SEED_LEN],
         label: Label,
         active_roots: usize,
         strategy: &impl Strategy,
@@ -430,7 +436,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             let chunks =
                 strategy.map_collect_vec((0..active_roots).step_by(KEYGEN_LEAF_CHUNK), |start| {
                     let len = (active_roots - start).min(KEYGEN_LEAF_CHUNK);
-                    K::public_keys_batch(&seed, label, Widen::widen(start), len)
+                    K::public_keys_batch(seed, label, Widen::widen(start), len)
                 });
             for chunk in chunks {
                 roots.extend(chunk);
@@ -445,11 +451,11 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             // survive construction.
             #[cfg(feature = "std")]
             {
-                initial_subtree = FlatSubtree::<K, E>::build(&seed, label, 0);
+                initial_subtree = FlatSubtree::<K, E>::build(seed, label, 0);
                 roots.push(initial_subtree.root());
                 if active_roots > 1 {
                     let tail_roots = strategy.map_collect_vec(1..active_roots, |r| {
-                        compute_subtree_root::<K, E>(&seed, label, r)
+                        compute_subtree_root::<K, E>(seed, label, r)
                     });
                     roots.extend(tail_roots);
                 }
@@ -457,7 +463,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             #[cfg(not(feature = "std"))]
             {
                 roots.extend(strategy.map_collect_vec(0..active_roots, |r| {
-                    compute_subtree_root::<K, E>(&seed, label, r)
+                    compute_subtree_root::<K, E>(seed, label, r)
                 }));
             }
         }
@@ -468,11 +474,11 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
         }
 
         Self {
-            seed: Secret::new(seed),
+            seed: keep_seed(seed),
             label,
             roots,
             active_roots,
-            verified_roots: true,
+            verified_roots: active_roots,
             #[cfg(feature = "std")]
             initial_subtree,
             #[cfg(not(feature = "std"))]
@@ -489,7 +495,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
     ///
     /// Panics if `roots.len() != E::NUM_ROOTS`.
     pub fn from_roots(
-        seed: [u8; SEED_LEN],
+        seed: &[u8; SEED_LEN],
         label: Label,
         roots: Vec<K::PublicKey>,
     ) -> Option<Self> {
@@ -505,7 +511,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
     ///
     /// Panics if `roots.len() != E::NUM_ROOTS` or `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn from_roots_prefix(
-        seed: [u8; SEED_LEN],
+        seed: &[u8; SEED_LEN],
         label: Label,
         roots: Vec<K::PublicKey>,
         active_roots: NonZeroUsize,
@@ -515,7 +521,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
 
     /// Restores a tree for the first `active_roots` subtrees after validating the root list.
     fn from_roots_count(
-        seed: [u8; SEED_LEN],
+        seed: &[u8; SEED_LEN],
         label: Label,
         roots: Vec<K::PublicKey>,
         active_roots: usize,
@@ -540,16 +546,16 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             return None;
         }
 
-        let initial_subtree = FlatSubtree::<K, E>::build(&seed, label, 0);
+        let initial_subtree = FlatSubtree::<K, E>::build(seed, label, 0);
         if initial_subtree.root() != roots[0] {
             return None;
         }
         Some(Self {
-            seed: Secret::new(seed),
+            seed: keep_seed(seed),
             label,
             roots,
             active_roots,
-            verified_roots: E::SUBTREE_HEIGHT > 0 || active_roots == 1,
+            verified_roots: 1,
             #[cfg(feature = "std")]
             initial_subtree,
             #[cfg(not(feature = "std"))]
@@ -730,6 +736,36 @@ pub(crate) type CounterSignedVote<K, E> = (
     <E as EpochConfig>::Path<<K as EpochKeyEngine>::PublicKey>,
 );
 
+/// A lock for state that moves with its signer. It has one way in, which is exclusive.
+///
+/// The state of this lock is a whole word. That of a mutex is one byte, and with 64-bit words a
+/// move would take along old stack in the seven bytes between it and the value.
+///
+/// ```text
+///     mutex        | state | 7 bytes of padding | value ...
+///     this lock    | state, 8 bytes             | value ...
+/// ```
+#[cfg(feature = "std")]
+struct WordLock<T>(RwLock<T>);
+
+#[cfg(feature = "std")]
+const _: () = assert!(
+    size_of::<WordLock<()>>() == size_of::<usize>(),
+    "the state of the lock must fill a word"
+);
+
+#[cfg(feature = "std")]
+impl<T> WordLock<T> {
+    const fn new(value: T) -> Self {
+        Self(RwLock::new(value))
+    }
+
+    /// Waits for exclusive access to the value.
+    fn lock(&self) -> RwLockWriteGuard<'_, T> {
+        self.0.write()
+    }
+}
+
 /// One-time signing state for a validator's epoch tree.
 struct SignerState<K: EpochKeyEngine, E: EpochConfig> {
     /// Participant index of this signer in the committee.
@@ -744,12 +780,15 @@ struct SignerState<K: EpochKeyEngine, E: EpochConfig> {
     active_roots: usize,
     /// Exclusive upper bound on valid signing slots.
     max_slots: u32,
-    /// Lets height-zero signing skip key recovery against `roots`. Non-zero-height subtrees always
-    /// verify their root whenever rebuilt.
-    verified_roots: bool,
+    /// Number of leading roots that construction derived from `seed`. At height zero, a signer
+    /// recovers the key of each later root from its signature. Higher subtrees verify their root
+    /// whenever they are rebuilt.
+    ///
+    /// A whole word leaves no padding behind it, which would take along old stack in a move.
+    verified_roots: usize,
     /// Cached subtrees and next-subtree preparation buffer.
     #[cfg(feature = "std")]
-    sliding: Mutex<SlidingState<K, E>>,
+    sliding: WordLock<SlidingState<K, E>>,
     /// Next unspent counter slot when `std` subtree caching is disabled.
     #[cfg(not(feature = "std"))]
     next_slot: AtomicU32,
@@ -774,7 +813,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> SignerState<K, E> {
         let max_slots = u32::try_from(tree.max_slots()).expect("the slot count must fit in u32");
         let active_roots = tree.active_roots;
         #[cfg(feature = "std")]
-        let sliding = Mutex::new(SlidingState::new(tree.initial_subtree, active_roots));
+        let sliding = WordLock::new(SlidingState::new(tree.initial_subtree, active_roots));
         Self {
             index,
             seed: tree.seed,
@@ -934,9 +973,9 @@ impl<K: EpochKeyEngine, E: EpochConfig> SignerState<K, E> {
         let signature = self
             .seed
             .expose(|s| K::sign_stateless(s, self.label, u64::from(slot), payload));
-        if E::SUBTREE_HEIGHT == 0 && !self.verified_roots {
+        let slot_usize: usize = Widen::widen(slot);
+        if E::SUBTREE_HEIGHT == 0 && slot_usize >= self.verified_roots {
             // Restoration checks only root zero. Disable the signer if a later key disagrees.
-            let slot_usize: usize = Widen::widen(slot);
             if K::recover_key(self.label, u64::from(slot), payload, &signature).as_ref()
                 != Some(&self.roots[slot_usize])
             {

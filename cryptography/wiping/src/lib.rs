@@ -102,4 +102,5 @@ mod recorder;
 mod region;
 mod residue;
 mod secret;
+mod wots;
 mod zk;

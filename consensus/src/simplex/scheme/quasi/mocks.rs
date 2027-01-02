@@ -72,7 +72,8 @@ impl<S: Suite, K: Signer> Committee<S, K> {
                 (None, None)
             };
             let (d_tree, d_roots) = if i < decision_usize {
-                let tree = QuasiEpochTree::<S::Decision, S::DecisionLayout>::build(d_seed, d_label);
+                let tree =
+                    QuasiEpochTree::<S::Decision, S::DecisionLayout>::build(&d_seed, d_label);
                 let roots = tree.roots();
                 (Some(tree), Some(roots))
             } else {
