@@ -20,10 +20,9 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digest, certificate};
 use commonware_macros::select;
-use commonware_parallel::Sequential;
 use commonware_runtime::{Handle, Spawner};
 use commonware_utils::{
-    Array, TestRng,
+    Array,
     channel::{fallible::OneshotExt, oneshot},
     sync::Mutex,
 };
@@ -84,7 +83,7 @@ pub enum AutomatonEvent<D: Digest, P: Array> {
 /// A complete fuzz observation from the Reporter, automaton, or voter trace.
 #[derive(Clone, Debug)]
 pub enum Event<S: certificate::Attester, D: Digest> {
-    /// A Simplex activity together with an independent validity result.
+    /// A Simplex activity together with the mock reporter's validity verdict.
     Activity {
         valid: bool,
         activity: Activity<S, D>,
@@ -226,8 +225,9 @@ impl<S: certificate::Attester, D: Digest> AuditLog<S, D> {
         state.events.push(recorded);
     }
 
-    /// Checks only append-order metadata. Activity validity is independently
-    /// computed when the event is recorded; event content is not validated here.
+    /// Checks only append-order metadata. Activity validity comes from the
+    /// mock reporter's counters when the event is recorded; event content is
+    /// not validated here.
     fn assert_history_ordering(&self) {
         let mut previous_generation = None;
         for (expected, recorded) in self.events().iter().enumerate() {
@@ -249,6 +249,11 @@ impl<S: certificate::Attester, D: Digest> AuditLog<S, D> {
 }
 
 /// Fuzz Reporter that keeps the existing mock summaries and a lossless history.
+///
+/// Validity is derived from the inner mock reporter's invalid-activity
+/// counters before and after each report, so every report that reaches those
+/// counters, through a clone, a resumed reporter, or a clone of the inner
+/// mock reporter, must come from one thread.
 pub struct RecordingReporter<E, S, L, D>
 where
     E: CryptoRng,
@@ -257,9 +262,6 @@ where
     D: Digest,
 {
     inner: reporter::Reporter<E, S, L, D>,
-    /// Shared across clones; activity validity is RNG-state-independent, and
-    /// this verifier RNG never perturbs the simulated consensus runtime.
-    verifier: Arc<Mutex<TestRng>>,
     scheme: S,
     /// Built copy of the configured elector: the inner mock keeps its own
     /// instance private, and the audit invariants need certificate-less
@@ -281,7 +283,6 @@ where
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
-            verifier: self.verifier.clone(),
             scheme: self.scheme.clone(),
             elector: self.elector.clone(),
             audit: self.audit.clone(),
@@ -308,7 +309,6 @@ where
             scheme: config.scheme.clone(),
             elector: config.elector.clone().build(&config.participants),
             inner: reporter::Reporter::new(context, config),
-            verifier: Arc::new(Mutex::new(TestRng::new(0))),
             audit: AuditLog::new(observer, generation),
             engine: Arc::default(),
         }
@@ -398,7 +398,6 @@ where
         inner.invalid_certificates = records.invalid_certificates;
         Self {
             inner,
-            verifier: Arc::new(Mutex::new(TestRng::new(0))),
             scheme,
             elector,
             audit: records.audit,
@@ -478,7 +477,6 @@ where
         inner.invalid_certificates = copy(&self.inner.invalid_certificates);
         Self {
             inner,
-            verifier: self.verifier.clone(),
             scheme: self.scheme.clone(),
             elector: self.elector.clone(),
             audit: self.audit.snapshot(),
@@ -516,14 +514,17 @@ where
     type Activity = Activity<S, D>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        // Use a dedicated deterministic verifier so recording cannot consume
-        // randomness from the simulated consensus runtime.
-        let valid = activity.verify(&mut *self.verifier.lock(), &self.scheme, &Sequential);
-        self.audit.record(Event::Activity {
-            valid,
-            activity: activity.clone(),
-        });
-        self.inner.report(activity)
+        // The mock verifies each activity once with the runtime RNG and
+        // increments `invalid_votes` or `invalid_certificates` on failure.
+        // Under the single-threaded deterministic runtime no other report
+        // can interleave, so unchanged counters mean the activity verified.
+        let invalid_votes = *self.inner.invalid_votes.lock();
+        let invalid_certificates = *self.inner.invalid_certificates.lock();
+        let feedback = self.inner.report(activity.clone());
+        let valid = *self.inner.invalid_votes.lock() == invalid_votes
+            && *self.inner.invalid_certificates.lock() == invalid_certificates;
+        self.audit.record(Event::Activity { valid, activity });
+        feedback
     }
 }
 
@@ -784,15 +785,20 @@ mod tests {
         simplex::{
             elector::RoundRobin,
             mocks::reporter::Config as ReporterConfig,
-            types::{Notarization, Notarize, Proposal},
+            scheme::ed25519 as ed25519_scheme,
+            types::{
+                ConflictingFinalize, ConflictingNotarize, Finalization, Finalize, Notarization,
+                Notarize, Nullification, Nullify, NullifyFinalize, Proposal,
+            },
         },
         types::Epoch,
     };
     use commonware_cryptography::{
         ed25519::PublicKey as Ed25519PublicKey, sha256::Digest as Sha256Digest,
     };
+    use commonware_parallel::Sequential;
     use commonware_runtime::{Runner as _, deterministic};
-    use commonware_utils::{non_empty, ordered::Set, test_rng};
+    use commonware_utils::{TestRng, non_empty, ordered::Set, test_rng};
 
     const N: u32 = 4;
     const QUORUM: usize = 3;
@@ -947,6 +953,160 @@ mod tests {
         reporter.set_generation(2);
         reporter.report(notarize(5));
         assert_eq!(views(audit.current_incarnation_events()), [5]);
+    }
+
+    #[test]
+    fn reporter_records_verdict_from_mock_counters() {
+        type Ed25519Scheme = ed25519_scheme::Scheme<Ed25519PublicKey>;
+
+        let valid_fixture =
+            ed25519_scheme::fixture(&mut TestRng::new(0), b"simplex-audit-verdict", N);
+        let forged_fixture =
+            ed25519_scheme::fixture(&mut TestRng::new(0), b"simplex-audit-wrong-namespace", N);
+        assert_eq!(valid_fixture.participants, forged_fixture.participants);
+
+        let mut reporter: RecordingReporter<_, _, RoundRobin, Sha256Digest> =
+            RecordingReporter::new(
+                test_rng(),
+                valid_fixture.participants[0].clone(),
+                0,
+                ReporterConfig {
+                    participants: Set::try_from(valid_fixture.participants.clone())
+                        .expect("unique keys"),
+                    scheme: valid_fixture.schemes[0].clone(),
+                    elector: RoundRobin::default(),
+                },
+            );
+
+        fn is_certificate<S: certificate::Attester, D: Digest>(activity: &Activity<S, D>) -> bool {
+            match activity {
+                Activity::Notarization(_)
+                | Activity::Certification(_)
+                | Activity::Nullification(_)
+                | Activity::Finalization(_) => true,
+                Activity::Notarize(_)
+                | Activity::Nullify(_)
+                | Activity::Finalize(_)
+                | Activity::ConflictingNotarize(_)
+                | Activity::ConflictingFinalize(_)
+                | Activity::NullifyFinalize(_) => false,
+            }
+        }
+
+        let proposal_a = Proposal::new(round(5), View::new(4), digest(0xA));
+        let proposal_b = Proposal::new(round(5), View::new(4), digest(0xB));
+        let build_all = |schemes: &[Ed25519Scheme]| -> Vec<Activity<Ed25519Scheme, Sha256Digest>> {
+            let notarizes_a: Vec<_> = schemes[..QUORUM]
+                .iter()
+                .map(|scheme| Notarize::sign(scheme, proposal_a.clone()).unwrap())
+                .collect();
+            let notarize_b = Notarize::sign(&schemes[0], proposal_b.clone()).unwrap();
+            let notarization =
+                Notarization::from_notarizes(&schemes[0], non_empty![@&notarizes_a], &Sequential)
+                    .unwrap();
+            let nullifies: Vec<_> = schemes[..QUORUM]
+                .iter()
+                .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round(5)).unwrap())
+                .collect();
+            let nullification =
+                Nullification::from_nullifies(&schemes[0], non_empty![@&nullifies], &Sequential)
+                    .unwrap();
+            let finalizes_a: Vec<_> = schemes[..QUORUM]
+                .iter()
+                .map(|scheme| Finalize::sign(scheme, proposal_a.clone()).unwrap())
+                .collect();
+            let finalize_b = Finalize::sign(&schemes[0], proposal_b.clone()).unwrap();
+            let finalization =
+                Finalization::from_finalizes(&schemes[0], non_empty![@&finalizes_a], &Sequential)
+                    .unwrap();
+            vec![
+                Activity::Notarize(notarizes_a[0].clone()),
+                Activity::Notarization(notarization.clone()),
+                Activity::Certification(notarization),
+                Activity::Nullify(nullifies[0].clone()),
+                Activity::Nullification(nullification),
+                Activity::Finalize(finalizes_a[0].clone()),
+                Activity::Finalization(finalization),
+                Activity::ConflictingNotarize(ConflictingNotarize::new(
+                    notarizes_a[0].clone(),
+                    notarize_b,
+                )),
+                Activity::ConflictingFinalize(ConflictingFinalize::new(
+                    finalizes_a[0].clone(),
+                    finalize_b,
+                )),
+                Activity::NullifyFinalize(NullifyFinalize::new(
+                    nullifies[0].clone(),
+                    finalizes_a[0].clone(),
+                )),
+            ]
+        };
+
+        let valid_cases = build_all(&valid_fixture.schemes);
+        let forged_cases = build_all(&forged_fixture.schemes);
+        let expected_notarization = match &valid_cases[1] {
+            Activity::Notarization(cert) => cert.clone(),
+            _ => unreachable!(),
+        };
+
+        let mut expected_invalid_votes = 0usize;
+        let mut expected_invalid_certs = 0usize;
+        let mut check_rng = TestRng::new(0);
+
+        // Interleave valid and forged activities across all ten variants so valid
+        // activities are tested both before and after both counters are non-zero.
+        for (valid_activity, forged_activity) in valid_cases.into_iter().zip(forged_cases) {
+            assert!(valid_activity.verify(&mut check_rng, &valid_fixture.schemes[0], &Sequential));
+            assert_eq!(reporter.report(valid_activity), Feedback::Ok);
+            assert_eq!(
+                *reporter.inner().invalid_votes.lock(),
+                expected_invalid_votes
+            );
+            assert_eq!(
+                *reporter.inner().invalid_certificates.lock(),
+                expected_invalid_certs
+            );
+
+            assert!(!forged_activity.verify(
+                &mut check_rng,
+                &valid_fixture.schemes[0],
+                &Sequential
+            ));
+            let forged_is_cert = is_certificate(&forged_activity);
+            assert_eq!(reporter.report(forged_activity), Feedback::Ok);
+            if forged_is_cert {
+                expected_invalid_certs += 1;
+            } else {
+                expected_invalid_votes += 1;
+            }
+            assert_eq!(
+                *reporter.inner().invalid_votes.lock(),
+                expected_invalid_votes
+            );
+            assert_eq!(
+                *reporter.inner().invalid_certificates.lock(),
+                expected_invalid_certs
+            );
+        }
+
+        let events = reporter.audit().events();
+        assert_eq!(events.len(), 20);
+        for (index, recorded) in events.iter().enumerate() {
+            assert_eq!(recorded.sequence, u64::try_from(index).unwrap());
+            let expected_valid = index % 2 == 0;
+            assert!(
+                matches!(
+                    &recorded.event,
+                    Event::Activity { valid, .. } if *valid == expected_valid
+                ),
+                "event {index}: expected valid={expected_valid}, got {:?}",
+                recorded.event
+            );
+        }
+        assert_eq!(
+            reporter.inner().notarizations.lock().get(&View::new(5)),
+            Some(&expected_notarization)
+        );
     }
 
     #[derive(Clone)]
