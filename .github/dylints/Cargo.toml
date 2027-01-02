@@ -3,9 +3,13 @@ members = [
     "benchmark_allocator",
     "borrowed_child_context",
     "child_attribute_name_conflict",
+    "hasher_destructor",
     "implied_bounds",
+    "moved_secret",
     "owned_span_parent",
+    "secret_heap",
     "span_name_style",
     "tracing_int_fields",
+    "unwiped_field",
 ]
 resolver = "2"

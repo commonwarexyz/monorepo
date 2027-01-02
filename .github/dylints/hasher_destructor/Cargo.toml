@@ -1,0 +1,18 @@
+[package]
+name = "hasher_destructor"
+version = "0.0.1"
+description = "Reject hasher types with a destructor."
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+dylint_linting = "6.4.0"
+
+[dev-dependencies]
+dylint_testing = "6.4.0"
+
+[package.metadata.rust-analyzer]
+rustc_private = true

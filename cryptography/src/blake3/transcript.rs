@@ -59,6 +59,8 @@ impl<R: XofReader> XofRng<R> {
     /// Moves `reader`, which must hold no secret, to its final place and lets `init` write the
     /// secret stream there.
     pub fn new(reader: R, init: impl FnOnce(&mut R)) -> Self {
+        // The reader is public until `init` runs.
+        #[cfg_attr(dylint_lib = "moved_secret", allow(moved_secret))]
         let mut stream = Secret::new(Buffered {
             inner: reader,
             buf: [0; BLOCK_LEN],

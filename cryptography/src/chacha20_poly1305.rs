@@ -28,10 +28,12 @@ cfg_if::cfg_if! {
         struct Key(LessSafeKey);
 
         impl Key {
-            fn from_key(key: &[u8; KEY_SIZE_BYTES]) -> Self {
+            // The dependency returns a key by value.
+            #[cfg_attr(dylint_lib = "moved_secret", allow(moved_secret))]
+            fn from_key(key: &[u8; KEY_SIZE_BYTES]) -> Secret<Self> {
                 let unbound_key = UnboundKey::new(&CHACHA20_POLY1305, key)
                     .expect("key size should match algorithm");
-                Self(LessSafeKey::new(unbound_key))
+                Secret::new(Self(LessSafeKey::new(unbound_key)))
             }
 
             fn encrypt(
@@ -68,8 +70,10 @@ cfg_if::cfg_if! {
         struct Key(Aead);
 
         impl Key {
-            fn from_key(key: &[u8; KEY_SIZE_BYTES]) -> Self {
-                Self(Aead::new(key.into()))
+            // The dependency returns a key by value.
+            #[cfg_attr(dylint_lib = "moved_secret", allow(moved_secret))]
+            fn from_key(key: &[u8; KEY_SIZE_BYTES]) -> Secret<Self> {
+                Secret::new(Self(Aead::new(key.into())))
             }
 
             fn encrypt(
@@ -129,7 +133,7 @@ impl Random for ChaCha20Poly1305 {
         rng.fill_bytes(key_bytes.as_mut());
         Self {
             nonce: 0,
-            key: Secret::new(Key::from_key(&key_bytes)),
+            key: Key::from_key(&key_bytes),
         }
     }
 }

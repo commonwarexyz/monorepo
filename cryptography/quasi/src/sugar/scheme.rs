@@ -725,13 +725,15 @@ impl_array_newtype!(Signature, Variant, RawSignature);
 /// Signing copies nodes from the table without chain hashing and consumes the key. The salt and
 /// table are wiped on drop.
 pub struct PreparedKey<V: Variant> {
-    /// Per-epoch randomizer label bound to this key.
+    /// Public per-epoch randomizer label bound to this key.
+    #[cfg_attr(dylint_lib = "unwiped_field", allow(unwiped_field))]
     label: Label,
 
     /// One-time key counter bound to this key.
     counter: u64,
 
     /// Public key derived from the salt and chain tips.
+    #[cfg_attr(dylint_lib = "unwiped_field", allow(unwiped_field))]
     public_key: PublicKey<V>,
 
     /// Salt revealed by signing.

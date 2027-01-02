@@ -1,0 +1,973 @@
+error: secret moved into a guard
+  --> $DIR/main.rs:133:10
+   |
+LL |     take(Secret::new(seed)); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:133:22
+   |
+LL |     take(Secret::new(seed)); //~ ERROR
+   |                      ^^^^
+   = note: `#[deny(moved_secret)]` on by default
+
+error: secret moved into a guard
+  --> $DIR/main.rs:134:10
+   |
+LL |     take(Zeroizing::new(seed)); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:134:25
+   |
+LL |     take(Zeroizing::new(seed)); //~ ERROR
+   |                         ^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:135:10
+   |
+LL |     take(Zeroizing::from(seed)); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:135:26
+   |
+LL |     take(Zeroizing::from(seed)); //~ ERROR
+   |                          ^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:136:10
+   |
+LL |     take(guarded(seed)); //~ ERROR
+   |          ^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:136:18
+   |
+LL |     take(guarded(seed)); //~ ERROR
+   |                  ^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:137:34
+   |
+LL |     let _: Zeroizing<[u8; 32]> = seed.into(); //~ ERROR
+   |                                  ^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:137:34
+   |
+LL |     let _: Zeroizing<[u8; 32]> = seed.into(); //~ ERROR
+   |                                  ^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:138:10
+   |
+LL |     take(Secret::new(word)); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:138:22
+   |
+LL |     take(Secret::new(word)); //~ ERROR
+   |                      ^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:139:10
+   |
+LL |     take(Secret::new(pair.1)); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:139:22
+   |
+LL |     take(Secret::new(pair.1)); //~ ERROR
+   |                      ^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:141:10
+   |
+LL |     take(Secret::new([ZERO, seed])); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:141:22
+   |
+LL |     take(Secret::new([ZERO, seed])); //~ ERROR
+   |                      ^^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:142:10
+   |
+LL |     take(Secret::new((0, seed))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:142:22
+   |
+LL |     take(Secret::new((0, seed))); //~ ERROR
+   |                      ^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:143:10
+   |
+LL |     take(Secret::new([seed; 2])); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:143:22
+   |
+LL |     take(Secret::new([seed; 2])); //~ ERROR
+   |                      ^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:144:10
+   |
+LL |     take(Secret::new(Bytes(seed))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:144:22
+   |
+LL |     take(Secret::new(Bytes(seed))); //~ ERROR
+   |                      ^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:145:10
+   |
+LL |     take(Secret::new(Loaded::Full(seed))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:145:22
+   |
+LL |     take(Secret::new(Loaded::Full(seed))); //~ ERROR
+   |                      ^^^^^^^^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:147:10
+   |
+LL |     take(Secret::new({ seed })); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:147:22
+   |
+LL |     take(Secret::new({ seed })); //~ ERROR
+   |                      ^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:151:10
+   |
+LL |     take(Zeroizing::new(derive(key))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:151:25
+   |
+LL |     take(Zeroizing::new(derive(key))); //~ ERROR
+   |                         ^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:152:10
+   |
+LL |     take(Secret::new(word.twice())); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:152:22
+   |
+LL |     take(Secret::new(word.twice())); //~ ERROR
+   |                      ^^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:153:10
+   |
+LL |     take(Secret::new(Word::ZERO.hash(key))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:153:22
+   |
+LL |     take(Secret::new(Word::ZERO.hash(key))); //~ ERROR
+   |                      ^^^^^^^^^^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:155:10
+   |
+LL |     take(Secret::new(Some(derive(key)))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:155:22
+   |
+LL |     take(Secret::new(Some(derive(key)))); //~ ERROR
+   |                      ^^^^^^^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:158:10
+   |
+LL |     take(Zeroizing::new(SigningKey::from_slice(&derive(key)))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:158:25
+   |
+LL |     take(Zeroizing::new(SigningKey::from_slice(&derive(key)))); //~ ERROR
+   |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:164:10
+   |
+LL |       take(Secret::new(State {
+   |  __________^
+LL | |         key,
+LL | |         version,
+LL | |         table,
+LL | |     }));
+   | |______^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:164:22
+   |
+LL |       take(Secret::new(State {
+   |  ______________________^
+LL | |         key,
+LL | |         version,
+LL | |         table,
+LL | |     }));
+   | |_____^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:170:10
+   |
+LL |       take(Secret::new(State {
+   |  __________^
+LL | |         version: Version::V2,
+LL | |         ..state
+LL | |     }));
+   | |______^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:170:22
+   |
+LL |       take(Secret::new(State {
+   |  ______________________^
+LL | |         version: Version::V2,
+LL | |         ..state
+LL | |     }));
+   | |_____^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:178:10
+   |
+LL |     take(Zeroizing::new(key)); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:178:25
+   |
+LL |     take(Zeroizing::new(key)); //~ ERROR
+   |                         ^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:183:10
+   |
+LL |     take(Secret::new(wrap(table))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:183:22
+   |
+LL |     take(Secret::new(wrap(table))); //~ ERROR
+   |                      ^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:184:10
+   |
+LL |     take(Secret::new(wrap_key(key))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:184:22
+   |
+LL |     take(Secret::new(wrap_key(key))); //~ ERROR
+   |                      ^^^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:185:10
+   |
+LL |     take(Secret::new(wrap_public(public))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:185:22
+   |
+LL |     take(Secret::new(wrap_public(public))); //~ ERROR
+   |                      ^^^^^^^^^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:192:10
+   |
+LL |     take(Secret::new((callbacks.0)(key))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:192:22
+   |
+LL |     take(Secret::new((callbacks.0)(key))); //~ ERROR
+   |                      ^^^^^^^^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:194:10
+   |
+LL |     take(Secret::new(Word::read(pointer))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:194:22
+   |
+LL |     take(Secret::new(Word::read(pointer))); //~ ERROR
+   |                      ^^^^^^^^^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:196:10
+   |
+LL |     take(Secret::new(boxed(0))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:196:22
+   |
+LL |     take(Secret::new(boxed(0))); //~ ERROR
+   |                      ^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:206:10
+   |
+LL |     take(Secret::new(cell)); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:206:22
+   |
+LL |     take(Secret::new(cell)); //~ ERROR
+   |                      ^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:207:10
+   |
+LL |     take(Secret::new(cow)); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:207:22
+   |
+LL |     take(Secret::new(cow)); //~ ERROR
+   |                      ^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:208:10
+   |
+LL |     take(Secret::new(mutex)); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:208:22
+   |
+LL |     take(Secret::new(mutex)); //~ ERROR
+   |                      ^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:221:10
+   |
+LL |     take(Secret::new(point)); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:221:22
+   |
+LL |     take(Secret::new(point)); //~ ERROR
+   |                      ^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:293:10
+   |
+LL |     take(Zeroizing::new(buffer)); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:293:25
+   |
+LL |     take(Zeroizing::new(buffer)); //~ ERROR
+   |                         ^^^^^^
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:309:10
+   |
+LL |     take(guard.0); //~ ERROR
+   |          ^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret moved into a guard
+  --> $DIR/main.rs:307:10
+   |
+LL |     take(Secret::new(value.clone())); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:307:22
+   |
+LL |     take(Secret::new(value.clone())); //~ ERROR
+   |                      ^^^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:314:10
+   |
+LL |     take(Secret::new(key)); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:314:22
+   |
+LL |     take(Secret::new(key)); //~ ERROR
+   |                      ^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:315:10
+   |
+LL |     take(Secret::new(SigningKey::from_slice(bytes))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:315:22
+   |
+LL |     take(Secret::new(SigningKey::from_slice(bytes))); //~ ERROR
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:316:10
+   |
+LL |     take(Secret::new(Signer(SigningKey::from_slice(bytes)))); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:316:22
+   |
+LL |     take(Secret::new(Signer(SigningKey::from_slice(bytes)))); //~ ERROR
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:333:17
+   |
+LL |     let _copy = **seed; //~ ERROR
+   |                 ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret moved into a guard
+  --> $DIR/main.rs:338:9
+   |
+LL |         Secret::new($value) //~ ERROR
+   |         ^^^^^^^^^^^^^^^^^^^
+...
+LL |     take(guard!(seed));
+   |          ------------ in this macro invocation
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:343:17
+   |
+LL |     take(guard!(seed));
+   |                 ^^^^
+   = note: this error originates in the macro `guard` (in Nightly b$DIRlds, run with -Z macro-backtrace for more info)
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:389:10
+   |
+LL |     take(*seed); //~ ERROR
+   |          ^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:390:10
+   |
+LL |     take((*seed)); //~ ERROR
+   |          ^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:391:17
+   |
+LL |     let _copy = *seed; //~ ERROR
+   |                 ^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:392:10
+   |
+LL |     take(scratch.state); //~ ERROR
+   |          ^^^^^^^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:393:10
+   |
+LL |     take(scratch.blocks[1]); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:394:10
+   |
+LL |     take((&*scratch).block); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:395:10
+   |
+LL |     take(pair.1); //~ ERROR
+   |          ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:396:10
+   |
+LL |     take(pair.0); //~ ERROR
+   |          ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:398:17
+   |
+LL |     for byte in *seed {
+   |                 ^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:408:12
+   |
+LL |     digest(*state); //~ ERROR
+   |            ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:411:10
+   |
+LL |     take(*again); //~ ERROR
+   |          ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:413:14
+   |
+LL |         take(*seed); //~ ERROR
+   |              ^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:416:28
+   |
+LL |         Some(seed) => take(*seed), //~ ERROR
+   |                            ^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:420:10
+   |
+LL |     take(guard.state); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:424:33
+   |
+LL |     take(secret.expose(|secret| *secret)); //~ ERROR
+   |                                 ^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:425:37
+   |
+LL |     secret.expose_mut(|secret| take(*secret)); //~ ERROR
+   |                                     ^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:426:33
+   |
+LL |     state.expose(|state| digest(state.state)); //~ ERROR
+   |                                 ^^^^^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:427:47
+   |
+LL |     state.expose(|Scratch { block, .. }| take(*block)); //~ ERROR
+   |                                               ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:476:13
+   |
+LL |     plain = **seed; //~ ERROR
+   |             ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:478:16
+   |
+LL |     table[0] = **seed; //~ ERROR
+   |                ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:480:15
+   |
+LL |     bytes.0 = **seed; //~ ERROR
+   |               ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret moved into a guard
+  --> $DIR/main.rs:488:10
+   |
+LL |     take(Secret::new(**seed)); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:488:22
+   |
+LL |     take(Secret::new(**seed)); //~ ERROR
+   |                      ^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:530:10
+   |
+LL |     take(Secret::new(scheme)); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:530:22
+   |
+LL |     take(Secret::new(scheme)); //~ ERROR
+   |                      ^^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:531:19
+   |
+LL |     take(seed.map(Zeroizing::new)); //~ ERROR
+   |                   ^^^^^^^^^^^^^^
+   |
+   = help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+
+error: secret moved into a guard
+  --> $DIR/main.rs:537:19
+   |
+LL |     take(seed.map(Secret::new)); //~ ERROR
+   |                   ^^^^^^^^^^^
+   |
+   = help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+
+error: secret moved into a guard
+  --> $DIR/main.rs:538:19
+   |
+LL |     take(seed.map(guarded)); //~ ERROR
+   |                   ^^^^^^^
+   |
+   = help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+
+error: secret moved into a guard
+  --> $DIR/main.rs:539:19
+   |
+LL |     take(seed.map(Into::<Zeroizing<_>>::into)); //~ ERROR
+   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:558:12
+   |
+LL |     if let Some(copy) = **seed {
+   |            ^^^^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:562:9
+   |
+LL |     let Scratch { state, .. } = *scratch; //~ ERROR
+   |         ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:566:9
+   |
+LL |     let Scratch { state, block, .. } = *scratch; //~ ERROR
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:569:9
+   |
+LL |         Some(copy) => take(copy), //~ ERROR
+   |         ^^^^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:572:9
+   |
+LL |     let &copy = &scratch.state; //~ ERROR
+   |         ^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:575:10
+   |
+LL |     let &Scratch { block, .. } = inner; //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:561:20
+   |
+LL |     secret.expose(|&copy| take(copy)); //~ ERROR
+   |                    ^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:603:10
+   |
+LL |     take(seed.map(|byte| byte)); //~ ERROR
+   |          ^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:606:10
+   |
+LL |     take(borrowed.map(|byte| byte)); //~ ERROR
+   |          ^^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:604:30
+   |
+LL |     secret.expose(|key| take(key.map(|byte| byte))); //~ ERROR
+   |                              ^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:626:12
+   |
+LL |     *dst = **seed; //~ ERROR
+   |            ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:623:40
+   |
+LL |     take(Secret::expose(&secret, |key| *key)); //~ ERROR
+   |                                        ^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:643:12
+   |
+LL |     *dst = **seed; //~ ERROR
+   |            ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:644:19
+   |
+LL |     *(&mut raw) = **seed; //~ ERROR
+   |                   ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:648:10
+   |
+LL |     take(*src); //~ ERROR
+   |          ^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:669:17
+   |
+LL |     *assigned = **seed; //~ ERROR
+   |                 ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:671:20
+   |
+LL |     *initialized = **seed; //~ ERROR
+   |                    ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:672:54
+   |
+LL |     *(if first { &mut *output } else { &mut raw }) = **seed; //~ ERROR
+   |                                                      ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:676:14
+   |
+LL |     *moved = **seed; //~ ERROR
+   |              ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:708:10
+   |
+LL |     take(*assigned); //~ ERROR
+   |          ^^^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:710:10
+   |
+LL |     take(*initialized); //~ ERROR
+   |          ^^^^^^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:711:10
+   |
+LL |     take(*(if first { &ZERO } else { &**seed })); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:712:9
+   |
+LL |     let &copy = if first { &ZERO } else { &**seed }; //~ ERROR
+   |         ^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:724:10
+   |
+LL |     take(*nested); //~ ERROR
+   |          ^^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:728:10
+   |
+LL |     take(*moved); //~ ERROR
+   |          ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:762:15
+   |
+LL |     *output = **seed; //~ ERROR
+   |               ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:811:15
+   |
+LL |     alias.0 = **seed; //~ ERROR
+   |               ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:814:15
+   |
+LL |     *second = **seed; //~ ERROR
+   |               ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:816:14
+   |
+LL |     *inner = **seed; //~ ERROR
+   |              ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:817:18
+   |
+LL |     holder.own = **seed; //~ ERROR
+   |                  ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret moved into a guard
+  --> $DIR/main.rs:847:27
+   |
+LL |     let _: Secret<Word> = other.into(); //~ ERROR
+   |                           ^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:847:27
+   |
+LL |     let _: Secret<Word> = other.into(); //~ ERROR
+   |                           ^^^^^
+
+error: secret moved into a guard
+  --> $DIR/main.rs:860:10
+   |
+LL |     take(word.guard()); //~ ERROR
+   |          ^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/main.rs:860:10
+   |
+LL |     take(word.guard()); //~ ERROR
+   |          ^^^^
+
+error: aborting due to 98 previous errors
+

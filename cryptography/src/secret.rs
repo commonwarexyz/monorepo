@@ -194,6 +194,8 @@ impl<T> Display for Secret<T> {
 impl<T> ZeroizeOnDrop for Secret<T> {}
 
 impl<T: Clone> Clone for Secret<T> {
+    // [Clone] can only return the new value.
+    #[cfg_attr(dylint_lib = "moved_secret", allow(moved_secret))]
     fn clone(&self) -> Self {
         self.expose(|v| Self::new(v.clone()))
     }

@@ -1,0 +1,179 @@
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:74:10
+   |
+LL |     take(Secret::new(vec![0u8; 4])); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::vec::Vec<u8>`, so use `Zeroizing` or a type that wipes itself
+   = note: `#[deny(secret_heap)]` on by default
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:75:10
+   |
+LL |     take(Secret::new(String::new())); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::string::String`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:76:10
+   |
+LL |     take(Secret::new(Box::new([0u8; 4]))); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::boxed::Box<[u8; 4]>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:77:10
+   |
+LL |     take(Secret::new(Bytes(&[]))); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `bytes::Bytes`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:78:10
+   |
+LL |     take(Secret::new(BytesMut(std::ptr::null_mut()))); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `bytes::BytesMut`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:79:10
+   |
+LL |     take(Secret::new(key)); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::vec::Vec<u64>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:80:10
+   |
+LL |     take(Secret::new(nested)); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::vec::Vec<u64>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:81:10
+   |
+LL |     take(Secret::new(Lazy::Empty)); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::vec::Vec<u64>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:82:10
+   |
+LL |     take(Secret::new((0u8, vec![0u8]))); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::vec::Vec<u8>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:83:10
+   |
+LL |     take(Secret::new([Vec::<u8>::new(), Vec::new()])); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::vec::Vec<u8>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:84:10
+   |
+LL |     take(Secret::new(None::<Vec<u8>>)); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::vec::Vec<u8>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:85:10
+   |
+LL |     take(Secret::new(Wrapper(vec![0u8]))); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::vec::Vec<u8>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:86:10
+   |
+LL |     take(Secret::new(Of::<Heap>(vec![0]))); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::vec::Vec<u8>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:87:30
+   |
+LL |     take(Some(vec![0u8]).map(Secret::new)); //~ ERROR
+   |                              ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::vec::Vec<u8>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:88:10
+   |
+LL |     take(Secret::<Vec<u8>>::new(Vec::new())); //~ ERROR
+   |          ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::vec::Vec<u8>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:89:10
+   |
+LL |     take(Secret::new(VecDeque::from([0u8]))); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::collections::VecDeque<u8>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:90:10
+   |
+LL |     take(Secret::new(BinaryHeap::from([0u8]))); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::vec::Vec<u8>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:91:10
+   |
+LL |     take(Secret::new(LinkedList::from([0u8]))); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::collections::LinkedList<u8>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:92:10
+   |
+LL |     take(Secret::new(HashMap::from([(0u8, 0u8)]))); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::collections::HashMap<u8, u8>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:93:10
+   |
+LL |     take(Secret::new(HashSet::from([0u8]))); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::collections::HashSet<u8>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:94:10
+   |
+LL |     take(Secret::new(BTreeMap::from([(0u8, 0u8)]))); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::collections::BTreeMap<u8, u8>`, so use `Zeroizing` or a type that wipes itself
+
+error: secret with memory that nobody wipes
+  --> $DIR/main.rs:95:10
+   |
+LL |     take(Secret::new(BTreeSet::from([0u8]))); //~ ERROR
+   |          ^^^^^^^^^^^
+   |
+   = help: the `Secret` wipes its own block and not that of the `std::collections::BTreeMap<u8, alloc::collections::btree::set_val::SetValZST>`, so use `Zeroizing` or a type that wipes itself
+
+error: aborting due to 22 previous errors
+

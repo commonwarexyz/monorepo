@@ -1,0 +1,18 @@
+[package]
+name = "moved_secret"
+version = "0.0.1"
+description = "Reject secrets that are moved into or copied out of a guard that wipes them."
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+dylint_linting = "6.4.0"
+
+[dev-dependencies]
+dylint_testing = "6.4.0"
+
+[package.metadata.rust-analyzer]
+rustc_private = true

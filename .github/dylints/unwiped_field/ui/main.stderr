@@ -1,0 +1,552 @@
+error: field that nobody wipes
+  --> $DIR/main.rs:51:5
+   |
+LL |     seed: [u8; 32],                        //~ ERROR
+   |     ^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:70:1
+   |
+LL | impl<T> ZeroizeOnDrop for Forgotten<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: `#[deny(unwiped_field)]` on by default
+
+error: field that nobody wipes
+  --> $DIR/main.rs:52:5
+   |
+LL |     generic: T,                            //~ ERROR
+   |     ^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:70:1
+   |
+LL | impl<T> ZeroizeOnDrop for Forgotten<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:53:5
+   |
+LL |     scheme: Scheme,                        //~ ERROR
+   |     ^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:70:1
+   |
+LL | impl<T> ZeroizeOnDrop for Forgotten<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:54:5
+   |
+LL |     half: Half,                            //~ ERROR
+   |     ^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:70:1
+   |
+LL | impl<T> ZeroizeOnDrop for Forgotten<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:55:5
+   |
+LL |     optional: Option<[u8; 32]>,            //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:70:1
+   |
+LL | impl<T> ZeroizeOnDrop for Forgotten<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:56:5
+   |
+LL |     table: Vec<u64>,                       //~ ERROR
+   |     ^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:70:1
+   |
+LL | impl<T> ZeroizeOnDrop for Forgotten<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:57:5
+   |
+LL |     shared: Arc<[u8; 32]>,                 //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:70:1
+   |
+LL | impl<T> ZeroizeOnDrop for Forgotten<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:58:5
+   |
+LL |     counted: Rc<[u8; 32]>,                 //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:70:1
+   |
+LL | impl<T> ZeroizeOnDrop for Forgotten<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:59:5
+   |
+LL |     boxed: Box<[u8; 32]>,                  //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:70:1
+   |
+LL | impl<T> ZeroizeOnDrop for Forgotten<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:60:5
+   |
+LL |     pair: [[u8; 32]; 2],                   //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:70:1
+   |
+LL | impl<T> ZeroizeOnDrop for Forgotten<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:61:5
+   |
+LL |     tuple: (u8, [u8; 32]),                 //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:70:1
+   |
+LL | impl<T> ZeroizeOnDrop for Forgotten<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:62:5
+   |
+LL |     pointer: *mut u8,                      //~ ERROR
+   |     ^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:70:1
+   |
+LL | impl<T> ZeroizeOnDrop for Forgotten<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:63:5
+   |
+LL |     raw: std::mem::ManuallyDrop<[u8; 32]>, //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:70:1
+   |
+LL | impl<T> ZeroizeOnDrop for Forgotten<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:64:5
+   |
+LL |     empty: std::mem::MaybeUninit<Guarded>, //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:70:1
+   |
+LL | impl<T> ZeroizeOnDrop for Forgotten<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:74:10
+   |
+LL |     Full([u8; 32]), //~ ERROR
+   |          ^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:77:1
+   |
+LL | impl ZeroizeOnDrop for Loaded {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:83:5
+   |
+LL |     forgotten: [u8; 32],      //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:121:1
+   |
+LL | impl ZeroizeOnDrop for Direct {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:84:5
+   |
+LL |     read_elsewhere: [u8; 32], //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:121:1
+   |
+LL | impl ZeroizeOnDrop for Direct {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:125:5
+   |
+LL |     forgotten: [u8; 32], //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:149:1
+   |
+LL | impl ZeroizeOnDrop for Traits {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:126:5
+   |
+LL |     ignored: [u8; 32],   //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:149:1
+   |
+LL | impl ZeroizeOnDrop for Traits {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:168:23
+   |
+LL | struct Gaps([u8; 32], [u8; 32], [u8; 32]); //~ ERROR
+   |                       ^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:178:1
+   |
+LL | impl ZeroizeOnDrop for Gaps {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:183:14
+   |
+LL |     Second { seed: [u8; 32] }, //~ ERROR
+   |              ^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:198:1
+   |
+LL | impl ZeroizeOnDrop for Variants {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:185:12
+   |
+LL |     Fourth([u8; 32]), //~ ERROR
+   |            ^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:198:1
+   |
+LL | impl ZeroizeOnDrop for Variants {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:212:5
+   |
+LL |     tree: Tree,                //~ ERROR
+   |     ^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:217:1
+   |
+LL | impl ZeroizeOnDrop for Recursive {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:213:5
+   |
+LL |     links: Link,               //~ ERROR
+   |     ^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:217:1
+   |
+LL | impl ZeroizeOnDrop for Recursive {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:214:5
+   |
+LL |     growing: Growing<Guarded>, //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:217:1
+   |
+LL | impl ZeroizeOnDrop for Recursive {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:221:5
+   |
+LL |     dormant: std::mem::ManuallyDrop<Guarded>, //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:237:1
+   |
+LL | impl ZeroizeOnDrop for Wrappers {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:222:5
+   |
+LL |     words: [std::num::Wrapping<u64>; 4],      //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:237:1
+   |
+LL | impl ZeroizeOnDrop for Wrappers {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:223:5
+   |
+LL |     table: Vec<std::num::Wrapping<u64>>,      //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:237:1
+   |
+LL | impl ZeroizeOnDrop for Wrappers {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:226:5
+   |
+LL |     boxed_words: Box<[u64]>, //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:237:1
+   |
+LL | impl ZeroizeOnDrop for Wrappers {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:241:5
+   |
+LL |     length: [u8; 32],  //~ ERROR
+   |     ^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:275:1
+   |
+LL | impl ZeroizeOnDrop for Read {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:242:5
+   |
+LL |     shared: [u8; 32],  //~ ERROR
+   |     ^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:275:1
+   |
+LL | impl ZeroizeOnDrop for Read {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:243:5
+   |
+LL |     matched: [u8; 32], //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:275:1
+   |
+LL | impl ZeroizeOnDrop for Read {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:244:5
+   |
+LL |     copied: [u8; 32],  //~ ERROR
+   |     ^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:275:1
+   |
+LL | impl ZeroizeOnDrop for Read {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:251:5
+   |
+LL |     locked: std::sync::Mutex<[u8; 32]>, //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:275:1
+   |
+LL | impl ZeroizeOnDrop for Read {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:279:5
+   |
+LL |     scheme: Scheme, //~ ERROR
+   |     ^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:283:1
+   |
+LL | impl ZeroizeOnDrop for Signer {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:292:5
+   |
+LL |     bounded: [u8; 32], //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:297:1
+   |
+LL | impl ZeroizeOnDrop for Skipped {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:294:5
+   |
+LL |     other: [u8; 32], //~ ERROR
+   |     ^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:297:1
+   |
+LL | impl ZeroizeOnDrop for Skipped {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:303:15
+   |
+LL |     Forgotten([u8; 32]), //~ ERROR
+   |               ^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:306:1
+   |
+LL | impl ZeroizeOnDrop for SkippedVariant {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:340:14
+   |
+LL | struct Outer(Inner); //~ ERROR
+   |              ^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:336:9
+   |
+LL |         impl ZeroizeOnDrop for $outer {})+
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+LL | dereferences!(Outer, Shifted, Method, Explicit, Projected);
+   | ---------------------------------------------------------- in this macro invocation
+   = note: this error originates in the macro `dereferences` (in Nightly b$DIRlds, run with -Z macro-backtrace for more info)
+
+error: field that nobody wipes
+  --> $DIR/main.rs:343:23
+   |
+LL | struct Shifted(Inner, [u8; 32]); //~ ERROR
+   |                       ^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:336:9
+   |
+LL |         impl ZeroizeOnDrop for $outer {})+
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+LL | dereferences!(Outer, Shifted, Method, Explicit, Projected);
+   | ---------------------------------------------------------- in this macro invocation
+   = note: this error originates in the macro `dereferences` (in Nightly b$DIRlds, run with -Z macro-backtrace for more info)
+
+error: field that nobody wipes
+  --> $DIR/main.rs:345:15
+   |
+LL | struct Method(Inner); //~ ERROR
+   |               ^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:336:9
+   |
+LL |         impl ZeroizeOnDrop for $outer {})+
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+LL | dereferences!(Outer, Shifted, Method, Explicit, Projected);
+   | ---------------------------------------------------------- in this macro invocation
+   = note: this error originates in the macro `dereferences` (in Nightly b$DIRlds, run with -Z macro-backtrace for more info)
+
+error: field that nobody wipes
+  --> $DIR/main.rs:347:17
+   |
+LL | struct Explicit(Inner); //~ ERROR
+   |                 ^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:336:9
+   |
+LL |         impl ZeroizeOnDrop for $outer {})+
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+LL | dereferences!(Outer, Shifted, Method, Explicit, Projected);
+   | ---------------------------------------------------------- in this macro invocation
+   = note: this error originates in the macro `dereferences` (in Nightly b$DIRlds, run with -Z macro-backtrace for more info)
+
+warning: calls to `std::mem::drop` with a value that implements `Copy` does nothing
+  --> $DIR/main.rs:92:9
+   |
+LL |         drop(other.forgotten);
+   |         ^^^^^---------------^
+   |              |
+   |              argument has type `[u8; 32]`
+   |
+   = note: `#[warn(dropping_copy_types)]` on by default
+help: use `let _ = ...` to ignore the expression or result
+   |
+LL -         drop(other.forgotten);
+LL +         let _ = other.forgotten;
+   |
+
+warning: calls to `std::mem::drop` with a value that implements `Copy` does nothing
+  --> $DIR/main.rs:93:9
+   |
+LL |         drop(Other::blank().forgotten);
+   |         ^^^^^------------------------^
+   |              |
+   |              argument has type `[u8; 32]`
+   |
+help: use `let _ = ...` to ignore the expression or result
+   |
+LL -         drop(Other::blank().forgotten);
+LL +         let _ = Other::blank().forgotten;
+   |
+
+error: aborting due to 42 previous errors; 2 warnings emitted
+
