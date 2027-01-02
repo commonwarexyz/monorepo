@@ -90,6 +90,11 @@ impl<B: Buf + ?Sized> Buf for &mut B {
     fn take_owned<T: OwnedBytes>(&mut self, len: usize) -> T {
         (**self).take_owned(len)
     }
+
+    #[inline]
+    fn try_take_owned<T: OwnedBytes>(&mut self, len: usize) -> Result<T, TryGetError> {
+        (**self).try_take_owned(len)
+    }
 }
 
 impl<B: Buf> Buf for Take<B> {

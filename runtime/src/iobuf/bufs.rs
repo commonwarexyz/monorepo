@@ -9,7 +9,7 @@ use super::{
     buf::{IoBuf, IoBufMut},
     panic_advance,
 };
-use bytes::{Buf as _, BufMut, Bytes, BytesMut};
+use bytes::{Buf as _, BufMut, Bytes, BytesMut, TryGetError};
 use commonware_codec::{Buf, BufsMut, EncodeSize, Input, OwnedBytes, Write};
 use std::{collections::VecDeque, io::IoSlice};
 
@@ -500,6 +500,13 @@ impl IoBufs {
         Some(prefix)
     }
 
+    /// Offers a prefix contained in the front chunk to the requested type.
+    #[inline(always)]
+    fn take_front<T: OwnedBytes>(&mut self, len: usize) -> Option<T> {
+        let view = self.split_front(len)?;
+        Some(T::claim(view).unwrap_or_else(|view| T::from_bytes(view.into())))
+    }
+
     /// Removes the empty front chunk of a multi-chunk representation and
     /// restores the canonical form.
     fn remove_front(&mut self) {
@@ -557,14 +564,39 @@ impl Buf for IoBufs {
     // filled it, and that stalls store forwarding.
     #[inline(always)]
     fn take_owned<T: OwnedBytes>(&mut self, len: usize) -> T {
-        if let Some(view) = self.split_front(len) {
-            return T::claim(view).unwrap_or_else(|view| T::from_bytes(view.into()));
+        self.take_front(len)
+            .unwrap_or_else(|| self.take_spanning(len))
+    }
+
+    #[inline]
+    fn try_take_owned<T: OwnedBytes>(&mut self, len: usize) -> Result<T, TryGetError> {
+        // Only a spanning read needs to sum the lengths of the remaining chunks.
+        if let Some(view) = self.take_front(len) {
+            return Ok(view);
         }
-        self.take_spanning(len)
+        let available = self.remaining();
+        if available < len {
+            return Err(TryGetError {
+                requested: len,
+                available,
+            });
+        }
+        Ok(self.take_spanning(len))
     }
 }
 
 impl bytes::Buf for IoBufs {
+    #[inline]
+    fn try_get_u8(&mut self) -> Result<u8, TryGetError> {
+        // A nonempty collection always has a readable front chunk.
+        let byte = *self.chunk().first().ok_or(TryGetError {
+            requested: 1,
+            available: 0,
+        })?;
+        self.advance(1);
+        Ok(byte)
+    }
+
     #[inline]
     fn has_remaining(&self) -> bool {
         !self.is_empty()
@@ -1843,6 +1875,76 @@ mod tests {
         assert!(empty.is_empty());
         assert_eq!(bufs.len(), 4);
         assert!(IoBufs::default().take_owned::<IoBuf>(0).is_empty());
+    }
+
+    #[test]
+    fn test_checked_reads_across_chunks() {
+        let data = b"abcdefghijk";
+        let mut input: IoBufs = data.chunks(2).map(IoBuf::copy_from_slice).collect();
+        // Drain through every representation, including partially consumed front chunks.
+        for offset in 0..=data.len() {
+            let rest = &data[offset..];
+            for len in 0..=rest.len() {
+                let mut buf = input.clone();
+                let taken = buf.try_take_owned::<IoBuf>(len).unwrap();
+                assert_eq!(taken.as_ref(), &rest[..len]);
+                if len != 0 && len <= input.chunk().len() {
+                    assert_eq!(taken.as_ptr(), input.chunk().as_ptr());
+                }
+                assert_eq!(buf.coalesce().as_ref(), &rest[len..]);
+
+                let mut buf = input.clone();
+                let bytes = buf.try_take_owned::<Bytes>(len).unwrap();
+                assert_eq!(bytes.as_ref(), &rest[..len]);
+                assert_eq!(buf.coalesce().as_ref(), &rest[len..]);
+            }
+            // Failed reads must preserve both cursor and chunk boundaries.
+            let chunks = input.chunk_count();
+            for requested in [rest.len() + 1, usize::MAX] {
+                assert_eq!(
+                    input.try_take_owned::<IoBuf>(requested).unwrap_err(),
+                    TryGetError {
+                        requested,
+                        available: rest.len()
+                    }
+                );
+                assert_eq!(input.chunk_count(), chunks);
+                assert_eq!(input.remaining(), rest.len());
+            }
+            if let Some(&byte) = rest.first() {
+                assert_eq!(input.try_get_u8(), Ok(byte));
+            }
+        }
+        assert_eq!(
+            input.try_get_u8(),
+            Err(TryGetError {
+                requested: 1,
+                available: 0
+            })
+        );
+    }
+
+    #[test]
+    fn test_decode_fragmented_fields() {
+        let fields: Vec<_> = [0, 1, 127, 128, 256]
+            .into_iter()
+            .map(|n| IoBuf::from(vec![n as u8; n]))
+            .collect();
+        let cfg = ((..=fields.len()).into(), (..=256).into());
+        let mut encoded = fields.encode_iobufs();
+        let decoded = Vec::<IoBuf>::decode_cfg(&mut encoded, &cfg).unwrap();
+        assert!(encoded.is_empty());
+        assert_eq!(decoded, fields);
+        for (field, original) in decoded.iter().zip(&fields) {
+            if !field.is_empty() {
+                assert_eq!(field.as_ptr(), original.as_ptr());
+            }
+        }
+
+        // Split multi-byte length prefixes and payloads across chunks.
+        let bytes = fields.encode();
+        let input: IoBufs = bytes.chunks(1).map(IoBuf::copy_from_slice).collect();
+        assert_eq!(Vec::<IoBuf>::decode_cfg(input, &cfg).unwrap(), fields);
     }
 
     /// An unshared native buffer allocates only its data until its first share, which allocates
