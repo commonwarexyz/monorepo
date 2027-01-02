@@ -283,12 +283,25 @@ macro_rules! impl_backend {
                 expand(&$algorithm, seed)
             }
 
-            fn sign(key: &Self::SigningKey, context: &[u8], message: &[u8]) -> Vec<u8> {
-                sign(&$algorithm, key, context, message)
+            fn sign(key: &Self::SigningKey, context: &[u8], message: &[&[u8]]) -> Vec<u8> {
+                // aws-lc reads one slice. The message can be secret, so its copy is wiped.
+                let message = Zeroizing::new(message.concat());
+                sign(&$algorithm, key, context, &message)
             }
 
-            fn verify(public_key: &[u8], context: &[u8], message: &[u8], signature: &[u8]) -> bool {
-                verify(&$algorithm, public_key, context, message, signature)
+            fn verify(
+                public_key: &[u8],
+                context: &[u8],
+                message: &[&[u8]],
+                signature: &[u8],
+            ) -> bool {
+                verify(
+                    &$algorithm,
+                    public_key,
+                    context,
+                    &message.concat(),
+                    signature,
+                )
             }
 
             #[cfg(test)]
@@ -341,7 +354,10 @@ impl_backend!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PrivateKey, Variant};
+    use crate::{
+        PrivateKey, Variant, native,
+        scheme::{MlDsa44RustCrypto, MlDsa65RustCrypto, MlDsa87RustCrypto},
+    };
     use aws_lc_rs::signature::{
         ML_DSA_44, ML_DSA_65, ML_DSA_87, PqdsaVerificationAlgorithm, UnparsedPublicKey,
     };
@@ -354,15 +370,22 @@ mod tests {
     const NAMESPACE: &[u8] = b"test-namespace";
     const MESSAGE: &[u8] = b"test-message";
 
-    /// Checks that aws-lc's own ML-DSA agrees with this crate on keys and accepts signatures in
-    /// both directions. Each case names the aws-lc algorithms of its parameter set.
+    /// Checks that aws-lc's own ML-DSA agrees with every implementation of this crate on keys and
+    /// accepts signatures over the joined namespace and message in both directions. Each case names
+    /// the aws-lc algorithms of its parameter set.
     #[rstest]
     // NIST security category 2
     #[case::ml_dsa_44(PhantomData::<MlDsa44>, &ML_DSA_44_SIGNING, &ML_DSA_44)]
+    #[case::native_44(PhantomData::<native::MlDsa44>, &ML_DSA_44_SIGNING, &ML_DSA_44)]
+    #[case::rustcrypto_44(PhantomData::<MlDsa44RustCrypto>, &ML_DSA_44_SIGNING, &ML_DSA_44)]
     // NIST security category 3
     #[case::ml_dsa_65(PhantomData::<MlDsa65>, &ML_DSA_65_SIGNING, &ML_DSA_65)]
+    #[case::native_65(PhantomData::<native::MlDsa65>, &ML_DSA_65_SIGNING, &ML_DSA_65)]
+    #[case::rustcrypto_65(PhantomData::<MlDsa65RustCrypto>, &ML_DSA_65_SIGNING, &ML_DSA_65)]
     // NIST security category 5
     #[case::ml_dsa_87(PhantomData::<MlDsa87>, &ML_DSA_87_SIGNING, &ML_DSA_87)]
+    #[case::native_87(PhantomData::<native::MlDsa87>, &ML_DSA_87_SIGNING, &ML_DSA_87)]
+    #[case::rustcrypto_87(PhantomData::<MlDsa87RustCrypto>, &ML_DSA_87_SIGNING, &ML_DSA_87)]
     fn interop_with_aws_lc<V: Variant>(
         #[case] _variant: PhantomData<V>,
         #[case] signing: &'static PqdsaSigningAlgorithm,

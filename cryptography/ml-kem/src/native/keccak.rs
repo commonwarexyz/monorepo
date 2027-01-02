@@ -22,7 +22,7 @@
 use commonware_cryptography_keccak::{self as keccak, WORDS};
 pub use commonware_cryptography_keccak::{SHAKE128, SHAKE256};
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C};
-use zeroize::ZeroizeOnDrop;
+use zeroize::Zeroize;
 
 /// Rate in bytes of SHA3-256.
 pub const SHA3_256: usize = 136;
@@ -42,6 +42,8 @@ pub const STATES: usize = 8;
 /// the same group.
 struct Permute<'a> {
     words: &'a mut [[u64; STATES]; WORDS],
+    /// Holds one state while it is permuted outside a vector.
+    single: &'a mut [u64; WORDS],
     active: u8,
 }
 
@@ -62,22 +64,24 @@ impl Permute<'_> {
 
     /// Permutes state `state` in 64-bit registers.
     fn registers(&mut self, state: usize) {
-        let mut a = self.state(state);
-        keccak::permute(&mut a);
-        self.set_state(state, a);
+        self.gather(state);
+        keccak::permute(self.single);
+        self.scatter(state);
     }
 
-    /// Returns the words of state `state`.
+    /// Copies the words of state `state` to `single`.
     #[inline(always)]
-    fn state(&self, state: usize) -> [u64; WORDS] {
-        core::array::from_fn(|word| self.words[word][state])
+    fn gather(&mut self, state: usize) {
+        for (word, states) in self.single.iter_mut().zip(self.words.iter()) {
+            *word = states[state];
+        }
     }
 
-    /// Sets the words of state `state`.
+    /// Copies `single` back to the words of state `state`.
     #[inline(always)]
-    fn set_state(&mut self, state: usize, words: [u64; WORDS]) {
-        for (states, word) in self.words.iter_mut().zip(words) {
-            states[state] = word;
+    fn scatter(&mut self, state: usize) {
+        for (states, word) in self.words.iter_mut().zip(self.single.iter()) {
+            states[state] = *word;
         }
     }
 
@@ -143,9 +147,9 @@ impl<S: Simd> Operation<S> for Permute<'_> {
             } else {
                 let third = active.trailing_zeros() as usize;
                 active &= active - 1;
-                let mut words = self.state(third);
-                keccak::permute_hybrid(simd, &mut vectors, &mut words);
-                self.set_state(third, words);
+                self.gather(third);
+                keccak::permute_hybrid(simd, &mut vectors, self.single);
+                self.scatter(third);
             }
 
             // Finished streams leave holes, so write each lane back to its own slot.
@@ -173,30 +177,40 @@ impl<S: Simd> Operation<S> for Permute<'_> {
 /// Storage for eight Keccak states. The backend determines how many states [States::permute] can
 /// advance at once.
 ///
-/// The states are zeroized on drop because some inputs and outputs are secret.
+/// Public inputs use this type too, so it has no destructor. The owner of a state with a secret
+/// input zeroizes it. The alignment lets every vector load and store touch a single cache line.
+#[repr(align(64))]
 pub struct States {
     /// `words[i][j]` is word `i` of state `j`.
     words: [[u64; STATES]; WORDS],
+
+    /// The copy of a state that [Self::permute] works on when it permutes the state alone.
+    single: [u64; WORDS],
 }
 
-impl Drop for States {
-    fn drop(&mut self) {
+impl Zeroize for States {
+    fn zeroize(&mut self) {
         // Assign zeros to all the words, which the compiler stores as whole vectors, and pass
         // them to the barrier so that the compiler keeps the store. The implementation of
         // `zeroize` for a slice would store one word at a time.
-        self.words = [[0; STATES]; WORDS];
+        *self = Self::new();
         zeroize::optimization_barrier(self);
     }
 }
-
-impl ZeroizeOnDrop for States {}
 
 impl States {
     /// Returns eight states of zeros.
     pub const fn new() -> Self {
         Self {
             words: [[0; STATES]; WORDS],
+            single: [0; WORDS],
         }
+    }
+
+    /// Returns whether this equals [Self::new].
+    #[cfg(test)]
+    pub fn is_zero(&self) -> bool {
+        self.words == [[0; STATES]; WORDS] && self.single == [0; WORDS]
     }
 
     /// Replaces one state with a SHAKE input that fits in the first five words.
@@ -279,6 +293,7 @@ impl States {
         const { assert!(STATES.is_multiple_of(S::U64_LANES)) };
         simd.execute(Permute {
             words: &mut self.words,
+            single: &mut self.single,
             active,
         })
     }
@@ -477,8 +492,19 @@ pub mod fuzz {
 
     #[cfg(test)]
     mod tests {
-        use super::Plan;
+        use super::*;
         use commonware_invariants::minifuzz;
+        use commonware_simd::emulated::EmulatedScalar;
+
+        #[test]
+        fn states_zeroize_the_copy_of_a_single_state() {
+            let mut states = States::new();
+            states.permute(EmulatedScalar, 1);
+            assert_ne!(states.single, [0; WORDS]);
+            assert!(!states.is_zero());
+            states.zeroize();
+            assert!(states.is_zero());
+        }
 
         #[test]
         fn minifuzz_sponges() {

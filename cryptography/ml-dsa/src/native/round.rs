@@ -131,7 +131,8 @@ pub fn low_bits<S: Simd, P: Parameters>(simd: S, r: &[Poly], output: &mut [Poly]
 /// Marks in `hint`, with a one, each coefficient whose high bits change when `z` is added to `r`,
 /// and returns how many it marks.
 ///
-/// This is `MakeHint(-z, r + z)` of FIPS 204, Algorithm 39.
+/// This is `MakeHint(-z, r + z)` of FIPS 204, Algorithm 39. `lanes` receives the number of marks in
+/// each vector lane, and the caller zeroizes it.
 ///
 /// # Panics
 ///
@@ -141,6 +142,7 @@ pub fn make_hint<S: Simd, P: Parameters>(
     r: &[Poly],
     z: &[Poly],
     hint: &mut [Poly],
+    lanes: &mut [u32; MAX_LANES],
 ) -> usize {
     assert_eq!(r.len(), z.len());
     assert_eq!(r.len(), hint.len());
@@ -165,9 +167,8 @@ pub fn make_hint<S: Simd, P: Parameters>(
                     simd.u32_store(changed, hint);
                 }
             }
-            let mut lanes = [0; MAX_LANES];
-            simd.u32_store(count, &mut lanes);
-            lanes.into_iter().sum::<u32>() as usize
+            simd.u32_store(count, lanes);
+            lanes[..S::U32_LANES].iter().sum::<u32>() as usize
         },
     )
 }
@@ -299,7 +300,7 @@ pub mod fuzz {
             let mut low = r.clone();
             low_bits::<S, P>(simd, r, &mut low);
             let mut made = r.clone();
-            let count = make_hint::<S, P>(simd, r, z, &mut made);
+            let count = make_hint::<S, P>(simd, r, z, &mut made, &mut [0; MAX_LANES]);
             let mut hint = z.clone();
             for coefficient in hint.iter_mut().flat_map(|hint| &mut hint.0) {
                 *coefficient &= 1;

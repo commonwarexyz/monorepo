@@ -65,14 +65,20 @@ pub enum Inconclusive {
     Contents { block: usize, size: usize },
 }
 
-/// Runs the case once for each secret, in an order that depends on `number`.
-fn pass(number: usize, run: &(impl Fn(Seed) + Sync)) -> Blocks {
+/// Runs the case once for each secret, in an order that depends on `number`, and takes out the
+/// blocks that the case may free.
+fn pass(number: usize, published: Public, run: &(impl Fn(Seed) + Sync)) -> Blocks {
     let mut rng = TestRng::new(number as u64);
     let mut order: [usize; SECRETS] = array::from_fn(|index| index);
     order.sort_by_cached_key(|_| rng.next_u64());
     let mut runs = [const { Vec::new() }; SECRETS];
     for index in order {
-        runs[index] = freed(|| run(TestRng::new(index as u64)));
+        let mut blocks = freed(|| run(TestRng::new(index as u64)));
+        for value in published(TestRng::new(index as u64)) {
+            let block = blocks.iter().position(|block| *block == value);
+            blocks.remove(block.expect("the case must free every published value"));
+        }
+        runs[index] = blocks;
     }
     runs
 }
@@ -115,9 +121,26 @@ fn depends(column: Column) -> bool {
 /// A byte does not count if a position of a `public` value equals it for every secret and has at
 /// least [PUBLIC_VALUES] different values.
 pub fn residue(public: Public, run: impl Fn(Seed) + Sync) -> Result<Vec<Residue>, Inconclusive> {
+    residue_beside(nothing, public, run)
+}
+
+/// Works like [residue] for a case that frees each of the `published` values once.
+///
+/// Such a value can have bytes that `public` does not excuse, because they take too few values. For
+/// each value, this takes out one block that holds exactly the value. A second copy, spare capacity
+/// or a further field still counts.
+///
+/// # Panics
+///
+/// Panics if no block holds a value.
+pub fn residue_beside(
+    published: Public,
+    public: Public,
+    run: impl Fn(Seed) + Sync,
+) -> Result<Vec<Residue>, Inconclusive> {
     // The first runs can initialize state that later ones only read.
-    pass(0, &run);
-    let passes: [Blocks; PASSES] = array::from_fn(|number| pass(number, &run));
+    pass(0, published, &run);
+    let passes: [Blocks; PASSES] = array::from_fn(|number| pass(number, published, &run));
     let [first, others @ ..] = &passes;
 
     let values: Blocks = array::from_fn(|index| public(TestRng::new(index as u64)));
@@ -216,6 +239,33 @@ fn check_skips_public_values() {
             bytes: 32
         }])
     );
+}
+
+/// Only one block is excused, and only if it holds nothing else.
+#[test]
+fn check_finds_what_is_freed_beside_a_published_value() {
+    fn value(seed: Seed) -> Vec<Vec<u8>> {
+        vec![bytes(seed)[..32].to_vec()]
+    }
+
+    let found = residue_beside(value, nothing, |seed| {
+        black_box(value(seed));
+    });
+    assert_eq!(found, Ok(vec![]));
+
+    let found = residue_beside(value, nothing, |seed| {
+        let secret = bytes(seed);
+        black_box([secret[..32].to_vec(), secret[..32].to_vec()]);
+        black_box(secret[..33].to_vec());
+    });
+    let copies = [32, 33].map(|size| Residue { size, bytes: size });
+    assert_eq!(found, Ok(copies.into()));
+}
+
+#[test]
+#[should_panic(expected = "the case must free every published value")]
+fn check_needs_the_published_value() {
+    let _ = residue_beside(|seed| vec![bytes(seed).to_vec()], nothing, |_| {});
 }
 
 /// The public flag has the same value as the secret one for every secret.

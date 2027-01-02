@@ -57,7 +57,7 @@
 //! minimum or a comparison of secret values with a branch, so the time of key generation and
 //! signing may depend on secrets there.
 //!
-//! Verification reads only public values, and its time depends on them.
+//! Verification treats all of its inputs as public, also the message, and its time depends on them.
 //!
 //! # Zeroization
 //!
@@ -65,13 +65,16 @@
 //! the secret parts of the expansion. The `ml-dsa` crate does not wipe the intermediate values
 //! of key generation and signing from the stack.
 //!
+//! A message can be secret, for example the summary of a transcript. The implementation of this
+//! crate and the `ml-dsa` crate hash the message without a copy of it. aws-lc needs a copy, which
+//! signing zeroizes. Verification treats the message as public, so it frees that copy as it is, and
+//! every implementation can leave hashes of the message on the stack.
+//!
 //! In the implementation of this crate, key generation and signing also zeroize the buffers that
-//! hold seeds, private vectors, masks, and values computed from a mask. Signing leaves only what a
-//! signature reveals: the `z` and the hint of the attempt that passed, which the signature holds,
-//! and the `w1` of that attempt, which any verifier recomputes. A kernel does not clear the copies
-//! that it works on, such as a Keccak state while it permutes it or the coefficients that it packs.
-//! Temporaries that the compiler spills on the stack and values left in vector registers are not
-//! cleared either.
+//! hold seeds, hash states, masks, and values computed from a mask, on every way out. A kernel does
+//! not clear the vectors that it works on, such as those of a Keccak permutation, or the bytes that
+//! it packs. Temporaries that the compiler spills on the stack and values left in vector registers
+//! are not cleared either.
 //!
 //! # Example
 //! ```rust

@@ -24,9 +24,11 @@ impl Poly {
 
 impl Zeroize for Poly {
     fn zeroize(&mut self) {
-        // A slice zeroizes in one loop. An array would zeroize one element at a time, with a
-        // barrier against the optimizer after each.
-        self.0.as_mut_slice().zeroize();
+        // Assign zeros to all the coefficients, which the compiler stores as whole vectors, and
+        // pass them to the barrier so that the compiler keeps the store. The implementation of
+        // `zeroize` for a slice would store one coefficient at a time.
+        self.0 = [0; N];
+        zeroize::optimization_barrier(self);
     }
 }
 
@@ -113,8 +115,10 @@ pub fn sub_from<S: Simd>(simd: S, a: &[Poly], b: &mut [Poly]) {
 /// FIPS 204, Section 2.3). A coefficient `c` above `(q - 1) / 2` stands for the negative number
 /// `c - q`.
 ///
-/// Coefficients must be below `q`. The time taken does not depend on the coefficients.
-pub fn norm<S: Simd>(simd: S, polys: &[Poly]) -> u32 {
+/// Coefficients must be below `q`. The time taken does not depend on the coefficients. `lanes`
+/// receives the largest value of each vector lane, and the caller zeroizes it if `polys` are
+/// secret.
+pub fn norm<S: Simd>(simd: S, polys: &[Poly], lanes: &mut [u32; MAX_LANES]) -> u32 {
     simd.execute(
         #[inline(always)]
         |simd: S| {
@@ -128,13 +132,8 @@ pub fn norm<S: Simd>(simd: S, polys: &[Poly]) -> u32 {
                     largest = simd.u32_max(largest, simd.u32_min(value, negated));
                 }
             }
-            // The lanes hold the largest coefficients of secret polynomials, such as the product of
-            // the challenge and `t0` in signing, so the buffer is wiped after the reduction.
-            let mut lanes = [0; MAX_LANES];
-            simd.u32_store(largest, &mut lanes);
-            let largest = lanes.into_iter().fold(0, u32::max);
-            lanes.as_mut_slice().zeroize();
-            largest
+            simd.u32_store(largest, lanes);
+            lanes[..S::U32_LANES].iter().copied().fold(0, u32::max)
         },
     )
 }
@@ -200,7 +199,7 @@ pub mod fuzz {
             let mut reversed = self.1.clone();
             sub_from(simd, &self.0, &mut reversed);
             assert_eq!(difference, reversed);
-            (sum, difference, norm(simd, &self.0))
+            (sum, difference, norm(simd, &self.0, &mut [0; MAX_LANES]))
         }
     }
 

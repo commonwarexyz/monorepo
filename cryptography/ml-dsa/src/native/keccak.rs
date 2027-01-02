@@ -6,23 +6,63 @@
 //! block of output.
 //!
 //! [Batch] hashes several short inputs together. Vector `i` holds word `i` of each state, one state
-//! per SIMD lane. [Shake] handles a single input of any length.
+//! per SIMD lane. [HashState] handles a single input of any length.
+//!
+//! Public inputs use both types too, so neither has a destructor. The owner of a state with a
+//! secret input zeroizes it.
 //!
 //! On Armv9 a group of three uses a vector pair and one scalar state. Matrix expansion can use that
 //! scalar state to absorb a block of the public key.
 
 use commonware_cryptography_keccak::{self as keccak, WORDS};
-pub use commonware_cryptography_keccak::{SHAKE128, SHAKE256, Shake};
+pub use commonware_cryptography_keccak::{SHAKE128, SHAKE256, Sponge};
 use commonware_simd::{ArmV9, Operation, Simd};
-use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Number of streams of a [Batch]: the most lanes of 64 bits that a vector has on any backend.
 pub const STREAMS: usize = 8;
+
+/// The state of one SHAKE256 computation and a buffer for the bytes that go through it.
+pub struct HashState {
+    pub sponge: Sponge<SHAKE256>,
+
+    /// Holds a block of output or the 192 bytes of the longest encoding that a hash absorbs.
+    pub buffer: [u8; Self::BUFFER],
+}
+
+impl HashState {
+    /// Length in bytes of the buffer.
+    pub const BUFFER: usize = 192;
+
+    /// A computation with no input and a buffer of zeros.
+    pub const ZERO: Self = Self {
+        sponge: Sponge::new(),
+        buffer: [0; Self::BUFFER],
+    };
+
+    /// Returns whether this equals [Self::ZERO].
+    #[cfg(test)]
+    pub fn is_zero(&self) -> bool {
+        self.buffer == [0; Self::BUFFER] && is_new(&self.sponge)
+    }
+}
+
+/// Returns whether a computation has absorbed nothing. Any other state gives another output.
+#[cfg(test)]
+pub fn is_new(sponge: &Sponge<SHAKE256>) -> bool {
+    let [output, expected] = [sponge.clone(), Sponge::new()].map(|mut sponge| {
+        let mut output = [0; 32];
+        sponge.finish().read(&mut output);
+        output
+    });
+    output == expected
+}
 
 /// Permutes the first `streams` states. Each row holds one word across all states. The last vector
 /// may also overwrite unused columns.
 struct PermuteStreams<'a> {
     state: &'a mut [[u64; STREAMS]; WORDS],
+    /// Holds one state while it is permuted outside a vector.
+    single: &'a mut [u64; WORDS],
     streams: usize,
 }
 
@@ -39,23 +79,20 @@ impl PermuteStreams<'_> {
 
     /// Writes back the vectors that [Self::load] returned for the states from `first` on.
     #[inline(always)]
-    fn store<S: Simd>(&mut self, simd: S, first: usize, a: [S::U64; WORDS]) {
+    fn store<S: Simd>(&mut self, simd: S, first: usize, a: &[S::U64; WORDS]) {
         for (lanes, vector) in self.state.iter_mut().zip(a) {
-            simd.u64_store(vector, &mut lanes[first..]);
+            simd.u64_store(*vector, &mut lanes[first..]);
         }
     }
 
-    /// Returns state `stream` as words.
-    #[inline(always)]
-    fn words(&self, stream: usize) -> [u64; WORDS] {
-        core::array::from_fn(|word| self.state[word][stream])
-    }
-
-    /// Writes back the words that [Self::words] returned for state `stream`.
-    #[inline(always)]
-    fn set_words(&mut self, stream: usize, words: [u64; WORDS]) {
-        for (lanes, word) in self.state.iter_mut().zip(words) {
-            lanes[stream] = word;
+    /// Permutes state `stream` in 64-bit registers.
+    fn registers(&mut self, stream: usize) {
+        for (word, lanes) in self.single.iter_mut().zip(self.state.iter()) {
+            *word = lanes[stream];
+        }
+        keccak::permute(self.single);
+        for (lanes, word) in self.state.iter_mut().zip(self.single.iter()) {
+            lanes[stream] = *word;
         }
     }
 }
@@ -69,7 +106,7 @@ impl<S: Simd> Operation<S> for PermuteStreams<'_> {
         for first in (0..self.streams).step_by(S::U64_LANES) {
             let mut a = self.load(simd, first);
             keccak::permute_many(simd, &mut a);
-            self.store(simd, first, a);
+            self.store(simd, first, &a);
         }
     }
 
@@ -91,15 +128,11 @@ impl<S: Simd> Operation<S> for PermuteStreams<'_> {
         // A tail of one or two states needs only the registers or the vector.
         let first = self.streams / 3 * 3;
         match self.streams - first {
-            1 => {
-                let mut words = self.words(first);
-                keccak::permute(&mut words);
-                self.set_words(first, words);
-            }
+            1 => self.registers(first),
             2 => {
                 let mut pair = self.load(simd, first);
                 keccak::permute_many(simd, &mut pair);
-                self.store(simd, first, pair);
+                self.store(simd, first, &pair);
             }
             _ => {}
         }
@@ -109,43 +142,50 @@ impl<S: Simd> Operation<S> for PermuteStreams<'_> {
 /// Up to [STREAMS] SHAKE computations with a rate of `RATE` bytes that squeeze side by side.
 ///
 /// Each input is a prefix that every stream shares, followed by two bytes of its own. ML-DSA
-/// expands each polynomial from such an input: a seed, and the index of the polynomial. The state
-/// is zeroized on drop, since some seeds are secret.
+/// expands each polynomial from such an input: a seed, and the index of the polynomial.
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Batch<const RATE: usize> {
     /// `state[i][j]` is word `i` of the state of stream `j`.
     state: [[u64; STREAMS]; WORDS],
+
+    /// The copy of a state that [Self::squeeze] works on when it permutes the state alone.
+    single: [u64; WORDS],
 
     /// Number of streams in use.
     streams: usize,
 }
 
-impl<const RATE: usize> Drop for Batch<RATE> {
-    fn drop(&mut self) {
-        self.state.as_flattened_mut().zeroize();
-    }
-}
-
-impl<const RATE: usize> ZeroizeOnDrop for Batch<RATE> {}
-
 impl<const RATE: usize> Batch<RATE> {
-    /// Absorbs `prefix` followed by `suffixes[j]` as the whole input of stream `j`.
+    /// A batch with no streams.
+    pub const EMPTY: Self = Self {
+        state: [[0; STREAMS]; WORDS],
+        single: [0; WORDS],
+        streams: 0,
+    };
+
+    /// Returns a batch that has absorbed public inputs with [Self::absorb].
+    pub fn new(prefix: &[u8], suffixes: &[[u8; 2]]) -> Self {
+        let mut batch = Self::EMPTY;
+        batch.absorb(prefix, suffixes);
+        batch
+    }
+
+    /// Absorbs `prefix` followed by `suffixes[j]` as the whole input of stream `j` of an
+    /// [empty](Self::EMPTY) batch.
     ///
     /// # Panics
     ///
     /// Panics if there are more than [STREAMS] suffixes or if an input does not fit in one block
     /// with its padding.
-    pub fn new(prefix: &[u8], suffixes: &[[u8; 2]]) -> Self {
+    pub fn absorb(&mut self, prefix: &[u8], suffixes: &[[u8; 2]]) {
         assert!(suffixes.len() <= STREAMS);
         const { assert!(RATE == SHAKE128 || RATE == SHAKE256) };
         assert!(prefix.len() + 2 < RATE);
 
         // Broadcast the shared prefix directly into the batch. The private
         // seeds and matrix seed all occupy whole words.
-        let mut batch = Self {
-            state: [[0; STREAMS]; WORDS],
-            streams: suffixes.len(),
-        };
-        let state = &mut batch.state;
+        self.streams = suffixes.len();
+        let state = &mut self.state;
         let (words, tail) = prefix.as_chunks::<8>();
         for (row, bytes) in state.iter_mut().zip(words) {
             row.fill(u64::from_le_bytes(*bytes));
@@ -170,7 +210,6 @@ impl<const RATE: usize> Batch<RATE> {
         for word in &mut state[RATE / 8 - 1] {
             *word |= 1 << 63;
         }
-        batch
     }
 
     /// Writes the next `RATE` bytes of the output of stream `j` to
@@ -190,6 +229,7 @@ impl<const RATE: usize> Batch<RATE> {
         const { assert!(STREAMS.is_multiple_of(S::U64_LANES)) };
         simd.execute(PermuteStreams {
             state: &mut self.state,
+            single: &mut self.single,
             streams: self.streams,
         });
 
@@ -267,7 +307,7 @@ pub mod fuzz {
         type Output = Vec<u8>;
 
         fn portable(self, simd: S) -> Vec<u8> {
-            let mut shake = Shake::<RATE>::new();
+            let mut shake = Sponge::<RATE>::new();
             for input in &self.absorbs {
                 shake.absorb(simd, input);
             }
@@ -338,7 +378,7 @@ pub mod fuzz {
     /// A check of the SHAKE functions on every backend.
     #[derive(Debug, Arbitrary)]
     pub enum Plan {
-        /// Check [Shake] and [keccak::Squeeze] against the `sha3` crate.
+        /// Check [Sponge] and [keccak::SpongeReader] against the `sha3` crate.
         Shake,
         /// Check every stream of a [Batch] against the `sha3` crate.
         Batch,

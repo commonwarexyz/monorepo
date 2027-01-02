@@ -11,6 +11,7 @@ use super::{
     poly::Poly,
     sample::{Matrix, Noise},
 };
+use commonware_cryptography::secret::WipeOnDrop;
 use commonware_simd::{ArmV9, Operation, Simd};
 
 /// A SHA-3 or SHAKE computation that hashes the concatenation of two byte strings and writes the
@@ -147,10 +148,28 @@ impl<'a> Stream<'a> {
     }
 }
 
-/// Starts streams in input order and zeroizes the states on return. Supply the
-/// longest streams first so they can overlap the shorter ones.
+/// Starts streams with public inputs in input order. Supply the longest streams first so they can
+/// overlap the shorter ones.
 pub fn run<'a, S: Simd>(simd: S, streams: impl IntoIterator<Item = Stream<'a>>) {
     simd.execute(Run(streams.into_iter()));
+}
+
+/// Works like [run] and zeroizes the states on return and unwind. Use it if any stream has a secret
+/// input.
+pub fn run_secret<'a, S: Simd>(simd: S, streams: impl IntoIterator<Item = Stream<'a>>) {
+    run_secret_with(simd, &mut States::new(), streams);
+}
+
+/// Works like [run_secret] in `states`, which it zeroizes on return and unwind.
+fn run_secret_with<'a, S: Simd>(
+    simd: S,
+    states: &mut States,
+    streams: impl IntoIterator<Item = Stream<'a>>,
+) {
+    simd.execute(RunSecret {
+        states,
+        streams: streams.into_iter(),
+    });
 }
 
 struct Run<I>(I);
@@ -160,7 +179,7 @@ impl<'a, S: Simd, I: Iterator<Item = Stream<'a>>> Operation<S> for Run<I> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        schedule::<S, STATES>(simd, self.0);
+        schedule::<S, STATES>(simd, &mut States::new(), self.0);
     }
 
     #[inline(always)]
@@ -168,7 +187,29 @@ impl<'a, S: Simd, I: Iterator<Item = Stream<'a>>> Operation<S> for Run<I> {
     where
         S: ArmV9,
     {
-        schedule::<S, 3>(simd, self.0);
+        schedule::<S, 3>(simd, &mut States::new(), self.0);
+    }
+}
+
+struct RunSecret<'s, I> {
+    states: &'s mut States,
+    streams: I,
+}
+
+impl<'a, S: Simd, I: Iterator<Item = Stream<'a>>> Operation<S> for RunSecret<'_, I> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        schedule::<S, STATES>(simd, &mut WipeOnDrop::new(self.states), self.streams);
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S)
+    where
+        S: ArmV9,
+    {
+        schedule::<S, 3>(simd, &mut WipeOnDrop::new(self.states), self.streams);
     }
 }
 
@@ -176,10 +217,10 @@ impl<'a, S: Simd, I: Iterator<Item = Stream<'a>>> Operation<S> for Run<I> {
 #[inline(always)]
 fn schedule<'a, S: Simd, const WIDTH: usize>(
     simd: S,
+    states: &mut States,
     mut streams: impl Iterator<Item = Stream<'a>>,
 ) {
     const { assert!(WIDTH > 0 && WIDTH <= STATES) };
-    let mut states = States::new();
     let mut running: [Option<Stream<'a>>; WIDTH] = [const { None }; WIDTH];
     loop {
         // Start a waiting stream in every state that is free.
@@ -188,7 +229,7 @@ fn schedule<'a, S: Simd, const WIDTH: usize>(
             if slot.is_none() {
                 *slot = streams.next();
                 if let Some(stream) = slot {
-                    stream.start(&mut states, state);
+                    stream.start(states, state);
                 }
             }
             active |= u8::from(slot.is_some()) << state;
@@ -205,7 +246,7 @@ fn schedule<'a, S: Simd, const WIDTH: usize>(
             |simd: S| {
                 for (state, slot) in running.iter_mut().enumerate() {
                     if let Some(stream) = slot
-                        && stream.step(simd, &mut states, state)
+                        && stream.step(simd, states, state)
                     {
                         *slot = None;
                     }
@@ -374,8 +415,45 @@ pub mod fuzz {
 
     #[cfg(test)]
     mod tests {
-        use super::Plan;
+        use super::*;
         use commonware_invariants::minifuzz;
+        use std::{
+            iter::{from_fn, once},
+            panic::{AssertUnwindSafe, catch_unwind},
+        };
+
+        /// Runs one stream of noise, and a panic in place of a second stream if `panics`. Returns
+        /// whether the states are zero in the end.
+        struct SecretStream {
+            panics: bool,
+        }
+
+        impl<S: Simd> Operation<S> for &SecretStream {
+            type Output = bool;
+
+            fn portable(self, simd: S) -> bool {
+                let mut states = States::new();
+                let mut poly = Poly::ZERO;
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    let noise = Stream::noise(&[7; 32], 0, 3, &mut poly);
+                    let rest = from_fn(|| {
+                        assert!(!self.panics);
+                        None
+                    });
+                    run_secret_with(simd, &mut states, once(noise).chain(rest));
+                }));
+                assert_eq!(result.is_err(), self.panics);
+                assert_eq!(poly == reference_noise(&[7; 32], 0, 3), !self.panics);
+                states.is_zero()
+            }
+        }
+
+        #[test]
+        fn secret_streams_zeroize_their_states() {
+            for panics in [false, true] {
+                assert!(check_dispatch(&SecretStream { panics }));
+            }
+        }
 
         #[test]
         fn minifuzz_streams() {

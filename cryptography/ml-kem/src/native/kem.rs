@@ -33,12 +33,11 @@ use super::{
     poly::{self, Poly},
     stream::{self, Stream},
 };
-#[cfg(not(feature = "std"))]
-use alloc::boxed::Box;
-use commonware_cryptography_keccak::Sha3;
+use commonware_cryptography::{Secret, secret::WipeOnDrop};
+use commonware_cryptography_keccak::{PublicSha3, Sha3};
 use commonware_simd::Simd;
 use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, optimization_barrier};
 
 /// Length in bytes of a seed, of a hash of an encapsulation key, and of a shared secret.
 const SEED: usize = 32;
@@ -61,30 +60,23 @@ const KEY_POLY: usize = encode::bytes(KEY_BITS);
 /// A decapsulation key, expanded once so that decapsulation starts from the matrix and from the
 /// transforms of `s` and `t`.
 ///
-/// Dropping the key zeroizes `s`, its twist, and `z`.
-pub struct DecapsulationKey<const K: usize>(Box<Expanded<K>>);
-
-// The allocation owns the secrets and wipes them before releasing its storage.
-impl<const K: usize> ZeroizeOnDrop for DecapsulationKey<K> {}
-
-/// A single allocation keeps the matrix and vectors in place when the key moves.
+/// The block that holds the key stays in place when the key moves, and is zeroized on drop.
 #[derive(ZeroizeOnDrop)]
+pub struct DecapsulationKey<const K: usize>(Secret<Expanded<K>>);
+
+/// The parts of a [DecapsulationKey]. The matrix `a`, `t` and `h` are public.
 struct Expanded<const K: usize> {
     /// The seed `rho` of the matrix, which only the encoding of the key in tests needs.
     #[cfg(test)]
-    #[zeroize(skip)]
     rho: [u8; SEED],
 
-    /// The matrix `A`, in the domain of the NTT. It is public, as are `t` and `h`.
-    #[zeroize(skip)]
+    /// The matrix `A`, in the domain of the NTT.
     a: [[Poly; K]; K],
 
     /// The vector `t` of the encapsulation key, in the domain of the NTT.
-    #[zeroize(skip)]
     t: [Poly; K],
 
     /// The hash of the encapsulation key.
-    #[zeroize(skip)]
     h: [u8; SEED],
 
     /// The secret vector `s`, in the domain of the NTT.
@@ -98,18 +90,132 @@ struct Expanded<const K: usize> {
 }
 
 impl<const K: usize> Expanded<K> {
-    /// Returns a key with every part zero.
-    fn zero() -> Box<Self> {
-        Box::new(Self {
-            #[cfg(test)]
-            rho: [0; SEED],
-            a: [const { [Poly::ZERO; K] }; K],
-            t: [Poly::ZERO; K],
-            h: [0; SEED],
-            s: [Poly::ZERO; K],
-            s_twisted: [Poly::ZERO; K],
-            z: [0; SEED],
-        })
+    /// A key with every part zero.
+    const ZERO: Self = Self {
+        #[cfg(test)]
+        rho: [0; SEED],
+        a: [const { [Poly::ZERO; K] }; K],
+        t: [Poly::ZERO; K],
+        h: [0; SEED],
+        s: [Poly::ZERO; K],
+        s_twisted: [Poly::ZERO; K],
+        z: [0; SEED],
+    };
+}
+
+/// The working values of [generate].
+#[cfg_attr(test, derive(PartialEq))]
+struct GenerateScratch<const K: usize> {
+    /// The seed `rho` of the matrix and the seed `sigma` of `s` and `e`.
+    seeds: [u8; 2 * SEED],
+    e: [Poly; K],
+}
+
+impl<const K: usize> GenerateScratch<K> {
+    const ZERO: Self = Self {
+        seeds: [0; 2 * SEED],
+        e: [Poly::ZERO; K],
+    };
+}
+
+impl<const K: usize> Zeroize for GenerateScratch<K> {
+    fn zeroize(&mut self) {
+        self.seeds = [0; 2 * SEED];
+        optimization_barrier(&self.seeds);
+        self.e.zeroize();
+    }
+}
+
+/// The working values of [encrypt].
+#[derive(Zeroize)]
+#[cfg_attr(test, derive(PartialEq))]
+struct EncryptScratch<const K: usize> {
+    y: [Poly; K],
+    /// The twist of `y`, and then the polynomial of the message.
+    y_twisted: [Poly; K],
+    e1: [Poly; K],
+    e2: Poly,
+    u: [Poly; K],
+    v: Poly,
+}
+
+impl<const K: usize> EncryptScratch<K> {
+    const ZERO: Self = Self {
+        y: [Poly::ZERO; K],
+        y_twisted: [Poly::ZERO; K],
+        e1: [Poly::ZERO; K],
+        e2: Poly::ZERO,
+        u: [Poly::ZERO; K],
+        v: Poly::ZERO,
+    };
+}
+
+/// The working values of [encapsulate].
+#[cfg_attr(test, derive(PartialEq))]
+struct EncapsulateScratch<const K: usize> {
+    /// The shared secret and the seed of the randomness.
+    hashes: [u8; 2 * SEED],
+    encrypt: EncryptScratch<K>,
+}
+
+impl<const K: usize> EncapsulateScratch<K> {
+    const ZERO: Self = Self {
+        hashes: [0; 2 * SEED],
+        encrypt: EncryptScratch::ZERO,
+    };
+}
+
+impl<const K: usize> Zeroize for EncapsulateScratch<K> {
+    fn zeroize(&mut self) {
+        self.hashes = [0; 2 * SEED];
+        optimization_barrier(&self.hashes);
+        self.encrypt.zeroize();
+    }
+}
+
+/// The working values of [decapsulate].
+#[cfg_attr(test, derive(PartialEq))]
+struct DecapsulateScratch<const K: usize> {
+    /// `v - s^T * u`, and then the bits of the message.
+    w: Poly,
+    m: [u8; SEED],
+    /// The shared secret of an accepted ciphertext and the seed of the randomness.
+    hashes: [u8; 2 * SEED],
+    /// The shared secret of a rejected ciphertext.
+    rejection: [u8; SEED],
+    /// The ciphertext of the decrypted message.
+    expected: [u8; MAX_CIPHERTEXT],
+    encrypt: EncryptScratch<K>,
+}
+
+impl<const K: usize> DecapsulateScratch<K> {
+    const ZERO: Self = Self {
+        w: Poly::ZERO,
+        m: [0; SEED],
+        hashes: [0; 2 * SEED],
+        rejection: [0; SEED],
+        expected: [0; MAX_CIPHERTEXT],
+        encrypt: EncryptScratch::ZERO,
+    };
+}
+
+impl<const K: usize> Zeroize for DecapsulateScratch<K> {
+    fn zeroize(&mut self) {
+        // Assign zeros to whole arrays, which the compiler stores as vectors, and pass them to the
+        // barrier so that the compiler keeps the stores.
+        let Self {
+            w,
+            m,
+            hashes,
+            rejection,
+            expected,
+            encrypt,
+        } = self;
+        (*m, *hashes, *rejection, *expected) =
+            ([0; SEED], [0; 2 * SEED], [0; SEED], [0; MAX_CIPHERTEXT]);
+        optimization_barrier(&(m, hashes, rejection, expected));
+        w.zeroize();
+        encrypt.zeroize();
     }
 }
 
@@ -182,51 +288,72 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
 ) -> DecapsulationKey<K> {
     const { assert!(K == P::K && K <= MAX_K) };
     assert_eq!(ek.len(), P::ENCAPSULATION_KEY);
+    let mut key = Secret::new(Expanded::ZERO);
+    let mut scratch = GenerateScratch::ZERO;
+    key.expose_mut(|key| generate_with::<S, P, K>(simd, seed, ek, key, &mut scratch));
+    DecapsulationKey(key)
+}
+
+/// Works like [generate], writes the key to `key`, which must be zero, and zeroizes `scratch` on
+/// return and unwind.
+fn generate_with<S: Simd, P: Parameters, const K: usize>(
+    simd: S,
+    seed: &[u8; KEY_SEED],
+    ek: &mut [u8],
+    key: &mut Expanded<K>,
+    scratch: &mut GenerateScratch<K>,
+) {
+    let mut scratch = WipeOnDrop::new(scratch);
+    let GenerateScratch { seeds, e } = &mut *scratch;
+    let Expanded {
+        a,
+        t,
+        h,
+        s,
+        s_twisted,
+        ..
+    } = key;
     let (d, z) = seed.split_at(SEED);
 
     // Split `G(d || k)` into the seed `rho` of the matrix and the seed `sigma` of `s` and `e`.
-    let mut seeds = Zeroizing::new([0; 2 * SEED]);
     simd.execute(Sha3 {
         parts: &[d, &[K as u8]],
-        output: &mut seeds,
+        output: seeds,
     });
-    let (rho, sigma) = halves(&seeds);
+    let (rho, sigma) = halves(seeds);
 
     // Expand the polynomials of the matrix in the same permutations as those of `s` and then
     // `e`.
-    let mut key = Expanded::zero();
-    let mut secrets = [const { [Poly::ZERO; K] }; 2];
-    stream::run(
+    stream::run_secret(
         simd,
-        matrix(rho, &mut key.a).chain(noise(sigma, 0, P::ETA1, secrets.as_flattened_mut())),
+        matrix(rho, a)
+            .chain(noise(sigma, 0, P::ETA1, s))
+            .chain(noise(sigma, K as u8, P::ETA1, e)),
     );
 
     // t = A * s + e, in the domain of the NTT.
-    ntt::forward(simd, secrets.as_flattened_mut());
-    let [s, e] = &secrets;
-    ntt::twist(simd, s, &mut key.s_twisted);
-    for (row, t) in key.a.iter().zip(key.t.iter_mut()) {
-        ntt::dot(simd, &row.each_ref(), s, &key.s_twisted, t);
+    ntt::forward(simd, s);
+    ntt::forward(simd, e);
+    ntt::twist(simd, s, s_twisted);
+    for (row, t) in a.iter().zip(t.iter_mut()) {
+        ntt::dot(simd, &row.each_ref(), s, s_twisted, t);
     }
-    ntt::scale(simd, &mut key.t);
-    poly::add(simd, &mut key.t, e);
-    key.s.clone_from(s);
-    secrets.as_flattened_mut().iter_mut().zeroize();
+    ntt::scale(simd, t);
+    poly::add(simd, t, e);
 
     // The encapsulation key is `t` and then `rho`.
     let (packed, public_rho) = ek.split_at_mut(KEY_POLY * K);
-    for (t, packed) in key.t.iter().zip(packed.as_chunks_mut::<KEY_POLY>().0) {
+    for (t, packed) in t.iter().zip(packed.as_chunks_mut::<KEY_POLY>().0) {
         encode::pack(t, KEY_BITS, packed);
     }
     public_rho.copy_from_slice(rho);
+    simd.execute(PublicSha3 {
+        parts: &[ek],
+        output: h,
+    });
     #[cfg(test)]
     key.rho.copy_from_slice(rho);
-    simd.execute(Sha3 {
-        parts: &[ek],
-        output: &mut key.h,
-    });
     key.z.copy_from_slice(z);
-    DecapsulationKey(key)
 }
 
 /// Encrypts the message `m` to the key that holds the matrix `a` and the vector `t`, with the
@@ -234,7 +361,8 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
 /// Algorithm 14, from line 9).
 ///
 /// The stream `alongside`, if there is one, runs in the same permutations as the streams that
-/// expand `r`. The function zeroizes the polynomials that it computes from `m` and `r`.
+/// expand `r`. The caller zeroizes `scratch`, which must be zero at the start.
+#[allow(clippy::too_many_arguments)]
 fn encrypt<S: Simd, P: Parameters, const K: usize>(
     simd: S,
     a: &[[Poly; K]],
@@ -243,41 +371,47 @@ fn encrypt<S: Simd, P: Parameters, const K: usize>(
     r: &[u8; SEED],
     ct: &mut [u8],
     alongside: Option<Stream<'_>>,
+    scratch: &mut EncryptScratch<K>,
 ) {
-    // The nonces of the streams count the polynomials of `y`, then those of `e1`, then `e2`. `e`
-    // holds `e1` in its first `K` polynomials and `e2` in the next.
-    let mut y = [Poly::ZERO; K];
-    let mut e = [Poly::ZERO; MAX_K + 1];
-    let e = &mut e[..K + 1];
-    stream::run(
+    let EncryptScratch {
+        y,
+        y_twisted,
+        e1,
+        e2,
+        u,
+        v,
+    } = scratch;
+    let [e2, v] = [e2, v].map(core::slice::from_mut);
+
+    // The nonces of the streams count the polynomials of `y`, then those of `e1`, then `e2`.
+    stream::run_secret(
         simd,
         alongside
             .into_iter()
-            .chain(noise(r, 0, P::ETA1, &mut y))
-            .chain(noise(r, K as u8, P::ETA2, e)),
+            .chain(noise(r, 0, P::ETA1, y))
+            .chain(noise(r, K as u8, P::ETA2, e1))
+            .chain(noise(r, 2 * K as u8, P::ETA2, e2)),
     );
-    ntt::forward(simd, &mut y);
-    let mut y_twisted = [Poly::ZERO; K];
-    ntt::twist(simd, &y, &mut y_twisted);
+    ntt::forward(simd, y);
+    ntt::twist(simd, y, y_twisted);
 
-    // The first `K` products are `A^T * y`, and the last is `t^T * y`. Row `i` of `A^T` is column
-    // `i` of `A`.
-    let mut products = [Poly::ZERO; MAX_K + 1];
-    let products = &mut products[..K + 1];
-    for (i, product) in products[..K].iter_mut().enumerate() {
+    // Row `i` of `A^T` is column `i` of `A`.
+    for (i, u) in u.iter_mut().enumerate() {
         let column: [&Poly; K] = core::array::from_fn(|row| &a[row][i]);
-        ntt::dot(simd, &column, &y, &y_twisted, product);
+        ntt::dot(simd, &column, y, y_twisted, u);
     }
-    ntt::dot(simd, &t.each_ref(), &y, &y_twisted, &mut products[K]);
-    ntt::inverse(simd, products);
+    ntt::dot(simd, &t.each_ref(), y, y_twisted, &mut v[0]);
+    ntt::inverse(simd, u);
+    ntt::inverse(simd, v);
 
-    // u = A^T * y + e1, and v = t^T * y + e2 + mu.
-    poly::add(simd, products, e);
-    let mut mu = Poly::ZERO;
-    encode::unpack(m, 1, &mut mu);
-    encode::decompress(simd, core::slice::from_mut(&mut mu), 1);
-    let (u, v) = products.split_at_mut(K);
-    poly::add(simd, v, core::slice::from_ref(&mu));
+    // u = A^T * y + e1, and v = t^T * y + e2 + mu. The twist of y is not needed any more, so mu
+    // takes the place of its first polynomial.
+    poly::add(simd, u, e1);
+    poly::add(simd, v, e2);
+    let mu = &mut y_twisted[..1];
+    encode::unpack(m, 1, &mut mu[0]);
+    encode::decompress(simd, mu, 1);
+    poly::add(simd, v, mu);
 
     encode::compress(simd, u, P::DU);
     encode::compress(simd, v, P::DV);
@@ -286,19 +420,14 @@ fn encrypt<S: Simd, P: Parameters, const K: usize>(
         encode::pack(u, P::DU, packed);
     }
     encode::pack(&v[0], P::DV, c2);
-
-    y.zeroize();
-    y_twisted.zeroize();
-    e.iter_mut().zeroize();
-    products.iter_mut().zeroize();
-    mu.zeroize();
 }
 
-/// Encapsulates a shared secret to the encapsulation key `ek` from the seed `m`, writes the
-/// ciphertext to `ct`, and returns the secret (`ML-KEM.Encaps_internal`, FIPS 203, Algorithm 17).
+/// Encapsulates a shared secret to the encapsulation key `ek` from the seed `m`, and writes the
+/// ciphertext to `ct` and the secret to `shared` (`ML-KEM.Encaps_internal`, FIPS 203,
+/// Algorithm 17).
 ///
-/// Returns `None` if a coefficient of `ek` is not below `q`, the modulus check that FIPS 203
-/// requires of an encapsulation key (Section 7.2).
+/// Returns `None` and writes neither if a coefficient of `ek` is not below `q`, the modulus check
+/// that FIPS 203 requires of an encapsulation key (Section 7.2).
 ///
 /// # Panics
 ///
@@ -309,7 +438,8 @@ pub fn encapsulate<S: Simd, P: Parameters, const K: usize>(
     ek: &[u8],
     m: &[u8; SEED],
     ct: &mut [u8],
-) -> Option<Zeroizing<[u8; SEED]>> {
+    shared: &mut [u8; SEED],
+) -> Option<()> {
     const { assert!(K == P::K && K <= MAX_K) };
     assert_eq!(ek.len(), P::ENCAPSULATION_KEY);
     assert_eq!(ct.len(), P::CIPHERTEXT);
@@ -331,22 +461,41 @@ pub fn encapsulate<S: Simd, P: Parameters, const K: usize>(
         core::iter::once(Stream::sha3_256(ek, &[], &mut h)).chain(matrix(rho, &mut a)),
     );
 
+    let mut scratch = EncapsulateScratch::ZERO;
+    encapsulate_with::<S, P, K>(simd, &a, &t, &h, m, ct, shared, &mut scratch);
+    Some(())
+}
+
+/// Works like [encapsulate] for the matrix `a`, the vector `t` and the hash `h` of a key that
+/// passed the check, and zeroizes `scratch` on return and unwind.
+#[allow(clippy::too_many_arguments)]
+fn encapsulate_with<S: Simd, P: Parameters, const K: usize>(
+    simd: S,
+    a: &[[Poly; K]],
+    t: &[Poly; K],
+    h: &[u8; SEED],
+    m: &[u8; SEED],
+    ct: &mut [u8],
+    shared: &mut [u8; SEED],
+    scratch: &mut EncapsulateScratch<K>,
+) {
     // The hash of the message and of the key gives the secret and the seed of the randomness.
-    let mut hashes = Zeroizing::new([0; 2 * SEED]);
+    let mut scratch = WipeOnDrop::new(scratch);
+    let EncapsulateScratch { hashes, encrypt } = &mut *scratch;
     simd.execute(Sha3 {
-        parts: &[m, &h],
-        output: &mut hashes,
+        parts: &[m, h],
+        output: hashes,
     });
-    let (secret, r) = halves(&hashes);
-    encrypt::<S, P, K>(simd, &a, &t, m, r, ct, None);
-    Some(Zeroizing::new(*secret))
+    let (secret, r) = halves(hashes);
+    self::encrypt::<S, P, K>(simd, a, t, m, r, ct, None, encrypt);
+    shared.copy_from_slice(secret);
 }
 
 /// Decapsulates the ciphertext `ct` (`ML-KEM.Decaps_internal`, FIPS 203, Algorithm 18).
 ///
-/// Returns the secret that the sender encapsulated or, if no encapsulation to this key gives
-/// `ct`, a secret that depends on `ct` and on the seed `z` of the key. The time taken does not
-/// depend on which of the two it returns.
+/// Writes to `shared` the secret that the sender encapsulated or, if no encapsulation to this key
+/// gives `ct`, a secret that depends on `ct` and on the seed `z` of the key. The time taken does
+/// not depend on which of the two it writes.
 ///
 /// # Panics
 ///
@@ -355,9 +504,32 @@ pub fn decapsulate<S: Simd, P: Parameters, const K: usize>(
     simd: S,
     DecapsulationKey(key): &DecapsulationKey<K>,
     ct: &[u8],
-) -> Zeroizing<[u8; SEED]> {
+    shared: &mut [u8; SEED],
+) {
+    let mut scratch = DecapsulateScratch::ZERO;
+    key.expose(|key| decapsulate_with::<S, P, K>(simd, key, ct, shared, &mut scratch));
+}
+
+/// Works like [decapsulate] and zeroizes `scratch` on return and unwind.
+fn decapsulate_with<S: Simd, P: Parameters, const K: usize>(
+    simd: S,
+    key: &Expanded<K>,
+    ct: &[u8],
+    shared: &mut [u8; SEED],
+    scratch: &mut DecapsulateScratch<K>,
+) {
     const { assert!(K == P::K && K <= MAX_K) };
     assert_eq!(ct.len(), P::CIPHERTEXT);
+    let mut scratch = WipeOnDrop::new(scratch);
+    let DecapsulateScratch {
+        w,
+        m,
+        hashes,
+        rejection,
+        expected,
+        encrypt,
+    } = &mut *scratch;
+    let expected = &mut expected[..ct.len()];
 
     // Decrypt: a bit of the message is a coefficient of `v - s^T * u` compressed to one bit, which
     // is one if the coefficient is nearer to `q / 2` than to zero modulo `q` (`K-PKE.Decrypt`,
@@ -372,52 +544,37 @@ pub fn decapsulate<S: Simd, P: Parameters, const K: usize>(
     encode::unpack(c2, P::DV, &mut v);
     encode::decompress(simd, core::slice::from_mut(&mut v), P::DV);
     ntt::forward(simd, &mut u);
-    let mut w = Poly::ZERO;
-    ntt::dot(simd, &u.each_ref(), &key.s, &key.s_twisted, &mut w);
-    ntt::inverse(simd, core::slice::from_mut(&mut w));
-    poly::sub_from(
-        simd,
-        core::slice::from_ref(&v),
-        core::slice::from_mut(&mut w),
-    );
-    encode::compress(simd, core::slice::from_mut(&mut w), 1);
-    let mut m = Zeroizing::new([0; SEED]);
-    encode::pack(&w, 1, m.as_mut_slice());
-    w.zeroize();
+    ntt::dot(simd, &u.each_ref(), &key.s, &key.s_twisted, w);
+    let bits = core::slice::from_mut(w);
+    ntt::inverse(simd, bits);
+    poly::sub_from(simd, core::slice::from_ref(&v), bits);
+    encode::compress(simd, bits, 1);
+    encode::pack(&bits[0], 1, m);
 
     // Encrypt the message again, as the sender of `ct` would have. Hash `z` and `ct` into the
     // secret of a rejected ciphertext in the same permutations that expand `r`.
-    let mut hashes = Zeroizing::new([0; 2 * SEED]);
     simd.execute(Sha3 {
-        parts: &[m.as_slice(), &key.h],
-        output: &mut hashes,
+        parts: &[m, &key.h],
+        output: hashes,
     });
-    let (secret, r) = halves(&hashes);
-    let mut rejection = Zeroizing::new([0; SEED]);
-    let mut expected = [0; MAX_CIPHERTEXT];
-    encrypt::<S, P, K>(
+    let (secret, r) = halves(hashes);
+    self::encrypt::<S, P, K>(
         simd,
         &key.a,
         &key.t,
-        &m,
+        m,
         r,
-        &mut expected[..ct.len()],
-        Some(Stream::shake256(&key.z, ct, &mut rejection)),
+        expected,
+        Some(Stream::shake256(&key.z, ct, rejection)),
+        encrypt,
     );
 
-    // Return the secret of the sender if the two ciphertexts agree, and the secret of a rejected
+    // Write the secret of the sender if the two ciphertexts agree, and the secret of a rejected
     // ciphertext if not. Neither the comparison nor the choice branches on a secret.
-    let accept = equal(ct, &expected[..ct.len()]);
-    let mut output = Zeroizing::new([0; SEED]);
-    for ((output, secret), rejection) in output.iter_mut().zip(secret).zip(&*rejection) {
-        *output = u8::conditional_select(rejection, secret, accept);
+    let accept = equal(ct, expected);
+    for ((shared, secret), rejection) in shared.iter_mut().zip(secret).zip(rejection) {
+        *shared = u8::conditional_select(rejection, secret, accept);
     }
-
-    // Zeroize the second ciphertext, which the decrypted message determines. The compiler stores
-    // the zeros as whole vectors, and the barrier makes it keep the store.
-    expected = [0; MAX_CIPHERTEXT];
-    zeroize::optimization_barrier(&expected);
-    output
 }
 
 #[cfg(test)]
@@ -425,23 +582,24 @@ impl<const K: usize> DecapsulationKey<K> {
     /// Encodes the key as the decapsulation key `dk` of FIPS 203: `s`, the encapsulation key,
     /// its hash, and `z`.
     pub fn encode(&self) -> Vec<u8> {
-        // Encode the secret vector followed by the public vector.
-        let key = &self.0;
-        let mut dk = vec![0; 2 * KEY_POLY * K];
-        for (poly, packed) in key
-            .s
-            .iter()
-            .chain(&key.t)
-            .zip(dk.as_chunks_mut::<KEY_POLY>().0)
-        {
-            encode::pack(poly, KEY_BITS, packed);
-        }
+        self.0.expose(|key| {
+            // Encode the secret vector followed by the public vector.
+            let mut dk = vec![0; 2 * KEY_POLY * K];
+            for (poly, packed) in key
+                .s
+                .iter()
+                .chain(&key.t)
+                .zip(dk.as_chunks_mut::<KEY_POLY>().0)
+            {
+                encode::pack(poly, KEY_BITS, packed);
+            }
 
-        // Append the remaining public key bytes, its hash and the rejection seed.
-        dk.extend_from_slice(&key.rho);
-        dk.extend_from_slice(&key.h);
-        dk.extend_from_slice(&key.z);
-        dk
+            // Append the remaining public key bytes, its hash and the rejection seed.
+            dk.extend_from_slice(&key.rho);
+            dk.extend_from_slice(&key.h);
+            dk.extend_from_slice(&key.z);
+            dk
+        })
     }
 
     /// Decodes the decapsulation key `dk` of FIPS 203, whose coefficients must be below `q`.
@@ -459,23 +617,25 @@ impl<const K: usize> DecapsulationKey<K> {
         let (packed, seeds) = dk.split_at(2 * KEY_POLY * K);
 
         // Restore the secrets and public values in their final allocation.
-        let mut key = Expanded::zero();
-        key.rho.copy_from_slice(&seeds[..SEED]);
-        key.h.copy_from_slice(&seeds[SEED..2 * SEED]);
-        key.z.copy_from_slice(&seeds[2 * SEED..]);
-        for (poly, packed) in key
-            .s
-            .iter_mut()
-            .chain(&mut key.t)
-            .zip(packed.as_chunks::<KEY_POLY>().0)
-        {
-            encode::unpack(packed, KEY_BITS, poly);
-        }
-        assert!(encode::is_canonical(&key.s) && encode::is_canonical(&key.t));
+        let mut key = Secret::new(Expanded::ZERO);
+        key.expose_mut(|key| {
+            key.rho.copy_from_slice(&seeds[..SEED]);
+            key.h.copy_from_slice(&seeds[SEED..2 * SEED]);
+            key.z.copy_from_slice(&seeds[2 * SEED..]);
+            for (poly, packed) in key
+                .s
+                .iter_mut()
+                .chain(&mut key.t)
+                .zip(packed.as_chunks::<KEY_POLY>().0)
+            {
+                encode::unpack(packed, KEY_BITS, poly);
+            }
+            assert!(encode::is_canonical(&key.s) && encode::is_canonical(&key.t));
 
-        // Reconstruct the two derived parts of the expansion.
-        ntt::twist(simd, &key.s, &mut key.s_twisted);
-        stream::run(simd, matrix(&key.rho, &mut key.a));
+            // Reconstruct the two derived parts of the expansion.
+            ntt::twist(simd, &key.s, &mut key.s_twisted);
+            stream::run(simd, matrix(&key.rho, &mut key.a));
+        });
         Self(key)
     }
 }
@@ -571,16 +731,18 @@ pub mod fuzz {
             let mut ek = vec![0; P::ENCAPSULATION_KEY];
             let key = generate::<S, P, K>(simd, &self.key_seed, &mut ek);
             let mut ct = vec![0; P::CIPHERTEXT];
-            let sent = encapsulate::<S, P, K>(simd, &ek, &self.m, &mut ct)
+            let [mut sent, mut received, mut rejected] = [[0; SEED]; 3];
+            encapsulate::<S, P, K>(simd, &ek, &self.m, &mut ct, &mut sent)
                 .expect("a generated key must pass the modulus check");
-            let received = decapsulate::<S, P, K>(simd, &key, &ct);
-            let rejected = decapsulate::<S, P, K>(simd, &key, &flipped(&ct, self.flip));
+            decapsulate::<S, P, K>(simd, &key, &ct, &mut received);
+            let flipped = flipped(&ct, self.flip);
+            decapsulate::<S, P, K>(simd, &key, &flipped, &mut rejected);
             Outcome {
                 ek,
                 ct,
-                sent: *sent,
-                received: *received,
-                rejected: *rejected,
+                sent,
+                received,
+                rejected,
             }
         }
     }
@@ -611,6 +773,7 @@ pub mod fuzz {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::native::keccak::States;
         use commonware_invariants::minifuzz;
         use commonware_simd::emulated::EmulatedScalar;
         use rstest::rstest;
@@ -631,21 +794,73 @@ pub mod fuzz {
             let mut ek = vec![0; P::ENCAPSULATION_KEY];
             let key = generate::<_, P, K>(simd, &key_seed, &mut ek);
             let mut ct = vec![0; P::CIPHERTEXT];
-            let sent = encapsulate::<_, P, K>(simd, &ek, &[2; SEED], &mut ct)
+            let [mut sent, mut received] = [[0; SEED]; 2];
+            encapsulate::<_, P, K>(simd, &ek, &[2; SEED], &mut ct, &mut sent)
                 .expect("a generated key must pass the modulus check");
-            assert_eq!(decapsulate::<_, P, K>(simd, &key, &ct), sent);
+            decapsulate::<_, P, K>(simd, &key, &ct, &mut received);
+            assert_eq!(received, sent);
             let total = 8 * ct.len();
             let chunk = total.div_ceil(4);
             let start = quarter * chunk;
             let end = (start + chunk).min(total);
             for flip in start..end {
                 let flipped = flipped(&ct, flip);
+                decapsulate::<_, P, K>(simd, &key, &flipped, &mut received);
                 assert_eq!(
-                    *decapsulate::<_, P, K>(simd, &key, &flipped),
+                    received,
                     reference_rejection(&key_seed[SEED..], &flipped),
                     "bit {flip}"
                 );
             }
+        }
+
+        /// Runs every operation in a scratch that the test keeps, and checks that nothing is left.
+        fn operations_zeroize_their_scratch<P: Parameters, const K: usize>() {
+            let simd = EmulatedScalar;
+            let mut ek = vec![0; P::ENCAPSULATION_KEY];
+            let mut key = Expanded::<K>::ZERO;
+            let mut scratch = GenerateScratch::ZERO;
+            generate_with::<_, P, K>(simd, &[1; KEY_SEED], &mut ek, &mut key, &mut scratch);
+            assert!(scratch == GenerateScratch::ZERO);
+
+            let mut ct = vec![0; P::CIPHERTEXT];
+            let [mut sent, mut received] = [[0; SEED]; 2];
+            let mut scratch = EncapsulateScratch::ZERO;
+            let m = [2; SEED];
+            encapsulate_with::<_, P, K>(
+                simd,
+                &key.a,
+                &key.t,
+                &key.h,
+                &m,
+                &mut ct,
+                &mut sent,
+                &mut scratch,
+            );
+            assert!(scratch == EncapsulateScratch::ZERO);
+
+            // An accepted ciphertext, and one that is rejected.
+            let mut scratch = DecapsulateScratch::ZERO;
+            decapsulate_with::<_, P, K>(simd, &key, &ct, &mut received, &mut scratch);
+            assert_eq!(received, sent);
+            assert!(scratch == DecapsulateScratch::ZERO);
+            ct[0] ^= 1;
+            decapsulate_with::<_, P, K>(simd, &key, &ct, &mut received, &mut scratch);
+            assert_ne!(received, sent);
+            assert!(scratch == DecapsulateScratch::ZERO);
+        }
+
+        /// The expansion of a public key shares this type, so a wipe on drop would slow it down.
+        #[test]
+        fn hash_states_have_no_destructor() {
+            const { assert!(!core::mem::needs_drop::<States>()) }
+        }
+
+        #[test]
+        fn operations_zeroize_their_scratch_for_every_parameter_set() {
+            operations_zeroize_their_scratch::<MlKem512, 2>();
+            operations_zeroize_their_scratch::<MlKem768, 3>();
+            operations_zeroize_their_scratch::<MlKem1024, 4>();
         }
 
         #[rstest]

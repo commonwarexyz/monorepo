@@ -2,13 +2,13 @@
 use alloc::sync::Arc;
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
-    FixedSize, Read, ReadExt, Write,
+    Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, EncodeSize as _,
+    Error as CodecError, FixedSize, Read, ReadExt, Write, varint::MAX_U32_VARINT_SIZE,
 };
 use commonware_cryptography::Secret;
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
-use commonware_utils::{Array, Span, sequence::FixedBytes, union_unique};
+use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{
     fmt::{Debug, Display},
     hash::Hash,
@@ -19,7 +19,6 @@ use private::Backend;
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::sync::Arc;
-use zeroize::Zeroizing;
 
 pub(super) const SEED_LENGTH: usize = 32;
 
@@ -49,13 +48,15 @@ pub(super) mod private {
         /// encoded public key.
         fn expand(seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>);
 
-        /// Signs `message` under `context`, of at most 255 bytes, with the deterministic variant
-        /// of pure `ML-DSA.Sign` and returns the encoded signature.
-        fn sign(key: &Self::SigningKey, context: &[u8], message: &[u8]) -> Vec<u8>;
+        /// Signs the concatenation of the parts in `message` under `context`, of at most 255 bytes,
+        /// with the deterministic variant of pure `ML-DSA.Sign` and returns the encoded signature.
+        /// The message can be secret, so a copy of it is wiped.
+        fn sign(key: &Self::SigningKey, context: &[u8], message: &[&[u8]]) -> Vec<u8>;
 
-        /// Verifies `signature` over `message` under `context`, of at most 255 bytes, with pure
-        /// `ML-DSA.Verify`. `public_key` and `signature` are encodings of the sizes of `V`.
-        fn verify(public_key: &[u8], context: &[u8], message: &[u8], signature: &[u8]) -> bool;
+        /// Verifies `signature` over the concatenation of the parts in `message` under `context`,
+        /// of at most 255 bytes, with pure `ML-DSA.Verify`. `public_key` and `signature` are
+        /// encodings of the sizes of `V`. This treats its inputs as public, so nothing is wiped.
+        fn verify(public_key: &[u8], context: &[u8], message: &[&[u8]], signature: &[u8]) -> bool;
 
         /// Decodes the FIPS 204 private key `sk`.
         #[cfg(test)]
@@ -91,13 +92,13 @@ struct Keys<V: Variant> {
 
 impl<V: Variant> PrivateKey<V> {
     /// Expands `seed` with FIPS 204 `ML-DSA.KeyGen_internal`.
-    fn expand(seed: &[u8; SEED_LENGTH]) -> Self {
-        let (signing_key, public_key) = V::Backend::expand(seed);
+    fn expand(seed: Secret<[u8; SEED_LENGTH]>) -> Self {
+        let (signing_key, public_key) = seed.expose(V::Backend::expand);
         let public_key = PublicKey::decode(public_key)
             .expect("the backend must derive a public key of the size of its parameter set");
         Self {
             keys: Arc::new(Keys {
-                seed: Secret::new(*seed),
+                seed,
                 signing_key,
                 public_key,
             }),
@@ -107,6 +108,21 @@ impl<V: Variant> PrivateKey<V> {
 
 impl<V: Variant> commonware_cryptography::PrivateKey for PrivateKey<V> {}
 
+/// Calls `f` with the parts of [union_unique](commonware_utils::union_unique).
+///
+/// A backend that hashes the parts one by one makes no copy of the message, and the prefix needs no
+/// allocation.
+///
+/// # Panics
+///
+/// Panics if `namespace` is longer than `u32::MAX` bytes.
+fn with_parts<R>(namespace: &[u8], message: &[u8], f: impl FnOnce(&[&[u8]]) -> R) -> R {
+    let mut length = [0; MAX_U32_VARINT_SIZE];
+    namespace.len().write(&mut &mut length[..]);
+    let length = &length[..namespace.len().encode_size()];
+    f(&[length, namespace, message])
+}
+
 impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
     type Signature = Signature<V>;
     type PublicKey = PublicKey<V>;
@@ -115,8 +131,9 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
         // FIPS 204 caps the context string at 255 bytes and permits an empty default (`0x00 ||
         // 0x00` still separates pure ML-DSA from HashML-DSA). Because `namespace` is unbounded,
         // domain separation lives in `union_unique(namespace, msg)` under an empty context.
-        let message = union_unique(namespace, msg);
-        let signature = V::Backend::sign(&self.keys.signing_key, &[], &message);
+        let signature = with_parts(namespace, msg, |message| {
+            V::Backend::sign(&self.keys.signing_key, &[], message)
+        });
         assert_eq!(signature.len(), Signature::<V>::SIZE);
         Signature {
             raw: signature.into(),
@@ -131,9 +148,9 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
 
 impl<V: Variant> Random for PrivateKey<V> {
     fn random(mut rng: impl CryptoRng) -> Self {
-        let mut seed = Zeroizing::new([0u8; SEED_LENGTH]);
-        rng.fill_bytes(&mut *seed);
-        Self::expand(&seed)
+        let mut seed = Secret::new([0u8; SEED_LENGTH]);
+        seed.expose_mut(|seed| rng.fill_bytes(seed));
+        Self::expand(seed)
     }
 }
 
@@ -147,8 +164,10 @@ impl<V: Variant> Read for PrivateKey<V> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let seed = Zeroizing::new(<[u8; SEED_LENGTH]>::read(buf)?);
-        Ok(Self::expand(&seed))
+        let mut seed = Secret::new([0u8; SEED_LENGTH]);
+        seed.expose_mut(|seed| buf.try_copy_to_slice(seed))
+            .map_err(|_| CodecError::EndOfBuffer)?;
+        Ok(Self::expand(seed))
     }
 }
 
@@ -179,8 +198,9 @@ impl<V: Variant> Display for PrivateKey<V> {
 #[cfg(feature = "arbitrary")]
 impl<V: Variant> arbitrary::Arbitrary<'_> for PrivateKey<V> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let seed = Zeroizing::new(u.arbitrary::<[u8; SEED_LENGTH]>()?);
-        Ok(Self::expand(&seed))
+        let mut seed = Secret::new([0u8; SEED_LENGTH]);
+        seed.expose_mut(|seed| u.fill_buffer(seed))?;
+        Ok(Self::expand(seed))
     }
 }
 
@@ -207,12 +227,9 @@ impl<V: Variant> commonware_cryptography::Verifier for PublicKey<V> {
     fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Self::Signature) -> bool {
         // Match `Signer::sign`: domain-separate unbounded `namespace` via `union_unique` under an
         // empty FIPS 204 context.
-        V::Backend::verify(
-            self.raw.as_ref(),
-            &[],
-            &union_unique(namespace, msg),
-            sig.raw.as_ref(),
-        )
+        with_parts(namespace, msg, |message| {
+            V::Backend::verify(self.raw.as_ref(), &[], message, sig.raw.as_ref())
+        })
     }
 }
 
@@ -535,6 +552,16 @@ mod tests {
     const NAMESPACE: &[u8] = b"test-namespace";
     const MESSAGE: &[u8] = b"test-message";
 
+    #[test]
+    fn parts_equal_union_unique() {
+        // The length of a namespace takes one, two or three bytes.
+        for len in [0, 127, 128, 16_384] {
+            let namespace = vec![7; len];
+            let joined = with_parts(&namespace, MESSAGE, |parts| parts.concat());
+            assert_eq!(joined, commonware_utils::union_unique(&namespace, MESSAGE));
+        }
+    }
+
     /// Test vectors and layout of a parameter set. Every variant of the parameter set must pass
     /// the vectors.
     struct Set {
@@ -765,12 +792,12 @@ mod tests {
         for line in V::SET.sign.lines() {
             let [signing_key, public_key, context, message, expected] = fields(line);
             let key = V::Backend::decode(&signing_key);
-            let signature = V::Backend::sign(&key, &context, &message);
+            let signature = V::Backend::sign(&key, &context, &[&message]);
             assert_eq!(signature, expected);
             assert!(V::Backend::verify(
                 &public_key,
                 &context,
-                &message,
+                &[&message],
                 &signature
             ));
             if context.is_empty() {
@@ -819,11 +846,11 @@ mod tests {
             draws.read(&mut message);
             let mut empty_signature = Vec::new();
             for context in [&[][..], b"context", &[7u8; 255]] {
-                let signature = V::Backend::sign(&key, context, &message);
+                let signature = V::Backend::sign(&key, context, &[&message]);
                 assert!(V::Backend::verify(
                     &public_key,
                     context,
-                    &message,
+                    &[&message],
                     &signature
                 ));
                 let wrong_context = if context.is_empty() {
@@ -834,7 +861,7 @@ mod tests {
                 assert!(!V::Backend::verify(
                     &public_key,
                     wrong_context,
-                    &message,
+                    &[&message],
                     &signature
                 ));
                 if context.is_empty() {
@@ -852,7 +879,7 @@ mod tests {
             }
             let signature = empty_signature;
             let verify = |public_key: &[u8], signature: &[u8]| {
-                V::Backend::verify(public_key, &[], &message, signature)
+                V::Backend::verify(public_key, &[], &[&message], signature)
             };
 
             // One flipped bit anywhere in the signature or the public key
@@ -974,9 +1001,9 @@ mod tests {
         signing_key.extend(pack(1 << 12, 13, V::SET.k * 256));
 
         // The variant makes the known signature and accepts it
-        let signature = V::Backend::sign(&V::Backend::decode(&signing_key), &[], MESSAGE);
+        let signature = V::Backend::sign(&V::Backend::decode(&signing_key), &[], &[MESSAGE]);
         assert_eq!(digest(&signature), expected);
-        assert!(V::Backend::verify(&public_key, &[], MESSAGE, &signature));
+        assert!(V::Backend::verify(&public_key, &[], &[MESSAGE], &signature));
     }
 
     /// Returns the private key `sk` whose seeds and hash of the public key are zero, whose `s1`
@@ -1010,7 +1037,7 @@ mod tests {
         let (key, _) = V::Backend::expand(&[7u8; SEED_LENGTH]);
         let mut signatures = Vec::new();
         for message in messages.map(u64::to_le_bytes) {
-            signatures.extend(V::Backend::sign(&key, &[], &message));
+            signatures.extend(V::Backend::sign(&key, &[], &[&message]));
         }
         assert_eq!(digest(&signatures), expected);
     }
@@ -1029,7 +1056,7 @@ mod tests {
         let signature = V::Backend::sign(
             &V::Backend::decode(&signing_key),
             &[],
-            &message.to_le_bytes(),
+            &[&message.to_le_bytes()],
         );
         assert_eq!(digest(&signature), expected);
     }

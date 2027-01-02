@@ -97,12 +97,10 @@ pub use crate::scheme::native::{MlKem512, MlKem768, MlKem1024};
 use crate::scheme::{
     ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH, private::Backend,
 };
-use commonware_cryptography::Secret;
 use commonware_simd::{Operation, Simd, dispatch};
 use core::marker::PhantomData;
 use kem::DecapsulationKey;
 use params::Parameters;
-use zeroize::Zeroizing;
 
 pub(crate) mod encode;
 mod field;
@@ -142,14 +140,15 @@ struct Encapsulate<'a, P, const K: usize> {
     ek: &'a [u8],
     seed: &'a [u8; ENCAPSULATION_SEED_LENGTH],
     ct: &'a mut [u8],
+    shared: &'a mut [u8; SHARED_SECRET_LENGTH],
     parameters: PhantomData<P>,
 }
 
 impl<S: Simd, P: Parameters, const K: usize> Operation<S> for Encapsulate<'_, P, K> {
-    type Output = Option<Zeroizing<[u8; SHARED_SECRET_LENGTH]>>;
+    type Output = Option<()>;
 
     fn portable(self, simd: S) -> Self::Output {
-        kem::encapsulate::<S, P, K>(simd, self.ek, self.seed, self.ct)
+        kem::encapsulate::<S, P, K>(simd, self.ek, self.seed, self.ct, self.shared)
     }
 }
 
@@ -157,14 +156,15 @@ impl<S: Simd, P: Parameters, const K: usize> Operation<S> for Encapsulate<'_, P,
 struct Decapsulate<'a, P, const K: usize> {
     key: &'a DecapsulationKey<K>,
     ct: &'a [u8],
+    shared: &'a mut [u8; SHARED_SECRET_LENGTH],
     parameters: PhantomData<P>,
 }
 
 impl<S: Simd, P: Parameters, const K: usize> Operation<S> for Decapsulate<'_, P, K> {
-    type Output = Zeroizing<[u8; SHARED_SECRET_LENGTH]>;
+    type Output = ();
 
-    fn portable(self, simd: S) -> Self::Output {
-        kem::decapsulate::<S, P, K>(simd, self.key, self.ct)
+    fn portable(self, simd: S) {
+        kem::decapsulate::<S, P, K>(simd, self.key, self.ct, self.shared);
     }
 }
 
@@ -200,26 +200,29 @@ macro_rules! impl_backend {
                 ek: &[u8],
                 seed: &[u8; ENCAPSULATION_SEED_LENGTH],
                 ct: &mut [u8],
-            ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
-                let secret = dispatch(Encapsulate::<$variant, $k> {
+                shared: &mut [u8; SHARED_SECRET_LENGTH],
+            ) -> Option<()> {
+                dispatch(Encapsulate::<$variant, $k> {
                     ek,
                     seed,
                     ct,
+                    shared,
                     parameters: PhantomData,
-                })?;
-                Some(Secret::new(*secret))
+                })
             }
 
             fn decapsulate(
                 dk: Self::DecapsulationKey,
                 ct: &[u8],
-            ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>> {
-                let secret = dispatch(Decapsulate::<$variant, $k> {
+                shared: &mut [u8; SHARED_SECRET_LENGTH],
+            ) -> Option<()> {
+                dispatch(Decapsulate::<$variant, $k> {
                     key: &dk,
                     ct,
+                    shared,
                     parameters: PhantomData,
                 });
-                Some(Secret::new(*secret))
+                Some(())
             }
 
             #[cfg(test)]
