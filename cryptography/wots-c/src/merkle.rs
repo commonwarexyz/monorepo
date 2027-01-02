@@ -21,7 +21,7 @@ use commonware_codec::{
 use commonware_cryptography::{Digest, Hasher, PublicKey as IdentityPublicKey, Secret};
 use commonware_parallel::Strategy;
 #[cfg(feature = "std")]
-use commonware_utils::sync::Mutex;
+use commonware_utils::sync::{RwLock, RwLockWriteGuard};
 use commonware_utils::{Array, MAX_ALLOCATION_BYTES, Participant, Widen, bitmap::BitMap};
 #[cfg(feature = "std")]
 use core::mem::{replace, take};
@@ -736,6 +736,36 @@ pub(crate) type CounterSignedVote<K, E> = (
     <E as EpochConfig>::Path<<K as EpochKeyEngine>::PublicKey>,
 );
 
+/// A lock for state that moves with its signer. It has one way in, which is exclusive.
+///
+/// The state of this lock is a whole word. That of a mutex is one byte, and with 64-bit words a
+/// move would take along old stack in the seven bytes between it and the value.
+///
+/// ```text
+///     mutex        | state | 7 bytes of padding | value ...
+///     this lock    | state, 8 bytes             | value ...
+/// ```
+#[cfg(feature = "std")]
+struct WordLock<T>(RwLock<T>);
+
+#[cfg(feature = "std")]
+const _: () = assert!(
+    size_of::<WordLock<()>>() == size_of::<usize>(),
+    "the state of the lock must fill a word"
+);
+
+#[cfg(feature = "std")]
+impl<T> WordLock<T> {
+    const fn new(value: T) -> Self {
+        Self(RwLock::new(value))
+    }
+
+    /// Waits for exclusive access to the value.
+    fn lock(&self) -> RwLockWriteGuard<'_, T> {
+        self.0.write()
+    }
+}
+
 /// One-time signing state for a validator's epoch tree.
 struct SignerState<K: EpochKeyEngine, E: EpochConfig> {
     /// Participant index of this signer in the committee.
@@ -758,7 +788,7 @@ struct SignerState<K: EpochKeyEngine, E: EpochConfig> {
     verified_roots: usize,
     /// Cached subtrees and next-subtree preparation buffer.
     #[cfg(feature = "std")]
-    sliding: Mutex<SlidingState<K, E>>,
+    sliding: WordLock<SlidingState<K, E>>,
     /// Next unspent counter slot when `std` subtree caching is disabled.
     #[cfg(not(feature = "std"))]
     next_slot: AtomicU32,
@@ -783,7 +813,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> SignerState<K, E> {
         let max_slots = u32::try_from(tree.max_slots()).expect("the slot count must fit in u32");
         let active_roots = tree.active_roots;
         #[cfg(feature = "std")]
-        let sliding = Mutex::new(SlidingState::new(tree.initial_subtree, active_roots));
+        let sliding = WordLock::new(SlidingState::new(tree.initial_subtree, active_roots));
         Self {
             index,
             seed: tree.seed,
