@@ -56,6 +56,7 @@
 
 #![cfg(all(test, target_os = "linux", not(miri)))]
 
+mod evrf;
 mod owners;
 mod recorder;
 mod residue;

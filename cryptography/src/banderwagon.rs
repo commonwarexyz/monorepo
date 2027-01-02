@@ -6,37 +6,51 @@ use crate::{
 use alloc::vec::Vec;
 use blst::blst_fr;
 use bytes::BufMut;
-use commonware_codec::{Buf, Error as CodecError, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{Buf, Error as CodecError, FixedSize, Read, ReadExt, Write, util::at_least};
 use commonware_math::algebra::{
     Additive, CryptoGroup, Field, HashToGroup, Multiplicative, Object, Random, Ring, Space,
     msm_naive,
 };
 use commonware_parallel::Strategy;
-use core::{
-    array,
-    ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign},
-};
+use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
+use zeroize::{Zeroize, Zeroizing, optimization_barrier};
 
 /// A scalar exponent for the Banderwagon group [`G`]: an element of the scalar
 /// field `Z/r`, where `r` is the prime group order.
 ///
 /// Stored as a canonical little-endian integer in `[0, r)`. The in-circuit
-/// secret is witnessed directly as its [`bits`](F::bits) (`F::BITS` of them,
+/// secret is witnessed directly as its [bits](F::bit) (`F::BITS` of them,
 /// enough to cover all of `[0, r)`), with no recomposition or canonicity
 /// constraint (see `G::scalar_mul_bits`): the bits simply *are* the exponent.
 /// A witnessed bit pattern is not itself constrained to `[0, r)` and so may
 /// exceed `r`, but that is harmless: every use feeds the bits into a group
 /// scalar multiplication, which is well-defined modulo `r`, so any alias of the
 /// same residue yields the same result.
+///
+/// An element does not wipe itself on drop, because verifiers use this type for
+/// public values. Keep a secret element in a [`Secret`](crate::Secret) or guard
+/// it with a [`WipeOnDrop`](crate::secret::WipeOnDrop).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct F {
     limbs: [u64; 4],
 }
 
+const _: () = assert!(
+    !core::mem::needs_drop::<F>(),
+    "public arithmetic must not pay for a wipe"
+);
+
+impl Zeroize for F {
+    fn zeroize(&mut self) {
+        self.limbs = [0; 4];
+        optimization_barrier(&self.limbs);
+    }
+}
+
 impl F {
     /// The bit-width of the modulus `r`; enough bits to represent any element of
     /// `[0, r)`. See [`F`].
-    const BITS: usize = 253;
+    pub const BITS: usize = 253;
 
     /// The field modulus `r`, the prime order of the Banderwagon group, as
     /// little-endian 64-bit limbs. Every [`F`] value is kept canonical in
@@ -48,35 +62,96 @@ impl F {
         0x1cfb_69d4_ca67_5f52,
     ];
 
-    /// The little-endian bits of the integer, `F::BITS` of them (enough to
-    /// represent any element of `[0, r)`).
-    pub fn bits(&self) -> Vec<bool> {
-        (0..Self::BITS)
-            .map(|i| (self.limbs[i / 64] >> (i % 64)) & 1 == 1)
-            .collect()
+    /// Returns bit `index` of the integer, counted from the least significant one.
+    ///
+    /// Bits from [`F::BITS`] on are zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is 256 or more.
+    pub const fn bit(&self, index: usize) -> bool {
+        (self.limbs[index / 64] >> (index % 64)) & 1 == 1
     }
-}
 
-impl Random for F {
-    fn random(mut rng: impl rand_core::CryptoRng) -> Self {
+    /// Whether the integer is less than `r`, i.e. whether computing `self - r` borrows.
+    fn is_canonical(&self) -> bool {
+        let mut borrow = false;
+        for (&x, &r) in self.limbs.iter().zip(Self::R.iter()) {
+            let (d, b) = x.overflowing_sub(r);
+            let (_, c) = d.overflowing_sub(borrow as u64);
+            borrow = b | c;
+        }
+        borrow
+    }
+
+    /// Reduces an integer in `[0, 2r)` to `[0, r)` by subtracting `r` or zero.
+    fn reduce(&mut self) {
+        let mask = (self.is_canonical() as u64).wrapping_sub(1);
+        let mut borrow = false;
+        for (x, &r) in self.limbs.iter_mut().zip(Self::R.iter()) {
+            let (d, b) = x.overflowing_sub(r & mask);
+            let (d, c) = d.overflowing_sub(borrow as u64);
+            *x = d;
+            borrow = b | c;
+        }
+    }
+
+    /// Replaces the value with a uniform one, and leaves no candidate elsewhere.
+    pub(crate) fn randomize(&mut self, rng: &mut impl rand_core::CryptoRng) {
         // Rejection-sample a uniform element of `[0, r)`. Each candidate is
         // `F::BITS` random bits (the width of `r`), so it lands in `[0, 2^BITS)`
         // and is accepted with probability `r / 2^BITS > 0.9`: ~1.1 draws on
         // average.
         loop {
-            let mut limbs: [u64; 4] = array::from_fn(|_| rng.next_u64());
-            limbs[3] &= (1u64 << (Self::BITS - 192)) - 1;
-            // Accept iff `limbs < r`, i.e. computing `limbs - r` borrows.
-            let mut borrow = false;
-            for (&x, &r) in limbs.iter().zip(Self::R.iter()) {
-                let (d, b) = x.overflowing_sub(r);
-                let (_, c) = d.overflowing_sub(borrow as u64);
-                borrow = b | c;
+            for limb in &mut self.limbs {
+                *limb = rng.next_u64();
             }
-            if borrow {
-                return Self { limbs };
+            self.limbs[3] &= (1u64 << (Self::BITS - 192)) - 1;
+            if self.is_canonical() {
+                return;
             }
         }
+    }
+
+    /// Replaces the value with an encoded one, and leaves no copy of the encoding.
+    ///
+    /// Discard the value if this fails, because it can hold a rejected encoding.
+    pub(crate) fn decode_from(&mut self, buf: &mut impl Buf) -> Result<(), CodecError> {
+        at_least(buf, Self::SIZE)?;
+        for limb in &mut self.limbs {
+            *limb = u64::read(buf)?.swap_bytes();
+        }
+        // Reject non-canonical encodings (`>= r`) so the `[0, r)` invariant that
+        // equality and arithmetic rely on holds for values from untrusted input.
+        if !self.is_canonical() {
+            return Err(CodecError::Invalid(
+                "banderwagon::F",
+                "scalar not canonical",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Adds `public * secret`. The time depends on `public`.
+    ///
+    /// `product` holds the partial products. The caller wipes it.
+    pub(crate) fn add_product(&mut self, public: &Self, secret: &Self, product: &mut Self) {
+        *product = Self::zero();
+        for index in (0..Self::BITS).rev() {
+            product.double();
+            if public.bit(index) {
+                *product += secret;
+            }
+        }
+        *self += product;
+    }
+}
+
+impl Random for F {
+    fn random(mut rng: impl rand_core::CryptoRng) -> Self {
+        let mut out = Self::zero();
+        out.randomize(&mut rng);
+        out
     }
 }
 
@@ -84,25 +159,14 @@ impl<'a> AddAssign<&'a Self> for F {
     fn add_assign(&mut self, rhs: &'a Self) {
         // Add the two canonical `< r` integers limb by limb with carry. The sum
         // is `< 2r < 2^254`, so it never overflows the 256-bit `limbs`.
-        let mut sum = [0u64; 4];
         let mut carry = false;
-        for (s, (&x, &y)) in sum.iter_mut().zip(self.limbs.iter().zip(rhs.limbs.iter())) {
+        for (x, &y) in self.limbs.iter_mut().zip(rhs.limbs.iter()) {
             let (a, b) = x.overflowing_add(y);
             let (a, c) = a.overflowing_add(carry as u64);
-            *s = a;
+            *x = a;
             carry = b | c;
         }
-        // Reduce: since `sum < 2r`, subtracting `r` at most once is enough.
-        // Compute `sum - r`; a final borrow means `sum < r`, so we keep `sum`.
-        let mut diff = [0u64; 4];
-        let mut borrow = false;
-        for (d, (&s, &r)) in diff.iter_mut().zip(sum.iter().zip(Self::R.iter())) {
-            let (x, b) = s.overflowing_sub(r);
-            let (x, c) = x.overflowing_sub(borrow as u64);
-            *d = x;
-            borrow = b | c;
-        }
-        self.limbs = if borrow { sum } else { diff };
+        self.reduce();
     }
 }
 
@@ -159,13 +223,11 @@ impl<'a> MulAssign<&'a Self> for F {
         //
         // This is deliberately slow (~380 modular additions per multiply, ~100x
         // a schoolbook mul) and not constant-time (the loop branches on the bits
-        // of `rhs`). That is fine for our use: the only production caller is the
-        // eVRF signing response `s = e * x + k`, whose cost is dwarfed by the
-        // accompanying `G` scalar multiplication, and whose surrounding native
-        // code is variable-time regardless. To improve when needed: replace with
-        // schoolbook 4x4-limb multiplication into a 512-bit product followed by a
-        // Montgomery (or Barrett) reduction, and make it constant-time if a
-        // caller ever multiplies secret material on a timing-sensitive path.
+        // of `rhs`). It also leaves copies of its operands. That is fine for our
+        // use, because no secret reaches it: the eVRF signing response
+        // `s = k + e * x` goes through `F::add_product`. To improve when needed:
+        // replace with schoolbook 4x4-limb multiplication into a 512-bit product
+        // followed by a Montgomery (or Barrett) reduction.
         *self = self.scale(&rhs.limbs);
     }
 }
@@ -184,6 +246,17 @@ impl Object for F {}
 impl Additive for F {
     fn zero() -> Self {
         Self { limbs: [0u64; 4] }
+    }
+
+    fn double(&mut self) {
+        // The double is `< 2r < 2^254`, so no bit leaves the top limb.
+        let mut carry = 0;
+        for x in &mut self.limbs {
+            let next = *x >> 63;
+            *x = (*x << 1) | carry;
+            carry = next;
+        }
+        self.reduce();
     }
 }
 
@@ -213,8 +286,8 @@ impl FixedSize for F {
 impl Write for F {
     fn write(&self, buf: &mut impl BufMut) {
         // Little-endian canonical integer, one limb at a time.
-        for limb in self.limbs {
-            buf.put_u64_le(limb);
+        for limb in &self.limbs {
+            buf.put_u64_le(*limb);
         }
     }
 }
@@ -223,25 +296,9 @@ impl Read for F {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let bytes = <[u8; 32]>::read(buf)?;
-        let limbs =
-            array::from_fn(|i| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap()));
-        // Reject non-canonical encodings (`>= r`) so the `[0, r)` invariant that
-        // equality and arithmetic rely on holds for values from untrusted input.
-        // Canonical iff computing `limbs - r` borrows.
-        let mut borrow = false;
-        for (&x, &r) in limbs.iter().zip(Self::R.iter()) {
-            let (d, b) = x.overflowing_sub(r);
-            let (_, c) = d.overflowing_sub(borrow as u64);
-            borrow = b | c;
-        }
-        if !borrow {
-            return Err(CodecError::Invalid(
-                "banderwagon::F",
-                "scalar not canonical",
-            ));
-        }
-        Ok(Self { limbs })
+        let mut out = Self::zero();
+        out.decode_from(buf)?;
+        Ok(out)
     }
 }
 
@@ -582,7 +639,7 @@ impl G {
     /// `canonicalize` needed). The native counterpart of
     /// the in-circuit [`scalar_mul_x_squared`](Self::scalar_mul_x_squared).
     pub fn scalar_mul_x_squared_base(&self, scalar: &Scalar) -> Scalar {
-        let (mut x, _) = self.scale(&scalar_limbs(scalar)).affine();
+        let (mut x, _) = self.scale(&*scalar_limbs(scalar)).affine();
         x.square();
         x
     }
@@ -948,9 +1005,14 @@ impl<'ctx> GVar<'ctx> {
 /// This is the integer [`Additive::scale`] multiplies a point by, and matches
 /// the canonical bit decomposition `to_canonical_bits_le` performs in circuit,
 /// so the out-of-circuit and in-circuit scalar muls agree.
-fn scalar_limbs(x: &Scalar) -> [u64; 4] {
-    let bytes = x.as_blst_scalar().b;
-    array::from_fn(|i| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap()))
+fn scalar_limbs(x: &Scalar) -> Zeroizing<[u64; 4]> {
+    // The `blst` type wipes itself on drop.
+    let scalar = x.as_blst_scalar();
+    let mut limbs = Zeroizing::new([0; 4]);
+    for (limb, bytes) in limbs.iter_mut().zip(scalar.b.as_chunks().0) {
+        *limb = u64::from_le_bytes(*bytes);
+    }
+    limbs
 }
 
 /// Decompose `x` into its canonical little-endian bits (`SCALAR_BITS` of them).
@@ -1050,12 +1112,63 @@ mod tests {
                 borrow = b | c;
             }
             assert!(borrow, "random() produced a non-canonical value: {f:?}");
-            saw_top_bit |= f.bits()[F::BITS - 1];
+            saw_top_bit |= f.bit(F::BITS - 1);
         }
         assert!(
             saw_top_bit,
             "random() never set the top bit; range is capped"
         );
+    }
+
+    #[test]
+    fn test_f_zeroize() {
+        let mut f = -F::one();
+        assert!(f.limbs.iter().all(|&limb| limb != 0));
+        f.zeroize();
+        assert_eq!(f.limbs, [0; 4]);
+    }
+
+    #[test]
+    fn test_scalar_limbs() {
+        // A plain array would not have the type of this guard.
+        let limbs: Zeroizing<[u64; 4]> = scalar_limbs(&Scalar::from_u64(7));
+        assert_eq!(*limbs, [7, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_f_bit() {
+        minifuzz::test(|u| {
+            let f: F = u.arbitrary()?;
+            let bytes = f.encode();
+            for index in 0..256 {
+                assert_eq!(f.bit(index), (bytes[index / 8] >> (index % 8)) & 1 == 1);
+            }
+            assert!((F::BITS..256).all(|index| !f.bit(index)));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_f_addition_wraps_at_the_modulus() {
+        let max = -F::one();
+        assert_eq!(max.clone() + &F::one(), F::zero());
+        assert_eq!(max.clone() + &max, max.clone() - &F::one());
+        let mut double = max.clone();
+        double.double();
+        assert_eq!(double, max - &F::one());
+    }
+
+    #[test]
+    fn test_f_add_product() {
+        minifuzz::test(|u| {
+            let (a, b, c): (F, F, F) = (u.arbitrary()?, u.arbitrary()?, u.arbitrary()?);
+            let mut sum = a.clone();
+            let mut product = u.arbitrary()?;
+            sum.add_product(&b, &c, &mut product);
+            assert_eq!(product, b * &c);
+            assert_eq!(sum, a + &product);
+            Ok(())
+        });
     }
 
     #[test]
@@ -1425,8 +1538,9 @@ mod tests {
             // Scale `base` by the scalar's canonical integer (little-endian
             // limbs), matching the integer `scalar_mul` decomposes in circuit.
             let bytes = scalar.as_blst_scalar().b;
-            let limbs: [u64; 4] =
-                array::from_fn(|i| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap()));
+            let limbs: [u64; 4] = core::array::from_fn(|i| {
+                u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap())
+            });
             let expected = base.scale(&limbs);
             assert!(run_scalar_mul(&base, &scalar, &expected, true));
             Ok(())
