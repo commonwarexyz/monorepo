@@ -26,9 +26,7 @@ pub(crate) fn xor_one_consistent(input: &inputs::XorOneConsistent) -> bool {
 /// `output == input.value ^ 1` over the total `u32` domain. Combined with `xor_one_consistent`,
 /// this pins down the exact output of all five emulated SIMD backends.
 pub(crate) fn xor_one_functional_contract(input: &inputs::XorOneConsistent) -> bool {
-    if !xor_one_domain(input) {
-        return true;
-    }
+    commonware_macros::requires!(xor_one_domain(input));
     let out = xor_one_run(input);
     xor_one_allows(input, &out)
 }

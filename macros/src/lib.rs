@@ -4,6 +4,7 @@
 //! - [`boxed`] - Heap-allocate an async function's state machine
 //! - [`select!`] - Biased async select over multiple futures (requires `std` feature)
 //! - [`select_loop!`] - Continuous select loop with shutdown handling (requires `std` feature)
+//! - [`requires!`] - Precondition guard for lawful method contracts and laws
 //! - [`stability`], [`stability_mod!`], [`stability_scope!`] - API stability annotations
 //! - [`test_async`], [`test_traced`], [`test_collect_traces`] - Test utilities
 //! - [`test_group`] - Nextest filter group annotations
@@ -464,6 +465,41 @@ pub fn __has_span_directive(filter: &impl Display) -> bool {
     let mut scan = Scan(false);
     let _ = write!(scan, "{filter}");
     scan.0
+}
+
+/// Guard a lawful method contract or law with a precondition.
+///
+/// Expands to `if !($cond) { return true; }`, so inputs outside the precondition return
+/// `true` vacuously in native Rust tests and peel cleanly into Lean WP preconditions
+/// via `LawfulCheck.Contract`.
+///
+/// # Example
+///
+/// ```rust
+/// use commonware_macros::requires;
+///
+/// fn contract_non_empty(xs: &[u8]) -> bool {
+///     requires!(!xs.is_empty());
+///     xs.len() >= 1
+/// }
+///
+/// assert!(contract_non_empty(&[]));
+/// assert!(contract_non_empty(&[1, 2]));
+/// ```
+#[cfg(not(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // ALPHA
+#[macro_export]
+macro_rules! requires {
+    ($cond:expr $(,)?) => {
+        if !($cond) {
+            return true;
+        }
+    };
 }
 
 #[doc(hidden)]
