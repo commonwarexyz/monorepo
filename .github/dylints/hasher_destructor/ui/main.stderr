@@ -1,0 +1,99 @@
+error: hasher type with a destructor
+  --> $DIR/main.rs:41:9
+   |
+LL | hasher!(Wiped, Outer, Array, Tuple, OfWorkspace, InDependency, Lazy,);
+   |         ^^^^^
+   |
+help: public callers would pay for this, so wipe the state in its owner
+  --> $DIR/main.rs:18:1
+   |
+LL | struct Wiped([u64; 8]);
+   | ^^^^^^^^^^^^
+   = note: `#[deny(hasher_destructor)]` on by default
+
+error: hasher type with a destructor
+  --> $DIR/main.rs:41:16
+   |
+LL | hasher!(Wiped, Outer, Array, Tuple, OfWorkspace, InDependency, Lazy,);
+   |                ^^^^^
+   |
+help: public callers would pay for this, so wipe the state in its owner
+  --> $DIR/main.rs:18:1
+   |
+LL | struct Wiped([u64; 8]);
+   | ^^^^^^^^^^^^
+
+error: hasher type with a destructor
+  --> $DIR/main.rs:41:23
+   |
+LL | hasher!(Wiped, Outer, Array, Tuple, OfWorkspace, InDependency, Lazy,);
+   |                       ^^^^^
+   |
+help: public callers would pay for this, so wipe the state in its owner
+  --> $DIR/main.rs:18:1
+   |
+LL | struct Wiped([u64; 8]);
+   | ^^^^^^^^^^^^
+
+error: hasher type with a destructor
+  --> $DIR/main.rs:41:30
+   |
+LL | hasher!(Wiped, Outer, Array, Tuple, OfWorkspace, InDependency, Lazy,);
+   |                              ^^^^^
+   |
+help: public callers would pay for this, so wipe the state in its owner
+  --> $DIR/main.rs:18:1
+   |
+LL | struct Wiped([u64; 8]);
+   | ^^^^^^^^^^^^
+
+error: hasher type with a destructor
+  --> $DIR/main.rs:41:37
+   |
+LL | hasher!(Wiped, Outer, Array, Tuple, OfWorkspace, InDependency, Lazy,);
+   |                                     ^^^^^^^^^^^
+   |
+help: public callers would pay for this, so wipe the state in its owner
+  --> $DIR/auxiliary/commonware_cryptography.rs:15:1
+   |
+LL | pub struct Sponge(pub [u64; 25]);
+   | ^^^^^^^^^^^^^^^^^
+
+error: hasher type with a destructor
+  --> $DIR/main.rs:41:50
+   |
+LL | hasher!(Wiped, Outer, Array, Tuple, OfWorkspace, InDependency, Lazy,);
+   |                                                  ^^^^^^^^^^^^
+   |
+help: public callers would pay for this, so wipe the state in its owner
+  --> $DIR/main.rs:18:1
+   |
+LL | struct Wiped([u64; 8]);
+   | ^^^^^^^^^^^^
+
+error: hasher type with a destructor
+  --> $DIR/main.rs:41:64
+   |
+LL | hasher!(Wiped, Outer, Array, Tuple, OfWorkspace, InDependency, Lazy,);
+   |                                                                ^^^^
+   |
+help: public callers would pay for this, so wipe the state in its owner
+  --> $DIR/main.rs:18:1
+   |
+LL | struct Wiped([u64; 8]);
+   | ^^^^^^^^^^^^
+
+error: hasher type with a destructor
+  --> $DIR/main.rs:43:20
+   |
+LL | impl<T> Hasher for Generic<T> {
+   |                    ^^^^^^^^^^
+   |
+help: public callers would pay for this, so wipe the state in its owner
+  --> $DIR/main.rs:18:1
+   |
+LL | struct Wiped([u64; 8]);
+   | ^^^^^^^^^^^^
+
+error: aborting due to 8 previous errors
+

@@ -63,6 +63,8 @@ impl Kem for X25519 {
     type SharedSecret = [u8; 32];
 
     fn generate(mut rng: impl CryptoRng) -> (SecretKey, EphemeralPublicKey) {
+        // The dependency returns a key by value.
+        #[cfg_attr(dylint_lib = "moved_secret", allow(moved_secret))]
         let inner = Secret::new(x25519_dalek::EphemeralSecret::random_from_rng(&mut rng));
         let public = inner.expose(|secret| EphemeralPublicKey {
             inner: x25519_dalek::PublicKey::from(secret),

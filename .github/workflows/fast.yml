@@ -147,6 +147,7 @@ jobs:
           fi
           cargo +"${{ steps.toolchain.outputs.version }}" dylint --no-metadata "${lib_args[@]}" --workspace -- --all-targets --features commonware-utils/analysis
         else
+          just test-dylint
           just dylint
           built=("$CARGO_TARGET_DIR"/dylint/libraries/*/release/lib*@*.so)
           expected=$(find .github/dylints -mindepth 2 -maxdepth 2 -name Cargo.toml | wc -l)
@@ -1169,6 +1170,10 @@ jobs:
         run: zepter format features
       - name: Lint feature propagation
         run: zepter run check
+      - name: Check hasher features
+        run: ./.github/scripts/check_hasher_features.sh
+      - name: Check wiping crates
+        run: ./.github/scripts/check_wiping_crates.py
 
   build:
     name: "Build (toolchain: ${{ matrix.toolchain }}, partition: ${{ matrix.partition.name }})"

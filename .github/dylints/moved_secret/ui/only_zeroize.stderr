@@ -1,0 +1,23 @@
+error: secret copied out of a guard
+  --> $DIR/only_zeroize.rs:10:5
+   |
+LL |     *seed //~ ERROR
+   |     ^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+   = note: `#[deny(moved_secret)]` on by default
+
+error: secret moved into a guard
+  --> $DIR/only_zeroize.rs:9:16
+   |
+LL |     let seed = Zeroizing::new(seed); //~ ERROR
+   |                ^^^^^^^^^^^^^^^^^^^^
+   |
+help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
+  --> $DIR/only_zeroize.rs:9:31
+   |
+LL |     let seed = Zeroizing::new(seed); //~ ERROR
+   |                               ^^^^
+
+error: aborting due to 2 previous errors
+

@@ -191,10 +191,10 @@ mod hash {
     /// H3: (sigma, M) -> Scalar
     ///
     /// Used to derive the random scalar r using RFC9380 hash-to-field.
-    pub fn h3(sigma: &Block, message: &[u8]) -> Scalar {
+    pub fn h3(sigma: &[u8], message: &[u8]) -> Scalar {
         // Combine sigma and message
         let mut combined = Zeroizing::new(Vec::with_capacity(sigma.len() + message.len()));
-        combined.extend_from_slice(sigma.as_ref());
+        combined.extend_from_slice(sigma);
         combined.extend_from_slice(message);
 
         // Map the combined bytes to a scalar via RFC9380 hash-to-field.
@@ -204,16 +204,14 @@ mod hash {
     /// H4: sigma -> Block
     ///
     /// Used to mask the message.
-    pub fn h4(sigma: &Block) -> Block {
-        hash_secret::<1>(&[b"h4", sigma.as_ref()]).into()
+    pub fn h4(sigma: &[u8]) -> Block {
+        hash_secret::<1>(&[b"h4", sigma]).into()
     }
 }
 
-/// XOR two [Block]s together.
+/// XOR the bytes of two [Block]s together.
 #[inline]
-fn xor(a: &Block, b: &Block) -> Block {
-    let a = a.as_ref();
-    let b = b.as_ref();
+fn xor(a: &[u8], b: &[u8]) -> Block {
     Block::new(core::array::from_fn(|i| a[i] ^ b[i]))
 }
 
@@ -250,13 +248,11 @@ pub fn encrypt<R: CryptoRng, V: Variant>(
     let q_id = hash_with_namespace::<V>(V::MESSAGE, namespace, target);
 
     // Generate random sigma
-    let mut sigma_array = Zeroizing::new([0u8; BLOCK_SIZE]);
-    rng.fill_bytes(sigma_array.as_mut());
-    let mut sigma = Block::new(*sigma_array);
-    let sigma = WipeOnDrop::new(&mut sigma);
+    let mut sigma = Zeroizing::new([0u8; BLOCK_SIZE]);
+    rng.fill_bytes(sigma.as_mut());
 
     // Derive scalar r from sigma and message
-    let r = hash::h3(&sigma, message.as_ref());
+    let r = hash::h3(&sigma[..], message);
 
     // Compute U = r * Public::generator()
     let mut u = V::Public::generator();
@@ -266,9 +262,13 @@ pub fn encrypt<R: CryptoRng, V: Variant>(
     //
     // The latter expression is more efficient to compute.
     //
-    // Either the point or the pairing reveals the mask to anyone who knows the target.
-    let mut r_pub = Secret::new(public);
-    r_pub.expose_mut(|r_pub| *r_pub *= &r);
+    // Either the point or the pairing reveals the mask to anyone who knows the target. The point
+    // starts as the identity, so that it is secret only in its guard.
+    let mut r_pub = Secret::new(V::Public::zero());
+    r_pub.expose_mut(|r_pub| {
+        *r_pub = public;
+        *r_pub *= &r;
+    });
     let mut gt = GT::blank();
     let mut gt = WipeOnDrop::new(&mut gt);
     r_pub.expose(|r_pub| V::secret_pairing(r_pub, &q_id, &mut gt));
@@ -276,10 +276,10 @@ pub fn encrypt<R: CryptoRng, V: Variant>(
     // Compute V = sigma XOR H2(e(P_pub, Q_id)^r)
     let mut h2_value = hash::h2(&gt);
     let h2_value = WipeOnDrop::new(&mut h2_value);
-    let v = xor(&sigma, &h2_value);
+    let v = xor(&sigma[..], &h2_value);
 
     // Compute W = M XOR H4(sigma)
-    let mut h4_value = hash::h4(&sigma);
+    let mut h4_value = hash::h4(&sigma[..]);
     let h4_value = WipeOnDrop::new(&mut h4_value);
     let w = xor(message, &h4_value);
 

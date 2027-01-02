@@ -322,7 +322,8 @@ impl Read for SigningKey {
 #[cfg(feature = "arbitrary")]
 impl arbitrary::Arbitrary<'_> for SigningKey {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let seed: Zeroizing<[u8; Self::SIZE]> = Zeroizing::new(u.arbitrary()?);
+        let mut seed = Zeroizing::new([0u8; Self::SIZE]);
+        u.fill_buffer(&mut seed[..])?;
         Ok(Self::from_seed(&seed))
     }
 }

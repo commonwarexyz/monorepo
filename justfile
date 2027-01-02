@@ -62,7 +62,7 @@ fix-clippy *args='':
     cargo {{ clippy_toolchain }} clippy --all-targets --fix --allow-dirty $@
 
 # Runs all lints (fmt, clippy, docs, features, toml, custom, publish order, and stability)
-lint: check-fmt check-toml-fmt clippy check-docs check-features dylint check-publish-order check-stability
+lint: check-fmt check-toml-fmt clippy check-docs check-features check-hasher-features check-wiping-crates dylint check-publish-order check-stability
 
 # Fixes all lint issues in the workspace
 fix: fix-clippy fix-fmt fix-toml-fmt fix-features
@@ -200,6 +200,18 @@ check-publish-order:
 # Check that locked dependencies are at least 7 days old
 cooldown:
     ./.github/scripts/check_dependency_cooldown.sh
+
+# Check that no crate makes the hashers of the workspace wipe themselves on drop
+check-hasher-features:
+    ./.github/scripts/check_hasher_features.sh
+
+# Check that the wiping cases can reach every crate that guards a secret
+check-wiping-crates:
+    ./.github/scripts/check_wiping_crates.py
+
+# Run the fixtures of the custom Dylint lints
+test-dylint: install-dylint-toolchain
+    cd .github/dylints && cargo test --workspace
 
 # Run custom Dylint lints
 #

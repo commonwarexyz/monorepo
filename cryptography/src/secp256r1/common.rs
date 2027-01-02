@@ -38,6 +38,7 @@ impl Eq for PrivateKeyInner {}
 impl PrivateKeyInner {
     pub fn new(key: SigningKey) -> Self {
         // p256 returns a key by value, so it moves to its block before anything else happens.
+        #[cfg_attr(dylint_lib = "moved_secret", allow(moved_secret))]
         let key = Secret::new(key);
         let mut encoded = key.expose(|key| key.to_bytes());
         let encoded = WipeOnDrop::new(encoded.as_mut_slice());
@@ -71,6 +72,8 @@ impl Read for PrivateKeyInner {
         let mut raw = Secret::new([0; PRIVATE_KEY_LENGTH]);
         raw.expose_mut(|raw| buf.try_copy_to_slice(raw))
             .map_err(|_| CodecError::EndOfBuffer)?;
+        // p256 returns a key by value.
+        #[cfg_attr(dylint_lib = "moved_secret", allow(moved_secret))]
         let key = raw
             .expose(|raw| SigningKey::from_slice(raw))
             .map(Secret::new);

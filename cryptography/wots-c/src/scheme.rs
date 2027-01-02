@@ -1141,10 +1141,12 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for ChainedSignature<V> {
 /// enough chain nodes to forge signatures.
 pub struct PreparedKey<V: Variant> {
     /// Public randomizer for this chain set.
+    #[cfg_attr(dylint_lib = "unwiped_field", allow(unwiped_field))]
     label: Label,
     /// Position of this key in its session or tree.
     counter: u64,
-    /// Commitment to all chain tips.
+    /// Public commitment to all chain tips.
+    #[cfg_attr(dylint_lib = "unwiped_field", allow(unwiped_field))]
     public_key: PublicKey<V>,
     /// Secret salt derivation key for this counter.
     salt_key: Secret<V::Digest>,
