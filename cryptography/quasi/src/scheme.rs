@@ -3,20 +3,20 @@
 use crate::{
     Blake3, HashFamily, Label, QuorumVariant, SEED_LEN, Sha3, Sha256,
     consensus::EpochConfig,
-    engine::{self, Domains, impl_array_newtype, private as engine_private},
+    engine::{self, Chains, Domains, NodeBytes, impl_array_newtype, private as engine_private},
     rs::{self, DIGEST_LEN},
 };
 #[cfg(not(feature = "std"))]
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 #[cfg(feature = "arbitrary")]
 use arbitrary::{Arbitrary, Result as ArbitraryResult, Unstructured};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write,
 };
-use commonware_cryptography::Hasher;
+use commonware_cryptography::{Hasher, secret::WipeOnDrop};
 use commonware_cryptography_wots_c::{
-    chains::{self, Job, MAX_N, Visibility, tweak},
+    chains::{self, Job, MAX_N, Nodes, Visibility, tweak},
     merkle::SuperTreeDomains,
 };
 use commonware_formatting::Hex;
@@ -29,7 +29,7 @@ use core::{
     ops::Deref,
 };
 #[cfg(feature = "std")]
-use std::{vec, vec::Vec};
+use std::vec::Vec;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Maximum number of codeword symbols per signer (`Q16`).
@@ -525,41 +525,46 @@ fn derive_key_tweak<H: Hasher<Digest: FixedArray<32>>>(label: &Label, counter: u
     engine::derive_key_tweak::<H>(DOMAIN_CHAIN_KEY, label, counter)
 }
 
-/// Derives the secret starting nodes for one Deterministic QUASI key.
+/// Sets `jobs` to the chains of one Deterministic QUASI key at position zero. Each takes the steps
+/// that `steps` returns for its index.
+///
+/// The starting nodes go through `buffer`. The caller wipes both.
 #[inline]
-fn derive_chain_starts<V: Variant>(
+fn start_chains<V: Variant>(
     seed: &[u8; SEED_LEN],
     label: &Label,
     counter: u64,
-    out: &mut [[u8; MAX_N]; MAX_L],
+    steps: impl Fn(usize) -> u32,
+    buffer: &mut NodeBytes<MAX_L>,
+    jobs: &mut [Job],
 ) {
-    engine::derive_chain_starts::<V::Hash, { MAX_L * MAX_N }>(
-        DOMAIN_CHAIN_START,
-        seed,
-        label,
-        counter,
+    engine::start_chains::<V::Hash, MAX_L>(
+        derive_key_tweak::<V::Hasher>(label, counter),
+        &[DOMAIN_CHAIN_START, seed, label, &counter.to_le_bytes()],
         V::N,
-        V::L,
-        out,
+        steps,
+        buffer,
+        &mut jobs[..V::L],
     );
 }
 
-/// Commits to the first `V::L` chain tips under `(label, counter)`.
+/// Returns the public key that commits to the nodes of `jobs`, which must be the tips of all
+/// chains.
+///
+/// The tips go through `buffer`, which the caller wipes if they are secret.
 #[inline]
 fn hash_pk_from_tips<V: Variant>(
     label: &Label,
     counter: u64,
-    tips: &[[u8; MAX_N]],
+    jobs: &[Job],
+    buffer: &mut NodeBytes<MAX_L>,
+    visibility: Visibility,
 ) -> PublicKey<V> {
-    let n = V::N;
-    let l = V::L;
-    let mut flat = [0u8; MAX_L * MAX_N];
-    for (i, tip) in tips.iter().enumerate().take(l) {
-        flat[i * n..(i + 1) * n].copy_from_slice(&tip[..n]);
-    }
-    let digest = V::Hasher::hash(&[DOMAIN_PK, label, &counter.to_le_bytes(), &flat[..l * n]]);
-    PublicKey::decode(Copying(&digest.as_ref()[..n]))
-        .expect("derived public key must match variant width")
+    let tips = engine::concat_nodes(&jobs[..V::L], V::N, buffer);
+    engine::hash_public_key::<V::Hasher, _>(
+        &[DOMAIN_PK, label, &counter.to_le_bytes(), tips],
+        visibility,
+    )
 }
 
 /// One-time QOTS public key (`N`-byte commitment to the `L` chain tips).
@@ -605,70 +610,61 @@ impl_array_newtype!(Signature, Variant, RawSignature);
 
 /// A one-time QOTS key with all chain positions precomputed.
 ///
-/// Signing copies nodes from the table without hashing and consumes the key. The table is cleared
-/// on drop.
-#[derive(Zeroize, ZeroizeOnDrop)]
+/// Signing copies nodes from the table without hashing and consumes the key. The table is wiped on
+/// drop.
 pub struct PreparedKey<V: Variant> {
     /// Per-epoch randomizer label bound to this key.
-    #[zeroize(skip)]
     label: Label,
 
     /// One-time key counter bound to this key.
-    #[zeroize(skip)]
     counter: u64,
 
     /// Public key derived from the chain tips.
-    #[zeroize(skip)]
     public_key: PublicKey<V>,
 
     /// Row-major precomputed words: `table[(pos * (V::N / 4) + word) * V::L + chain]`.
-    table: Vec<u32>,
+    table: Nodes<u32>,
 }
+
+impl<V: Variant> Zeroize for PreparedKey<V> {
+    fn zeroize(&mut self) {
+        // The old table wipes itself.
+        self.table = Nodes::default();
+    }
+}
+
+impl<V: Variant> ZeroizeOnDrop for PreparedKey<V> {}
 
 impl<V: Variant> PreparedKey<V> {
     /// Walks every chain of one key from its secret start to its tip, optionally recording all
-    /// intermediate nodes in `table`.
+    /// intermediate nodes in `table`. Wipes `chains` on return and unwind.
     fn walk_chains(
         seed: &[u8; SEED_LEN],
         label: Label,
         counter: u64,
         table: Option<&mut [u32]>,
+        chains: &mut Chains<MAX_L>,
     ) -> PublicKey<V> {
-        // Derive the per-key tweak and secret chain starts.
-        let n = V::N;
-        let l = V::L;
-        let key = derive_key_tweak::<V::Hasher>(&label, counter);
-        let mut starts = [[0u8; MAX_N]; MAX_L];
-        derive_chain_starts::<V>(seed, &label, counter, &mut starts);
+        let mut chains = WipeOnDrop::new(chains);
+        let Chains { nodes, jobs } = &mut *chains;
 
         // Walk every chain from its secret start to its tip.
-        let mut jobs = [Job::default(); MAX_L];
-        for i in 0..l {
-            jobs[i] = Job {
-                key,
-                val: starts[i],
-                start_pos: tweak(i, 0),
-                steps: V::max_pos(i),
-            };
-        }
-        starts.zeroize();
+        start_chains::<V>(seed, &label, counter, V::max_pos, nodes, jobs);
+        let active = &mut jobs[..V::L];
         match table {
-            Some(table) => chains::fill_table::<V::Hash>(&mut jobs[..l], n, table, l),
-            None => chains::run::<V::Hash>(&mut jobs[..l], n, Visibility::Secret),
+            Some(table) => chains::fill_table::<V::Hash>(active, V::N, table, V::L),
+            None => engine::run_chains::<V::Hash>(active, V::N, Visibility::Secret),
         }
 
         // Commit the finished chain tips to the one-time public key.
-        let mut tips = [[0u8; MAX_N]; MAX_L];
-        for i in 0..l {
-            tips[i] = jobs[i].val;
-        }
-        hash_pk_from_tips::<V>(&label, counter, &tips[..l])
+        hash_pk_from_tips::<V>(&label, counter, jobs, nodes, Visibility::Secret)
     }
 
     /// Generates a precomputed key table and its [PublicKey] for `(seed, label, counter)`.
     pub fn generate(seed: &[u8; SEED_LEN], label: Label, counter: u64) -> Self {
-        let mut table = vec![0u32; V::MAX_CHAIN_LEN * (V::N / 4) * V::L];
-        let public_key = Self::walk_chains(seed, label, counter, Some(&mut table));
+        let mut table = Nodes::zero(V::MAX_CHAIN_LEN * (V::N / 4) * V::L);
+        let mut chains = Chains::ZERO;
+        let public_key = Self::walk_chains(seed, label, counter, Some(&mut table), &mut chains);
         Self {
             label,
             counter,
@@ -679,7 +675,8 @@ impl<V: Variant> PreparedKey<V> {
 
     /// Computes only the [PublicKey] for `(seed, label, counter)` without retaining the table.
     pub fn public_key_only(seed: &[u8; SEED_LEN], label: Label, counter: u64) -> PublicKey<V> {
-        Self::walk_chains(seed, label, counter, None)
+        let mut chains = Chains::ZERO;
+        Self::walk_chains(seed, label, counter, None, &mut chains)
     }
 
     /// Computes `count` consecutive public keys starting at `start_counter` in one batch.
@@ -693,50 +690,46 @@ impl<V: Variant> PreparedKey<V> {
         start_counter: u64,
         count: usize,
     ) -> Vec<PublicKey<V>> {
+        let mut nodes = NodeBytes::ZERO;
+        Self::public_keys_with(seed, label, start_counter, count, &mut nodes)
+    }
+
+    /// Works like [Self::public_keys_batch] and wipes `nodes` on return and unwind.
+    fn public_keys_with(
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        start_counter: u64,
+        count: usize,
+        nodes: &mut NodeBytes<MAX_L>,
+    ) -> Vec<PublicKey<V>> {
         if count == 0 {
             return Vec::new();
         }
         start_counter
             .checked_add(Widen::widen(count - 1))
             .expect("the last key counter must fit in u64");
-        let n = V::N;
-        let l = V::L;
         let total_jobs = count
-            .checked_mul(l)
+            .checked_mul(V::L)
             .expect("the batch chain count must fit in usize");
-        let mut jobs = Vec::with_capacity(total_jobs);
-        let mut starts = [[0u8; MAX_N]; MAX_L];
+        let mut nodes = WipeOnDrop::new(nodes);
+        let mut jobs = Nodes::zero(total_jobs);
 
         // Queue every chain of every key so all of them share one SIMD batch.
-        for k in 0..count {
+        for (k, jobs) in jobs.chunks_exact_mut(V::L).enumerate() {
             let offset: u64 = Widen::widen(k);
             let counter = start_counter + offset;
-            let key = derive_key_tweak::<V::Hasher>(&label, counter);
-            derive_chain_starts::<V>(seed, &label, counter, &mut starts);
-            for (i, &start) in starts.iter().enumerate().take(l) {
-                jobs.push(Job {
-                    key,
-                    val: start,
-                    start_pos: tweak(i, 0),
-                    steps: V::max_pos(i),
-                });
-            }
+            start_chains::<V>(seed, &label, counter, V::max_pos, &mut nodes, jobs);
         }
-        starts.zeroize();
-        chains::run::<V::Hash>(&mut jobs, n, Visibility::Secret);
+        engine::run_chains::<V::Hash>(&mut jobs, V::N, Visibility::Secret);
 
         // Commit each key to its own run of chain tips.
         let mut out = Vec::with_capacity(count);
-        let mut tips = [[0u8; MAX_N]; MAX_L];
-        for (k, chunk) in jobs.chunks_exact(l).enumerate() {
-            for (i, job) in chunk.iter().enumerate() {
-                tips[i] = job.val;
-            }
+        for (k, jobs) in jobs.chunks_exact(V::L).enumerate() {
             let offset: u64 = Widen::widen(k);
+            let counter = start_counter + offset;
+            let visibility = Visibility::Secret;
             out.push(hash_pk_from_tips::<V>(
-                &label,
-                start_counter + offset,
-                &tips[..l],
+                &label, counter, jobs, &mut nodes, visibility,
             ));
         }
         out
@@ -751,40 +744,32 @@ impl<V: Variant> PreparedKey<V> {
         counter: u64,
         symbols: &V::Symbols,
     ) -> Signature<V> {
-        // Encode the target symbols into chain positions and derive the secret starts.
-        let n = V::N;
-        let l = V::L;
-        let mut positions = [0u16; MAX_L];
-        encode_positions(V::D, symbols.as_ref(), &mut positions[..l]);
-        let key = derive_key_tweak::<V::Hasher>(&label, counter);
-        let mut starts = [[0u8; MAX_N]; MAX_L];
-        derive_chain_starts::<V>(seed, &label, counter, &mut starts);
+        let mut chains = Chains::ZERO;
+        Self::sign_stateless_with(seed, label, counter, symbols, &mut chains)
+    }
+
+    /// Works like [Self::sign_stateless] and wipes `chains` on return and unwind.
+    fn sign_stateless_with(
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        counter: u64,
+        symbols: &V::Symbols,
+        chains: &mut Chains<MAX_L>,
+    ) -> Signature<V> {
+        let mut chains = WipeOnDrop::new(chains);
+        let Chains { nodes, jobs } = &mut *chains;
 
         // Walk each chain from its secret start to its signing position.
-        let mut jobs = [Job::default(); MAX_L];
-        for i in 0..l {
-            jobs[i] = Job {
-                key,
-                val: starts[i],
-                start_pos: tweak(i, 0),
-                steps: u32::from(positions[i]),
-            };
-        }
-        starts.zeroize();
-        chains::run::<V::Hash>(&mut jobs[..l], n, Visibility::Secret);
+        let mut positions = [0u16; MAX_L];
+        encode_positions(V::D, symbols.as_ref(), &mut positions[..V::L]);
+        let steps = |chain: usize| u32::from(positions[chain]);
+        start_chains::<V>(seed, &label, counter, steps, nodes, jobs);
+        let active = &mut jobs[..V::L];
+        engine::run_chains::<V::Hash>(active, V::N, Visibility::Secret);
 
-        // Encode the revealed nodes, then erase the working copies.
-        let mut raw = [0u8; MAX_L * MAX_N];
-        for i in 0..l {
-            raw[i * n..(i + 1) * n].copy_from_slice(&jobs[i].val[..n]);
-        }
-        for job in &mut jobs[..l] {
-            job.val.zeroize();
-        }
-        let sig = Signature::decode(Copying(&raw[..l * n]))
-            .expect("encoded QOTS signature must match variant size");
-        raw.zeroize();
-        sig
+        // The signature is the nodes at these positions.
+        Signature::decode(Copying(engine::concat_nodes(active, V::N, nodes)))
+            .expect("encoded QOTS signature must match variant size")
     }
 
     /// Returns the public key committed to by this prepared key.
@@ -820,10 +805,8 @@ impl<V: Variant> PreparedKey<V> {
                 raw[i * n + w * 4..i * n + (w + 1) * 4].copy_from_slice(&word.to_le_bytes());
             }
         }
-        let sig = Signature::decode(Copying(&raw[..l * n]))
-            .expect("encoded QOTS signature must match variant size");
-        raw.zeroize();
-        sig
+        Signature::decode(Copying(&raw[..l * n]))
+            .expect("encoded QOTS signature must match variant size")
     }
 }
 
@@ -870,14 +853,11 @@ pub fn recover_public_key<V: Variant>(
             steps: V::max_pos(i) - pos,
         };
     }
-    chains::run::<V::Hash>(&mut jobs[..l], n, Visibility::Public);
+    engine::run_chains::<V::Hash>(&mut jobs[..l], n, Visibility::Public);
 
     // Commit the recovered chain tips to a candidate public key.
-    let mut tips = [[0u8; MAX_N]; MAX_L];
-    for i in 0..l {
-        tips[i] = jobs[i].val;
-    }
-    hash_pk_from_tips::<V>(&label, counter, &tips[..l])
+    let mut nodes = NodeBytes::ZERO;
+    hash_pk_from_tips::<V>(&label, counter, &jobs, &mut nodes, Visibility::Public)
 }
 
 /// Recovers one candidate key per item in input order. Every symbol slice must have length `V::D`.
@@ -907,16 +887,16 @@ fn recover_keys_impl<'a, V: Variant>(
         }
     }
 
-    chains::run::<V::Hash>(&mut jobs, n, Visibility::Public);
+    engine::run_chains::<V::Hash>(&mut jobs, n, Visibility::Public);
 
     // Commit each signature's run of recovered tips to a candidate key.
     let mut out = Vec::with_capacity(items.len());
-    let mut tips = [[0u8; MAX_N]; MAX_L];
-    for ((label, counter, _, _), chunk) in items.zip(jobs.chunks_exact(l)) {
-        for (i, job) in chunk.iter().enumerate() {
-            tips[i] = job.val;
-        }
-        out.push(hash_pk_from_tips::<V>(&label, counter, &tips[..l]));
+    let mut nodes = NodeBytes::ZERO;
+    for ((label, counter, _, _), jobs) in items.zip(jobs.chunks_exact(l)) {
+        let visibility = Visibility::Public;
+        out.push(hash_pk_from_tips::<V>(
+            &label, counter, jobs, &mut nodes, visibility,
+        ));
     }
     out
 }
@@ -954,6 +934,7 @@ mod tests {
     use commonware_utils::TestRng;
     use rand_core::Rng as _;
     use rstest::rstest;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     /// Checks that table, stateless and batch paths agree for each variant and that tampering
     /// fails.
@@ -1143,6 +1124,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every operation wipes its chains on return, and on unwind from a table that is too small.
+    #[rstest]
+    #[case::blake3_q1(PhantomData::<QuasiBlake3Q1>)]
+    #[case::blake3_q16(PhantomData::<QuasiBlake3Q16>)]
+    #[case::sha256_q1(PhantomData::<QuasiSha256Q1>)]
+    #[case::sha256_q16(PhantomData::<QuasiSha256Q16>)]
+    #[case::sha3_q1(PhantomData::<QuasiSha3Q1>)]
+    #[case::sha3_q16(PhantomData::<QuasiSha3Q16>)]
+    fn operations_wipe_their_chains<V: Variant>(#[case] _variant: PhantomData<V>) {
+        const SEED: [u8; SEED_LEN] = [0x22; SEED_LEN];
+        const LABEL: Label = [0x33; LABEL_LEN];
+
+        let mut chains = Chains::ZERO;
+        let public_key = PreparedKey::<V>::walk_chains(&SEED, LABEL, 1, None, &mut chains);
+        assert!(chains.is_zero());
+
+        let nodes = &mut chains.nodes;
+        let public_keys = PreparedKey::<V>::public_keys_with(&SEED, LABEL, 0, 2, nodes);
+        assert_eq!(public_keys[1], public_key);
+        assert!(chains.is_zero());
+
+        let symbols = V::Symbols::default();
+        let signature =
+            PreparedKey::<V>::sign_stateless_with(&SEED, LABEL, 1, &symbols, &mut chains);
+        assert!(public_key.verify(LABEL, 1, &symbols, &signature));
+        assert!(chains.is_zero());
+
+        let table = &mut vec![0; V::MAX_CHAIN_LEN * (V::N / 4) * V::L][..];
+        let filled = PreparedKey::<V>::walk_chains(&SEED, LABEL, 1, Some(table), &mut chains);
+        assert_eq!(filled, public_key);
+        assert!(chains.is_zero());
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            PreparedKey::<V>::walk_chains(&SEED, LABEL, 1, Some(&mut []), &mut chains)
+        }));
+        assert!(result.is_err());
+        assert!(chains.is_zero());
+    }
+
+    #[test]
+    fn prepared_key_wipes_its_table() {
+        let mut key = PreparedKey::<QuasiBlake3Q1>::generate(&[0x22; 32], [0x33; 16], 0);
+        assert!(key.table.iter().any(|&word| word != 0));
+        key.zeroize();
+        assert!(key.table.is_empty());
     }
 
     /// Checks empty batches and batches that end exactly at the last counter.

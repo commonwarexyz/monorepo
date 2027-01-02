@@ -37,6 +37,20 @@
 //!
 //! Unforgeability holds for a quorum of QOTS shares. An individual share is not attributable to its
 //! signer.
+//!
+//! # Zeroization
+//!
+//! An epoch tree and its signer keep the seed in a [commonware_cryptography::Secret] block. A
+//! prepared key keeps its chain table in a vector and the salt of [sugar] in such a block. All of
+//! them are wiped on drop, and moving their owner copies pointers. Key generation and signing wipe
+//! the buffers that hold the seed, chain nodes or a salt from one step to the next. Verification
+//! handles only public nodes and wipes nothing.
+//!
+//! Not wiped are registers, copies that the compiler makes on the stack, and the input and the
+//! output of a single chain step. Codewords, stretched digests and chain positions follow from the
+//! statement and the signature, so they count as public.
+//!
+//! Every function borrows the seed. The caller wipes its own copy.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",

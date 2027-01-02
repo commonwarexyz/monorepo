@@ -7,10 +7,10 @@
 use crate::{HashFamily, Label, SEED_LEN, consensus::EpochConfig};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use commonware_codec::FixedArray;
-use commonware_cryptography::{Digest, Hasher, SecretHasher};
+use commonware_codec::{Copying, DecodeExt as _, FixedArray};
+use commonware_cryptography::{Digest, Hasher, SecretHasher, secret::WipeOnDrop};
 use commonware_cryptography_wots_c::{
-    chains::{self, MAX_N},
+    chains::{self, Job, MAX_N, Visibility, tweak},
     merkle::SuperTreeDomains,
 };
 use commonware_utils::Array;
@@ -21,7 +21,7 @@ use core::{
 };
 #[cfg(feature = "std")]
 use std::vec::Vec;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, optimization_barrier};
 
 /// Derives the public tweak that separates the chains of one one-time key.
 #[inline]
@@ -33,23 +33,106 @@ pub(crate) fn derive_key_tweak<H: Hasher<Digest: FixedArray<32>>>(
     H::hash(&[domain, label, &counter.to_le_bytes()]).into()
 }
 
-/// Derives the secret starting nodes of one key's `l` chains of width `n` into `out`.
-pub(crate) fn derive_chain_starts<H: HashFamily, const BUF: usize>(
-    domain: &[u8],
-    seed: &[u8; SEED_LEN],
-    label: &Label,
-    counter: u64,
+/// A place for one node from each of up to `L` chains.
+pub(crate) struct NodeBytes<const L: usize>(pub(crate) [[u8; MAX_N]; L]);
+
+impl<const L: usize> NodeBytes<L> {
+    pub(crate) const ZERO: Self = Self([[0; MAX_N]; L]);
+}
+
+impl<const L: usize> Zeroize for NodeBytes<L> {
+    fn zeroize(&mut self) {
+        // The compiler stores the zeros as whole vectors, and the barrier makes it keep the store.
+        *self = Self::ZERO;
+        optimization_barrier(self);
+    }
+}
+
+/// The working values for the chains of one key.
+pub(crate) struct Chains<const L: usize> {
+    /// The starting nodes, and then the tips.
+    pub(crate) nodes: NodeBytes<L>,
+    pub(crate) jobs: [Job; L],
+}
+
+impl<const L: usize> Chains<L> {
+    pub(crate) const ZERO: Self = Self {
+        nodes: NodeBytes::ZERO,
+        jobs: [Job::ZERO; L],
+    };
+}
+
+impl<const L: usize> Zeroize for Chains<L> {
+    fn zeroize(&mut self) {
+        *self = Self::ZERO;
+        optimization_barrier(self);
+    }
+}
+
+/// Sets `jobs` to the chains of one key at position zero, with nodes of `n` bytes. Each takes the
+/// steps that `steps` returns for its index.
+///
+/// The starting nodes are expanded from `secret` and go through `buffer`. The caller wipes `buffer`
+/// and `jobs`.
+pub(crate) fn start_chains<H: HashFamily, const L: usize>(
+    key: [u8; 32],
+    secret: &[&[u8]],
     n: usize,
-    l: usize,
-    out: &mut [[u8; MAX_N]],
+    steps: impl Fn(usize) -> u32,
+    NodeBytes(buffer): &mut NodeBytes<L>,
+    jobs: &mut [Job],
 ) {
-    debug_assert!(l <= out.len());
-    debug_assert!(l * n <= BUF);
-    let mut buf = Zeroizing::new([0u8; BUF]);
-    let nodes = &mut buf[..l * n];
-    chains::expand_starts::<H>(&[domain, seed, label, &counter.to_le_bytes()], nodes);
-    for (slot, node) in out.iter_mut().zip(nodes.chunks_exact(n)) {
-        slot[..n].copy_from_slice(node);
+    let nodes = &mut buffer.as_flattened_mut()[..jobs.len() * n];
+    chains::expand_starts::<H>(secret, nodes);
+    for (chain, (job, node)) in jobs.iter_mut().zip(nodes.chunks_exact(n)).enumerate() {
+        job.key = key;
+        job.val[..n].copy_from_slice(node);
+        job.start_pos = tweak(chain, 0);
+        job.steps = steps(chain);
+    }
+}
+
+/// Advances `jobs` with [chains::run]. Every chain of this crate that fills no table goes through
+/// here.
+#[inline]
+pub(crate) fn run_chains<H: HashFamily>(jobs: &mut [Job], n: usize, visibility: Visibility) {
+    #[cfg(test)]
+    tests::record(visibility);
+    chains::run::<H>(jobs, n, visibility);
+}
+
+/// Writes the nodes of `jobs`, of `n` bytes each, to `buffer` one after the other and returns them.
+#[inline]
+pub(crate) fn concat_nodes<'a, const L: usize>(
+    jobs: &[Job],
+    n: usize,
+    NodeBytes(buffer): &'a mut NodeBytes<L>,
+) -> &'a [u8] {
+    let nodes = &mut buffer.as_flattened_mut()[..jobs.len() * n];
+    for (node, job) in nodes.chunks_exact_mut(n).zip(jobs) {
+        node.copy_from_slice(&job.val[..n]);
+    }
+    nodes
+}
+
+/// Returns the public key that commits to `parts`. It is the start of their digest.
+#[inline]
+pub(crate) fn hash_public_key<H: SecretHasher<Digest: Zeroize>, K: Array>(
+    parts: &[&[u8]],
+    visibility: Visibility,
+) -> K {
+    #[cfg(test)]
+    tests::record(visibility);
+    let decode = |digest: &H::Digest| {
+        K::decode(Copying(&digest[..K::SIZE])).expect("a digest must be wider than a public key")
+    };
+    match visibility {
+        Visibility::Public => decode(&H::hash(parts)),
+        Visibility::Secret => {
+            // A short public key does not release the whole digest.
+            let mut digest = H::hash_secret(parts);
+            decode(&WipeOnDrop::new(&mut digest))
+        }
     }
 }
 
@@ -239,4 +322,78 @@ pub trait QuorumVariant:
     /// Returns whether a committee of size `participants` over `slots` epoch slots satisfies
     /// this variant's `N3f1` soundness condition.
     fn supports_committee(participants: NonZeroU32, slots: NonZeroUsize) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{QuasiBlake3Q1, SugarBlake3S3W512K1Compact, sugar};
+    use std::cell::Cell;
+
+    impl<const L: usize> NodeBytes<L> {
+        pub(crate) fn is_zero(&self) -> bool {
+            self.0 == [[0; MAX_N]; L]
+        }
+    }
+
+    impl<const L: usize> Chains<L> {
+        pub(crate) fn is_zero(&self) -> bool {
+            self.nodes.is_zero()
+                && self.jobs.iter().all(|job| {
+                    (job.key, job.val, job.start_pos, job.steps) == ([0; 32], [0; MAX_N], 0, 0)
+                })
+        }
+    }
+
+    thread_local! {
+        /// The visibility of each run of chains and each hash of tips.
+        static OPERATIONS: Cell<Vec<Visibility>> = const { Cell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(visibility: Visibility) {
+        let mut operations = OPERATIONS.take();
+        operations.push(visibility);
+        OPERATIONS.set(operations);
+    }
+
+    /// Checks that the signer runs its chains and hashes its tips as secret, and that recovery from
+    /// a signature runs both as public.
+    fn check<V: private::Engine>() {
+        let (seed, label, payload) = ([1; SEED_LEN], [2; 16], [3; 32]);
+        let (secret, public) = (Visibility::Secret, Visibility::Public);
+
+        // The chains of the batch, and the tips of each key.
+        let keys = V::public_keys_batch(&seed, label, 0, 2);
+        assert_eq!(OPERATIONS.take(), [secret; 3]);
+
+        // The chains. Their last nodes are the signature.
+        let signature = V::sign_stateless(&seed, label, 1, &payload);
+        assert_eq!(OPERATIONS.take(), [secret]);
+
+        // The chains and the tips.
+        assert_eq!(V::recover_key(label, 1, &payload, &signature), keys[1]);
+        assert_eq!(OPERATIONS.take(), [public; 2]);
+        let items = [(label, 1, payload, &signature); 2];
+        let recovered = V::recover_keys_batch(&items);
+        assert_eq!(recovered, [keys[1].clone(), keys[1].clone()]);
+        assert_eq!(OPERATIONS.take(), [public; 3]);
+    }
+
+    #[test]
+    fn only_signers_wipe() {
+        check::<QuasiBlake3Q1>();
+        check::<SugarBlake3S3W512K1Compact>();
+
+        // One key on its own, and one with a table. A table is always secret.
+        let secret = Visibility::Secret;
+        let (seed, label) = ([1; SEED_LEN], [2; 16]);
+        crate::PreparedKey::<QuasiBlake3Q1>::public_key_only(&seed, label, 0);
+        assert_eq!(OPERATIONS.take(), [secret; 2]);
+        sugar::PreparedKey::<SugarBlake3S3W512K1Compact>::public_key_only(&seed, label, 0);
+        assert_eq!(OPERATIONS.take(), [secret; 2]);
+        crate::PreparedKey::<QuasiBlake3Q1>::generate(&seed, label, 0);
+        assert_eq!(OPERATIONS.take(), [secret]);
+        sugar::PreparedKey::<SugarBlake3S3W512K1Compact>::generate(&seed, label, 0);
+        assert_eq!(OPERATIONS.take(), [secret]);
+    }
 }

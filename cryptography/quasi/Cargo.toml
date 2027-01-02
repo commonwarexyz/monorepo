@@ -29,7 +29,7 @@ commonware-parallel.workspace = true
 commonware-simd.workspace = true
 commonware-utils.workspace = true
 rand_core.workspace = true
-zeroize = { workspace = true, features = [ "zeroize_derive" ] }
+zeroize.workspace = true
 
 [dev-dependencies]
 commonware-allocator = { workspace = true, features = [ "mimalloc" ] }

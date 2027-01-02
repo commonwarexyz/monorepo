@@ -708,7 +708,10 @@ where
 /// [SlotSigner::sign_exclusive] vote) before signing again.
 #[derive(Debug)]
 pub struct SlotSigner<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> {
-    participants: NonZeroU32,
+    /// Committee size, which fits in `u32`.
+    ///
+    /// A whole word leaves no padding behind it, which would take along old stack in a move.
+    participants: NonZeroUsize,
     core: SlotSignerCore<KeyEngine<V>, E>,
     namespace: N,
     _identity: PhantomData<P>,
@@ -747,7 +750,9 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> SlotS
     ) -> Self {
         let core = SlotSignerCore::new(index, tree.core);
         Self {
-            participants,
+            participants: participants
+                .try_into()
+                .expect("a committee must fit in memory"),
             core,
             namespace,
             _identity: PhantomData,
@@ -818,12 +823,16 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> SlotS
 
     /// Computes this signer's payload for `subject`.
     fn vote_payload(&self, subject: impl Subject<Namespace = N>) -> [u8; DIGEST_LEN] {
+        let participants = self
+            .participants
+            .try_into()
+            .expect("a committee size must fit in u32");
         let digest = statement_digest::<V, E>(
-            self.participants,
+            participants,
             subject.namespace(&self.namespace),
             &subject.message(),
         );
-        V::Engine::single_vote_payload(&digest, self.participants, self.core.index().get())
+        V::Engine::single_vote_payload(&digest, participants, self.core.index().get())
     }
 }
 
