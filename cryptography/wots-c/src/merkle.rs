@@ -375,9 +375,12 @@ pub struct EpochTreeCore<K: EpochKeyEngine, E: EpochConfig> {
     roots: Vec<K::PublicKey>,
     /// Number of leading subtrees backed by real keys from `seed`.
     active_roots: usize,
-    /// Lets height-zero signing skip key recovery against `roots`. Non-zero-height subtrees always
-    /// verify their root whenever rebuilt.
-    verified_roots: bool,
+    /// Number of leading roots that construction derived from `seed`. At height zero, a signer
+    /// recovers the key of each later root from its signature. Higher subtrees verify their root
+    /// whenever they are rebuilt.
+    ///
+    /// A whole word leaves no padding behind it, which would take along old stack in a move.
+    verified_roots: usize,
     /// Cached first subtree built during construction or restoration.
     #[cfg(feature = "std")]
     initial_subtree: FlatSubtree<K, E>,
@@ -475,7 +478,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             label,
             roots,
             active_roots,
-            verified_roots: true,
+            verified_roots: active_roots,
             #[cfg(feature = "std")]
             initial_subtree,
             #[cfg(not(feature = "std"))]
@@ -552,7 +555,7 @@ impl<K: EpochKeyEngine, E: EpochConfig> EpochTreeCore<K, E> {
             label,
             roots,
             active_roots,
-            verified_roots: E::SUBTREE_HEIGHT > 0 || active_roots == 1,
+            verified_roots: 1,
             #[cfg(feature = "std")]
             initial_subtree,
             #[cfg(not(feature = "std"))]
@@ -747,9 +750,12 @@ struct SignerState<K: EpochKeyEngine, E: EpochConfig> {
     active_roots: usize,
     /// Exclusive upper bound on valid signing slots.
     max_slots: u32,
-    /// Lets height-zero signing skip key recovery against `roots`. Non-zero-height subtrees always
-    /// verify their root whenever rebuilt.
-    verified_roots: bool,
+    /// Number of leading roots that construction derived from `seed`. At height zero, a signer
+    /// recovers the key of each later root from its signature. Higher subtrees verify their root
+    /// whenever they are rebuilt.
+    ///
+    /// A whole word leaves no padding behind it, which would take along old stack in a move.
+    verified_roots: usize,
     /// Cached subtrees and next-subtree preparation buffer.
     #[cfg(feature = "std")]
     sliding: Mutex<SlidingState<K, E>>,
@@ -937,9 +943,9 @@ impl<K: EpochKeyEngine, E: EpochConfig> SignerState<K, E> {
         let signature = self
             .seed
             .expose(|s| K::sign_stateless(s, self.label, u64::from(slot), payload));
-        if E::SUBTREE_HEIGHT == 0 && !self.verified_roots {
+        let slot_usize: usize = Widen::widen(slot);
+        if E::SUBTREE_HEIGHT == 0 && slot_usize >= self.verified_roots {
             // Restoration checks only root zero. Disable the signer if a later key disagrees.
-            let slot_usize: usize = Widen::widen(slot);
             if K::recover_key(self.label, u64::from(slot), payload, &signature).as_ref()
                 != Some(&self.roots[slot_usize])
             {

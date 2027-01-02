@@ -44,20 +44,13 @@ fn secret(mut seed: Seed) -> Zeroizing<[u8; 32]> {
 /// A signer without a prepared key has a part that nothing wrote. A move takes along what the stack
 /// held there, so a case runs on a stack without the generator of the seed. A case skips a
 /// few words with addresses. Their number depends on the state of the heap.
-///
-/// The padding behind the tag of an enum can hold three bytes of an address. Each such word counts
-/// twice, because [relocate] moves a value through two blocks:
-///
-/// ```text
-///     01 | 0b 00 9c | 00 00 00 00    tag | padding | number
-/// ```
 fn found<T>(
     case: impl Debug,
     public: impl Fn(&[u8; 32]) -> Vec<Vec<u8>>,
     run: impl Fn(&[u8; 32]) -> T + Sync,
 ) -> Vec<Residue> {
     dependent_within(
-        [4, 2],
+        [4, 0],
         case,
         |seed| public(&secret(seed)),
         |seed| {
@@ -341,7 +334,7 @@ fn flat<V: Variant>() {
         |seed| Tree::<V, Flat>::build_prefix(seed, LABEL, NZUsize!(2), &Sequential),
     );
 
-    // The signer of a restored tree recovers the key of each signature.
+    // Restoring compares root zero with the seed. The signer recovers the key of each later slot.
     let roots = |seed: &[u8; 32]| Tree::<V, Flat>::build(seed, LABEL).roots();
     let votes = |seed: &[u8; 32]| {
         let tree = EpochTree::from_roots(seed, roots(seed)).unwrap();

@@ -23,7 +23,7 @@ use private::HashSuite as _;
 #[cfg(feature = "std")]
 use std::{vec, vec::Vec};
 use thiserror::Error;
-use zeroize::{Zeroize, ZeroizeOnDrop, optimization_barrier};
+use zeroize::{DefaultIsZeroes, Zeroize, ZeroizeOnDrop, optimization_barrier};
 
 /// Seed length in bytes for deriving WOTS+C secret chains.
 pub const SEED_LEN: usize = 32;
@@ -670,9 +670,9 @@ impl Zeroize for Chains {
 }
 
 /// A vector of values that hold secret nodes. It has its final size from the start and is wiped on drop.
-pub struct Nodes<T: Copy + Default>(Vec<T>);
+pub struct Nodes<T: DefaultIsZeroes>(Vec<T>);
 
-impl<T: Copy + Default> Nodes<T> {
+impl<T: DefaultIsZeroes> Nodes<T> {
     /// Returns `len` zeros.
     pub fn zero(len: usize) -> Self {
         Self(vec![T::default(); len])
@@ -686,13 +686,13 @@ impl<T: Copy + Default> Nodes<T> {
     }
 }
 
-impl<T: Copy + Default> Default for Nodes<T> {
+impl<T: DefaultIsZeroes> Default for Nodes<T> {
     fn default() -> Self {
         Self(Vec::new())
     }
 }
 
-impl<T: Copy + Default> Deref for Nodes<T> {
+impl<T: DefaultIsZeroes> Deref for Nodes<T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
@@ -700,19 +700,19 @@ impl<T: Copy + Default> Deref for Nodes<T> {
     }
 }
 
-impl<T: Copy + Default> DerefMut for Nodes<T> {
+impl<T: DefaultIsZeroes> DerefMut for Nodes<T> {
     fn deref_mut(&mut self) -> &mut [T] {
         &mut self.0
     }
 }
 
-impl<T: Copy + Default> Drop for Nodes<T> {
+impl<T: DefaultIsZeroes> Drop for Nodes<T> {
     fn drop(&mut self) {
         self.clear();
     }
 }
 
-impl<T: Copy + Default> ZeroizeOnDrop for Nodes<T> {}
+impl<T: DefaultIsZeroes> ZeroizeOnDrop for Nodes<T> {}
 
 /// The table of a [PreparedKey], or no values.
 type Table = Nodes<u32>;

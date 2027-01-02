@@ -17,7 +17,7 @@ use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch, emulated::
 use core::ops::{Deref, DerefMut};
 #[cfg(feature = "std")]
 use std::vec;
-use zeroize::{Zeroize, optimization_barrier};
+use zeroize::{DefaultIsZeroes, Zeroize, optimization_barrier};
 
 /// Largest node in bytes across the supported profiles.
 pub const MAX_N: usize = 32;
@@ -51,6 +51,8 @@ pub struct ChainJob {
     /// Number of chain steps to execute.
     pub steps: u32,
 }
+
+impl DefaultIsZeroes for ChainJob {}
 
 impl ChainJob {
     /// A job without steps.
