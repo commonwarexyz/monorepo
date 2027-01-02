@@ -510,9 +510,26 @@ impl Private {
     /// Creates a new private key from a scalar.
     pub fn new(private: Scalar) -> Self {
         // Copy instead of a move, so that the parameter wipes itself on drop.
+        Self::copy(&private)
+    }
+
+    /// Creates a new private key from a scalar that stays with the caller.
+    pub(crate) fn copy(private: &Scalar) -> Self {
         let mut scalar = Secret::new(Scalar::zero());
         scalar.expose_mut(|scalar| scalar.0.clone_from(&private.0));
         Self { scalar }
+    }
+
+    /// Returns the sum of the scalars, which is computed in the storage of the result.
+    #[cfg(feature = "std")]
+    pub(crate) fn sum<'a>(scalars: impl IntoIterator<Item = &'a Scalar>) -> Self {
+        let mut sum = Secret::new(Scalar::zero());
+        sum.expose_mut(|sum| {
+            for scalar in scalars {
+                *sum += scalar;
+            }
+        });
+        Self { scalar: sum }
     }
 
     /// Temporarily exposes the inner scalar to a closure.

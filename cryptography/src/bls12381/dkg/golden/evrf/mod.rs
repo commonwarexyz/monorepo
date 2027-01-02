@@ -195,6 +195,12 @@ struct SignScratch {
     product: F,
 }
 
+/// Returns the output for each of the `receivers`, in their order.
+pub(super) fn outputs(receivers: Set<PublicKey>, values: &[Scalar]) -> Map<PublicKey, Scalar> {
+    Map::from_parts(receivers, values.to_vec())
+        .expect("witness should have one output per receiver")
+}
+
 impl PrivateKey {
     /// Signs with working values in `scratch`, and wipes them on return and unwind.
     fn sign_with(&self, scratch: &mut SignScratch, namespace: &[u8], msg: &[u8]) -> Signature {
@@ -278,8 +284,7 @@ impl PrivateKey {
 
         // Witness values and claim commitments follow the receivers' key order.
         let keys = receivers.into_keys();
-        let outputs = Map::from_parts(keys.clone(), witness.values().to_vec())
-            .expect("witness should have one output per receiver");
+        let outputs = outputs(keys.clone(), witness.values());
         let commitments = Map::from_parts(keys, claim.commitments)
             .expect("claim should have one commitment per receiver");
         let pedersen_to_plain = {

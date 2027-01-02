@@ -355,9 +355,9 @@
 //! ```
 
 use crate::{
-    BatchEntry, BatchVerifier, Blake3, PublicKey, Secret, Signer,
+    BatchEntry, BatchVerifier, Blake3, PublicKey, Signer,
     bls12381::primitives::{
-        group::{Private, Scalar, ScalarReadCfg, Share},
+        group::{Private, Scalar, Share},
         sharing::{Mode, ModeVersion, Sharing},
         variant::Variant,
     },
@@ -512,33 +512,32 @@ impl From<DealerPubMsgError> for DealerMessageError {
 }
 
 // Signed-log validation records the same rejection as dealer-authenticated evidence.
-impl From<DealerPubMsgError> for FaultReason {
+impl From<DealerPubMsgError> for DealerLogError {
     fn from(error: DealerPubMsgError) -> Self {
         match error {
-            DealerPubMsgError::InvalidCommitmentDegree { expected, actual } => {
-                Self::InvalidCommitmentDegree { expected, actual }
-            }
+            DealerPubMsgError::InvalidCommitmentDegree { .. } => Self::InvalidCommitmentDegree,
             DealerPubMsgError::MismatchedReshareCommitment => Self::MismatchedReshareCommitment,
         }
     }
 }
 
-/// Non-fault outcome of checking a dealer log against a round.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DealerLogOutcome {
-    /// The configured dealer's log contains verified results.
-    Available,
-    /// The configured dealer omitted results to avoid excessive reveals.
-    Unavailable,
-}
-
-/// The reason a dealer log was rejected for a round.
-#[derive(Clone, Debug)]
+/// The reason a dealer log is not usable for a round.
+///
+/// [Logs] keeps it for each log. A field would leave unused space in the other variants, which could
+/// hold what other code left on the stack, and with it a part of a share. [Info::fault] adds the
+/// details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DealerLogError {
-    /// The supplied identity is not a dealer in the round.
+    /// The configured dealer omitted results to avoid excessive reveals. This is not a fault.
+    Unavailable,
+    /// The supplied identity is not a dealer in the round. This is not a fault.
     UnexpectedDealer,
-    /// The configured dealer's signed log proves a protocol fault.
-    Fault(FaultReason),
+    InvalidAck,
+    InvalidReveal,
+    InvalidCommitmentDegree,
+    MismatchedReshareCommitment,
+    MismatchedLogPlayers,
+    ExcessiveReveals,
 }
 
 /// A protocol round failure.
@@ -768,17 +767,18 @@ impl<V: Variant, P: PublicKey> Info<V, P> {
     /// If there's no previous round, we need a random value, hence `rng`.
     ///
     /// However, if there is a previous round, we expect a share, hence `Result`.
+    ///
+    /// The returned copy wipes itself on drop.
     fn unwrap_or_random_share(
         &self,
         mut rng: impl CryptoRng,
-        share: Option<Scalar>,
+        share: Option<&Share>,
     ) -> Result<Scalar, Error> {
-        let out = match (self.previous.as_ref(), share) {
-            (None, None) => Scalar::random(&mut rng),
-            (_, Some(x)) => x,
-            (Some(_), None) => return Err(Error::MissingDealerShare),
-        };
-        Ok(out)
+        match (self.previous.as_ref(), share) {
+            (None, None) => Ok(Scalar::random(&mut rng)),
+            (_, Some(share)) => Ok(share.private.expose(Scalar::clone)),
+            (Some(_), None) => Err(Error::MissingDealerShare),
+        }
     }
 
     const fn num_players(&self) -> NonZeroU32 {
@@ -877,7 +877,7 @@ impl<V: Variant, P: PublicKey> Info<V, P> {
         round_transcript: &Transcript,
         dealer: &P,
         log: &DealerLog<V, P>,
-    ) -> Result<DealerLogOutcome, DealerLogError>
+    ) -> Result<(), DealerLogError>
     where
         P: BatchVerifier,
     {
@@ -885,12 +885,9 @@ impl<V: Variant, P: PublicKey> Info<V, P> {
             return Err(DealerLogError::UnexpectedDealer);
         }
         self.check_dealer_pub_msg::<M>(dealer, &log.pub_msg)
-            .map_err(|error| DealerLogError::Fault(error.into()))?;
-        let Some(results_iter) = log
-            .zip_players(&self.players)
-            .map_err(DealerLogError::Fault)?
-        else {
-            return Ok(DealerLogOutcome::Unavailable);
+            .map_err(DealerLogError::from)?;
+        let Some(results_iter) = log.zip_players(&self.players)? else {
+            return Err(DealerLogError::Unavailable);
         };
         let ack_summary = transcript_for_ack(round_transcript, dealer, &log.pub_msg).summarize();
         let mut ack_batch = Vec::with_capacity(self.players.len());
@@ -913,7 +910,7 @@ impl<V: Variant, P: PublicKey> Info<V, P> {
                 AckOrReveal::Reveal(priv_msg) => {
                     reveal_count += 1;
                     if reveal_count > max_reveals {
-                        return Err(DealerLogError::Fault(FaultReason::ExcessiveReveals));
+                        return Err(DealerLogError::ExcessiveReveals);
                     }
                     let player_scalar = self
                         .player_scalar(player)
@@ -931,7 +928,7 @@ impl<V: Variant, P: PublicKey> Info<V, P> {
             }
         }
         if !P::verify_batch(&mut *rng, &ack_batch, |_, entry| *entry, strategy) {
-            return Err(DealerLogError::Fault(FaultReason::InvalidAck));
+            return Err(DealerLogError::InvalidAck);
         }
         let lhs = log.pub_msg.commitment.lin_comb_eval(
             reveal_eval_points
@@ -940,9 +937,29 @@ impl<V: Variant, P: PublicKey> Info<V, P> {
             strategy,
         );
         if lhs != V::Public::generator() * &reveal_sum {
-            return Err(DealerLogError::Fault(FaultReason::InvalidReveal));
+            return Err(DealerLogError::InvalidReveal);
         }
-        Ok(DealerLogOutcome::Available)
+        Ok(())
+    }
+
+    /// Returns the protocol fault that `error` proves about `log`, if it is one.
+    fn fault<M: Faults>(
+        &self,
+        error: DealerLogError,
+        log: &DealerLog<V, P>,
+    ) -> Option<FaultReason> {
+        Some(match error {
+            DealerLogError::Unavailable | DealerLogError::UnexpectedDealer => return None,
+            DealerLogError::InvalidAck => FaultReason::InvalidAck,
+            DealerLogError::InvalidReveal => FaultReason::InvalidReveal,
+            DealerLogError::InvalidCommitmentDegree => FaultReason::InvalidCommitmentDegree {
+                expected: self.degree::<M>(),
+                actual: log.pub_msg.commitment.degree_exact(),
+            },
+            DealerLogError::MismatchedReshareCommitment => FaultReason::MismatchedReshareCommitment,
+            DealerLogError::MismatchedLogPlayers => FaultReason::MismatchedLogPlayers,
+            DealerLogError::ExcessiveReveals => FaultReason::ExcessiveReveals,
+        })
     }
 
     /// Create a new [`Info`].
@@ -1083,14 +1100,14 @@ where
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DealerPrivMsg {
-    share: Secret<Scalar>,
+    share: Private,
 }
 
 impl DealerPrivMsg {
     /// Creates a new `DealerPrivMsg` with the given share.
     pub fn new(share: Scalar) -> Self {
         Self {
-            share: Secret::new(share),
+            share: Private::new(share),
         }
     }
 }
@@ -1101,7 +1118,7 @@ impl FixedSize for DealerPrivMsg {
 
 impl Write for DealerPrivMsg {
     fn write(&self, buf: &mut impl bytes::BufMut) {
-        self.share.expose(|share| share.write(buf));
+        self.share.write(buf);
     }
 }
 
@@ -1109,10 +1126,9 @@ impl Read for DealerPrivMsg {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _cfg: &Self::Cfg) -> Result<Self, commonware_codec::Error> {
-        Ok(Self::new(Scalar::read_cfg(
-            buf,
-            &ScalarReadCfg::RejectZero,
-        )?))
+        Ok(Self {
+            share: Private::read(buf)?,
+        })
     }
 }
 
@@ -1165,140 +1181,151 @@ where
     }
 }
 
-#[derive(Clone, PartialEq)]
-enum AckOrReveal<P: PublicKey> {
-    Ack(PlayerAck<P>),
-    Reveal(DealerPrivMsg),
+/// The result of one player in a [DealerResult].
+enum AckOrReveal<'a, P: PublicKey> {
+    Ack(&'a PlayerAck<P>),
+    Reveal(&'a DealerPrivMsg),
 }
 
-impl<P: PublicKey> AckOrReveal<P> {
+impl<P: PublicKey> AckOrReveal<'_, P> {
     const fn is_reveal(&self) -> bool {
         matches!(*self, Self::Reveal(_))
     }
 }
 
-impl<P: PublicKey> std::fmt::Debug for AckOrReveal<P> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Ack(x) => write!(f, "Ack({x:?})"),
-            Self::Reveal(_) => write!(f, "Reveal(REDACTED)"),
-        }
-    }
-}
-
-impl<P: PublicKey> EncodeSize for AckOrReveal<P> {
-    fn encode_size(&self) -> usize {
-        1 + match self {
-            Self::Ack(x) => x.encode_size(),
-            Self::Reveal(x) => x.encode_size(),
-        }
-    }
-}
-
-impl<P: PublicKey> MaxEncodeSize for AckOrReveal<P> {
-    // A tag and the wider of an acknowledgement and a revealed share.
-    const MAX_ENCODE_SIZE: usize = u8::SIZE
-        + max(
-            PlayerAck::<P>::MAX_ENCODE_SIZE,
-            DealerPrivMsg::MAX_ENCODE_SIZE,
-        );
-}
-
-impl<P: PublicKey> Write for AckOrReveal<P> {
-    fn write(&self, buf: &mut impl bytes::BufMut) {
-        match self {
-            Self::Ack(x) => {
-                0u8.write(buf);
-                x.write(buf);
-            }
-            Self::Reveal(x) => {
-                1u8.write(buf);
-                x.write(buf);
-            }
-        }
-    }
-}
-
-impl<P: PublicKey> Read for AckOrReveal<P> {
-    type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _cfg: &Self::Cfg) -> Result<Self, commonware_codec::Error> {
-        let tag = u8::read(buf)?;
-        match tag {
-            0 => Ok(Self::Ack(ReadExt::read(buf)?)),
-            1 => Ok(Self::Reveal(ReadExt::read(buf)?)),
-            x => Err(commonware_codec::Error::InvalidEnum(x)),
-        }
-    }
-}
-
-#[cfg(feature = "arbitrary")]
-impl<P: PublicKey> arbitrary::Arbitrary<'_> for AckOrReveal<P>
-where
-    P: for<'a> arbitrary::Arbitrary<'a>,
-    P::Signature: for<'a> arbitrary::Arbitrary<'a>,
-{
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let choice = u.int_in_range(0..=1)?;
-        match choice {
-            0 => {
-                let ack = u.arbitrary()?;
-                Ok(Self::Ack(ack))
-            }
-            1 => {
-                let reveal = u.arbitrary()?;
-                Ok(Self::Reveal(reveal))
-            }
-            _ => unreachable!(),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-enum DealerResult<P: PublicKey> {
-    Ok(Map<P, AckOrReveal<P>>),
+/// Whether a dealer published its results. It has the size of a word, so no padding follows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum Publication {
+    Published,
+    /// Publishing the results would reveal too many shares.
     TooManyReveals,
 }
 
-impl<P: PublicKey> PartialEq for DealerResult<P> {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Ok(x), Self::Ok(y)) => x == y,
-            (Self::TooManyReveals, Self::TooManyReveals) => true,
-            _ => false,
-        }
-    }
-}
-
-impl<P: PublicKey> EncodeSize for DealerResult<P> {
-    fn encode_size(&self) -> usize {
-        1 + match self {
-            Self::Ok(r) => r.encode_size(),
-            Self::TooManyReveals => 0,
-        }
-    }
+/// The acknowledgement or the revealed share of every player.
+///
+/// The two kinds are apart, both in the order of the players:
+///
+/// ```text
+///     players    p0    p1         p2    p3
+///     acks       a0               a2    a3
+///     reveals          (1, s1)
+/// ```
+///
+/// An enum of both would have space for a signature next to a share. That space could hold what
+/// other code left on the stack, and with it a part of another share.
+#[derive(Clone, Debug, PartialEq)]
+struct DealerResult<P: PublicKey> {
+    publication: Publication,
+    /// Empty if the dealer omitted the results, like the other two.
+    players: Set<P>,
+    acks: Vec<PlayerAck<P>>,
+    /// Each revealed share with the index of its player.
+    reveals: Vec<(usize, DealerPrivMsg)>,
 }
 
 impl<P: PublicKey> DealerResult<P> {
+    /// Returns the result of a dealer that would reveal too many shares.
+    fn too_many_reveals() -> Self {
+        Self {
+            publication: Publication::TooManyReveals,
+            players: Set::default(),
+            acks: Vec::new(),
+            reveals: Vec::new(),
+        }
+    }
+
+    /// Returns the index of a player's share in `reveals`, or else that of its acknowledgement in
+    /// `acks`.
+    fn find(&self, player: usize) -> Result<usize, usize> {
+        self.reveals
+            .binary_search_by_key(&player, |(player, _)| *player)
+            .map_err(|earlier| player - earlier)
+    }
+
+    /// Reveals a share for a player in place of its result.
+    #[cfg(any(feature = "arbitrary", test))]
+    fn reveal(&mut self, player: usize, share: DealerPrivMsg) {
+        match self.find(player) {
+            Ok(reveal) => self.reveals[reveal].1 = share,
+            Err(at) => {
+                self.acks.remove(at);
+                self.reveals.insert(player - at, (player, share));
+            }
+        }
+    }
+
+    /// Returns the result of a player, if the dealer published one.
+    fn get(&self, player: &P) -> Option<AckOrReveal<'_, P>> {
+        let player = self.players.position(player)?;
+        Some(match self.find(player) {
+            Ok(reveal) => AckOrReveal::Reveal(&self.reveals[reveal].1),
+            Err(at) => AckOrReveal::Ack(&self.acks[at]),
+        })
+    }
+
+    /// Returns the results in the order of the players.
+    fn iter(&self) -> impl Iterator<Item = AckOrReveal<'_, P>> {
+        let mut acks = self.acks.iter();
+        let mut reveals = self.reveals.iter().peekable();
+        (0..self.players.len()).map(move |player| {
+            reveals
+                .next_if(|(revealed, _)| *revealed == player)
+                .map_or_else(
+                    || AckOrReveal::Ack(acks.next().expect("each player has one result")),
+                    |(_, share)| AckOrReveal::Reveal(share),
+                )
+        })
+    }
+
     /// Returns an upper bound on the encoded size of a dealer result for at most `max_players`
     /// players.
     fn max_encode_size(max_players: NonZeroU32) -> usize {
-        Map::<P, AckOrReveal<P>>::max_encode_size(
-            Widen::widen(max_players.get()),
-            AckOrReveal::<P>::MAX_ENCODE_SIZE,
-        ) + u8::SIZE
+        // A tag and the wider of an acknowledgement and a revealed share.
+        let result = u8::SIZE
+            + max(
+                PlayerAck::<P>::MAX_ENCODE_SIZE,
+                DealerPrivMsg::MAX_ENCODE_SIZE,
+            );
+        Map::<P, PlayerAck<P>>::max_encode_size(Widen::widen(max_players.get()), result) + u8::SIZE
+    }
+}
+
+// The encoding is that of a map from each player to its tagged result.
+impl<P: PublicKey> EncodeSize for DealerResult<P> {
+    fn encode_size(&self) -> usize {
+        u8::SIZE
+            + match self.publication {
+                Publication::Published => {
+                    self.players.encode_size()
+                        + self.players.len().encode_size()
+                        + self.players.len() * u8::SIZE
+                        + self.acks.iter().map(EncodeSize::encode_size).sum::<usize>()
+                        + self.reveals.len() * DealerPrivMsg::SIZE
+                }
+                Publication::TooManyReveals => 0,
+            }
     }
 }
 
 impl<P: PublicKey> Write for DealerResult<P> {
     fn write(&self, buf: &mut impl bytes::BufMut) {
-        match self {
-            Self::Ok(r) => {
-                0u8.write(buf);
-                r.write(buf);
-            }
-            Self::TooManyReveals => {
-                1u8.write(buf);
+        match self.publication {
+            Publication::Published => 0u8.write(buf),
+            Publication::TooManyReveals => return 1u8.write(buf),
+        }
+        self.players.write(buf);
+        self.players.len().write(buf);
+        for result in self.iter() {
+            match result {
+                AckOrReveal::Ack(ack) => {
+                    0u8.write(buf);
+                    ack.write(buf);
+                }
+                AckOrReveal::Reveal(share) => {
+                    1u8.write(buf);
+                    share.write(buf);
+                }
             }
         }
     }
@@ -1311,15 +1338,30 @@ impl<P: PublicKey> Read for DealerResult<P> {
         buf: &mut impl Buf,
         &max_players: &Self::Cfg,
     ) -> Result<Self, commonware_codec::Error> {
-        let tag = u8::read(buf)?;
-        match tag {
-            0 => Ok(Self::Ok(Read::read_cfg(
-                buf,
-                &(RangeCfg::from(0..=max_players.get() as usize), (), ()),
-            )?)),
-            1 => Ok(Self::TooManyReveals),
-            x => Err(commonware_codec::Error::InvalidEnum(x)),
+        match u8::read(buf)? {
+            0 => {}
+            1 => return Ok(Self::too_many_reveals()),
+            x => return Err(commonware_codec::Error::InvalidEnum(x)),
         }
+        let range = RangeCfg::from(0..=max_players.get() as usize);
+        let players = Set::read_cfg(buf, &(range, ()))?;
+        let count = usize::read_cfg(buf, &RangeCfg::exact(players.len()))?;
+        // The players are already read, but a truncated input has no results for them.
+        let mut acks = Vec::with_capacity(count.min(buf.remaining()));
+        let mut reveals = Vec::new();
+        for player in 0..count {
+            match u8::read(buf)? {
+                0 => acks.push(ReadExt::read(buf)?),
+                1 => reveals.push((player, ReadExt::read(buf)?)),
+                x => return Err(commonware_codec::Error::InvalidEnum(x)),
+            }
+        }
+        Ok(Self {
+            publication: Publication::Published,
+            players,
+            acks,
+            reveals,
+        })
     }
 }
 
@@ -1330,19 +1372,44 @@ where
     P::Signature: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let choice = u.int_in_range(0..=1)?;
-        match choice {
-            0 => {
-                use commonware_utils::TryFromIterator;
-                use std::collections::HashMap;
+        /// An acknowledgement or a revealed share.
+        struct Drawn<P: PublicKey>(Result<PlayerAck<P>, DealerPrivMsg>);
 
-                let base: HashMap<P, AckOrReveal<P>> = u.arbitrary()?;
-                let map =
-                    Map::try_from_iter(base).map_err(|_| arbitrary::Error::IncorrectFormat)?;
-
-                Ok(Self::Ok(map))
+        impl<P: PublicKey> arbitrary::Arbitrary<'_> for Drawn<P>
+        where
+            P::Signature: for<'a> arbitrary::Arbitrary<'a>,
+            P: for<'a> arbitrary::Arbitrary<'a>,
+        {
+            fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+                Ok(Self(match u.int_in_range(0..=1)? {
+                    0 => Ok(u.arbitrary()?),
+                    1 => Err(u.arbitrary()?),
+                    _ => unreachable!(),
+                }))
             }
-            1 => Ok(Self::TooManyReveals),
+        }
+
+        match u.int_in_range(0..=1)? {
+            0 => {
+                let results: BTreeMap<P, Drawn<P>> = u.arbitrary()?;
+                let mut players = Vec::with_capacity(results.len());
+                let mut acks = Vec::new();
+                let mut reveals = Vec::new();
+                for (index, (player, Drawn(result))) in results.into_iter().enumerate() {
+                    players.push(player);
+                    match result {
+                        Ok(ack) => acks.push(ack),
+                        Err(share) => reveals.push((index, share)),
+                    }
+                }
+                Ok(Self {
+                    publication: Publication::Published,
+                    players: Set::from_iter_dedup(players),
+                    acks,
+                    reveals,
+                })
+            }
+            1 => Ok(Self::too_many_reveals()),
             _ => unreachable!(),
         }
     }
@@ -1393,63 +1460,56 @@ impl<V: Variant, P: PublicKey> DealerLog<V, P> {
     }
 
     fn get_ack(&self, player: &P) -> Option<&PlayerAck<P>> {
-        let DealerResult::Ok(results) = &self.results else {
-            return None;
-        };
-        match results.get_value(player) {
-            Some(AckOrReveal::Ack(ack)) => Some(ack),
-            _ => None,
+        match self.results.get(player)? {
+            AckOrReveal::Ack(ack) => Some(ack),
+            AckOrReveal::Reveal(_) => None,
         }
     }
 
     fn get_reveal(&self, player: &P) -> Option<&DealerPrivMsg> {
-        let DealerResult::Ok(results) = &self.results else {
-            return None;
-        };
-        match results.get_value(player) {
-            Some(AckOrReveal::Reveal(priv_msg)) => Some(priv_msg),
-            _ => None,
+        match self.results.get(player)? {
+            AckOrReveal::Ack(_) => None,
+            AckOrReveal::Reveal(priv_msg) => Some(priv_msg),
         }
     }
 
     fn zip_players<'a, 'b>(
         &'a self,
         players: &'b Set<P>,
-    ) -> Result<Option<impl Iterator<Item = (&'b P, &'a AckOrReveal<P>)>>, FaultReason> {
-        match &self.results {
-            DealerResult::TooManyReveals => Ok(None),
-            DealerResult::Ok(results) => {
-                // We don't check this on deserialization.
-                if results.keys() != players {
-                    return Err(FaultReason::MismatchedLogPlayers);
-                }
-                Ok(Some(players.iter().zip(results.values().iter())))
-            }
+    ) -> Result<Option<impl Iterator<Item = (&'b P, AckOrReveal<'a, P>)>>, DealerLogError> {
+        if self.results.publication == Publication::TooManyReveals {
+            return Ok(None);
         }
+        // We don't check this on deserialization.
+        if self.results.players != *players {
+            return Err(DealerLogError::MismatchedLogPlayers);
+        }
+        Ok(Some(players.iter().zip(self.results.iter())))
     }
 
     /// Return a [`DealerLogSummary`] of the results in this log.
     ///
     /// This can be useful for observing the progress of the DKG.
     pub fn summary(&self) -> DealerLogSummary<P> {
-        match &self.results {
-            DealerResult::TooManyReveals => DealerLogSummary::TooManyReveals,
-            DealerResult::Ok(map) => {
-                let (reveals, acks): (Vec<_>, Vec<_>) =
-                    map.iter_pairs().partition(|(_, a_r)| a_r.is_reveal());
-                DealerLogSummary::Ok {
-                    acks: acks
-                        .into_iter()
-                        .map(|(p, _)| p.clone())
-                        .try_collect()
-                        .expect("map keys are deduped"),
-                    reveals: reveals
-                        .into_iter()
-                        .map(|(p, _)| p.clone())
-                        .try_collect()
-                        .expect("map keys are deduped"),
-                }
-            }
+        if self.results.publication == Publication::TooManyReveals {
+            return DealerLogSummary::TooManyReveals;
+        }
+        let (reveals, acks): (Vec<_>, Vec<_>) = self
+            .results
+            .players
+            .iter()
+            .zip(self.results.iter())
+            .partition(|(_, result)| result.is_reveal());
+        let players = |results: Vec<(&P, _)>| {
+            results
+                .into_iter()
+                .map(|(player, _)| player.clone())
+                .try_collect()
+                .expect("players are unique")
+        };
+        DealerLogSummary::Ok {
+            acks: players(acks),
+            reveals: players(reveals),
         }
     }
 }
@@ -1606,7 +1666,7 @@ fn transcript_for_log<V: Variant, P: PublicKey>(
 pub struct Logs<V: Variant, P: PublicKey, M: Faults> {
     info: Info<V, P>,
     logs: BTreeMap<P, DealerLog<V, P>>,
-    known: BTreeMap<P, Result<DealerLogOutcome, DealerLogError>>,
+    known: BTreeMap<P, Result<(), DealerLogError>>,
     phantom_m: PhantomData<M>,
 }
 
@@ -1630,7 +1690,7 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
         strategy: &impl Strategy,
         transcript: &Transcript,
         dealers: impl IntoIterator<Item = (&'a P, &'a DealerLog<V, P>)>,
-    ) -> Vec<(P, Result<DealerLogOutcome, DealerLogError>)>
+    ) -> Vec<(P, Result<(), DealerLogError>)>
     where
         P: BatchVerifier,
     {
@@ -1692,7 +1752,7 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
                 break;
             };
             match self.known.get(dealer) {
-                Some(Ok(DealerLogOutcome::Available)) => need -= 1,
+                Some(Ok(())) => need -= 1,
                 Some(_) => {}
                 None => {
                     need -= 1;
@@ -1705,7 +1765,7 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
         let pending_results = Self::check_dealers(rng, &self.info, strategy, &transcript, pending);
         let mut all_pending_usable = true;
         for (dealer, result) in pending_results {
-            let is_usable = matches!(result, Ok(DealerLogOutcome::Available));
+            let is_usable = result.is_ok();
             self.known.insert(dealer, result);
             all_pending_usable &= is_usable;
         }
@@ -1740,42 +1800,31 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
     {
         self.pre_verify(rng, strategy);
         let required = self.info.required_commitments::<M>();
-        let required_count: usize = Widen::widen(required);
-        let out: Map<_, _> = self
-            .logs
-            .into_iter()
-            .filter(|(dealer, _)| {
-                matches!(
-                    self.known.get(dealer),
-                    Some(Ok(DealerLogOutcome::Available))
-                )
-            })
-            .take(required_count)
-            .try_collect()
-            .expect("dealers should be unique");
-        let found = u32::try_from(out.len()).expect("valid dealer count exceeds u32::MAX");
+        let found = self.known.values().filter(|result| result.is_ok()).count();
+        let found = u32::try_from(found).expect("valid dealer count exceeds u32::MAX");
         if found < required {
-            let unavailable =
-                self.info
-                    .dealers
-                    .iter()
-                    .filter(|dealer| match self.known.get(*dealer) {
-                        None
-                        | Some(Ok(DealerLogOutcome::Unavailable))
-                        | Some(Err(DealerLogError::UnexpectedDealer)) => true,
-                        Some(Ok(DealerLogOutcome::Available))
-                        | Some(Err(DealerLogError::Fault(_))) => false,
-                    })
-                    .cloned()
-                    .try_collect::<Set<_>>()
-                    .expect("configured dealers are unique");
+            let unavailable = self
+                .info
+                .dealers
+                .iter()
+                .filter(|dealer| {
+                    matches!(
+                        self.known.get(*dealer),
+                        None | Some(Err(
+                            DealerLogError::Unavailable | DealerLogError::UnexpectedDealer
+                        ))
+                    )
+                })
+                .cloned()
+                .try_collect::<Set<_>>()
+                .expect("configured dealers are unique");
             let faults = self
                 .known
-                .into_iter()
-                .filter_map(|(dealer, result)| match result {
-                    Err(DealerLogError::Fault(fault)) => Some((dealer, fault)),
-                    Ok(DealerLogOutcome::Available | DealerLogOutcome::Unavailable)
-                    | Err(DealerLogError::UnexpectedDealer) => None,
+                .iter()
+                .filter_map(|(dealer, result)| {
+                    let log = self.logs.get(dealer).expect("a checked log is recorded");
+                    let fault = self.info.fault::<M>(result.err()?, log)?;
+                    Some((dealer.clone(), fault))
                 })
                 .try_collect::<Map<_, _>>()
                 .expect("checked dealers are unique");
@@ -1786,7 +1835,87 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
                 unavailable,
             });
         }
+        let out: Map<_, _> = self
+            .logs
+            .into_iter()
+            .filter(|(dealer, _)| matches!(self.known.get(dealer), Some(Ok(()))))
+            .take(Widen::widen(required))
+            .try_collect()
+            .expect("dealers should be unique");
         Ok((self.info, out))
+    }
+}
+
+/// What a dealer holds for a player. Both variants have a word of contents, so neither has space that
+/// nobody writes. The tag has the size of a word, so no padding follows it.
+#[repr(usize)]
+enum Answer {
+    /// The share of a player that has not answered.
+    Missing(DealerPrivMsg),
+    /// The index of the acknowledgement in [Answers::acks].
+    Received(usize),
+}
+
+/// Collects the acknowledgements of the players in any order of arrival.
+///
+/// An answer changes one entry and appends one acknowledgement. [Self::publish] brings them into the
+/// order of the players:
+///
+/// ```text
+///     answers   [Received(1)]  [Missing(s1)]  [Received(0)]  [Received(2)]
+///     acks      [a2]  [a0]  [a3]                                  in order of arrival
+///
+///     DealerResult
+///     acks      [a0]  [a2]  [a3]
+///     reveals   [(1, s1)]
+/// ```
+struct Answers<P: PublicKey> {
+    /// One entry for each player.
+    answers: Vec<Answer>,
+    acks: Vec<PlayerAck<P>>,
+}
+
+impl<P: PublicKey> Answers<P> {
+    /// Starts with the `shares` of all players.
+    fn new(shares: impl ExactSizeIterator<Item = DealerPrivMsg>) -> Self {
+        Self {
+            acks: Vec::with_capacity(shares.len()),
+            answers: shares.map(Answer::Missing).collect(),
+        }
+    }
+
+    /// Stores the acknowledgement of a player in place of its share or of an earlier one.
+    fn receive(&mut self, player: usize, ack: PlayerAck<P>) {
+        match self.answers[player] {
+            Answer::Missing(_) => {
+                self.answers[player] = Answer::Received(self.acks.len());
+                self.acks.push(ack);
+            }
+            Answer::Received(index) => self.acks[index] = ack,
+        }
+    }
+
+    /// Returns the number of players that have not answered.
+    const fn missing(&self) -> usize {
+        self.answers.len() - self.acks.len()
+    }
+
+    /// Returns the results of `players`, and reveals the share of each one that has not answered.
+    fn publish(self, players: Set<P>) -> DealerResult<P> {
+        let mut acks = Vec::with_capacity(self.acks.len());
+        let mut reveals = Vec::with_capacity(self.missing());
+        for (player, answer) in self.answers.into_iter().enumerate() {
+            match answer {
+                Answer::Missing(share) => reveals.push((player, share)),
+                Answer::Received(index) => acks.push(self.acks[index].clone()),
+            }
+        }
+        DealerResult {
+            publication: Publication::Published,
+            players,
+            acks,
+            reveals,
+        }
     }
 }
 
@@ -1794,7 +1923,7 @@ pub struct Dealer<V: Variant, S: Signer> {
     me: S,
     info: Info<V, S::PublicKey>,
     pub_msg: DealerPubMsg<V>,
-    results: Map<S::PublicKey, AckOrReveal<S::PublicKey>>,
+    answers: Answers<S::PublicKey>,
     transcript: Transcript,
 }
 
@@ -1830,34 +1959,17 @@ impl<V: Variant, S: Signer> Dealer<V, S> {
         // Check that this dealer is defined in the round.
         info.dealer_index(&me.public_key())
             .ok_or_else(|| Error::DealerNotInRound(format!("{:?}", me.public_key())))?;
-        let share = info.unwrap_or_random_share(
-            &mut rng,
-            // We are extracting the private scalar from `Secret` protection because
-            // `Poly::new_with_constant` requires an owned value. The extracted scalar is
-            // scoped to this function and will be zeroized on drop (i.e. the secret is
-            // only exposed for the duration of this function).
-            share.map(|x| x.private.expose_unwrap()),
-        )?;
+        let share = info.unwrap_or_random_share(&mut rng, share.as_ref())?;
         let my_poly = Poly::new_with_constant(&mut rng, info.degree::<M>(), share);
-        let priv_msgs = info
-            .players
-            .iter()
-            .map(|pk| {
-                (
-                    pk.clone(),
-                    DealerPrivMsg::new(my_poly.eval_msm(
-                        &info.player_scalar(pk).expect("player should exist"),
-                        &Sequential,
-                    )),
-                )
-            })
-            .collect::<Vec<_>>();
-        let results: Map<_, _> = priv_msgs
-            .clone()
-            .into_iter()
-            .map(|(pk, priv_msg)| (pk, AckOrReveal::Reveal(priv_msg)))
-            .try_collect()
-            .expect("players are unique");
+        let mut priv_msgs = Vec::with_capacity(info.players.len());
+        for pk in &info.players {
+            let share = Private::copy(&my_poly.eval_msm(
+                &info.player_scalar(pk).expect("player should exist"),
+                &Sequential,
+            ));
+            priv_msgs.push((pk.clone(), DealerPrivMsg { share }));
+        }
+        let answers = Answers::new(priv_msgs.iter().map(|(_, priv_msg)| priv_msg.clone()));
         let commitment = Poly::commit(my_poly);
         let pub_msg = DealerPubMsg { commitment };
         let transcript = {
@@ -1868,7 +1980,7 @@ impl<V: Variant, S: Signer> Dealer<V, S> {
             me,
             info,
             pub_msg: pub_msg.clone(),
-            results,
+            answers,
             transcript,
         };
         Ok((this, pub_msg, priv_msgs))
@@ -1887,13 +1999,13 @@ impl<V: Variant, S: Signer> Dealer<V, S> {
         player: S::PublicKey,
         ack: PlayerAck<S::PublicKey>,
     ) -> Result<(), PlayerAckError> {
-        let Some(res_mut) = self.results.get_value_mut(&player) else {
+        let Some(index) = self.info.players.position(&player) else {
             return Err(PlayerAckError::UnexpectedPlayer);
         };
         if !self.transcript.verify(&player, &ack.sig) {
             return Err(PlayerAckError::InvalidAck);
         }
-        *res_mut = AckOrReveal::Ack(ack);
+        self.answers.receive(index, ack);
         Ok(())
     }
 
@@ -1901,17 +2013,12 @@ impl<V: Variant, S: Signer> Dealer<V, S> {
     ///
     /// This should be called at the point where no more acks will be processed.
     pub fn finalize<M: Faults>(self) -> SignedDealerLog<V, S::PublicKey> {
-        let reveals = self
-            .results
-            .values()
-            .iter()
-            .filter(|x| x.is_reveal())
-            .count() as u32;
         // Omit results if there are too many reveals.
-        let results = if reveals > self.info.max_reveals::<M>() {
-            DealerResult::TooManyReveals
+        let max_reveals = self.info.max_reveals::<M>();
+        let results = if self.answers.missing() > Widen::widen(max_reveals) {
+            DealerResult::too_many_reveals()
         } else {
-            DealerResult::Ok(self.results)
+            self.answers.publish(self.info.players.clone())
         };
         let log = DealerLog {
             pub_msg: self.pub_msg,
@@ -2184,11 +2291,8 @@ impl<V: Variant, S: Signer> Player<V, S> {
         }
         let (_, selected) = logs.select(rng, strategy)?;
 
-        // We are extracting the private scalars from `Secret` protection
-        // because interpolation/summation needs owned scalars for polynomial
-        // arithmetic. The extracted scalars are scoped to this function and
-        // will be zeroized on drop (i.e. the secrets are only exposed for the
-        // duration of this function).
+        // Interpolation and summation need owned scalars for polynomial arithmetic. These copies
+        // are scoped to this function and wipe themselves on drop.
         let dealings = selected.try_map_values(|dealer, log| {
             // A selected ack carries no share and requires the exact persisted
             // dealing. A validated reveal can replace missing or stale local state.
@@ -2205,25 +2309,22 @@ impl<V: Variant, S: Signer> Player<V, S> {
                     None => return Err(Error::MissingPlayerDealing),
                 },
             };
-            Ok(priv_msg.share.clone().expose_unwrap())
+            Ok(priv_msg.share.expose(Scalar::clone))
         })?;
         let Observe { output, weights } =
             Observe::<V, S::PublicKey>::reckon::<M>(self.info, selected, strategy);
         let private = weights.map_or_else(
-            || {
-                let mut out = <Scalar as Additive>::zero();
-                for s in dealings.values() {
-                    out += s;
-                }
-                out
-            },
+            || Private::sum(dealings.values()),
             |weights| {
-                weights
-                    .interpolate(&dealings, strategy)
-                    .expect("Logs::select ensures that we can recover")
+                Private::copy(
+                    weights
+                        .interpolate(&dealings, strategy)
+                        .as_ref()
+                        .expect("Logs::select ensures that we can recover"),
+                )
             },
         );
-        let share = Share::new(self.index, Private::new(private));
+        let share = Share::new(self.index, private);
         Ok((output, share))
     }
 }
@@ -2243,22 +2344,18 @@ pub fn deal<V: Variant, P: Clone + Ord, M: Faults>(
     let n = NZU32!(players.len() as u32);
     let t = players.quorum::<M>();
     let private = Poly::new(&mut rng, t - 1);
-    let shares: Map<_, _> = players
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let participant = Participant::from_usize(i);
-            let eval = private.eval_msm(
-                &mode
-                    .scalar(n, participant)
-                    .expect("player index should be valid"),
-                &Sequential,
-            );
-            let share = Share::new(participant, Private::new(eval));
-            (p.clone(), share)
-        })
-        .try_collect()
-        .expect("players are unique");
+    let mut shares = Vec::with_capacity(players.len());
+    for i in 0..players.len() {
+        let participant = Participant::from_usize(i);
+        let eval = private.eval_msm(
+            &mode
+                .scalar(n, participant)
+                .expect("player index should be valid"),
+            &Sequential,
+        );
+        shares.push(Share::new(participant, Private::copy(&eval)));
+    }
+    let shares = Map::from_parts(players.clone(), shares).expect("one share for each player");
     let output = Output {
         summary: Summary::random(&mut rng),
         public: Sharing::new(mode, n, Poly::commit(private)),
@@ -2799,10 +2896,7 @@ mod test_plan {
 
                             // Manually create the dealer with adjusted polynomial
                             let share = info
-                                .unwrap_or_random_share(
-                                    &mut rng,
-                                    share.map(|s| s.private.expose_unwrap()),
-                                )
+                                .unwrap_or_random_share(&mut rng, share.as_ref())
                                 .expect("Failed to generate dealer share");
 
                             let my_poly = Poly::new_with_constant(&mut rng, degree, share);
@@ -2819,11 +2913,8 @@ mod test_plan {
                                     )
                                 })
                                 .collect::<Vec<_>>();
-                            let results: Map<_, _> = priv_msgs
-                                .iter()
-                                .map(|(pk, pm)| (pk.clone(), AckOrReveal::Reveal(pm.clone())))
-                                .try_collect()
-                                .unwrap();
+                            let answers =
+                                Answers::new(priv_msgs.iter().map(|(_, share)| share.clone()));
                             let commitment = Poly::commit(my_poly);
                             let pub_msg = DealerPubMsg { commitment };
                             let transcript = {
@@ -2834,7 +2925,7 @@ mod test_plan {
                                 me: sk,
                                 info: info.clone(),
                                 pub_msg: pub_msg.clone(),
-                                results,
+                                answers,
                                 transcript,
                             };
                             (dealer, pub_msg, priv_msgs)
@@ -2917,23 +3008,23 @@ mod test_plan {
                         .ok_or_else(|| anyhow!("signed log should verify"))?;
                     assert_eq!(pk, found_pk);
                     // Apply BadReveal perturbations
-                    match &mut log.results {
-                        DealerResult::TooManyReveals => {
+                    match log.results.publication {
+                        Publication::TooManyReveals => {
                             assert!(num_reveals > info.max_reveals::<N3f1>());
                         }
-                        DealerResult::Ok(results) => {
-                            assert_eq!(results.len(), players.len());
+                        Publication::Published => {
+                            assert_eq!(log.results.players.len(), players.len());
                             for &i_player in &round.players {
                                 if !round.bad_reveals.contains(&(i_dealer, i_player)) {
                                     continue;
                                 }
                                 let player_pk = keys[i_player as usize].public_key();
-                                *results
-                                    .get_value_mut(&player_pk)
-                                    .ok_or_else(|| anyhow!("unknown player: {:?}", player_pk))? =
-                                    AckOrReveal::Reveal(DealerPrivMsg::new(Scalar::random(
-                                        &mut rng,
-                                    )));
+                                let index = info
+                                    .players
+                                    .position(&player_pk)
+                                    .ok_or_else(|| anyhow!("unknown player: {:?}", player_pk))?;
+                                let share = DealerPrivMsg::new(Scalar::random(&mut rng));
+                                log.results.reveal(index, share);
                             }
                         }
                     }
@@ -3428,7 +3519,7 @@ mod test {
         info: &Info<MinPk, ed25519::PublicKey>,
         dealer: &ed25519::PublicKey,
         log: &PreVerifyLog,
-    ) -> Result<DealerLogOutcome, DealerLogError> {
+    ) -> Result<(), DealerLogError> {
         let transcript = transcript_for_round(info);
         PreVerifyLogs::check_dealers(
             &mut test_rng(),
@@ -3440,6 +3531,71 @@ mod test {
         .pop()
         .expect("one dealer should produce one check")
         .1
+    }
+
+    /// Removes the last player of a log and its acknowledgement.
+    fn omit_last_player(log: &mut PreVerifyLog) {
+        log.results.acks.pop().unwrap();
+        let players = log.results.players.iter().take(log.results.acks.len());
+        log.results.players = players.cloned().try_collect().unwrap();
+    }
+
+    #[test]
+    fn dealer_results_keep_the_order_of_players() {
+        let key = |seed| ed25519::PrivateKey::from_seed(seed);
+        let ack = |tag: u8| PlayerAck::<ed25519::PublicKey> {
+            sig: key(0).sign(NAMESPACE, &[tag]),
+        };
+        let share = |at: usize| DealerPrivMsg::new(Scalar::from(at as u64 + 1));
+        let players: Set<_> = (0..5)
+            .map(|seed| key(seed).public_key())
+            .try_collect()
+            .unwrap();
+        let answered = |answers: &[(usize, u8)]| {
+            let mut collected = Answers::new((0..5).map(share));
+            for &(player, tag) in answers {
+                collected.receive(player, ack(tag));
+            }
+            assert_eq!(collected.missing(), 2);
+            collected.publish(players.clone())
+        };
+
+        // The order of the answers and a replaced answer leave no trace.
+        let ascending = answered(&[(0, 0), (3, 3), (4, 4)]);
+        let results = answered(&[(4, 4), (3, 3), (0, 0)]);
+        for other in [
+            &ascending,
+            &answered(&[(3, 3), (0, 0), (4, 4)]),
+            &answered(&[(3, 9), (0, 0), (4, 4), (3, 3)]),
+            &answered(&[(4, 9), (4, 8), (0, 0), (3, 3), (0, 0), (4, 4)]),
+        ] {
+            assert_eq!(results, *other);
+            assert_eq!(results.encode(), other.encode());
+        }
+        assert_ne!(results, answered(&[(0, 0), (3, 9), (4, 4)]));
+
+        // Every player has its own result, by index and in the encoding of a map.
+        let mut map = (0u8, players.clone(), 5usize).encode().to_vec();
+        for (at, player) in players.iter().enumerate() {
+            match results.get(player).unwrap() {
+                AckOrReveal::Ack(actual) => {
+                    assert!([0, 3, 4].contains(&at));
+                    assert!(*actual == ack(at as u8));
+                    map.extend((0u8, actual.sig.clone()).encode());
+                }
+                AckOrReveal::Reveal(actual) => {
+                    assert!([1, 2].contains(&at));
+                    assert_eq!(*actual, share(at));
+                    map.extend((1u8, actual.clone()).encode());
+                }
+            }
+        }
+        assert_eq!(results.encode(), map);
+        assert_eq!(DealerResult::decode_cfg(map, &NZU32!(5)).unwrap(), results);
+
+        // A result without players is not an omitted one.
+        let empty = Answers::<ed25519::PublicKey>::new([].into_iter()).publish(Set::default());
+        assert_ne!(empty, DealerResult::too_many_reveals());
     }
 
     fn reshare_info(seed: u64) -> Info<MinPk, ed25519::PublicKey> {
@@ -4144,18 +4300,10 @@ mod test {
         let fixture = PreVerifyFixture::new();
         let dealer = &fixture.dealers[0];
         let mut log = dealer.valid.clone();
-        let DealerResult::Ok(results) = &mut log.results else {
-            panic!("valid fixture should contain player results");
-        };
-        let player = fixture.info.players.iter().next().unwrap().clone();
-        *results.get_value_mut(&player).unwrap() =
-            AckOrReveal::Reveal(DealerPrivMsg::new(Scalar::zero()));
+        log.results.reveal(0, DealerPrivMsg::new(Scalar::zero()));
 
         let result = check_pre_verify_log(&fixture.info, &dealer.key, &log);
-        assert!(matches!(
-            result,
-            Err(DealerLogError::Fault(FaultReason::InvalidReveal))
-        ));
+        assert!(matches!(result, Err(DealerLogError::InvalidReveal)));
     }
 
     #[test]
@@ -4187,14 +4335,14 @@ mod test {
             },
             results: dealer.valid.results.clone(),
         };
+        let error = check_pre_verify_log(&fixture.info, &dealer.key, &log).unwrap_err();
+        assert_eq!(error, DealerLogError::InvalidCommitmentDegree);
         assert!(matches!(
-            check_pre_verify_log(&fixture.info, &dealer.key, &log),
-            Err(DealerLogError::Fault(
-                FaultReason::InvalidCommitmentDegree {
-                    expected: error_expected,
-                    actual: error_actual,
-                }
-            )) if error_expected == expected && error_actual == actual
+            fixture.info.fault::<N3f1>(error, &log),
+            Some(FaultReason::InvalidCommitmentDegree {
+                expected: error_expected,
+                actual: error_actual,
+            }) if error_expected == expected && error_actual == actual
         ));
 
         let info = reshare_info(20_000);
@@ -4208,13 +4356,11 @@ mod test {
         let pub_msg = pub_msg_with_different_constant(&info, &expected, 20_005);
         let log = DealerLog {
             pub_msg,
-            results: DealerResult::TooManyReveals,
+            results: DealerResult::too_many_reveals(),
         };
         assert!(matches!(
             check_pre_verify_log(&info, &dealer, &log),
-            Err(DealerLogError::Fault(
-                FaultReason::MismatchedReshareCommitment
-            ))
+            Err(DealerLogError::MismatchedReshareCommitment)
         ));
     }
 
@@ -4272,39 +4418,34 @@ mod test {
 
         assert!(matches!(
             check_pre_verify_log(&fixture.info, &dealer.key, &dealer.valid),
-            Ok(DealerLogOutcome::Available)
+            Ok(())
         ));
 
         let mut log = dealer.valid.clone();
-        let DealerResult::Ok(results) = &mut log.results else {
-            panic!("valid fixture should contain player results");
-        };
-        results.truncate(results.len() - 1);
+        omit_last_player(&mut log);
         assert!(matches!(
             check_pre_verify_log(&fixture.info, &dealer.key, &log),
-            Err(DealerLogError::Fault(FaultReason::MismatchedLogPlayers))
+            Err(DealerLogError::MismatchedLogPlayers)
         ));
 
         let mut log = dealer.valid.clone();
-        log.results = DealerResult::TooManyReveals;
+        log.results = DealerResult::too_many_reveals();
         assert!(matches!(
             check_pre_verify_log(&fixture.info, &dealer.key, &log),
-            Ok(DealerLogOutcome::Unavailable)
+            Err(DealerLogError::Unavailable)
         ));
 
         let mut log = dealer.valid.clone();
-        let DealerResult::Ok(results) = &mut log.results else {
-            panic!("valid fixture should contain player results");
-        };
         let excessive_reveals = usize::try_from(fixture.info.max_reveals::<N3f1>())
             .expect("maximum reveals exceed usize::MAX")
             + 1;
-        for result in results.values_mut().iter_mut().take(excessive_reveals) {
-            *result = AckOrReveal::Reveal(DealerPrivMsg::new(Scalar::one()));
+        for player in 0..excessive_reveals {
+            log.results
+                .reveal(player, DealerPrivMsg::new(Scalar::one()));
         }
         assert!(matches!(
             check_pre_verify_log(&fixture.info, &dealer.key, &log),
-            Err(DealerLogError::Fault(FaultReason::ExcessiveReveals))
+            Err(DealerLogError::ExcessiveReveals)
         ));
     }
 
@@ -4321,43 +4462,31 @@ mod test {
         let mut log = dealer.valid.clone();
 
         // The dealer can authenticate a log containing a malformed player acknowledgement.
-        let DealerResult::Ok(results) = &mut log.results else {
-            panic!("valid fixture should contain player results");
-        };
-        let AckOrReveal::Ack(ack) = &mut results.values_mut()[0] else {
-            panic!("valid fixture should contain acknowledgements");
-        };
-        ack.sig = ed25519::Signature::decode(vec![u8::MAX; ed25519::Signature::SIZE])
-            .expect("signature decoding accepts fixed-size bytes");
+        log.results.acks[0].sig =
+            ed25519::Signature::decode(vec![u8::MAX; ed25519::Signature::SIZE])
+                .expect("signature decoding accepts fixed-size bytes");
         let (_, mut log) = SignedDealerLog::sign(&dealer_sk, &fixture.info, log)
             .check(&fixture.info)
             .expect("dealer signature should authenticate the log");
         assert!(matches!(
             check_pre_verify_log(&fixture.info, &dealer_pk, &log),
-            Err(DealerLogError::Fault(FaultReason::InvalidAck))
+            Err(DealerLogError::InvalidAck)
         ));
 
         // The reveal limit takes precedence even when the malformed acknowledgement is first.
-        let DealerResult::Ok(results) = &mut log.results else {
-            panic!("authenticated log should contain player results");
-        };
         let excessive_reveals = usize::try_from(fixture.info.max_reveals::<N3f1>())
             .expect("maximum reveals exceed usize::MAX")
             + 1;
-        for result in results
-            .values_mut()
-            .iter_mut()
-            .skip(1)
-            .take(excessive_reveals)
-        {
-            *result = AckOrReveal::Reveal(DealerPrivMsg::new(Scalar::one()));
+        for player in 1..=excessive_reveals {
+            log.results
+                .reveal(player, DealerPrivMsg::new(Scalar::one()));
         }
         let (_, log) = SignedDealerLog::sign(&dealer_sk, &fixture.info, log)
             .check(&fixture.info)
             .expect("dealer signature should authenticate the log");
         assert!(matches!(
             check_pre_verify_log(&fixture.info, &dealer_pk, &log),
-            Err(DealerLogError::Fault(FaultReason::ExcessiveReveals))
+            Err(DealerLogError::ExcessiveReveals)
         ));
     }
 
@@ -4405,14 +4534,11 @@ mod test {
         fixture.record(&mut logs, 0, false);
 
         let mut too_many_reveals = fixture.dealers[1].valid.clone();
-        too_many_reveals.results = DealerResult::TooManyReveals;
+        too_many_reveals.results = DealerResult::too_many_reveals();
         logs.record(fixture.dealers[1].key.clone(), too_many_reveals);
 
         let mut wrong_players = fixture.dealers[2].valid.clone();
-        let DealerResult::Ok(results) = &mut wrong_players.results else {
-            panic!("valid fixture should contain player results");
-        };
-        results.truncate(results.len() - 1);
+        omit_last_player(&mut wrong_players);
         logs.record(fixture.dealers[2].key.clone(), wrong_players);
         logs.pre_verify(&mut test_rng(), &Sequential);
 
@@ -5223,7 +5349,7 @@ mod test {
         let player_sk = ed25519::PrivateKey::from_seed(22);
         let player_pk = player_sk.public_key();
         let dealers: Set<ed25519::PublicKey> = vec![dealer_pk.clone()].try_into().unwrap();
-        let players: Set<ed25519::PublicKey> = vec![player_pk.clone()].try_into().unwrap();
+        let players: Set<ed25519::PublicKey> = vec![player_pk].try_into().unwrap();
         let info = Info::<MinPk, _>::new::<N3f1>(
             b"_COMMONWARE_CRYPTOGRAPHY_BLS12381_DKG_TEST",
             0,
@@ -5252,18 +5378,11 @@ mod test {
             )
             .sign(&player_sk),
         };
-        let results: Map<_, _> = vec![(player_pk, AckOrReveal::Ack(bad_ack))]
-            .into_iter()
-            .try_collect()
-            .unwrap();
+        let mut answers = Answers::new([DealerPrivMsg::new(Scalar::one())].into_iter());
+        answers.receive(0, bad_ack);
+        let results = answers.publish(info.players.clone());
         let mut logs = BTreeMap::new();
-        logs.insert(
-            dealer_pk,
-            DealerLog {
-                pub_msg,
-                results: DealerResult::Ok(results),
-            },
-        );
+        logs.insert(dealer_pk, DealerLog { pub_msg, results });
 
         let resumed = Player::resume::<N3f1>(info, player_sk, &logs, []);
         assert!(resumed.is_ok());
@@ -5320,16 +5439,17 @@ mod test {
 
         let dealer_sk = ed25519::PrivateKey::from_seed(0);
         let sig = dealer_sk.sign(NAMESPACE, b"widest");
-        let results: Map<_, _> = players
-            .into_iter()
-            .map(|player| (player, AckOrReveal::Ack(PlayerAck { sig: sig.clone() })))
-            .try_collect()
-            .expect("participants are unique");
+        let results = DealerResult {
+            publication: Publication::Published,
+            acks: vec![PlayerAck { sig: sig.clone() }; players.len()],
+            players,
+            reveals: Vec::new(),
+        };
         SignedDealerLog {
             dealer: dealer_sk.public_key(),
             log: DealerLog {
                 pub_msg: DealerPubMsg { commitment },
-                results: DealerResult::Ok(results),
+                results,
             },
             sig,
         }
@@ -5522,7 +5642,7 @@ mod test {
 
             let log = DealerLog {
                 pub_msg,
-                results: DealerResult::TooManyReveals,
+                results: DealerResult::too_many_reveals(),
             };
             let log_summary = transcript_for_log(&info, &log).summarize();
             let signed_log = SignedDealerLog::sign(&dealer_sk, &info, log);
@@ -5563,7 +5683,6 @@ mod test {
             CodecConformance<DealerPubMsg<MinPk>>,
             CodecConformance<DealerPrivMsg>,
             CodecConformance<PlayerAck<ed25519::PublicKey>>,
-            CodecConformance<AckOrReveal<ed25519::PublicKey>>,
             CodecConformance<DealerResult<ed25519::PublicKey>>,
             CodecConformance<DealerLog<MinPk, ed25519::PublicKey>>,
             CodecConformance<SignedDealerLog<MinPk, ed25519::PublicKey>>,

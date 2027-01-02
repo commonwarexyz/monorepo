@@ -92,6 +92,7 @@
 
 mod bls;
 mod classical;
+mod dkg;
 mod evrf;
 mod handshake;
 mod hashers;

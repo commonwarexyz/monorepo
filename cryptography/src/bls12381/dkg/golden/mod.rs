@@ -146,8 +146,6 @@ use commonware_utils::{
     Faults, NZU32, Participant, TryCollect as _,
     ordered::{Map, Quorum as _, Set},
 };
-#[cfg(feature = "fuzz")]
-pub use evrf::fuzz;
 pub use evrf::{PrivateKey, PublicKey, Setup};
 use evrf::{Signature, VrfCommitments};
 use rand_core::CryptoRng;
@@ -409,17 +407,50 @@ impl Info {
     /// If there's no previous round, we need a random value, hence `rng`.
     ///
     /// However, if there is a previous round, we expect a share, hence `Result`.
+    ///
+    /// The returned copy wipes itself on drop.
     fn unwrap_or_random_share(
         &self,
         mut rng: impl CryptoRng,
-        share: Option<Scalar>,
+        share: Option<&Share>,
     ) -> Result<Scalar, Error> {
-        let out = match (self.previous.as_ref(), share) {
-            (None, None) => Scalar::random(&mut rng),
-            (_, Some(x)) => x,
-            (Some(_), None) => return Err(Error::MissingDealerShare),
-        };
-        Ok(out)
+        match (self.previous.as_ref(), share) {
+            (None, None) => Ok(Scalar::random(&mut rng)),
+            (_, Some(share)) => Ok(share.private.expose(Scalar::clone)),
+            (Some(_), None) => Err(Error::MissingDealerShare),
+        }
+    }
+
+    /// Draws the polynomial and the nonce of the dealer `me`, which must be part of the round.
+    fn draw(
+        &self,
+        rng: &mut impl CryptoRng,
+        me: &PublicKey,
+        share: Option<&Share>,
+    ) -> Result<(Poly<Scalar>, Summary), Error> {
+        self.dealer_index(me)?;
+        let share = self.unwrap_or_random_share(&mut *rng, share)?;
+        let poly = Poly::new_with_constant(&mut *rng, self.degree(), share);
+        Ok((poly, Summary::random(rng)))
+    }
+
+    /// Returns the weights that combine the dealings of the selected `dealers` in a reshare round.
+    fn weights<'a>(
+        &self,
+        dealers: impl Iterator<Item = &'a PublicKey>,
+    ) -> Option<Interpolator<PublicKey, Scalar>> {
+        let previous = self.previous.as_ref()?;
+        let dealers: Set<PublicKey> = dealers
+            .cloned()
+            .try_collect()
+            .expect("selected dealers are unique");
+        Some(
+            previous
+                .public()
+                .mode()
+                .subset_interpolator(previous.players(), &dealers)
+                .expect("the result of select should produce a valid subset"),
+        )
     }
 
     const fn num_players(&self) -> NonZeroU32 {
@@ -475,22 +506,9 @@ pub fn deal(
 ) -> Result<SignedDealerLog, Error> {
     check_setup(setup, info)?;
 
-    let me_pub = me.public();
-
     // Error early if this dealer shouldn't be a part of the DKG.
-    info.dealer_index(&me_pub)?;
-
-    let share = info.unwrap_or_random_share(
-        &mut *rng,
-        // We are extracting the private scalar from `Secret` protection because
-        // `Poly::new_with_constant` requires an owned value. The extracted scalar is
-        // scoped to this function and will be zeroized on drop (i.e. the secret is
-        // only exposed for the duration of this function).
-        share.map(|x| x.private.expose_unwrap()),
-    )?;
-    let poly = Poly::new_with_constant(&mut *rng, info.degree(), share);
-
-    let nonce = Summary::random(&mut *rng);
+    let me_pub = me.public();
+    let (poly, nonce) = info.draw(&mut *rng, &me_pub, share.as_ref())?;
     let (masks, commitments) = me.vrf_batch_checked(
         &mut *rng,
         setup,
@@ -583,20 +601,8 @@ fn select(
     // As a sanity check, make sure that we're emitting exactly what's needed.
     assert_eq!(checked.len(), required);
 
-    let weights = info.previous.as_ref().map(|previous| {
-        let dealers: Set<PublicKey> = checked
-            .keys()
-            .cloned()
-            .try_collect()
-            .expect("selected dealers are unique");
-        previous
-            .public()
-            .mode()
-            .subset_interpolator(previous.players(), &dealers)
-            .expect("the result of select should produce a valid subset")
-    });
     Ok(Selection {
-        weights,
+        weights: info.weights(checked.keys()),
         dealings: checked,
     })
 }
@@ -634,6 +640,48 @@ pub fn observe(
     ))
 }
 
+/// Recovers the share that each dealing has for the player `me`.
+fn unmask(
+    me: &PrivateKey,
+    me_pub: &PublicKey,
+    dealings: &BTreeMap<PublicKey, Dealing>,
+) -> Map<PublicKey, Scalar> {
+    let dealers = dealings
+        .keys()
+        .cloned()
+        .try_collect()
+        .expect("selected dealers are unique");
+    let mut shares = Vec::with_capacity(dealings.len());
+    for (dealer, dealing) in dealings {
+        let mask = me.vrf_recv(&dealing.nonce, dealer);
+        let masked_share = dealing
+            .masked_shares
+            .get_value(me_pub)
+            .expect("select checks that all players have shares");
+        shares.push(masked_share.clone() - &mask);
+    }
+    Map::from_parts(dealers, shares).expect("one share for each dealer")
+}
+
+/// Combines the shares of the dealings to the share of the player.
+///
+/// With weights (reshare), this interpolates. Without weights (fresh DKG), this sums.
+fn recover(
+    weights: Option<&Interpolator<PublicKey, Scalar>>,
+    dealings: &Map<PublicKey, Scalar>,
+    strategy: &impl Strategy,
+) -> Private {
+    let Some(weights) = weights else {
+        return Private::sum(dealings.values());
+    };
+    Private::copy(
+        weights
+            .interpolate(dealings, strategy)
+            .as_ref()
+            .expect("select ensures that we can recover"),
+    )
+}
+
 /// Compute the public output and recover this player's private share.
 ///
 /// This is the player path: like [`observe`], but additionally recovers the
@@ -656,38 +704,13 @@ pub fn play(
     let selection = select(rng, setup, info, logs, strategy)?;
 
     // For each dealing, recover our share by unmasking.
-    let dealings: Map<PublicKey, Scalar> = selection
-        .dealings
-        .iter()
-        .map(|(dealer, dealing)| {
-            let mask = me.vrf_recv(&dealing.nonce, dealer);
-            let masked_share = dealing
-                .masked_shares
-                .get_value(&me_pub)
-                .expect("select checks that all players have shares");
-            (dealer.clone(), masked_share.clone() - &mask)
-        })
-        .try_collect()
-        .expect("selected dealers are unique");
+    let dealings = unmask(me, &me_pub, &selection.dealings);
 
     // Recover the public polynomial.
     let public = selection.public_poly(strategy);
 
     // Interpolate (reshare) or sum (fresh) the per-dealer shares.
-    let private = selection.weights.map_or_else(
-        || {
-            let mut out = Scalar::zero();
-            for s in dealings.values() {
-                out += s;
-            }
-            out
-        },
-        |weights| {
-            weights
-                .interpolate(&dealings, strategy)
-                .expect("select ensures that we can recover")
-        },
-    );
+    let private = recover(selection.weights.as_ref(), &dealings, strategy);
 
     let n = info.players.len() as u32;
     let sharing = Sharing::new(info.mode, NZU32!(n), public);
@@ -704,8 +727,78 @@ pub fn play(
         dealers,
         info.players.clone(),
     );
-    let share = Share::new(my_index, Private::new(private));
+    let share = Share::new(my_index, private);
     Ok((output, share))
+}
+
+/// Parts of the protocol without its proofs, for tests outside of this crate.
+#[commonware_macros::stability(ALPHA)]
+#[cfg(feature = "fuzz")]
+pub mod fuzz {
+    pub use super::evrf::fuzz::*;
+    use super::*;
+    use commonware_parallel::Sequential;
+
+    /// The nonce, the commitments and the masked shares of a dealer.
+    #[derive(Clone)]
+    pub struct Unproven(Dealing);
+
+    impl Unproven {
+        /// Returns the public encoding.
+        pub fn encoded(&self) -> Bytes {
+            self.0.encode()
+        }
+
+        /// Returns the public message of the masks.
+        pub const fn nonce(&self) -> Summary {
+            self.0.nonce
+        }
+
+        /// Decodes a dealing for at most `players` players.
+        pub fn decode(
+            encoded: Bytes,
+            players: NonZeroU32,
+        ) -> Result<Self, commonware_codec::Error> {
+            use commonware_codec::Decode as _;
+            Dealing::decode_cfg(encoded, &(players, ModeVersion::v0())).map(Self)
+        }
+    }
+
+    /// Does what [deal] does, without a proof and a signature.
+    pub fn deal_unproven(
+        rng: &mut impl CryptoRng,
+        info: &Info,
+        me: &PrivateKey,
+        share: Option<Share>,
+    ) -> Result<Unproven, Error> {
+        let (poly, nonce) = info.draw(rng, &me.public(), share.as_ref())?;
+        let mut values = Vec::with_capacity(info.players.len());
+        for player in &info.players {
+            values.push(send(me, player, &nonce));
+        }
+        let masks = evrf::outputs(info.players.clone(), &values);
+        Dealing::reckon(info, nonce, poly, masks).map(Unproven)
+    }
+
+    /// Does what [play] does with the dealings that it selected.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of dealings is not the one that [play] selects.
+    pub fn recover_unproven(
+        info: &Info,
+        me: &PrivateKey,
+        dealings: BTreeMap<PublicKey, Unproven>,
+    ) -> Private {
+        assert_eq!(dealings.len(), info.required_commitments().get() as usize);
+        let dealings: BTreeMap<_, _> = dealings
+            .into_iter()
+            .map(|(dealer, dealing)| (dealer, dealing.0))
+            .collect();
+        let weights = info.weights(dealings.keys());
+        let shares = unmask(me, &me.public(), &dealings);
+        recover(weights.as_ref(), &shares, &Sequential)
+    }
 }
 
 /// A [`DealerLog`] signed by its dealer.
@@ -1310,10 +1403,7 @@ mod test_plan {
                     let new_degree = (current_degree as i32 + shift).max(0) as u32;
                     if new_degree != current_degree {
                         let constant = info
-                            .unwrap_or_random_share(
-                                &mut rng,
-                                share.as_ref().map(|s| s.private.clone().expose_unwrap()),
-                            )
+                            .unwrap_or_random_share(&mut rng, share.as_ref())
                             .expect("share should be available");
                         let poly = Poly::new_with_constant(&mut rng, new_degree, constant);
                         let nonce = Summary::random(&mut rng);
@@ -1569,6 +1659,86 @@ mod tests {
         Plan::new(1, 1, 0)
             .run(&TEST_SETUP, 42, &Sequential)
             .expect("plan should succeed");
+    }
+
+    /// The functions without a proof give the dealings of [deal] and the shares of [play], in a fresh
+    /// round and in a reshare. All `n` participants deal and play.
+    #[cfg(feature = "fuzz")]
+    fn check_unproven(n: u64) {
+        use commonware_utils::TestRng;
+
+        let mut keys: Vec<_> = (0..n)
+            .map(|seed| PrivateKey::random(TestRng::new(seed)))
+            .collect();
+        keys.sort_by_key(PrivateKey::public);
+        let players: Set<_> = keys.iter().map(PrivateKey::public).try_collect().unwrap();
+        let mut previous: Option<(Output<PublicKey>, Vec<Share>)> = None;
+        for round in 0..2 {
+            let (output, shares) = previous.take().unzip();
+            let info = Info::new::<N3f1>(
+                TEST_NAMESPACE,
+                round,
+                output,
+                players.clone(),
+                players.clone(),
+            )
+            .unwrap();
+
+            // The dealing in a log is the one that the function without a proof returns.
+            let mut logs = BTreeMap::new();
+            let mut dealings = BTreeMap::new();
+            for (at, key) in keys.iter().enumerate() {
+                let seed = 100 + 10 * round + at as u64;
+                let share = shares.as_ref().map(|shares| shares[at].clone());
+                let rng = &mut TestRng::new(seed);
+                let log = deal(rng, &TEST_SETUP, &info, key, share.clone(), &Sequential).unwrap();
+                let (dealer, log) = log.identify(&info).unwrap();
+                let unproven =
+                    fuzz::deal_unproven(&mut TestRng::new(seed), &info, key, share).unwrap();
+                assert_eq!(unproven.encoded(), log.dealing.encode());
+                logs.insert(dealer.clone(), log);
+                dealings.insert(dealer, unproven);
+            }
+
+            // A player selects the first dealers, and recovers the same share from their dealings.
+            let required = info.required_commitments().get() as usize;
+            let selected: BTreeMap<_, _> = dealings.into_iter().take(required).collect();
+            let mut recovered = Vec::new();
+            let mut output = None;
+            for key in &keys {
+                let rng = &mut TestRng::new(0);
+                let (played, share) =
+                    play(rng, &TEST_SETUP, &info, logs.clone(), key, &Sequential).unwrap();
+                let private = fuzz::recover_unproven(&info, key, selected.clone());
+                assert!(share.private == private);
+                output = Some(played);
+                recovered.push(share);
+            }
+            previous = Some((output.unwrap(), recovered));
+        }
+
+        // Neither accepts a dealer from outside of the round.
+        let info = Info::new::<N3f1>(TEST_NAMESPACE, 0, None, players.clone(), players).unwrap();
+        let stranger = PrivateKey::random(TestRng::new(99));
+        let rng = &mut TestRng::new(0);
+        let dealt = deal(rng, &TEST_SETUP, &info, &stranger, None, &Sequential);
+        assert!(matches!(dealt, Err(Error::UnknownDealer(_))));
+        let dealt = fuzz::deal_unproven(rng, &info, &stranger, None);
+        assert!(matches!(dealt, Err(Error::UnknownDealer(_))));
+    }
+
+    #[cfg(feature = "fuzz")]
+    #[test]
+    fn unproven_round_matches() {
+        check_unproven(1);
+    }
+
+    /// Several participants show the order of the masks and the weights of the dealers.
+    #[cfg(feature = "fuzz")]
+    #[test_group("slow")]
+    #[test]
+    fn unproven_round_with_several_participants_matches() {
+        check_unproven(4);
     }
 
     #[test_group("slow")]
