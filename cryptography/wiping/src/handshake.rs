@@ -24,11 +24,12 @@
 //! # The stack
 //!
 //! A future has unwritten parts, and a move to the heap copies what the stack held there. Each poll
-//! starts on a cleared stack, and each random draw clears the stack below it. A block can hold only
-//! what the same poll left, and in the frames below a draw only what came after the last one.
-//! Production code does neither. An unwritten part can then also hold working values of an earlier
-//! poll, such as those of a key agreement or a signature. The cases do not see that. They show that no
-//! owner of a secret leaves a copy of it in a word that `residue_in_noise` checks.
+//! starts on a cleared stack, and each random draw and each signature of the test signer clears the
+//! stack below it. A block can hold only what the same poll left, and in the frames below such a
+//! call only what came after the last one. Production code does neither. An unwritten part can then
+//! also hold working values of an earlier poll, such as those of a key agreement or a signature.
+//! The cases do not see that. They show that no owner of a secret leaves a copy of it in a word
+//! that `residue_in_noise` checks.
 
 use crate::{
     recorder::{freed, read},
@@ -479,10 +480,14 @@ impl<K: Kem + Default, H: Hasher> Setup for Named<K, H> {
 struct Numbered<const LEAK: bool>;
 
 impl<const LEAK: bool> Numbered<LEAK> {
+    /// Hashes what a signature covers, and clears the stack below. The state of the hash is no
+    /// secret, but the list of public values does not hold it.
     fn signature(key: &Digest, number: u64, namespace: &[u8], parts: &[&[u8]]) -> Digest {
         let length = (namespace.len() as u64).to_be_bytes();
         let message = parts.concat();
-        Sha3_256::hash(&[key, &number.to_be_bytes(), &length, namespace, &message])
+        let signature = Sha3_256::hash(&[key, &number.to_be_bytes(), &length, namespace, &message]);
+        clear_stack();
+        signature
     }
 }
 
@@ -837,11 +842,16 @@ fn public<S: Setup>(seed: Seed, fault: Fault, limit: usize) -> Vec<Vec<u8>> {
     public
 }
 
-/// Most words with addresses or small numbers that a case may skip. Their number depends on the state
-/// of the heap.
-const ADDRESSES: usize = 40;
+/// Most words with addresses or small numbers that a case may skip.
+///
+/// The cases skip at most one. It holds the upper half of an address that is another one in some
+/// runs. A stale word can be in up to four places, because [exchange] moves each half of a
+/// connection to a block of its own and through two places of a future. This leaves room for two
+/// such words.
+const ADDRESSES: usize = 8;
 
-/// Most other words that a case may skip.
+/// Most other words that a case may skip. The cases skip at most one, which can also be in four
+/// places.
 const HALVES: usize = 4;
 
 /// Returns the blocks that hold part of the secret of a case. A failure prints the `case` and the words

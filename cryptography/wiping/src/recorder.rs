@@ -1,5 +1,6 @@
 //! An allocator that records the contents of the blocks that a thread frees.
 
+use crate::region::{self, Region};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -91,12 +92,15 @@ impl Log {
 
 struct Recorder;
 
-// SAFETY: Every block comes from and returns to [System] with the layout of the caller. The other
-// methods keep their default, which allocates and frees through these two.
+// SAFETY: Every block comes from a region or, with the layout of the caller, from [System], and
+// returns there. The other methods keep their default, which allocates and frees through these two.
 unsafe impl GlobalAlloc for Recorder {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: The caller upholds the contract of [GlobalAlloc].
-        let block = unsafe { System.alloc(layout) };
+        let mut block = region::allocate(layout);
+        if block.is_null() {
+            // SAFETY: The caller upholds the contract of [GlobalAlloc].
+            block = unsafe { System.alloc(layout) };
+        }
         if layout.size() < CAPACITY && !block.is_null() {
             // A new block can hold what an earlier owner of the memory left in it. Every thread
             // fills its blocks, because a run can free a block that a thread pool allocated. The
@@ -119,8 +123,13 @@ unsafe impl GlobalAlloc for Recorder {
             // SAFETY: The log has a buffer, and the caller still owns the block.
             LOG.set(unsafe { log.with(block, layout.size(), layout.size()) });
         }
-        // SAFETY: The caller upholds the contract of [GlobalAlloc].
-        unsafe { System.dealloc(block, layout) }
+        // SAFETY: The caller upholds the contract of [GlobalAlloc]. A block that is from no region
+        // is from [System].
+        unsafe {
+            if !region::free(block) {
+                System.dealloc(block, layout);
+            }
+        }
     }
 }
 
@@ -138,8 +147,8 @@ pub fn read(address: usize, len: usize) -> io::Result<Vec<u8>> {
 
 /// Returns the ranges that the blocks cover, as the end of each range by its start.
 ///
-/// Blocks can overlap, because freed memory is used again. Blocks that overlap or touch form one
-/// range, and a range includes its end.
+/// Blocks can overlap, because memory outside of a [Region] is used again. Blocks that overlap or
+/// touch form one range, and a range includes its end.
 ///
 /// ```text
 ///     block 1     |-----------------|
@@ -214,8 +223,9 @@ fn parse(log: &[u8]) -> (Vec<Freed>, Vec<&[u8]>) {
 /// Returns the distance of `address` from the start of the block that it points into, for a word in
 /// block `holder`. `blocks` holds every block in the order of the frees.
 ///
-/// Freed memory is used again, so more than one block can hold an address. The one that was live
-/// when the holder was freed is the target, wherever other blocks started at another time:
+/// Memory outside of a [Region] is used again, so more than one block can hold an address. The one
+/// that was live when the holder was freed is the target, wherever other blocks started at another
+/// time:
 ///
 /// ```text
 ///     freed
@@ -306,8 +316,8 @@ pub fn freed(run: impl FnOnce() + Send) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Runs `run` on a thread of its own, and returns the log of that thread and an address above the
-/// frames of the run.
+/// Runs `run` on a thread of its own with the memory of a [Region], and returns the log of that
+/// thread and an address above the frames of the run.
 fn record(run: impl FnOnce() + Send) -> (Vec<u8>, usize) {
     #[inline(never)]
     fn call(run: impl FnOnce()) {
@@ -316,6 +326,7 @@ fn record(run: impl FnOnce() + Send) -> (Vec<u8>, usize) {
 
     let mut buffer = vec![MaybeUninit::<u8>::uninit(); CAPACITY];
     let start = buffer.as_mut_ptr() as usize;
+    let region = Region::get();
     let (len, top) = thread::scope(|scope| {
         thread::Builder::new()
             .stack_size(STACK)
@@ -327,7 +338,7 @@ fn record(run: impl FnOnce() + Send) -> (Vec<u8>, usize) {
                     start: start as *mut _,
                     len: 0,
                 });
-                call(run);
+                region.lend(|| call(run));
                 let log = LOG.replace(Log {
                     start: ptr::null_mut(),
                     len: 0,
@@ -339,6 +350,7 @@ fn record(run: impl FnOnce() + Send) -> (Vec<u8>, usize) {
             .unwrap()
     });
     assert!(len != FULL, "the log needs more than {CAPACITY} bytes");
+    region.keep();
     (read(start, len).unwrap(), top)
 }
 
@@ -355,6 +367,25 @@ fn births_of_a_run_are_logged() {
         .map(|block| (block.size, block.born))
         .collect();
     assert_eq!(born, [(8, 0), (16, 1)]);
+}
+
+/// A run gets no memory twice, and the next run on the same thread gets the same memory. The
+/// allocator of the system would use the first block again, and would know what other threads did.
+#[test]
+fn runs_get_the_same_blocks() {
+    let addresses = || {
+        let mut addresses = [0; 2];
+        freed(|| {
+            addresses = addresses.map(|_| {
+                let block = black_box(vec![1u8; 24]);
+                block.as_ptr().addr()
+            });
+        });
+        addresses
+    };
+    let [first, second] = addresses();
+    assert_ne!(first, second);
+    assert_eq!(addresses(), [first, second]);
 }
 
 /// A block holds the start, the middle and the end of another one, and an address on the stack.
