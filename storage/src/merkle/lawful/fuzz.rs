@@ -6,7 +6,7 @@
 
 use super::{
     environment::{
-        model::family::AssumedFamily,
+        model::family::LawfulFamily,
         proof::{
             FamilyNodes,
             element::Nodes as _,
@@ -65,7 +65,7 @@ pub enum Law<F: Family, D: Digest> {
 /// Whether `law` holds on production's verifiers of family `F` with `hasher`. Lean proves every law true: with SHA-256, a binding law that
 /// fails would show a hash collision, and a completeness law that fails would mean the extracted
 /// code is not the code that runs.
-pub fn check<F: AssumedFamily, H: commonware_cryptography::Hasher>(
+pub fn check<F: LawfulFamily, H: commonware_cryptography::Hasher>(
     hasher: &Standard<H>,
     law: &Law<F, H::Digest>,
 ) -> bool {
@@ -150,7 +150,7 @@ pub fn range_laws<F: Family, D: Digest>(
 /// when `range_root` gives `root` for them, compared by bytes, and so must
 /// `verify_element_inclusion` for one element. Returns production's verdict, or `None` if any
 /// two disagree.
-pub fn check_range_verifier<F: AssumedFamily, H: Hasher<F>>(
+pub fn check_range_verifier<F: LawfulFamily, H: Hasher<F>>(
     hasher: &H,
     root: &H::Digest,
     proof: &Proof<F, H::Digest>,
@@ -236,7 +236,7 @@ fn pairs<F: Family>(locations: &[u64], elements: &[Vec<u8>]) -> Vec<(Location<F>
 /// checked against the positions here. Production's family must also keep its promise of at most
 /// `MAX_PINNED_NODES` peaks at the proof's leaf count, which `laws::verify_multi_binding`
 /// assumes. Returns `false` if either fails.
-pub fn check_multi_verifier<F: AssumedFamily, H: Hasher<F>>(
+pub fn check_multi_verifier<F: LawfulFamily, H: Hasher<F>>(
     hasher: &H,
     locations: &[u64],
     elements: &[Vec<u8>],

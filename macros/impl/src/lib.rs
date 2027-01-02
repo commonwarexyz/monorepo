@@ -868,6 +868,276 @@ pub fn select_loop(input: TokenStream) -> TokenStream {
     .into()
 }
 
+/// Parsed arguments of `#[contract(...)]`.
+struct ContractArgs {
+    spec: Option<String>,
+    law: Option<String>,
+    requires: Vec<Expr>,
+    ensures: Vec<(Option<Ident>, Expr)>,
+}
+
+impl Parse for ContractArgs {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let mut spec = None;
+        let mut law = None;
+        let mut requires = Vec::new();
+        let mut ensures = Vec::new();
+
+        while !input.is_empty() {
+            let key: Ident = input.parse()?;
+            let _eq: Token![=] = input.parse()?;
+            match key.to_string().as_str() {
+                "spec" => {
+                    let lit: LitStr = input.parse()?;
+                    let val = lit.value();
+                    if !matches!(val.as_str(), "full" | "projected" | "none") {
+                        return Err(Error::new(
+                            lit.span(),
+                            "spec must be one of \"full\", \"projected\", or \"none\"",
+                        ));
+                    }
+                    spec = Some(val);
+                }
+                "law" => {
+                    let lit: LitStr = input.parse()?;
+                    law = Some(lit.value());
+                }
+                "requires" => {
+                    let expr: Expr = input.parse()?;
+                    requires.push(expr);
+                }
+                "ensures" => {
+                    let expr: Expr = input.parse()?;
+                    if let Expr::Closure(cl) = expr {
+                        if cl.inputs.len() != 1 {
+                            return Err(Error::new_spanned(
+                                cl.inputs,
+                                "ensures closure must take exactly one argument (the return value)",
+                            ));
+                        }
+                        let pat = cl.inputs.first().unwrap();
+                        let ident = match pat {
+                            Pat::Ident(pi) => pi.ident.clone(),
+                            Pat::Type(pt) => match pt.pat.as_ref() {
+                                Pat::Ident(pi) => pi.ident.clone(),
+                                _ => {
+                                    return Err(Error::new_spanned(
+                                        pt,
+                                        "ensures parameter must be a simple identifier",
+                                    ));
+                                }
+                            },
+                            _ => {
+                                return Err(Error::new_spanned(
+                                    pat,
+                                    "ensures parameter must be a simple identifier",
+                                ));
+                            }
+                        };
+                        ensures.push((Some(ident), *cl.body));
+                    } else {
+                        ensures.push((None, expr));
+                    }
+                }
+                other => {
+                    return Err(Error::new(
+                        key.span(),
+                        format!("unknown #[contract] key `{other}`; expected spec, law, requires, or ensures"),
+                    ));
+                }
+            }
+            if !input.is_empty() {
+                let _comma: Token![,] = input.parse()?;
+            }
+        }
+
+        if ensures.is_empty() {
+            return Err(Error::new(
+                Span::call_site(),
+                "#[contract] requires at least one `ensures = ...` clause",
+            ));
+        }
+
+        Ok(Self {
+            spec,
+            law,
+            requires,
+            ensures,
+        })
+    }
+}
+
+/// Unified decorator for lawful method contracts and `audit --spec` functional specifications.
+#[proc_macro_attribute]
+pub fn contract(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let args = parse_macro_input!(attr as ContractArgs);
+    let func = parse_macro_input!(item as ItemFn);
+
+    let attrs = &func.attrs;
+    let vis = &func.vis;
+    let fn_name = &func.sig.ident;
+    let generics = &func.sig.generics;
+    let inputs = &func.sig.inputs;
+    let where_clause = &func.sig.generics.where_clause;
+    let block = &func.block;
+    let ret_ty = match &func.sig.output {
+        syn::ReturnType::Type(_, ty) => ty.as_ref().clone(),
+        syn::ReturnType::Default => syn::parse_quote!(()),
+    };
+
+    let contract_name = if fn_name.to_string().starts_with("contract_") {
+        fn_name.clone()
+    } else {
+        format_ident!("contract_{}", fn_name)
+    };
+
+    let req_guards: Vec<_> = args
+        .requires
+        .iter()
+        .map(|r| quote! { if !(#r) { return true; } })
+        .collect();
+
+    if let Some(spec_mode) = args.spec {
+        let mut param_idents = Vec::new();
+        for input in inputs {
+            match input {
+                syn::FnArg::Typed(pt) => match pt.pat.as_ref() {
+                    Pat::Ident(pi) => param_idents.push(pi.ident.clone()),
+                    _ => {
+                        return Error::new_spanned(
+                            pt,
+                            "#[contract(spec = ...)] parameters must be simple identifiers",
+                        )
+                        .to_compile_error()
+                        .into();
+                    }
+                },
+                syn::FnArg::Receiver(r) => {
+                    return Error::new_spanned(
+                        r,
+                        "#[contract(spec = ...)] cannot be used on methods with a receiver",
+                    )
+                    .to_compile_error()
+                    .into();
+                }
+            }
+        }
+
+        let domain_name = format_ident!("{}_domain", fn_name);
+        let run_name = format_ident!("{}_run", fn_name);
+        let allows_name = format_ident!("{}_allows", fn_name);
+        let ret_ident = args
+            .ensures
+            .iter()
+            .find_map(|(id, _)| id.clone())
+            .unwrap_or_else(|| format_ident!("__lawful_out"));
+
+        let domain_body = if args.requires.is_empty() {
+            quote! { true }
+        } else {
+            let reqs = &args.requires;
+            quote! { #((#reqs))&&* }
+        };
+
+        let allows_body = {
+            let checks: Vec<_> = args
+                .ensures
+                .iter()
+                .map(|(id, body)| {
+                    if let Some(id) = id
+                        && id != &ret_ident
+                    {
+                        quote! { { let #id = #ret_ident; (#body) } }
+                    } else {
+                        quote! { (#body) }
+                    }
+                })
+                .collect();
+            quote! { #(#checks)&&* }
+        };
+
+        let doc_tag = match &args.law {
+            Some(law) => format!("lawful:spec {spec_mode} law={law}"),
+            None => format!("lawful:spec {spec_mode}"),
+        };
+
+        return quote! {
+            #[allow(unused_variables)]
+            #vis fn #domain_name #generics(#inputs) -> bool #where_clause {
+                #domain_body
+            }
+
+            #vis fn #run_name #generics(#inputs) -> #ret_ty #where_clause #block
+
+            #[allow(unused_variables)]
+            #vis fn #allows_name #generics(#inputs, #ret_ident: &#ret_ty) -> bool #where_clause {
+                #allows_body
+            }
+
+            #(#attrs)*
+            #[doc = #doc_tag]
+            #vis fn #contract_name #generics(#inputs) -> bool #where_clause {
+                if !#domain_name(#(#param_idents),*) {
+                    return true;
+                }
+                let #ret_ident = #run_name(#(#param_idents),*);
+                #allows_name(#(#param_idents),*, &#ret_ident)
+            }
+        }
+        .into();
+    }
+
+    let body_tokens = if args.ensures.len() == 1 {
+        let (id, post) = &args.ensures[0];
+        if let Some(id) = id {
+            quote! {
+                #(#req_guards)*
+                let #id: #ret_ty = #block;
+                #post
+            }
+        } else {
+            quote! {
+                #(#req_guards)*
+                let _: #ret_ty = #block;
+                #post
+            }
+        }
+    } else {
+        let out_ident = args
+            .ensures
+            .iter()
+            .find_map(|(id, _)| id.clone())
+            .unwrap_or_else(|| format_ident!("__lawful_out"));
+        let post_checks: Vec<_> = args
+            .ensures
+            .iter()
+            .map(|(id, post)| {
+                if let Some(id) = id
+                    && id != &out_ident
+                {
+                    quote! { { let #id = &#out_ident; if !(#post) { return false; } } }
+                } else {
+                    quote! { if !(#post) { return false; } }
+                }
+            })
+            .collect();
+        quote! {
+            #(#req_guards)*
+            let #out_ident: #ret_ty = #block;
+            #(#post_checks)*
+            true
+        }
+    };
+
+    quote! {
+        #(#attrs)*
+        #vis fn #contract_name #generics(#inputs) -> bool #where_clause {
+            #body_tokens
+        }
+    }
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

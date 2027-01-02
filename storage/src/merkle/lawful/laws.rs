@@ -1,5 +1,5 @@
 //! The laws about Merkle verification. Every function here returns `true` on every input, for
-//! every implementation of its traits whose functions return and every [`AssumedFamily`]; Lean proves
+//! every implementation of its traits whose functions return and every [`LawfulFamily`]; Lean proves
 //! it for each function of this module, and fails if one is missing. Each law takes its environment
 //! (a [`Standard`] hasher) and one input of [`inputs`], which holds everything else it quantifies over.
 
@@ -14,7 +14,7 @@ use super::{
     super::{Location, Position, hasher::Standard, proof::RangePlan},
     environment::{
         extract::{extract_multi, extract_range},
-        model::{family::AssumedFamily, honest_multi_proof, honest_node, sort_nodes},
+        model::{family::LawfulFamily, honest_multi_proof, honest_node, sort_nodes},
         proof::{
             FamilyNodes,
             element::Nodes,
@@ -41,7 +41,7 @@ use terms::{all_reflexive, descends, is_collision, merkle_preconditions, reflexi
 /// its position would break it; so would one that used another leaf count, inactive peaks, start
 /// or elements than the caller gave, or ignored an error.
 pub(crate) fn verify_range_binding<
-    F: AssumedFamily,
+    F: LawfulFamily,
     H: commonware_cryptography::Hasher,
     E: AsRef<[u8]>,
 >(
@@ -139,7 +139,7 @@ pub(crate) fn verify_range_binding<
 /// `verify_multi_inclusion`. A verifier that did not tie each element to its location would break
 /// it, and so would one that used other elements, leaf count or inactive peaks than the caller gave.
 pub(crate) fn verify_multi_binding<
-    F: AssumedFamily,
+    F: LawfulFamily,
     H: commonware_cryptography::Hasher,
     E: AsRef<[u8]>,
 >(
@@ -230,7 +230,7 @@ pub(crate) fn verify_multi_binding<
 /// peak. So the law says that the witnesses `multi_proof_positions` selects are all that the
 /// verifier reads, and that the verifier rebuilds the root of `range_root` on honest data.
 ///
-/// The law holds for every `AssumedFamily` and every hasher whose functions return. It returns
+/// The law holds for every `LawfulFamily` and every hasher whose functions return. It returns
 /// `true` without a check only if there is no such structure, because it would have more leaves than
 /// `MAX_LEAVES` or fewer peaks than `input.inactive`, or if `D`'s `==` does not accept the honest
 /// digests as equal to themselves. Any error of `range_root` fails the law, and so do two honest
@@ -242,7 +242,7 @@ pub(crate) fn verify_multi_binding<
 /// would a `multi_proof_positions` that left out a witness the verifier needs, which would make
 /// every proof production builds fail. The law pins the root to the one `range_root` gives.
 pub(crate) fn multi_completeness<
-    F: AssumedFamily,
+    F: LawfulFamily,
     H: commonware_cryptography::Hasher,
     E: AsRef<[u8]>,
 >(
@@ -316,7 +316,7 @@ pub(crate) fn multi_completeness<
 /// another split of the peaks around the range into accumulators and listed peaks, or the
 /// siblings in another order. The law pins the root to the one `range_root` gives.
 pub(crate) fn range_completeness<
-    F: AssumedFamily,
+    F: LawfulFamily,
     H: commonware_cryptography::Hasher,
     E: AsRef<[u8]>,
 >(

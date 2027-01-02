@@ -2,6 +2,8 @@
 
 #[path = "laws/inputs.rs"]
 pub(crate) mod inputs;
+#[path = "laws/terms.rs"]
+pub(crate) mod terms;
 
 use super::super::{portable, simd::full_words_checked};
 use commonware_simd::emulated::{EmulatedArmV9, EmulatedNeon, EmulatedX86V3, EmulatedX86V4C};

@@ -3,14 +3,15 @@
 use super::laws::{
     inputs::SequentialFoldIsFoldTree,
     sequential_fold_is_fold_tree,
-    terms::{fold, identity, is_fold_tree, reduce},
+    terms::{contract_fold_singleton, fold, identity, is_fold_tree, reduce},
 };
 use commonware_invariants::minifuzz;
 
 #[test]
 fn sequential_fold_is_fold_tree_holds() {
     for len in 0..20u64 {
-        let items = (0..len).map(|item| item * 7 % 5).collect();
+        let items: Vec<_> = (0..len).map(|item| item * 7 % 5).collect();
+        assert!(contract_fold_singleton(items.clone()));
         assert!(sequential_fold_is_fold_tree(&SequentialFoldIsFoldTree {
             items
         }));

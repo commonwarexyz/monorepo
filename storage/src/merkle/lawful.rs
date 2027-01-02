@@ -9,7 +9,7 @@
 //! traits (the cryptographic `Hasher` beneath production's `Standard` hasher, and `AsRef<[u8]>` for
 //! elements) and of the traits they require (such as the `Digest` of a `Hasher`) whose functions
 //! return, and for every family that meets the assumptions of
-//! `environment::model::family::AssumedFamily`: on which inputs its functions return,
+//! `environment::model::family::LawfulFamily`: on which inputs its functions return,
 //! that its peaks tile the leaves and that no two of its nodes share a position. `mmr::lawful`
 //! and `mmb::lawful` prove them of production's MMR and MMB, so the laws hold for both.
 //! Digests are compared by their bytes, so nothing is assumed about their `==`, and the hash is
@@ -54,7 +54,7 @@ pub(crate) mod laws;
 mod tests;
 
 #[cfg(feature = "fuzzing")]
-pub use environment::model::family::AssumedFamily;
+pub use environment::model::family::LawfulFamily;
 #[cfg(feature = "fuzzing")]
 pub use fuzz::{
     Law, check, check_multi_verifier, check_range_verifier, multi_binding_laws,

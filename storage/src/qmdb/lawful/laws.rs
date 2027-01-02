@@ -1,6 +1,6 @@
 //! The laws about keyless operations: their encoding, and what a proof of one binds. Every
 //! function here returns `true` on every input, for every implementation of its traits whose
-//! functions return and every [`AssumedFamily`]; Lean proves it for each function of this module, and
+//! functions return and every [`LawfulFamily`]; Lean proves it for each function of this module, and
 //! fails if one is missing. Each law takes one input of [`inputs`], after the Merkle hasher it runs
 //! with if it verifies a proof.
 
@@ -17,7 +17,7 @@ use crate::{
     merkle::{
         Family, FamilyNodes,
         lawful::{
-            environment::{extract::extract_root, model::family::AssumedFamily},
+            environment::{extract::extract_root, model::family::LawfulFamily},
             laws::terms::is_collision,
         },
         range_root,
@@ -83,7 +83,7 @@ pub(crate) fn fixed_injective<F: Family, S: FixedLen>(input: &inputs::FixedInjec
 /// substituting another operation at a location, or passing one variant off as the other: binding
 /// the bytes at a location is not enough, and the law needs `variable_injective` to bind the
 /// operation.
-pub(crate) fn value_binding<F: AssumedFamily, H: Hasher>(
+pub(crate) fn value_binding<F: LawfulFamily, H: Hasher>(
     input: &inputs::ValueBinding<F, H::Digest>,
 ) -> bool {
     let root = &input.root;
@@ -175,7 +175,7 @@ pub(crate) fn value_binding<F: AssumedFamily, H: Hasher>(
 /// server showing a client two different last commits, and so two inactivity floors or metadata,
 /// under one root. Binding the bytes at one location does not cover it, as the two locations differ:
 /// it needs the root's commitment to the size.
-pub(crate) fn last_operation_binding<F: AssumedFamily, H: Hasher>(
+pub(crate) fn last_operation_binding<F: LawfulFamily, H: Hasher>(
     input: &inputs::LastOperationBinding<F, H::Digest>,
 ) -> bool {
     let root = &input.root;

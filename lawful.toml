@@ -40,6 +40,7 @@ aeneas = []
 [lint.diff]
 baseline = "52a9243bc1f191db934fe9402240ce9a037a97fa"
 ignored-features = ["fuzz", "fuzzing"]
+exempt-files = ["macros/src/lib.rs", "macros/impl/src/lib.rs"]
 
 # Safe-Rust models of third-party crates.
 [models]
@@ -178,12 +179,16 @@ charon = ["--opaque=commonware_storage::interfaces::lawful::environment::harness
 # (mmr::lawful, mmb::lawful), apart from the other laws because they need more of production inlined.
 [package.commonware-storage.part.families]
 laws = ["merkle::mmr::lawful::laws", "merkle::mmb::lawful::laws"]
+impls = ["LawfulFamily"]
 charon = [
   "--opaque={impl core::fmt::Debug for _}",
   "--opaque={impl core::fmt::Display for _}",
   "--opaque=commonware_codec::error::Error",
-  # The generic functions of Position and Location take the implementation of Family, which Aeneas can
-  # not translate for the MMR and the MMB. Inlined, they do not.
+  "--include=core::result::_::expect",
+  "--inline=core::result::_::expect",
+  "--remove-unused-clauses",
+  # The generic functions of Position and Location take the implementation of Family, which would
+  # otherwise form a cycle with impl Family for MMR and MMB. Inlined, they do not.
   "--inline=commonware_storage::merkle::position::_::new",
   "--inline=commonware_storage::merkle::position::_::deref",
   "--inline=commonware_storage::merkle::position::_::sub",
@@ -194,6 +199,7 @@ charon = [
   "--inline=commonware_storage::merkle::position::_::cmp",
   "--inline=commonware_storage::merkle::position::_::partial_cmp",
   "--inline=commonware_storage::merkle::position::_::as_u64",
+  "--inline=commonware_storage::merkle::position::_::is_valid",
   "--inline=commonware_storage::merkle::location::_::new",
   "--inline=commonware_storage::merkle::location::_::deref",
   "--inline=commonware_storage::merkle::location::_::as_u64",
@@ -201,6 +207,8 @@ charon = [
   "--inline=commonware_storage::merkle::location::_::sub",
   "--inline=commonware_storage::merkle::location::_::add_assign",
   "--inline=commonware_storage::merkle::location::_::default",
+  "--include=commonware_storage::merkle::Family::position_to_location",
+  "--inline=commonware_storage::merkle::location::_::try_from",
   # Position compares with <, whose provided method calls partial_cmp. Assumption, audited: the
   # implementations of PartialOrd that override lt or ge, those of the integers, do the same.
   "--inline=core::cmp::PartialOrd::lt",
@@ -369,8 +377,6 @@ charon = [
   "--opaque={impl core::fmt::Display for _}",
 ]
 
-[[package.commonware-simd.spec]]
-law = "xor_one_functional_contract"
 
 # Equivalence of table-driven portable CRC-32C and simd::full_words across the four non-scalar
 # emulated SIMD backends (crc32c::lawful).

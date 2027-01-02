@@ -6,7 +6,7 @@ pub(crate) mod inputs;
 pub(crate) mod terms;
 
 use crate::emulated::{EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C};
-use terms::{XorOne, xor_one_allows, xor_one_domain, xor_one_run};
+use terms::{XorOne, contract_xor_one};
 
 /// **`XorOne` agrees across all five emulated SIMD backends.** (Relational property.)
 /// Mirrors `check_consistent` over `EmulatedScalar`, `EmulatedX86V3`, `EmulatedX86V4C`,
@@ -26,9 +26,5 @@ pub(crate) fn xor_one_consistent(input: &inputs::XorOneConsistent) -> bool {
 /// `output == input.value ^ 1` over the total `u32` domain. Combined with `xor_one_consistent`,
 /// this pins down the exact output of all five emulated SIMD backends.
 pub(crate) fn xor_one_functional_contract(input: &inputs::XorOneConsistent) -> bool {
-    if !xor_one_domain(input) {
-        return true;
-    }
-    let out = xor_one_run(input);
-    xor_one_allows(input, &out)
+    contract_xor_one(input)
 }

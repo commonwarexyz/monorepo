@@ -1,6 +1,6 @@
 //! Sample tests for the CRC-32C lawful laws.
 
-use super::laws::{crc32c_word_consistent, inputs::Crc32cWord};
+use super::laws::{crc32c_word_consistent, inputs::Crc32cWord, terms::contract_portable_empty};
 
 #[test]
 fn crc32c_word_law_holds_on_samples() {
@@ -20,5 +20,7 @@ fn crc32c_word_law_holds_on_samples() {
     ];
     for input in samples {
         assert!(crc32c_word_consistent(&input));
+        assert!(contract_portable_empty(input.crc, &[]));
+        assert!(contract_portable_empty(input.crc, &input.word));
     }
 }
