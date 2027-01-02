@@ -42,8 +42,8 @@ fn secret(mut seed: Seed) -> Zeroizing<[u8; 32]> {
 /// Returns the freed blocks that hold part of a seed.
 ///
 /// A signer without a prepared key has a part that nothing wrote. A move takes along what the stack
-/// held there, so a case runs on a stack without the generator of the seed. A case skips a
-/// few words with addresses. Their number depends on the state of the heap.
+/// held there, so a case runs on a stack without the generator of the seed. A case may skip a few
+/// words with addresses and no word of another kind.
 fn found<T>(
     case: impl Debug,
     public: impl Fn(&[u8; 32]) -> Vec<Vec<u8>>,
