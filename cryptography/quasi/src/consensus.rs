@@ -708,7 +708,10 @@ where
 /// [SlotSigner::sign_exclusive] vote) before signing again.
 #[derive(Debug)]
 pub struct SlotSigner<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> {
-    participants: NonZeroU32,
+    /// Committee size, which fits in `u32`.
+    ///
+    /// A whole word leaves no padding behind it, which would take along old stack in a move.
+    participants: NonZeroUsize,
     core: SlotSignerCore<KeyEngine<V>, E>,
     namespace: N,
     _identity: PhantomData<P>,
@@ -747,7 +750,9 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> SlotS
     ) -> Self {
         let core = SlotSignerCore::new(index, tree.core);
         Self {
-            participants,
+            participants: participants
+                .try_into()
+                .expect("a committee must fit in memory"),
             core,
             namespace,
             _identity: PhantomData,
@@ -818,12 +823,16 @@ impl<P: IdentityPublicKey, V: QuorumVariant, E: EpochConfig, N: Namespace> SlotS
 
     /// Computes this signer's payload for `subject`.
     fn vote_payload(&self, subject: impl Subject<Namespace = N>) -> [u8; DIGEST_LEN] {
+        let participants = self
+            .participants
+            .try_into()
+            .expect("a committee size must fit in u32");
         let digest = statement_digest::<V, E>(
-            self.participants,
+            participants,
             subject.namespace(&self.namespace),
             &subject.message(),
         );
-        V::Engine::single_vote_payload(&digest, self.participants, self.core.index().get())
+        V::Engine::single_vote_payload(&digest, participants, self.core.index().get())
     }
 }
 
@@ -3004,6 +3013,20 @@ mod tests {
         assert!(verifier.verify_certificate(&mut rng, subject, &aligned_cert, &strategy));
         let aligned_proof = super_tree.prove(&aligned_cert).unwrap();
         assert!(lc.verify_certificate::<N3f1>(subject, &aligned_cert, &aligned_proof, &strategy));
+    }
+
+    /// A slot signer has no padding beside its fields, where a move would take along old stack.
+    #[test]
+    fn slot_signer_has_no_padding() {
+        type Signer = SlotSigner<EdPublicKey, QuasiBlake3Q16, TreeLayout<4, 0>, TestNs>;
+        const fn size<T>(_: fn(&Signer) -> &T) -> usize {
+            size_of::<T>()
+        }
+
+        let fields = size(|signer| &signer.participants)
+            + size(|signer| &signer.core)
+            + size(|signer| &signer.namespace);
+        assert_eq!(size_of::<Signer>(), fields);
     }
 
     /// Checks that signing under a restored height-zero tree detects a corrupted root and disables

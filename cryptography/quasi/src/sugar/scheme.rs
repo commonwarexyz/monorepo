@@ -25,20 +25,20 @@ use super::{
 use crate::{
     Blake3, Label, QuorumVariant, SEED_LEN, Sha3, Sha256,
     consensus::EpochConfig,
-    engine::{self, Domains, impl_array_newtype, private as engine_private},
+    engine::{self, Chains, Domains, NodeBytes, impl_array_newtype, private as engine_private},
     rs::DIGEST_LEN,
 };
 #[cfg(not(feature = "std"))]
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 #[cfg(feature = "arbitrary")]
 use arbitrary::{Arbitrary, Result as ArbitraryResult, Unstructured};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write,
 };
-use commonware_cryptography::{Hasher, SecretHasher};
+use commonware_cryptography::{Hasher, Secret, SecretHasher, secret::WipeOnDrop};
 use commonware_cryptography_wots_c::{
-    chains::{self, Job, MAX_N, Visibility, tweak},
+    chains::{self, Job, MAX_N, Nodes, Visibility, tweak},
     merkle::SuperTreeDomains,
 };
 use commonware_formatting::Hex;
@@ -52,8 +52,8 @@ use core::{
     ops::Deref,
 };
 #[cfg(feature = "std")]
-use std::{vec, vec::Vec};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use std::vec::Vec;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Maximum number of hash chains across all supported Salted Sugar-QUASI profiles (`S2W1024`).
 const MAX_L: usize = 10;
@@ -574,70 +574,74 @@ fn derive_key_tweak<H: Hasher<Digest: FixedArray<32>>>(label: &Label, counter: u
     engine::derive_key_tweak::<H>(DOMAIN_CHAIN_KEY, label, counter)
 }
 
-/// Derives the salt of one key, held in a buffer that is cleared on drop.
+/// The salt of one key, in the first `V::N` bytes.
+type Salt = NodeBytes<1>;
+
+/// Writes the salt of one key to `salt`, which the caller guards.
 #[inline]
 fn derive_salt<V: Variant>(
     seed: &[u8; SEED_LEN],
     label: &Label,
     counter: u64,
-) -> Zeroizing<[u8; MAX_N]> {
-    let full = Zeroizing::new(V::Hasher::hash_secret(&[
-        DOMAIN_SALT,
-        seed,
-        label,
-        &counter.to_le_bytes(),
-    ]));
-    let mut out = Zeroizing::new([0u8; MAX_N]);
-    out[..V::N].copy_from_slice(&full.as_ref()[..V::N]);
-    out
+    NodeBytes([salt]): &mut Salt,
+) {
+    let mut digest = V::Hasher::hash_secret(&[DOMAIN_SALT, seed, label, &counter.to_le_bytes()]);
+    let digest = WipeOnDrop::new(&mut digest);
+    salt[..V::N].copy_from_slice(&digest[..V::N]);
 }
 
-/// Derives the secret starting nodes for one Salted Sugar-QUASI key.
+/// Sets `jobs` to the chains of one Salted Sugar-QUASI key at position zero. Each takes the steps
+/// that `steps` returns for its index.
+///
+/// The starting nodes go through `buffer`. The caller wipes both.
 #[inline]
-fn derive_chain_starts<V: Variant>(
+fn start_chains<V: Variant>(
     seed: &[u8; SEED_LEN],
     label: &Label,
     counter: u64,
-    out: &mut [[u8; MAX_N]; MAX_L],
+    steps: impl Fn(usize) -> u32,
+    buffer: &mut NodeBytes<MAX_L>,
+    jobs: &mut [Job],
 ) {
-    engine::derive_chain_starts::<V::Hash, { MAX_L * MAX_N }>(
-        DOMAIN_CHAIN_START,
-        seed,
-        label,
-        counter,
+    engine::start_chains::<V::Hash, MAX_L>(
+        derive_key_tweak::<V::Hasher>(label, counter),
+        &[DOMAIN_CHAIN_START, seed, label, &counter.to_le_bytes()],
         V::N,
-        V::L,
-        out,
+        steps,
+        buffer,
+        &mut jobs[..V::L],
     );
 }
 
-/// Commits to the salt and the first `V::L` chain tips under `(label, counter)`.
+/// Returns the number of steps from the start of a chain to its tip.
+const fn all_steps<V: Variant>(_: usize) -> u32 {
+    (V::W - 1) as u32
+}
+
+/// Returns the public key that commits to the salt and to the nodes of `jobs`, which must be the
+/// tips of all chains.
 ///
-/// Set `secret_salt` while the salt is unpublished so the hasher state is wiped.
+/// The tips go through `buffer`, which the caller wipes if they are secret.
 #[inline]
 fn hash_pk_from_tips_and_salt<V: Variant>(
     label: &Label,
     counter: u64,
     salt: &[u8],
-    tips: &[[u8; MAX_N]],
-    secret_salt: bool,
+    jobs: &[Job],
+    buffer: &mut NodeBytes<MAX_L>,
+    visibility: Visibility,
 ) -> PublicKey<V> {
-    let n = V::N;
-    let l = V::L;
-    let mut flat = [0u8; MAX_L * MAX_N];
-    for (i, tip) in tips.iter().enumerate().take(l) {
-        flat[i * n..(i + 1) * n].copy_from_slice(&tip[..n]);
-    }
-    let counter_bytes = counter.to_le_bytes();
-    let parts: [&[u8]; 5] = [DOMAIN_PK, label, &counter_bytes, &salt[..n], &flat[..l * n]];
-    let pk = if secret_salt {
-        let digest = Zeroizing::new(V::Hasher::hash_secret(&parts));
-        PublicKey::decode(Copying(&digest.as_ref()[..n]))
-    } else {
-        let digest = V::Hasher::hash(&parts);
-        PublicKey::decode(Copying(&digest.as_ref()[..n]))
-    };
-    pk.expect("derived public key must match variant width")
+    let tips = engine::concat_nodes(&jobs[..V::L], V::N, buffer);
+    engine::hash_public_key::<V::Hasher, _>(
+        &[
+            DOMAIN_PK,
+            label,
+            &counter.to_le_bytes(),
+            &salt[..V::N],
+            tips,
+        ],
+        visibility,
+    )
 }
 
 /// Derives the uniform `V::WORD_BITS`-bit rank from `(label, counter, stretched_digest, salt)`
@@ -719,91 +723,100 @@ impl_array_newtype!(Signature, Variant, RawSignature);
 /// A one-time Salted Sugar-QUASI key with all chain positions precomputed.
 ///
 /// Signing copies nodes from the table without chain hashing and consumes the key. The salt and
-/// table are cleared on drop.
-#[derive(Zeroize, ZeroizeOnDrop)]
+/// table are wiped on drop.
 pub struct PreparedKey<V: Variant> {
     /// Per-epoch randomizer label bound to this key.
-    #[zeroize(skip)]
     label: Label,
 
     /// One-time key counter bound to this key.
-    #[zeroize(skip)]
     counter: u64,
 
     /// Public key derived from the salt and chain tips.
-    #[zeroize(skip)]
     public_key: PublicKey<V>,
 
-    /// Salt revealed by signing (first `V::N` bytes).
-    salt: [u8; MAX_N],
+    /// Salt revealed by signing.
+    salt: Secret<Salt>,
 
     /// Row-major precomputed words: `table[(pos * (V::N / 4) + word) * V::L + chain]`.
-    table: Vec<u32>,
+    table: Nodes<u32>,
 }
+
+impl<V: Variant> Zeroize for PreparedKey<V> {
+    fn zeroize(&mut self) {
+        self.salt.expose_mut(Zeroize::zeroize);
+
+        // The old table wipes itself.
+        self.table = Nodes::default();
+    }
+}
+
+impl<V: Variant> ZeroizeOnDrop for PreparedKey<V> {}
 
 impl<V: Variant> PreparedKey<V> {
     /// Derives the secret salt and walks every chain to its tip, optionally recording all
     /// intermediate nodes in `table`.
+    ///
+    /// Wipes `chains` on return and unwind. The caller guards `salt`.
     fn walk_chains(
         seed: &[u8; SEED_LEN],
         label: Label,
         counter: u64,
         table: Option<&mut [u32]>,
-    ) -> (Zeroizing<[u8; MAX_N]>, PublicKey<V>) {
-        // Derive the secret salt, per-key tweak and secret chain starts.
-        let n = V::N;
-        let l = V::L;
-        let max_pos = (V::W - 1) as u32;
-        let salt = derive_salt::<V>(seed, &label, counter);
-        let key = derive_key_tweak::<V::Hasher>(&label, counter);
-        let mut starts = [[0u8; MAX_N]; MAX_L];
-        derive_chain_starts::<V>(seed, &label, counter, &mut starts);
+        salt: &mut Salt,
+        chains: &mut Chains<MAX_L>,
+    ) -> PublicKey<V> {
+        let mut chains = WipeOnDrop::new(chains);
+        let Chains { nodes, jobs } = &mut *chains;
+        derive_salt::<V>(seed, &label, counter, salt);
 
         // Walk every chain from its secret start to its tip.
-        let mut jobs = [Job::default(); MAX_L];
-        for i in 0..l {
-            jobs[i] = Job {
-                key,
-                val: starts[i],
-                start_pos: tweak(i, 0),
-                steps: max_pos,
-            };
-        }
-        starts.zeroize();
+        start_chains::<V>(seed, &label, counter, all_steps::<V>, nodes, jobs);
+        let active = &mut jobs[..V::L];
         match table {
-            Some(table) => chains::fill_table::<V::Hash>(&mut jobs[..l], n, table, l),
-            None => chains::run::<V::Hash>(&mut jobs[..l], n, Visibility::Secret),
+            Some(table) => chains::fill_table::<V::Hash>(active, V::N, table, V::L),
+            None => engine::run_chains::<V::Hash>(active, V::N, Visibility::Secret),
         }
 
         // Commit the salt and finished chain tips to the one-time public key.
-        let mut tips = [[0u8; MAX_N]; MAX_L];
-        for i in 0..l {
-            tips[i] = jobs[i].val;
-        }
-        let public_key =
-            hash_pk_from_tips_and_salt::<V>(&label, counter, &salt[..n], &tips[..l], true);
-        (salt, public_key)
+        let NodeBytes([salt]) = salt;
+        let visibility = Visibility::Secret;
+        hash_pk_from_tips_and_salt::<V>(&label, counter, salt, jobs, nodes, visibility)
     }
 
     /// Generates a precomputed key table, secret salt and [PublicKey] for
     /// `(seed, label, counter)`.
     pub fn generate(seed: &[u8; SEED_LEN], label: Label, counter: u64) -> Self {
-        let mut table = vec![0u32; V::W * (V::N / 4) * V::L];
-        let (salt, public_key) = Self::walk_chains(seed, label, counter, Some(&mut table));
-        let mut owned_salt = [0u8; MAX_N];
-        owned_salt[..V::N].copy_from_slice(&salt[..V::N]);
+        let mut table = Nodes::zero(V::W * (V::N / 4) * V::L);
+        let mut salt = Secret::new(Salt::ZERO);
+        let mut chains = Chains::ZERO;
+        let public_key = salt.expose_mut(|salt| {
+            Self::walk_chains(seed, label, counter, Some(&mut table), salt, &mut chains)
+        });
         Self {
             label,
             counter,
             public_key,
-            salt: owned_salt,
+            salt,
             table,
         }
     }
 
     /// Computes only the [PublicKey] for `(seed, label, counter)` without retaining the table.
     pub fn public_key_only(seed: &[u8; SEED_LEN], label: Label, counter: u64) -> PublicKey<V> {
-        Self::walk_chains(seed, label, counter, None).1
+        let (mut salt, mut chains) = (Salt::ZERO, Chains::ZERO);
+        Self::public_key_with(seed, label, counter, &mut salt, &mut chains)
+    }
+
+    /// Works like [Self::public_key_only] and wipes `salt` and `chains` on return and unwind.
+    fn public_key_with(
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        counter: u64,
+        salt: &mut Salt,
+        chains: &mut Chains<MAX_L>,
+    ) -> PublicKey<V> {
+        let mut salt = WipeOnDrop::new(salt);
+        Self::walk_chains(seed, label, counter, None, &mut salt, chains)
     }
 
     /// Computes `count` consecutive public keys starting at `start_counter` in one batch.
@@ -817,55 +830,53 @@ impl<V: Variant> PreparedKey<V> {
         start_counter: u64,
         count: usize,
     ) -> Vec<PublicKey<V>> {
+        let (mut salt, mut nodes) = (Salt::ZERO, NodeBytes::ZERO);
+        Self::public_keys_with(seed, label, start_counter, count, &mut salt, &mut nodes)
+    }
+
+    /// Works like [Self::public_keys_batch] and wipes `salt` and `nodes` on return and unwind.
+    fn public_keys_with(
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        start_counter: u64,
+        count: usize,
+        salt: &mut Salt,
+        nodes: &mut NodeBytes<MAX_L>,
+    ) -> Vec<PublicKey<V>> {
         if count == 0 {
             return Vec::new();
         }
         start_counter
             .checked_add(Widen::widen(count - 1))
             .expect("the last key counter must fit in u64");
-        let n = V::N;
-        let l = V::L;
         let total_jobs = count
-            .checked_mul(l)
+            .checked_mul(V::L)
             .expect("the batch chain count must fit in usize");
-        let max_pos = (V::W - 1) as u32;
-        let mut jobs = Vec::with_capacity(total_jobs);
-        let mut starts = [[0u8; MAX_N]; MAX_L];
+        let mut salt = WipeOnDrop::new(salt);
+        let mut nodes = WipeOnDrop::new(nodes);
+        let mut jobs = Nodes::zero(total_jobs);
 
         // Queue every chain of every key so all of them share one SIMD batch.
-        for k in 0..count {
+        for (k, jobs) in jobs.chunks_exact_mut(V::L).enumerate() {
             let offset: u64 = Widen::widen(k);
             let counter = start_counter + offset;
-            let key = derive_key_tweak::<V::Hasher>(&label, counter);
-            derive_chain_starts::<V>(seed, &label, counter, &mut starts);
-            for (i, &start) in starts.iter().enumerate().take(l) {
-                jobs.push(Job {
-                    key,
-                    val: start,
-                    start_pos: tweak(i, 0),
-                    steps: max_pos,
-                });
-            }
+            start_chains::<V>(seed, &label, counter, all_steps::<V>, &mut nodes, jobs);
         }
-        starts.zeroize();
-        chains::run::<V::Hash>(&mut jobs, n, Visibility::Secret);
+        engine::run_chains::<V::Hash>(&mut jobs, V::N, Visibility::Secret);
 
         // Commit each key to its salt and its own run of chain tips.
         let mut out = Vec::with_capacity(count);
-        let mut tips = [[0u8; MAX_N]; MAX_L];
-        for (k, chunk) in jobs.chunks_exact(l).enumerate() {
+        for (k, jobs) in jobs.chunks_exact(V::L).enumerate() {
             let offset: u64 = Widen::widen(k);
             let counter = start_counter + offset;
-            let salt = derive_salt::<V>(seed, &label, counter);
-            for (i, job) in chunk.iter().enumerate() {
-                tips[i] = job.val;
-            }
+            derive_salt::<V>(seed, &label, counter, &mut salt);
             out.push(hash_pk_from_tips_and_salt::<V>(
                 &label,
                 counter,
-                &salt[..n],
-                &tips[..l],
-                true,
+                &salt.0[0],
+                jobs,
+                &mut nodes,
+                Visibility::Secret,
             ));
         }
         out
@@ -880,48 +891,53 @@ impl<V: Variant> PreparedKey<V> {
         counter: u64,
         stretched_digest: &[u8; DIGEST_LEN],
     ) -> Signature<V> {
-        // Derive the salt, signing positions and secret chain starts.
-        let n = V::N;
-        let l = V::L;
-        let salt = derive_salt::<V>(seed, &label, counter);
-        let mut positions = [0u16; MAX_L];
-        derive_positions::<V>(
-            &label,
+        let (mut salt, mut chains) = (Salt::ZERO, Chains::ZERO);
+        Self::sign_stateless_with(
+            seed,
+            label,
             counter,
             stretched_digest,
-            &salt[..n],
-            &mut positions[..l],
-        );
-        let key = derive_key_tweak::<V::Hasher>(&label, counter);
-        let mut starts = [[0u8; MAX_N]; MAX_L];
-        derive_chain_starts::<V>(seed, &label, counter, &mut starts);
+            &mut salt,
+            &mut chains,
+        )
+    }
+
+    /// Works like [Self::sign_stateless] and wipes `salt` and `chains` on return and unwind.
+    fn sign_stateless_with(
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        counter: u64,
+        stretched_digest: &[u8; DIGEST_LEN],
+        salt: &mut Salt,
+        chains: &mut Chains<MAX_L>,
+    ) -> Signature<V> {
+        let mut salt = WipeOnDrop::new(salt);
+        let mut chains = WipeOnDrop::new(chains);
+        let Chains { nodes, jobs } = &mut *chains;
+        let n = V::N;
+
+        // The signature carries the salt, so the positions that it selects are public.
+        derive_salt::<V>(seed, &label, counter, &mut salt);
+        let NodeBytes([salt]) = &*salt;
+        let mut positions = [0u16; MAX_L];
+        let out = &mut positions[..V::L];
+        derive_positions::<V>(&label, counter, stretched_digest, salt, out);
 
         // Walk each chain from its secret start to its signing position.
-        let mut jobs = [Job::default(); MAX_L];
-        for i in 0..l {
-            jobs[i] = Job {
-                key,
-                val: starts[i],
-                start_pos: tweak(i, 0),
-                steps: u32::from(positions[i]),
-            };
-        }
-        starts.zeroize();
-        chains::run::<V::Hash>(&mut jobs[..l], n, Visibility::Secret);
+        let steps = |chain: usize| u32::from(positions[chain]);
+        start_chains::<V>(seed, &label, counter, steps, nodes, jobs);
+        let active = &mut jobs[..V::L];
+        engine::run_chains::<V::Hash>(active, n, Visibility::Secret);
 
-        // Encode the salt and revealed nodes, then erase the working copies.
+        // Encode the salt and the revealed nodes.
         let mut raw = [0u8; (MAX_L + 1) * MAX_N];
+        let raw = &mut raw[..V::RawSignature::SIZE];
         raw[..n].copy_from_slice(&salt[..n]);
-        for i in 0..l {
-            raw[(i + 1) * n..(i + 2) * n].copy_from_slice(&jobs[i].val[..n]);
+        for (node, job) in raw[n..].chunks_exact_mut(n).zip(active) {
+            node.copy_from_slice(&job.val[..n]);
         }
-        for job in &mut jobs[..l] {
-            job.val.zeroize();
-        }
-        let sig = Signature::decode(Copying(&raw[..(l + 1) * n]))
-            .expect("encoded Sugar-QUASI signature must match variant size");
-        raw.zeroize();
-        sig
+        Signature::decode(Copying(raw))
+            .expect("encoded Sugar-QUASI signature must match variant size")
     }
 
     /// Returns the public key committed to by this prepared key.
@@ -945,18 +961,19 @@ impl<V: Variant> PreparedKey<V> {
         let n = V::N;
         let l = V::L;
         let words = n / 4;
+        let mut raw = [0u8; (MAX_L + 1) * MAX_N];
+        self.salt
+            .expose(|NodeBytes([salt])| raw[..n].copy_from_slice(&salt[..n]));
         let mut positions = [0u16; MAX_L];
         derive_positions::<V>(
             &self.label,
             self.counter,
             stretched_digest,
-            &self.salt[..n],
+            &raw[..n],
             &mut positions[..l],
         );
 
         // Copy each chain's node at its signing position out of the table.
-        let mut raw = [0u8; (MAX_L + 1) * MAX_N];
-        raw[..n].copy_from_slice(&self.salt[..n]);
         for i in 0..l {
             let pos = usize::from(positions[i]);
             for w in 0..words {
@@ -965,10 +982,8 @@ impl<V: Variant> PreparedKey<V> {
                 raw[off..off + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
-        let sig = Signature::decode(Copying(&raw[..(l + 1) * n]))
-            .expect("encoded Sugar-QUASI signature must match variant size");
-        raw.zeroize();
-        sig
+        Signature::decode(Copying(&raw[..(l + 1) * n]))
+            .expect("encoded Sugar-QUASI signature must match variant size")
     }
 }
 
@@ -999,7 +1014,7 @@ pub fn recover_public_key<V: Variant>(
     let l = V::L;
     let max_pos = (V::W - 1) as u32;
     let sig_bytes = signature.as_ref();
-    let (salt, nodes) = sig_bytes.split_at(n);
+    let (salt, revealed) = sig_bytes.split_at(n);
     let mut positions = [0u16; MAX_L];
     derive_positions::<V>(&label, counter, stretched_digest, salt, &mut positions[..l]);
 
@@ -1009,7 +1024,7 @@ pub fn recover_public_key<V: Variant>(
     for i in 0..l {
         let pos = u32::from(positions[i]);
         let mut val = [0u8; MAX_N];
-        val[..n].copy_from_slice(&nodes[i * n..(i + 1) * n]);
+        val[..n].copy_from_slice(&revealed[i * n..(i + 1) * n]);
         jobs[i] = Job {
             key,
             val,
@@ -1017,14 +1032,12 @@ pub fn recover_public_key<V: Variant>(
             steps: max_pos - pos,
         };
     }
-    chains::run::<V::Hash>(&mut jobs[..l], n, Visibility::Public);
+    engine::run_chains::<V::Hash>(&mut jobs[..l], n, Visibility::Public);
 
     // Commit the salt and recovered chain tips to a candidate public key.
-    let mut tips = [[0u8; MAX_N]; MAX_L];
-    for i in 0..l {
-        tips[i] = jobs[i].val;
-    }
-    hash_pk_from_tips_and_salt::<V>(&label, counter, salt, &tips[..l], false)
+    let mut nodes = NodeBytes::ZERO;
+    let visibility = Visibility::Public;
+    hash_pk_from_tips_and_salt::<V>(&label, counter, salt, &jobs, &mut nodes, visibility)
 }
 
 /// Recovers one candidate key per item in input order.
@@ -1055,22 +1068,19 @@ fn recover_keys_impl<V: Variant, D: Borrow<[u8; DIGEST_LEN]>>(
         }
     }
 
-    chains::run::<V::Hash>(&mut jobs, n, Visibility::Public);
+    engine::run_chains::<V::Hash>(&mut jobs, n, Visibility::Public);
 
     // Commit each signature's salt and run of recovered tips to a candidate key.
     let mut out = Vec::with_capacity(items.len());
-    let mut tips = [[0u8; MAX_N]; MAX_L];
-    for (&(label, counter, _, sig), chunk) in items.iter().zip(jobs.chunks_exact(l)) {
-        let salt = &sig.as_ref()[..n];
-        for (i, job) in chunk.iter().enumerate() {
-            tips[i] = job.val;
-        }
+    let mut nodes = NodeBytes::ZERO;
+    for (&(label, counter, _, sig), jobs) in items.iter().zip(jobs.chunks_exact(l)) {
         out.push(hash_pk_from_tips_and_salt::<V>(
             &label,
             counter,
-            salt,
-            &tips[..l],
-            false,
+            sig.as_ref(),
+            jobs,
+            &mut nodes,
+            Visibility::Public,
         ));
     }
     out
@@ -1113,6 +1123,7 @@ mod tests {
     use commonware_utils::TestRng;
     use rand_core::Rng as _;
     use rstest::rstest;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     /// Checks that table, stateless and batch paths agree for each variant and that tampering
     /// fails.
@@ -1230,6 +1241,57 @@ mod tests {
         // A wrong digest must fail only its own item.
         items[1].stretched_digest = &stretched[0];
         assert_eq!(verify_batch(&items), vec![true, false, true]);
+    }
+
+    /// Every operation wipes its salt and its chains on return, and its chains on unwind from a
+    /// table that is too small. The salt then belongs to the key.
+    #[rstest]
+    #[case::blake3_stretched(PhantomData::<SugarBlake3S3W512Compact>)]
+    #[case::blake3(PhantomData::<SugarBlake3S3W512K1Compact>)]
+    #[case::sha256(PhantomData::<SugarSha256S3W512K1Compact>)]
+    #[case::sha3(PhantomData::<SugarSha3S3W512K1Compact>)]
+    fn operations_wipe_their_salt_and_chains<V: Variant>(#[case] _variant: PhantomData<V>) {
+        const SEED: [u8; SEED_LEN] = [0x22; SEED_LEN];
+        const LABEL: Label = [0x33; LABEL_LEN];
+        const DIGEST: [u8; DIGEST_LEN] = [0x44; DIGEST_LEN];
+        type Key<V> = PreparedKey<V>;
+
+        let (mut salt, mut chains) = (Salt::ZERO, Chains::ZERO);
+        let public_key = Key::<V>::public_key_with(&SEED, LABEL, 1, &mut salt, &mut chains);
+        assert!(salt.is_zero() && chains.is_zero());
+
+        let nodes = &mut chains.nodes;
+        let public_keys = Key::<V>::public_keys_with(&SEED, LABEL, 0, 2, &mut salt, nodes);
+        assert_eq!(public_keys[1], public_key);
+        assert!(salt.is_zero() && chains.is_zero());
+
+        let signature =
+            Key::<V>::sign_stateless_with(&SEED, LABEL, 1, &DIGEST, &mut salt, &mut chains);
+        assert!(public_key.verify(LABEL, 1, &DIGEST, &signature));
+        assert!(salt.is_zero() && chains.is_zero());
+
+        let table = &mut vec![0; V::W * (V::N / 4) * V::L][..];
+        let filled = Key::<V>::walk_chains(&SEED, LABEL, 1, Some(table), &mut salt, &mut chains);
+        assert_eq!(filled, public_key);
+        assert_eq!(salt.0[0][..V::N], signature[..V::N]);
+        assert!(chains.is_zero());
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            Key::<V>::walk_chains(&SEED, LABEL, 1, Some(&mut []), &mut salt, &mut chains)
+        }));
+        assert!(result.is_err());
+        assert!(chains.is_zero());
+    }
+
+    #[test]
+    fn prepared_key_wipes_its_salt_and_table() {
+        let mut key =
+            PreparedKey::<SugarBlake3S3W512K1Compact>::generate(&[0x22; 32], [0x33; 16], 0);
+        assert!(!key.salt.expose(Salt::is_zero));
+        assert!(key.table.iter().any(|&word| word != 0));
+        key.zeroize();
+        assert!(key.salt.expose(Salt::is_zero));
+        assert!(key.table.is_empty());
     }
 
     /// Checks that one step keeps the digest and that 16,384 steps depend on the digest and hash

@@ -28,9 +28,9 @@ use rand_core::Rng as _;
 use std::{any::type_name, fmt::Debug, hint::black_box};
 use zeroize::Zeroizing;
 
-const NAMESPACE: &[u8] = b"wiping";
+pub const NAMESPACE: &[u8] = b"wiping";
 const MESSAGE: &[u8] = b"message";
-const LABEL: [u8; 16] = [7; 16];
+pub const LABEL: [u8; 16] = [7; 16];
 
 /// Draws the seed of a signer.
 fn secret(mut seed: Seed) -> Zeroizing<[u8; 32]> {
@@ -44,7 +44,7 @@ fn secret(mut seed: Seed) -> Zeroizing<[u8; 32]> {
 /// A signer without a prepared key has a part that nothing wrote. A move takes along what the stack
 /// held there, so a case runs on a stack without the generator of the seed. A case may skip a few
 /// words with addresses and no word of another kind.
-fn found<T>(
+pub fn found<T>(
     case: impl Debug,
     public: impl Fn(&[u8; 32]) -> Vec<Vec<u8>>,
     run: impl Fn(&[u8; 32]) -> T + Sync,
@@ -61,7 +61,7 @@ fn found<T>(
 }
 
 /// Fails if a case leaves part of a seed in a freed block.
-fn check<V: Variant, T>(
+pub fn check<V, T>(
     public: impl Fn(&[u8; 32]) -> Vec<Vec<u8>>,
     run: impl Fn(&[u8; 32]) -> T + Sync,
 ) {
@@ -70,7 +70,7 @@ fn check<V: Variant, T>(
 }
 
 /// Returns encodings.
-fn encoded<'a, T: Encode + 'a>(values: impl IntoIterator<Item = &'a T>) -> Vec<Vec<u8>> {
+pub fn encoded<'a, T: Encode + 'a>(values: impl IntoIterator<Item = &'a T>) -> Vec<Vec<u8>> {
     let values = values.into_iter();
     values.map(|value| value.encode().to_vec()).collect()
 }
@@ -176,11 +176,11 @@ fn chains() {
 }
 
 /// Four subtrees with four keys each.
-type Layout = TreeLayout<4, 2>;
+pub type Layout = TreeLayout<4, 2>;
 
 /// A vote for a slot.
 #[derive(Clone, Debug)]
-pub struct Vote(u32);
+pub struct Vote(pub u32);
 
 impl Subject for Vote {
     type Namespace = Vec<u8>;
@@ -195,7 +195,7 @@ impl Subject for Vote {
 }
 
 /// Four keys, and each is a root.
-type Flat = TreeLayout<4, 0>;
+pub type Flat = TreeLayout<4, 0>;
 
 type Tree<V, E = Layout> = EpochTree<V, E>;
 type Committee<V, E = Layout> = Map<ed25519::PublicKey, Option<EpochRoots<V, E>>>;
@@ -241,12 +241,12 @@ fn nodes<V: Variant, E: EpochConfig>(seed: &[u8; 32], subtrees: usize) -> Vec<Ve
 
 /// Slots of three subtrees. The third vote goes back to the first subtree, and the last subtree has
 /// no vote.
-const VOTES: [u32; 5] = [0, 4, 1, 5, 9];
+pub const VOTES: [u32; 5] = [0, 4, 1, 5, 9];
 
 /// Makes a value for each seed before the runs. A case gets a copy of the one for its seed.
 ///
 /// The place of a value in the list depends on the seed, and so does its address.
-fn prepared<T: Clone>(make: impl Fn(&[u8; 32]) -> T) -> impl Fn(&[u8; 32]) -> T {
+pub fn prepared<T: Clone>(make: impl Fn(&[u8; 32]) -> T) -> impl Fn(&[u8; 32]) -> T {
     let values: Vec<_> = (0..SECRETS as u64)
         .map(|index| {
             let seed = secret(Seed::new(index));
