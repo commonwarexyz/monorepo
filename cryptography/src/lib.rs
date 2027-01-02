@@ -734,6 +734,9 @@ commonware_macros::stability_scope!(BETA {
     /// mechanism with a type parameter.
     pub trait Kem: Clone + fmt::Debug + Send + Sync + 'static {
         /// Secret key that decapsulates one exchange.
+        ///
+        /// It must keep the key in a heap block that it wipes on drop, such as a [Secret], so that
+        /// a move copies none of it.
         type DecapsulationKey: Send + 'static;
 
         /// Public key sent by the initiator. Its encoding has a fixed size.
@@ -768,6 +771,9 @@ commonware_macros::stability_scope!(BETA {
     /// [Cipher::open] accepts only the nth message sealed under the same key, so replayed,
     /// reordered, or modified messages fail to open. A failed call consumes the cipher. At most
     /// one instance may seal under a given key.
+    ///
+    /// A cipher must keep its key in a heap block that it wipes on drop, such as a [Secret], so that
+    /// a move copies none of it.
     pub trait Cipher: Random + Sized + Send + Sync + 'static {
         /// Authentication tag produced for each message.
         type Tag: Array;

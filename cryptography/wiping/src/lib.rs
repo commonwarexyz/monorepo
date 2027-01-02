@@ -39,18 +39,49 @@
 //! - An aligned word that points into a block that the same run frees, or into its stack, is
 //!   compared as its distance from the start of that block or from the low end of the stack. Which
 //!   block a word points to is not compared, so a secret that only decides this goes unseen.
-//! - Freed memory is used again, so several blocks of a run can hold one address. A word counts as
-//!   a pointer into the one that was live when the word was freed. A block that another thread
-//!   allocated, or that is older than the run, counts as live from the start of the run. Where one
-//!   live block ends and another starts, the address counts as the start. If no block was live, the
-//!   word outlived its target or the run does not free it. An address at which any block of the
-//!   run starts then counts as the start of a block, and any other one as a pointer into the last
-//!   block freed before the word that holds it, or else into the first freed after it. That can be
-//!   a block that had the memory at another time, so two such words with different distances can
-//!   compare as equal, and one that points inside a block can change with the state of the heap.
+//! - The blocks of a run come from a region of 64 MiB and share no memory. A run fails if it needs
+//!   more. Only a block that is not smaller than the region comes from the allocator of the system
+//!   and can have the memory of an earlier one. So can older blocks and those of other threads.
+//!   Several blocks can then hold one address. A word counts as a pointer into the one that was
+//!   live when the word was freed. A block that another thread allocated, or that is older than the
+//!   run, counts as live from the start of the run. Where one live block ends and another starts,
+//!   the address counts as the start. If no block was live, the word outlived its target or the run
+//!   does not free it. An address at which any block of the run starts then counts as the start of
+//!   a block, and any other one as a pointer into the last block freed before the word that holds
+//!   it, or else into the first freed after it. That can be a block that had the memory at another
+//!   time, so two such words with different distances can compare as equal, and one that points
+//!   inside a block can change with the state of the heap.
+//! - The next run gets the same region only if no block of the last one is left. Otherwise its
+//!   blocks have other addresses, and a word that holds part of one can change between runs.
 //! - A word of data with the value of such an address is treated as one. A word of data can also
 //!   equal what an address is compared as, which is the fill bytes combined with its distance.
 //! - Any other address counts as data. If it changes between runs, the case is inconclusive.
+//!
+//! # Blocks with unwritten parts
+//!
+//! A future and an enum have parts that nothing wrote, and a move to the heap copies what the stack
+//! held there. Such a block has addresses, and parts of them, that the recorder does not resolve, so
+//! the check above would call the case inconclusive. `residue::residue_in_noise` accepts it and has
+//! further limits:
+//!
+//! - It skips a word that differs between runs with one secret if each value of it is an address, a
+//!   small number or the stack guard of the process, if one of its halves never changes, or if each
+//!   other value has a half that is public for its secret.
+//! - The stack guard is one word of 64 bits per process, 56 of them random, which C code leaves on
+//!   the stack. A secret equals it only by chance. A secret choice between the guard and an address
+//!   goes unseen.
+//! - What a skipped word holds is not checked. A case bounds the number of such words, and not what
+//!   they hold. The check finds regressions in the owners of a secret. It is no proof that the skipped
+//!   words hold none.
+//! - By accident, one skipped word can hide a number of at most 26 bits, six bytes beside the upper
+//!   bytes of an address, or the four bytes beside the other half. Bytes that are laid out for it can
+//!   carry a whole key.
+//! - Four bytes in a row excuse each other if a position of a public value has them for all eight
+//!   secrets, and if they have at least five different values.
+//!
+//! A stable word is compared byte by byte, so a copy of eight aligned bytes and a key with gaps
+//! between its words are found. The tests of `src/residue.rs` have controls for a key that comes and
+//! goes, that trades places with another block, and that an earlier run or a whole pass left behind.
 //!
 //! For a field with few values, assert the exact contents of its block, as `src/secret.rs` does.
 //!
@@ -62,10 +93,12 @@
 mod bls;
 mod classical;
 mod evrf;
+mod handshake;
 mod hashers;
 mod ml;
 mod owners;
 mod recorder;
+mod region;
 mod residue;
 mod secret;
 mod zk;

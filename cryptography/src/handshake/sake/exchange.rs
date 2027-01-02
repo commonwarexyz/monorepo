@@ -6,7 +6,8 @@ use super::{
     protocol::{Ack, Version},
 };
 use crate::{
-    Kem, Secret,
+    Digest as _, Kem, Secret,
+    secret::WipeOnDrop,
     transcript::{Hasher, Summary, Transcript},
 };
 use commonware_codec::CodecFixed;
@@ -41,9 +42,9 @@ pub trait Exchange: Sealed + Send + Sync + 'static {
     type Confirmation: CodecFixed<Cfg = ()>;
     /// Proof the dialer sends after verifying the reply.
     type Ack: CodecFixed<Cfg = ()>;
-    /// Private state retained by the dialer.
+    /// Private state retained by the dialer. It wipes itself on drop.
     type Dial: Send + 'static;
-    /// Private state needed to confirm the reply.
+    /// Private state needed to confirm the reply. It wipes itself on drop.
     type Response;
     /// Listener state awaiting the dialer proof. [super::ListenState] holds it.
     type Pending<H: Hasher>: Send + 'static;
@@ -81,6 +82,21 @@ pub trait Exchange: Sealed + Send + Sync + 'static {
         state: Self::Pending<H>,
         ack: Self::Ack,
     ) -> Result<Self::Output<H>, Error>;
+}
+
+/// Returns whether `tag` is the confirmation that `transcript` gives under `label`.
+///
+/// `expected` holds the right tag, which a peer that sent another one must not learn. It is wiped on
+/// return and on unwind.
+fn confirms(
+    transcript: &Transcript<impl Hasher>,
+    label: &'static [u8],
+    tag: &Summary,
+    expected: &mut Summary,
+) -> bool {
+    let mut expected = WipeOnDrop::new(expected);
+    *expected = transcript.fork(label).summarize();
+    *tag == *expected
 }
 
 impl<K: Kem> Sealed for K {}
@@ -123,12 +139,18 @@ impl<K: Kem> Exchange for K {
         private: Self::Dial,
         reply: Self::Reply,
         confirmation: Summary,
-        transcript: Transcript<H>,
+        mut transcript: Transcript<H>,
     ) -> Result<(Ack, Transcript<H>), Error> {
         // Derive the listener's confirmation from the same secret and signed offers.
         let shared = K::decapsulate(private, &reply).ok_or(Error::InvalidEphemeralKey)?;
-        let (transcript, expected) = Self::confirm(shared, transcript);
-        if confirmation != expected {
+        shared.expose(|secret| transcript.commit(secret.as_ref()));
+        let mut expected = Summary::EMPTY;
+        if !confirms(
+            &transcript,
+            LABEL_CONFIRMATION_L2D,
+            &confirmation,
+            &mut expected,
+        ) {
             return Err(Error::InvalidConfirmation);
         }
 
@@ -141,10 +163,37 @@ impl<K: Kem> Exchange for K {
         transcript: Transcript<H>,
         ack: Ack,
     ) -> Result<Transcript<H>, Error> {
-        let expected = transcript.fork(LABEL_CONFIRMATION_D2L).summarize();
-        if ack.confirmation != expected {
+        let mut expected = Summary::EMPTY;
+        if !confirms(
+            &transcript,
+            LABEL_CONFIRMATION_D2L,
+            &ack.confirmation,
+            &mut expected,
+        ) {
             return Err(Error::InvalidConfirmation);
         }
         Ok(transcript)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Blake3, transcript};
+    use commonware_math::algebra::Random as _;
+    use commonware_utils::test_rng;
+
+    #[test]
+    fn expected_confirmation_is_wiped() {
+        let transcript = Transcript::<Blake3>::new(b"test", transcript::Version::V1);
+        let tag = transcript.fork(LABEL_CONFIRMATION_L2D).summarize();
+        for (label, confirmed) in [
+            (LABEL_CONFIRMATION_L2D, true),
+            (LABEL_CONFIRMATION_D2L, false),
+        ] {
+            let mut expected = Summary::random(test_rng());
+            assert_eq!(confirms(&transcript, label, &tag, &mut expected), confirmed);
+            assert_eq!(expected, Summary::EMPTY);
+        }
     }
 }

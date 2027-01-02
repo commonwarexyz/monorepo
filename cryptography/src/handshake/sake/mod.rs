@@ -126,6 +126,28 @@
 //! and V1 carry no identifier for these choices. In [Version::V2], assigning a distinct scheme byte
 //! to each registry entry binds its choices to both signatures and the resulting session.
 //!
+//! # Zeroization
+//!
+//! Each step returns one value that owns the secrets until the next step:
+//!
+//! ```text
+//! from           until        owner                         secrets
+//! dial_start     dial_end     DialState                     ephemeral or record key
+//! listen_start   listen_end   ListenState                   shared secret, or record key
+//! either end     the caller   the output of the exchange    shared secret, or record key
+//! ```
+//!
+//! Dropping an owner wipes its secrets. This holds for a finished handshake, for one that a check
+//! rejects, and for one that is abandoned between two steps. A shared secret is only in the state of
+//! the [Transcript](crate::transcript::Transcript) that absorbed it. This needs a
+//! [Kem](crate::Kem) and a signer of an [authentication] exchange that keep their secrets as
+//! [Kem::DecapsulationKey](crate::Kem::DecapsulationKey) and
+//! [Keys::Signer](authentication::Keys::Signer) require.
+//!
+//! Not wiped are copies that the compiler makes on the stack, and registers.
+//!
+//! # Limits
+//!
 //! SAKE provides no identity hiding, 0-RTT data or resumption. Callers must enforce a handshake
 //! deadline separately from the accepted timestamp range.
 //!

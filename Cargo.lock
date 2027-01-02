@@ -2452,6 +2452,8 @@ dependencies = [
  "commonware-cryptography-wots-c",
  "commonware-math",
  "commonware-parallel",
+ "commonware-runtime",
+ "commonware-stream",
  "commonware-utils",
  "rand_core 0.10.1",
  "zeroize",

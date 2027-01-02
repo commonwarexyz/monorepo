@@ -1,6 +1,4 @@
 use crate::{Secret, secret::WipeOnDrop};
-#[cfg(not(feature = "std"))]
-use alloc::string::ToString as _;
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
 use commonware_formatting::Hex;
@@ -76,8 +74,9 @@ impl Read for PrivateKeyInner {
         let key = raw
             .expose(|raw| SigningKey::from_slice(raw))
             .map(Secret::new);
-        // The error of p256 has uninitialized bytes, which can hold part of the key. Box its text.
-        let key = key.map_err(|e| CodecError::Wrapped(CURVE_NAME, e.to_string().into()))?;
+        // The error of p256 has uninitialized bytes, which can hold part of the key. It says no more
+        // than this one.
+        let key = key.map_err(|_| CodecError::Invalid(CURVE_NAME, "malformed private key"))?;
         Ok(Self { raw, key })
     }
 }

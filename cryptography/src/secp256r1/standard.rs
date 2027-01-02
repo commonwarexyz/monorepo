@@ -120,11 +120,10 @@ impl Read for Signature {
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let raw = <[u8; Self::SIZE]>::read(buf)?;
         let result = p256::ecdsa::Signature::from_slice(&raw);
-        #[cfg(feature = "std")]
-        let signature = result.map_err(|e| CodecError::Wrapped(CURVE_NAME, e.into()))?;
-        #[cfg(not(feature = "std"))]
-        let signature = result
-            .map_err(|e| CodecError::Wrapped(CURVE_NAME, alloc::format!("{:?}", e).into()))?;
+        // The error of p256 has uninitialized bytes, which can hold a secret of the caller. It says
+        // no more than this one.
+        let signature =
+            result.map_err(|_| CodecError::Invalid(CURVE_NAME, "malformed signature"))?;
         // Reject any signatures with a `s` value in the upper half of the curve order.
         if signature.s().is_high().into() {
             return Err(CodecError::Invalid(CURVE_NAME, "Signature S is high"));

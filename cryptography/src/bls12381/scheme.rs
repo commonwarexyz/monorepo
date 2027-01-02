@@ -51,8 +51,6 @@ use core::{
 };
 use rand_core::CryptoRng;
 
-const CURVE_NAME: &str = "bls12381";
-
 /// BLS12-381 private key.
 #[derive(Clone, Debug)]
 pub struct PrivateKey {
@@ -81,9 +79,7 @@ impl Read for PrivateKey {
         at_least(buf, Self::SIZE)?;
         let mut raw = Secret::new([0; Self::SIZE]);
         raw.expose_mut(|raw| buf.copy_to_slice(raw));
-        let key = raw
-            .expose(|raw| Private::decode(Copying(raw)))
-            .map_err(|e| CodecError::Wrapped(CURVE_NAME, e.into()))?;
+        let key = raw.expose(|raw| Private::decode(Copying(raw)))?;
         Ok(Self { raw, key })
     }
 }
@@ -213,8 +209,7 @@ impl Read for PublicKey {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let raw = <[u8; Self::SIZE]>::read(buf)?;
-        let key = <MinPk as Variant>::Public::decode(Copying(&raw))
-            .map_err(|e| CodecError::Wrapped(CURVE_NAME, e.into()))?;
+        let key = <MinPk as Variant>::Public::decode(Copying(&raw))?;
         Ok(Self { raw, key })
     }
 }
@@ -315,8 +310,7 @@ impl Read for Signature {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let raw = <[u8; Self::SIZE]>::read(buf)?;
-        let signature = <MinPk as Variant>::Signature::decode(Copying(&raw))
-            .map_err(|e| CodecError::Wrapped(CURVE_NAME, e.into()))?;
+        let signature = <MinPk as Variant>::Signature::decode(Copying(&raw))?;
         Ok(Self { raw, signature })
     }
 }
