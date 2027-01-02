@@ -1401,7 +1401,6 @@ impl<'a> Mul<&'a SmallScalar> for G1 {
 
 impl Space<Scalar> for G1 {
     fn msm(points: &[Self], scalars: &[Scalar], strategy: &impl Strategy) -> Self {
-        assert_eq!(points.len(), scalars.len(), "mismatched lengths");
         let scalar_bytes: Vec<_> = scalars.iter().map(|s| s.as_blst_scalar()).collect();
         Self::msm_inner(
             points
@@ -1415,7 +1414,6 @@ impl Space<Scalar> for G1 {
 
 impl Space<SmallScalar> for G1 {
     fn msm(points: &[Self], scalars: &[SmallScalar], strategy: &impl Strategy) -> Self {
-        assert_eq!(points.len(), scalars.len(), "mismatched lengths");
         Self::msm_inner(
             points.iter().zip(scalars.iter().map(|s| s.as_bytes())),
             SMALL_SCALAR_BITS,
@@ -1831,7 +1829,6 @@ impl<'a> Mul<&'a SmallScalar> for G2 {
 
 impl Space<Scalar> for G2 {
     fn msm(points: &[Self], scalars: &[Scalar], strategy: &impl Strategy) -> Self {
-        assert_eq!(points.len(), scalars.len(), "mismatched lengths");
         let scalar_bytes: Vec<_> = scalars.iter().map(|s| s.as_blst_scalar()).collect();
         Self::msm_inner(
             points
@@ -1845,7 +1842,6 @@ impl Space<Scalar> for G2 {
 
 impl Space<SmallScalar> for G2 {
     fn msm(points: &[Self], scalars: &[SmallScalar], strategy: &impl Strategy) -> Self {
-        assert_eq!(points.len(), scalars.len(), "mismatched lengths");
         Self::msm_inner(
             points.iter().zip(scalars.iter().map(|s| s.as_bytes())),
             SMALL_SCALAR_BITS,
@@ -2580,6 +2576,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Regression test for https://github.com/commonwarexyz/monorepo/issues/959.
+    //
+    // `Space::msm` documents that the two slices are treated as padded with
+    // `Additive::zero` to a common length (and the default `msm_naive`
+    // honors this via `zip`). The `G1`/`G2` overrides used to `assert_eq!` the
+    // lengths and panic on a mismatch, contradicting that contract. They must
+    // now behave like the naive implementation: the surplus entries of the
+    // longer slice are paired with zero and contribute nothing.
+    #[test]
+    fn msm_mismatched_lengths_are_zero_padded() {
+        fn naive<G: Space<Scalar> + Copy>(points: &[G], scalars: &[Scalar]) -> G {
+            points
+                .iter()
+                .zip(scalars.iter())
+                .fold(G::zero(), |sum, (point, scalar)| sum + &(*point * scalar))
+        }
+
+        fn check<G: Space<Scalar> + Copy>(generator: G) {
+            let mut rng = test_rng();
+            let points: Vec<G> = (0..5)
+                .map(|_| generator * &Scalar::random(&mut rng))
+                .collect();
+            let scalars: Vec<Scalar> = (0..5).map(|_| Scalar::random(&mut rng)).collect();
+            let strategy = &cutting_strategies()[0];
+
+            // More points than scalars: the trailing points pair with zero.
+            assert_eq!(
+                G::msm(&points, &scalars[..3], strategy),
+                naive(&points, &scalars[..3]),
+            );
+
+            // More scalars than points: the trailing scalars pair with zero.
+            assert_eq!(
+                G::msm(&points[..2], &scalars, strategy),
+                naive(&points[..2], &scalars),
+            );
+
+            // Empty inputs, in either order, yield the identity.
+            assert_eq!(G::msm(&[], &scalars, strategy), G::zero());
+            assert_eq!(G::msm(&points, &[], strategy), G::zero());
+        }
+
+        check(G1::generator());
+        check(G2::generator());
     }
 
     fn test_msm_parallel_edge_cases_impl<G>(
