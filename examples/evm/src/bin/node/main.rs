@@ -58,9 +58,6 @@ struct Args {
     /// Gas per new state byte. Use zero for Osaka pricing.
     #[arg(long, default_value_t = commonware_evm::rules::evm::STATE_GAS_PER_BYTE)]
     state_gas_per_byte: u16,
-    /// Require transactions to declare additional accounts and persistent storage slots.
-    #[arg(long)]
-    require_access_lists: bool,
     /// Loopback port for authenticated validator traffic.
     #[arg(long, default_value_t = NZU16!(8228))]
     port: NonZeroU16,
@@ -252,7 +249,6 @@ async fn run(context: runtime::Context, args: Args) -> Result<()> {
         forks: Forks::new(Fork {
             blocks_per_epoch: wots::SHORT_EPOCH_LENGTH,
             state_gas_per_byte: args.state_gas_per_byte,
-            require_access_lists: args.require_access_lists,
             ..Default::default()
         })?,
         empty_block_wait: Duration::from_millis(250),

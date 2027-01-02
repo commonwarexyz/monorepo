@@ -138,8 +138,6 @@ pub struct CwBlockEnv {
     pub epoch: u64,
     /// Chain-wide gas per new state byte. Zero keeps Osaka pricing.
     pub state_gas_per_byte: u16,
-    /// Require a signed access list covering every additional account and storage slot.
-    pub require_access_lists: bool,
     /// Fee settlement policy selected for this block.
     pub fee_policy: FeePolicy,
     /// Optional host code selected by the parent block.
@@ -151,7 +149,6 @@ impl Default for CwBlockEnv {
         Self {
             epoch: 0,
             state_gas_per_byte: 0,
-            require_access_lists: false,
             fee_policy: FeePolicy::default(),
             extension: Some(crate::aa::NATIVE_AA),
         }
@@ -178,6 +175,9 @@ pub struct CwEvmExt {
 pub struct CwTxResultExt {
     /// Priority fee (tip) accumulated for end-of-block beneficiary/treasury credit.
     pub priority_fee: U256,
+    /// Distinct account manager slots loaded by native wallet authorization
+    /// before the user call. Zero for transactions without wallet authorization.
+    pub authorization_slots: usize,
     /// New `CodeQmdb` key blobs committed by this transaction (surviving frame reverts).
     pub new_key_blobs: Vec<(B256, Bytes)>,
 }

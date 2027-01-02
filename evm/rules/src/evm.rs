@@ -1,13 +1,8 @@
 //! Pure `evm2` execution wiring: `TxRegistry`, `TxHandlerHooks`, `Precompiles`, and EIP-2935
 //! system call helper.
 
-pub(crate) mod access;
 mod extension;
 
-pub use self::{
-    access::{handler as prepaid_handler, with_list, with_paid_list},
-    extension::ExtensionRegistry,
-};
 use crate::{
     ACTIVE_SPEC, CwEvmExt, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, KEY_BLOB_TSTORE_ADDR,
 };
@@ -26,6 +21,7 @@ use evm2::{
     registry::{HandlerResult, TxRegistry},
     version::{EvmFeatures, GasId, Version},
 };
+pub use extension::ExtensionRegistry;
 use std::borrow::Cow;
 
 /// Minimum charged gas for an Osaka transaction, including after refunds.
@@ -47,15 +43,12 @@ pub struct CwHooks;
 
 impl TxHandlerHooks<CwEvmTypes> for CwHooks {
     fn adjust_intrinsic_gas(
-        host: &mut Evm<'_, CwEvmTypes>,
+        _host: &mut Evm<'_, CwEvmTypes>,
         tx: &CwTxEnvelope,
         _intrinsic: &mut u64,
         _initial_state_gas: &mut u64,
         floor: &mut u64,
     ) -> HandlerResult<()> {
-        if host.block().ext.require_access_lists && tx.access_list().is_none() {
-            return Err(evm2::registry::HandlerError::external(access::MissingList));
-        }
         if let CwTxEnvelope::Custom(custom) = tx {
             *floor = (*floor).max(custom.gas_floor());
             if tx.as_aa_native().is_none() {
@@ -244,6 +237,8 @@ pub fn run_eip2935_system_call(
 
 #[cfg(test)]
 mod tests {
+    mod access;
+
     use super::*;
     use crate::{
         AA_CRYPTO_NAMESPACE, ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness, CwBlockEnv,

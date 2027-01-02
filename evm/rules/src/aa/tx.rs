@@ -18,7 +18,7 @@ use crate::{
         verification::{Check, RelayKey, WitnessSource},
         wots,
     },
-    evm::{CwHooks, TX_GAS_CAP, access},
+    evm::{CwHooks, TX_GAS_CAP},
     signing_key,
     staking::voting,
     tx::TX_AA_NATIVE_TYPE,
@@ -44,6 +44,7 @@ use evm2::{
     },
     interpreter::GasTracker,
     registry::{HandlerError, HandlerResult, TxRequest},
+    version::GasId,
 };
 use std::{collections::BTreeSet, ops::Deref};
 
@@ -371,6 +372,15 @@ impl From<TxAaNative> for AaEnvelope {
 }
 
 impl AaEnvelope {
+    /// Storage slots for the account and each signer's metadata and key ID,
+    /// in witness order. Authorization reads their values from live state.
+    pub fn authorization_slots(&self) -> (U256, impl Iterator<Item = (U256, U256)> + '_) {
+        (
+            self.account,
+            self.slots.iter().map(|key| (key.meta, key.id)),
+        )
+    }
+
     // The relay knows the signed bytes and the claimed public keys. Only
     // the validator can establish that the account authorizes these keys.
     pub(super) fn relay_checks(&self, keys: &[RelayKey]) -> Result<Vec<Check>, String> {
@@ -528,7 +538,7 @@ impl TxAaNative {
         for signer in &self.signers {
             total += tokens(&signer.signature);
         }
-        total * gas.get(evm2::version::GasId::TxTokenCost)
+        total * gas.get(GasId::TxTokenCost)
     }
 
     // The signer list is part of the signed message. Check it before
@@ -786,6 +796,21 @@ fn prepare(
         access_list_storage_keys,
         tx.value,
     );
+
+    // The destination is already warm. Waive its address charge once
+    // for storage hints. The entire list still counts toward the byte floor.
+    if mode != AaAuthMode::VoteKeys
+        && let TxKind::Call(to) = tx.to
+        && tx
+            .access_list
+            .iter()
+            .any(|item| item.address == to && !item.storage_keys.is_empty())
+    {
+        intrinsic -= host
+            .version()
+            .gas_params
+            .get(GasId::TxAccessListAddressCost);
+    }
     intrinsic = intrinsic.saturating_add(tx.witness_data_gas(host.version()));
     let mut initial_state_gas = 0;
     CwHooks::adjust_intrinsic_gas(
@@ -1118,56 +1143,49 @@ pub fn execute_aa_native(
         ..TxEnvExt::default()
     };
 
-    // The registry authenticates a fee-free validator during the call.
-    // A denied read or failed call must still invalidate the transaction.
-    let vote = tx.auth_mode == AaAuthMode::VoteKeys as u8;
-    let run = |req: TxRequest<'_, '_, CwEvmTypes, AaEnvelope>| {
-        let tx = req.tx.inner();
-        let mut tx_gas =
-            GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
-        let frame = prepare_initial_frame(
-            req.host,
-            caller,
-            sender_nonce,
-            tx.to,
-            &tx.data,
-            tx.value,
-            &mut tx_gas,
-        )?;
-        let result =
-            execute_initial_frame(req.host, frame, &mut tx_gas, execution_gas_limit, reservoir)?;
-        let settlement = GasSettlement {
-            caller,
-            gas_price,
-            gas_limit: tx.gas_limit,
-            floor_gas,
-            initial_state_gas,
-            result,
-        };
-        if vote {
-            if !settlement.result.is_success() {
-                return Err(invalid("validator call refused"));
-            }
-            return evm2::ethereum::finalize_gas(req.host, settlement);
-        }
-        CwHooks::settle_transaction(req.host, req.envelope, settlement)
-    };
-    if vote {
-        return access::with_list(req, run);
-    }
-    let settled = access::with_paid_list(
-        TxRequest {
-            host: req.host,
-            ..req
-        },
-        gas_price,
-        initial_state_gas,
-        floor_gas,
-        run,
-    )?;
+    let mut tx_gas =
+        GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
 
-    // Deduct actual gas cost from the FunctionCall key's storage-only gas allowance (`0x201`
-    // balance remains strictly 0 at all times).
+    // The transaction journal retains loaded slots even when a frame reverts.
+    // An unchanged count means the call accessed no new manager slots.
+    let authorization_slots = req
+        .host
+        .state()
+        .loaded_accounts()
+        .find(|(address, _)| **address == ACCOUNT_MANAGER_ADDRESS)
+        .map_or(0, |(_, slots)| slots.count());
+    let frame = prepare_initial_frame(
+        req.host,
+        caller,
+        sender_nonce,
+        tx.to,
+        &tx.data,
+        tx.value,
+        &mut tx_gas,
+    )?;
+    let result =
+        execute_initial_frame(req.host, frame, &mut tx_gas, execution_gas_limit, reservoir)?;
+    let settlement = GasSettlement {
+        caller,
+        gas_price,
+        gas_limit: tx.gas_limit,
+        floor_gas,
+        initial_state_gas,
+        result,
+    };
+
+    // The registry authenticates fee-free validator calls during execution.
+    // A failed call invalidates the transaction.
+    if tx.auth_mode == AaAuthMode::VoteKeys as u8 {
+        if !settlement.result.is_success() {
+            return Err(invalid("validator call refused"));
+        }
+        return evm2::ethereum::finalize_gas(req.host, settlement);
+    }
+    let mut settled = CwHooks::settle_transaction(req.host, req.envelope, settlement)?;
+    settled.ext.authorization_slots = authorization_slots;
+
+    // Debit the session for the gas charged, including on a paid revert.
     if let Some((slot, prev_allowance)) = escrow_slot {
         let actual_cost = U256::from(settled.tx_gas_used()).saturating_mul(gas_price);
         let remaining = prev_allowance.saturating_sub(actual_cost);

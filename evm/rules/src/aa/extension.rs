@@ -22,7 +22,7 @@ use std::{num::NonZeroU16, sync::Arc};
 /// A host can delegate type `0x7a` decoding and configuration to these callbacks
 /// while installing its own formats under a new revision ID.
 pub const NATIVE_AA: Extension = Extension {
-    id: B256::new(*b"_COMMONWARE_EVM_AA_EXTENSIONS_V2"),
+    id: B256::new(*b"_COMMONWARE_EVM_AA_EXTENSIONS_V3"),
     decode,
     configure,
 };

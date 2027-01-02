@@ -34,14 +34,11 @@ handler       validate sender, nonce and funds
               prepay --> run the call --> settle fees
 ```
 
-Use `evm::prepaid_handler` with standard evm2 preparation and `CwHooks`.
-For a custom authorization, call `evm::with_paid_list` after consuming
-the nonce and charging gas. When lists are required, an undeclared read
-halts the call, consumes the full gas limit and preserves authorization.
-Use `evm::with_list` for unpaid checks, where a denial must reject the
-transaction. Supply the parent and preceding writes through the database.
-The signed list carries no values and cannot share an overlay with a
-separate block read list.
+Use `evm2::registry::handler` with `CwHooks` to prepare calls and settle
+fees. Expose the signed EIP-2930 access list as supplied. It can be empty
+or incomplete. The validator collects the remaining keys in a separate
+[block list](../README.md#optional-access-lists) for prefetching. Only the
+wallet's list affects EVM warm access and gas charges.
 
 Read a mutable signing key with `signing_key`. The returned storage
 handle updates the EVM journal. During admission the nonce queue carries
@@ -51,7 +48,7 @@ The [validator guide](../README.md#signing-ahead-of-execution) shows
 the queue and its checks.
 
 For historical replay use the rules selected by the parent, including
-the fee policy, extension, state price and access requirement. The
+the fee policy, extension and state price. The
 [extension tests](../tests/extension.rs) show a custom transaction and
 precompile alongside native wallets.
 

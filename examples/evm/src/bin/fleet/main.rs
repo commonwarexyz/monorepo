@@ -192,7 +192,6 @@ async fn run<E: EpochConfig>(ctx: runtime::Context, settings: Settings, hosts: H
             BaseFee::Fixed(DEFAULT_BASE_FEE)
         },
         state_gas_per_byte: settings.state_gas_per_byte,
-        require_access_lists: settings.require_access_lists,
         ..Default::default()
     };
     let mut evm = EvmConfig {
@@ -241,7 +240,6 @@ async fn run<E: EpochConfig>(ctx: runtime::Context, settings: Settings, hosts: H
         blocks_per_epoch = fork.blocks_per_epoch,
         term_length = fork.term_length,
         state_gas_per_byte = fork.state_gas_per_byte,
-        require_access_lists = fork.require_access_lists,
         optimistic_views = settings.optimistic_views,
         workers = settings.workers,
         page_cache_mib = settings.page_cache_mib.get(),

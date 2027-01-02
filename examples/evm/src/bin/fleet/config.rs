@@ -77,9 +77,6 @@ pub struct Generate {
     /// Gas per new state byte. Use zero for Osaka pricing.
     #[arg(long, default_value_t = commonware_evm::rules::evm::STATE_GAS_PER_BYTE)]
     state_gas_per_byte: u16,
-    /// Require transactions to declare additional accounts and persistent storage slots.
-    #[arg(long)]
-    require_access_lists: bool,
     /// How many proposals the stable leader can issue beyond the current view.
     #[arg(long, default_value_t = 3)]
     optimistic_views: u8,
@@ -134,7 +131,6 @@ pub struct Settings {
     pub activity: Option<Activity>,
     pub block_gas_limit: u64,
     pub state_gas_per_byte: u16,
-    pub require_access_lists: bool,
     pub optimistic_views: u8,
     pub blocks_per_epoch: u64,
     pub workers: usize,
@@ -310,7 +306,6 @@ impl Generate {
                 activity: activity.clone(),
                 block_gas_limit,
                 state_gas_per_byte: self.state_gas_per_byte,
-                require_access_lists: self.require_access_lists,
                 optimistic_views: self.optimistic_views,
                 blocks_per_epoch: self.blocks_per_epoch,
                 workers: self.workers,

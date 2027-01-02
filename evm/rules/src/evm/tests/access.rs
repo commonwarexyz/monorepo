@@ -1,23 +1,27 @@
-use super::*;
+//! Access hints affect gas and leave the call free to discover state.
+
+use super::registered;
 use crate::{
-    ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness, CwBlockEnv, DEFAULT_CHAIN_ID,
-    IAccountManager, KeyType, TxAaNative, TxAuthRole,
+    ACCOUNT_MANAGER_ADDRESS, AaAuthMode, AaSignerWitness, CwBlockEnv, CwEvmTypes, CwTxEnvelope,
+    DEFAULT_CHAIN_ID, IAccountManager, KeyType, TxAaNative, TxAuthRole,
     aa::{
         self,
         wots::{self, wallet::Wallet},
     },
-    build_evm, evm::tests::registered,
+    build_evm,
 };
 use alloy_consensus::{TxEip1559, transaction::Recovered};
 use alloy_eips::eip2930::{AccessList, AccessListItem};
-use alloy_primitives::{B256, Bytes, FixedBytes, TxKind, bytes, keccak256};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, TxKind, U256, bytes, keccak256};
 use alloy_sol_types::SolCall as _;
 use commonware_cryptography::Secret;
 use evm2::{
     bytecode::Bytecode,
     env::BlockEnv,
-    evm::{AccountInfo, InMemoryDB},
+    evm::{AccountInfo, Bal, BalError, InMemoryDB},
+    registry::HandlerError,
 };
+use std::sync::Arc;
 
 fn funded(sender: Address) -> InMemoryDB {
     let mut db = InMemoryDB::default();
@@ -43,7 +47,6 @@ fn deploy(db: &mut InMemoryDB, address: Address, code: Bytes) {
 fn block(state_gas_per_byte: u16) -> BlockEnv<CwEvmTypes> {
     BlockEnv::<CwEvmTypes> {
         ext: CwBlockEnv {
-            require_access_lists: true,
             state_gas_per_byte,
             ..Default::default()
         },
@@ -54,7 +57,76 @@ fn block(state_gas_per_byte: u16) -> BlockEnv<CwEvmTypes> {
 }
 
 #[test]
-fn required_access_lists_apply_before_cache_hits_and_reverts() {
+fn direct_storage_hints_waive_one_address_charge() {
+    let sender = Address::repeat_byte(17);
+    let target = Address::repeat_byte(18);
+    let other = Address::repeat_byte(19);
+    let list = |address, keys: &[u8]| AccessListItem {
+        address,
+        storage_keys: keys.iter().copied().map(B256::with_last_byte).collect(),
+    };
+
+    // Read slot zero twice and write three fresh slots. The writes keep
+    // execution above the byte floor for every list in this test.
+    let mut db = funded(sender);
+    deploy(
+        &mut db,
+        target,
+        bytes!("5f54505f545060016001556001600255600160035500"),
+    );
+    let sign = registered(&mut db, sender);
+    for price in [0, crate::evm::STATE_GAS_PER_BYTE] {
+        let charge = |items| {
+            let mut evm = build_evm(DEFAULT_CHAIN_ID, block(price), db.clone(), []);
+            let tx = sign(TxEip1559 {
+                chain_id: DEFAULT_CHAIN_ID,
+                to: TxKind::Call(target),
+                gas_limit: 700_000,
+                max_fee_per_gas: 20,
+                max_priority_fee_per_gas: 2,
+                access_list: AccessList(items),
+                ..Default::default()
+            });
+
+            // Isolate the hint price from differences in signature byte costs.
+            let witness = &tx.inner().as_aa_native().unwrap().signers[0].signature;
+            let bytes = witness
+                .iter()
+                .map(|&b| if b == 0 { 4 } else { 16 })
+                .sum::<u64>();
+            evm.validate_tx(&tx).unwrap();
+            let before = evm.read_account_info(&sender).unwrap().unwrap().balance;
+            let result = evm.transact(&tx).unwrap().commit();
+            assert!(result.is_success());
+            let gas = result.tx_gas_used();
+            let after = evm.read_account_info(&sender).unwrap().unwrap().balance;
+            assert_eq!(before - after, U256::from(gas * 9));
+            assert_eq!(result.ext.priority_fee, U256::from(gas * 2));
+            gas - bytes
+        };
+
+        // Only the first touch of each distinct slot can save gas.
+        let base = charge(vec![]);
+        assert_eq!(charge(vec![list(target, &[0])]), base - 100);
+        assert_eq!(charge(vec![list(target, &[1])]), base - 200);
+        assert_eq!(charge(vec![list(target, &[0, 1])]), base - 300);
+        assert_eq!(charge(vec![list(target, &[0, 0])]), base - 100 + 1_900);
+        assert_eq!(charge(vec![list(target, &[4])]), base + 1_900);
+        assert_eq!(charge(vec![list(target, &[])]), base + 2_400);
+        assert_eq!(charge(vec![list(other, &[0])]), base + 2_400 + 1_900);
+        assert_eq!(
+            charge(vec![list(other, &[]), list(target, &[0])]),
+            base + 2_400 - 100
+        );
+        assert_eq!(
+            charge(vec![list(target, &[0]), list(target, &[1])]),
+            base - 300 + 2_400
+        );
+    }
+}
+
+#[test]
+fn partial_hints_allow_cached_reads_and_nested_reverts() {
     // A stores the call value and logs before reading slot one. B reads
     // another account and reverts. C writes and logs before calling B.
     let sender = Address::repeat_byte(17);
@@ -98,7 +170,7 @@ fn required_access_lists_apply_before_cache_hits_and_reverts() {
     assert_eq!(result.logs.len(), 1);
     assert_eq!(result.state_gas_spent(), 64 * 5);
 
-    // Neither a cached slot nor a nested call can evade the signed list.
+    // Omitted slots are accessible even when the account is already cached.
     let mut balance = evm.read_account_info(&sender).unwrap().unwrap().balance;
     for (nonce, target, list) in [
         (1, a, vec![slot(a, 0)]),
@@ -119,15 +191,16 @@ fn required_access_lists_apply_before_cache_hits_and_reverts() {
         let partial = call(nonce, target, list);
         evm.validate_tx(&partial).unwrap();
         let result = evm.transact(&partial).unwrap().commit();
-        assert!(result.is_halt());
-        assert_eq!(result.tx_gas_used(), 120_000);
-        assert_eq!(result.execution_gas_spent(), 120_000);
-        assert_eq!(result.state_gas_spent(), 0);
-        assert_eq!(result.ext.priority_fee, U256::from(120_000 * 2));
-        assert!(result.logs.is_empty());
-        assert!(result.output.is_empty());
-        assert!(result.created_address.is_none());
-        balance -= U256::from(120_000 * 9);
+        assert_eq!(result.is_revert(), target == b);
+        assert_eq!(result.is_success(), target != b);
+        let charged = result.tx_gas_used();
+        assert!(charged < 120_000);
+        assert_eq!(result.ext.priority_fee, U256::from(charged * 2));
+        assert_eq!(result.logs.len(), usize::from(target != b));
+        balance -= U256::from(charged * 9);
+        if result.is_success() {
+            balance -= U256::from(nonce + 1);
+        }
         let payer = evm.read_account_info(&sender).unwrap().unwrap();
         assert_eq!(payer.balance, balance);
         assert_eq!(payer.nonce, nonce + 1);
@@ -138,20 +211,22 @@ fn required_access_lists_apply_before_cache_hits_and_reverts() {
             Err(HandlerError::InvalidNonce { .. })
         ));
     }
-    for (address, expected) in [(a, U256::ONE), (b, U256::ZERO), (c, U256::ZERO)] {
+
+    // A committed three writes. C retained its own write across B's revert.
+    for (address, balance, slot) in [(a, 6u64, 3u64), (b, 0, 0), (c, 5, 1)] {
         assert_eq!(
             evm.read_account_info(&address).unwrap().unwrap().balance,
-            expected
+            U256::from(balance)
         );
         assert_eq!(
             evm.state_mut()
                 .read_committed_storage(&address, &U256::ZERO)
                 .unwrap(),
-            expected
+            U256::from(slot)
         );
     }
 
-    // Declaring the dependency lets B reach its ordinary revert.
+    // Providing the missing address leaves B's revert intact.
     let listed = call(
         5,
         b,
@@ -169,11 +244,10 @@ fn required_access_lists_apply_before_cache_hits_and_reverts() {
             .commit()
             .is_success()
     );
-
 }
 
 #[test]
-fn declared_storage_missing_from_the_parent_is_a_database_error() {
+fn parent_read_errors_propagate_with_or_without_a_hint() {
     // The parent has its own read list and cannot supply the declared slot.
     let sender = Address::repeat_byte(17);
     let target = Address::repeat_byte(18);
@@ -188,11 +262,14 @@ fn declared_storage_missing_from_the_parent_is_a_database_error() {
         .entry(ACCOUNT_MANAGER_ADDRESS)
         .or_default()
         .storage
-        .update_reads([
-            aa::slot_account_meta(sender),
-            aa::slot_key_meta(sender, 1),
-            aa::slot_key_id(sender, 1),
-        ].into_iter());
+        .update_reads(
+            [
+                aa::slot_account_meta(sender),
+                aa::slot_key_meta(sender, 1),
+                aa::slot_key_id(sender, 1),
+            ]
+            .into_iter(),
+        );
     db.bal_context.set_bal(Arc::new(parent));
     let mut evm = build_evm(DEFAULT_CHAIN_ID, block(0), db, []);
     let tx = TxEip1559 {
@@ -222,24 +299,32 @@ fn declared_storage_missing_from_the_parent_is_a_database_error() {
     assert_eq!(evm.read_account_info(&sender).unwrap(), original);
     assert!(evm.state().bal().is_none());
 
-    // With the same parent, omitting the slot stops before the failing load.
+    // The parent still sees the same read if the caller omitted its hint.
     let omitted = signed(TxEip1559 {
         access_list: AccessList::default(),
         ..tx
     });
-    let result = evm.transact(&omitted).unwrap().commit();
-    assert!(result.is_halt());
-    assert_eq!(result.tx_gas_used(), 80_000);
-    assert_eq!(result.ext.priority_fee, U256::from(80_000 * 3));
+    let HandlerError::Database(error) = evm.transact(&omitted).unwrap_err() else {
+        panic!("missing parent slot must propagate")
+    };
+    assert_eq!(
+        error.downcast_ref(),
+        Some(&BalError::SlotNotFound {
+            address: target,
+            slot: U256::ZERO,
+        })
+    );
+    assert_eq!(evm.read_account_info(&sender).unwrap(), original);
 }
 
 #[test]
-fn paid_access_failure_consumes_opening_and_session_witnesses() {
+fn a_paid_halt_after_an_unlisted_read_consumes_opening_and_session_witnesses() {
     let owner = Wallet::native(&Secret::new([31; 32]), DEFAULT_CHAIN_ID);
     let sender = owner.address();
     let target = Address::repeat_byte(18);
     let mut db = funded(sender);
-    deploy(&mut db, target, bytes!("5f5400"));
+    // Read an unlisted slot, then halt on INVALID.
+    deploy(&mut db, target, bytes!("5f5450fe"));
     db.insert_account_info(
         &ACCOUNT_MANAGER_ADDRESS,
         AccountInfo::default().with_nonce(1),
@@ -275,7 +360,7 @@ fn paid_access_failure_consumes_opening_and_session_witnesses() {
     assert!(evm.transact(&signed(forged)).is_err());
     assert_eq!(evm.read_account_info(&sender).unwrap(), original);
 
-    // The authentic opening must publish the key even though SLOAD fails.
+    // The authentic opening must publish the key even though the call halts.
     let opening = signed(opening);
     let result = evm.transact(&opening).unwrap().commit();
     assert!(result.is_halt());

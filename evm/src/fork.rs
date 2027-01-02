@@ -86,8 +86,6 @@ pub struct Fork {
     pub fee_policy: FeePolicy,
     /// Gas per byte of new state. Zero keeps Osaka pricing.
     pub state_gas_per_byte: u16,
-    /// Require a signed list covering additional accounts and storage reads.
-    pub require_access_lists: bool,
     /// Host-defined transaction handlers and precompiles, identified by revision.
     pub extension: Option<commonware_evm_rules::Extension>,
 }
@@ -104,7 +102,6 @@ impl Default for Fork {
             base_fee: BaseFee::default(),
             fee_policy: FeePolicy::default(),
             state_gas_per_byte: 0,
-            require_access_lists: false,
             extension: Some(commonware_evm_rules::NATIVE_AA),
         }
     }
@@ -114,7 +111,7 @@ impl Fork {
     /// Digest selected by the admin and committed by the preceding block.
     /// Installing another revision does not change this digest.
     pub fn id(&self) -> B256 {
-        let mut bytes = Vec::from(&b"_COMMONWARE_EVM_FORK_V2"[..]);
+        let mut bytes = Vec::from(&b"_COMMONWARE_EVM_FORK_V3"[..]);
         bytes.extend_from_slice(&self.blocks_per_epoch.to_be_bytes());
         bytes.extend_from_slice(self.consensus_id.as_slice());
         bytes.extend_from_slice(&self.term_length.to_be_bytes());
@@ -124,10 +121,7 @@ impl Fork {
         bytes.extend_from_slice(&self.base_fee.initial().to_be_bytes());
         bytes.extend_from_slice(&self.state_gas_per_byte.to_be_bytes());
 
-        //   bit 1            bit 0
-        //   fixed base fee   required access list
-        let fixed = matches!(self.base_fee, BaseFee::Fixed(_));
-        bytes.push(u8::from(self.require_access_lists) | (u8::from(fixed) << 1));
+        bytes.push(u8::from(matches!(self.base_fee, BaseFee::Fixed(_))));
         match self.fee_policy {
             FeePolicy::Eip1559CoinbaseEndOfBlock => bytes.push(0),
             FeePolicy::Eip1559TreasuryEndOfBlock(address) => {
@@ -147,7 +141,6 @@ impl Fork {
         CwBlockEnv {
             epoch,
             state_gas_per_byte: self.state_gas_per_byte,
-            require_access_lists: self.require_access_lists,
             extension: self.extension,
             fee_policy: self.fee_policy,
         }
@@ -408,16 +401,7 @@ mod tests {
                 ..base
             },
             Fork {
-                base_fee: BaseFee::Fixed(DEFAULT_BASE_FEE),
-                require_access_lists: true,
-                ..base
-            },
-            Fork {
                 state_gas_per_byte: 1530,
-                ..base
-            },
-            Fork {
-                require_access_lists: true,
                 ..base
             },
             Fork {

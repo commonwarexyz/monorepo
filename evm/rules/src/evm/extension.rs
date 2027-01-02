@@ -1,6 +1,6 @@
 //! Validate host handlers at the evm2 registry boundary.
 
-use super::{BASE_GAS, DATA_FLOOR_PER_BYTE, access::MissingList};
+use super::{BASE_GAS, DATA_FLOOR_PER_BYTE};
 use crate::{
     CwEvmTypes, CwTxEnvelope,
     tx::{CustomEnvelope, custom_type},
@@ -24,10 +24,8 @@ impl ExtensionRegistry<'_> {
     ///
     /// The registry binds the envelope to this revision, chain and gas
     /// budget. The handler authenticates the sender, consumes the nonce and
-    /// pays for execution. Use [super::prepaid_handler] for standard evm2
-    /// preparation or [super::with_paid_list] after custom prepayment.
-    /// Both paths enforce the active access rule on the user call. Return
-    /// through [super::CwHooks] to settle fees and credit the block tip.
+    /// pays for execution. Use [super::CwHooks] to settle fees and
+    /// credit the block tip. Signed access lists provide preload hints.
     ///
     /// # Panics
     ///
@@ -60,9 +58,6 @@ impl<H> Checked<H> {
             CwTxEnvelope::Custom(custom) if active == Some(custom.extension_id) => custom,
             _ => return Err(HandlerError::UnsupportedTransactionType(envelope.ty())),
         };
-        if req.host.block().ext.require_access_lists && envelope.access_list().is_none() {
-            return Err(HandlerError::external(MissingList));
-        }
         let version = req.host.version();
         let gas = envelope.gas_limit();
         let floor = custom.gas_floor();

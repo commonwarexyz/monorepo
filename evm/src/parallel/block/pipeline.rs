@@ -188,6 +188,13 @@ impl Prepared {
         })
     }
 
+    /// Resolve supplemental reads with the first missing reads of a partial preview.
+    pub(crate) fn include_reads(&mut self, keys: &Preload, parent: &PreloadedDb) {
+        if self.execution.pending() {
+            keys.missing(parent, &mut self.misses);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn finish<P: Array, E: Context + Spawner, S: Strategy>(
         self,
@@ -248,7 +255,7 @@ impl Prepared {
         // The transaction trie covers exactly the final sequence.
         let original = !execution.reordered && txs.len() == prefix;
         let (settled, root) = strategy.join(
-            || settle(execution, block.gas_limit.to(), strategy),
+            || settle(execution, txs, block.gas_limit.to(), strategy),
             || {
                 if original {
                     self.root
@@ -455,7 +462,7 @@ where
     // Only an unchanged sequence can reuse the transaction trie.
     if let Some(execution) = execution {
         let original = !execution.reordered;
-        let result = settle(execution, block.gas_limit.to(), strategy).and_then(|settled| {
+        let result = settle(execution, &txs, block.gas_limit.to(), strategy).and_then(|settled| {
             finish_groups(
                 chain_id,
                 staking,
@@ -490,6 +497,7 @@ where
     let proposing = refill.is_some();
     let (output, staged) = execute_ordered(
         chain_id,
+        strategy,
         signatures,
         staking,
         fee_policy,

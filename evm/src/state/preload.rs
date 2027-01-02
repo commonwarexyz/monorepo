@@ -5,16 +5,18 @@
 //!   witness ----> slot ID ---------> public key or WOTS+C spending key
 //! ```
 
-use super::{EvmUnmerkleized, PreloadedDb, StagedState};
+use super::{EvmUnmerkleized, PreloadedDb, StagedState, StateMisses};
+use ahash::{AHashMap, AHashSet};
 use alloy_consensus::{Transaction as _, transaction::Recovered};
+use alloy_eips::eip2930::{AccessList, AccessListItem};
 use alloy_primitives::{Address, B256, TxKind, U256};
 use commonware_evm_rules::{
-    ACCOUNT_MANAGER_ADDRESS as MANAGER, AaAuthMode, BootstrapSpec, CwTxEnvelope, KeyType,
-    TxAaNative,
+    ACCOUNT_MANAGER_ADDRESS as MANAGER, AaAuthMode, BASE_SYSTEM_ACCOUNTS, BootstrapSpec,
+    CwTxEnvelope, KeyType,
     aa::{
-        KeySlotMeta, encode_key_blob, key_blob_id, slot_account_meta, slot_active_key_id,
-        slot_key_blob_registered, slot_key_escrow, slot_key_id, slot_key_meta, slot_key_selectors,
-        slot_key_target, slot_nonce_2d, wots,
+        KeySlotMeta, encode_key_blob, key_blob_id, slot_active_key_id, slot_key_blob_registered,
+        slot_key_escrow, slot_key_id, slot_key_meta, slot_key_selectors, slot_key_target,
+        slot_nonce_2d, tx::AaEnvelope, wots,
     },
 };
 use commonware_glue::stateful::ExecutionError;
@@ -22,6 +24,7 @@ use commonware_macros::boxed;
 use commonware_parallel::Strategy;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
+use evm2::evm::TxStateChanges;
 
 fn payment_slots(owner: Address, id: B256) -> [U256; 2] {
     [wots::slot_label(owner, id), wots::slot_head(owner, id)]
@@ -76,9 +79,7 @@ pub(crate) struct Preload {
 }
 
 impl Preload {
-    fn registered(&mut self, owner: Address, slot: u16, hint: Option<B256>) {
-        let id = slot_key_id(owner, slot);
-        let meta = slot_key_meta(owner, slot);
+    fn registered(&mut self, owner: Address, meta: U256, id: U256, hint: Option<B256>) {
         self.words([meta, id]);
         if let Some(hint) = hint {
             self.words(payment_slots(owner, hint));
@@ -91,23 +92,23 @@ impl Preload {
     }
 
     /// Admission needs only authorization. Access lists can name arbitrary contract state.
-    pub(crate) fn authorize(
-        &mut self,
-        owner: Address,
-        native: Option<&TxAaNative>,
-        hint: Option<B256>,
-    ) {
+    pub(crate) fn authorize(&mut self, recovered: &Recovered<CwTxEnvelope>, hint: Option<B256>) {
+        let owner = recovered.signer();
         self.accounts.push(owner);
-        if let Some(tx) = native.filter(|tx| tx.auth_mode == AaAuthMode::VoteKeys as u8) {
+        let Some(tx) = recovered.inner().as_custom::<AaEnvelope>() else {
+            self.custom(recovered, hint);
+            return;
+        };
+        if tx.auth_mode == AaAuthMode::VoteKeys as u8 {
             // The registry check needs exactly the canonical slots validated
             // by the decoder. There is no wallet or account-manager state.
             self.access_list(&tx.access_list);
             return;
         }
-        let Some(tx) = native else {
-            return;
-        };
-        self.words([slot_account_meta(owner)]);
+
+        // The decoder hashed these slots alongside the signing payload.
+        let (account, signers) = tx.authorization_slots();
+        self.words([account]);
 
         // Activation installs every slot, including owners outside the signing quorum.
         if !tx.bootstrap_spec.is_empty()
@@ -138,8 +139,8 @@ impl Preload {
         if tx.auth_mode == AaAuthMode::BootstrapPq as u8 {
             return;
         }
-        for witness in &tx.signers {
-            self.registered(owner, witness.key_slot, hint);
+        for (meta, id) in signers {
+            self.registered(owner, meta, id, hint);
         }
         if tx.nonce_key != 0 {
             let slot = tx.nonce_key;
@@ -152,18 +153,11 @@ impl Preload {
         }
     }
 
-    /// Only load the words the decoder needs to authenticate a custom call.
-    /// Native keys can name a second read through the live key directory.
-    pub(crate) fn custom(
-        &mut self,
-        recovered: &Recovered<CwTxEnvelope>,
-        hint: Option<B256>,
-    ) -> bool {
+    fn custom(&mut self, recovered: &Recovered<CwTxEnvelope>, hint: Option<B256>) {
         let tx = recovered.inner();
-        let Some(custom) = tx.custom().filter(|_| tx.as_aa_native().is_none()) else {
-            return false;
+        let Some(custom) = tx.custom() else {
+            return;
         };
-        self.accounts.push(recovered.signer());
         let mut read = |address, slot| {
             self.accounts.push(address);
             self.storage.push((address, slot));
@@ -175,14 +169,11 @@ impl Preload {
             }
         }
         custom.authorization(recovered.signer(), hint, &mut read);
-        true
     }
 
     /// Execution also reads the destination and declared contract dependencies.
     pub(crate) fn add(&mut self, tx: &Recovered<CwTxEnvelope>, hint: Option<B256>) {
-        if !self.custom(tx, hint) {
-            self.authorize(tx.signer(), tx.inner().as_aa_native(), hint);
-        }
+        self.authorize(tx, hint);
         if tx
             .inner()
             .as_aa_native()
@@ -190,15 +181,36 @@ impl Preload {
         {
             return;
         }
-        if let TxKind::Call(to) = tx.inner().kind() {
-            self.accounts.push(to);
-        }
+        self.call(tx);
+    }
+
+    fn call(&mut self, tx: &Recovered<CwTxEnvelope>) {
+        self.accounts.push(match tx.inner().kind() {
+            TxKind::Call(to) => to,
+            TxKind::Create => tx.signer().create(tx.inner().nonce()),
+        });
         if let Some(list) = tx.inner().access_list() {
             self.access_list(list);
         }
     }
 
-    fn access_list(&mut self, list: &alloy_eips::eip2930::AccessList) {
+    // Once the account manager is covered, a native wallet can only
+    // contribute its sender, destination and signed hints.
+    fn declarations(&mut self, tx: &Recovered<CwTxEnvelope>, manager_covered: bool) {
+        if manager_covered
+            && tx
+                .inner()
+                .as_aa_native()
+                .is_some_and(|tx| tx.auth_mode != AaAuthMode::VoteKeys as u8)
+        {
+            self.accounts.push(tx.signer());
+            self.call(tx);
+        } else {
+            self.add(tx, None);
+        }
+    }
+
+    pub(crate) fn access_list(&mut self, list: &AccessList) {
         for item in list.iter() {
             self.accounts.push(item.address);
             self.storage.extend(
@@ -207,6 +219,133 @@ impl Preload {
                     .map(|s| (item.address, U256::from_be_bytes(s.0))),
             );
         }
+    }
+
+    /// Resolve the implicit inputs of a completed call from its own starting
+    /// state. A local pool hint may be stale or absent on a validator.
+    pub(crate) fn unlisted(
+        tx: &Recovered<CwTxEnvelope>,
+        changes: TxStateChanges<'_>,
+        authorization_slots: usize,
+    ) -> AccessList {
+        // Authorization precedes the user call. Only a call that loaded
+        // more manager slots needs to identify the original payment keys.
+        let manager = changes.account_changes_for(&MANAGER);
+        let covered = authorization_slots != 0
+            && manager
+                .as_ref()
+                .is_some_and(|m| m.storage.slots.len() == authorization_slots);
+        let mut known = Self::default();
+        known.declarations(tx, covered);
+        known.accounts.extend(BASE_SYSTEM_ACCOUNTS);
+        if let Some(manager) = manager {
+            let slots = &manager.storage.slots;
+            for (owner, signer) in std::mem::take(&mut known.signers) {
+                if let Some(meta) = slots.get(&signer.meta)
+                    && KeySlotMeta::decode_word(meta.value.original)
+                        .is_some_and(|key| key.key_type == KeyType::WotsC)
+                    && let Some(id) = slots.get(&signer.id)
+                {
+                    known.words(payment_slots(owner, B256::from(id.value.original)));
+                }
+            }
+        }
+
+        // The transaction journal contains reads even on cache hits and
+        // reverts. A suspended or discarded attempt contributes nothing.
+        known.accounts.sort_unstable();
+        known.storage.sort_unstable();
+        let mut extra = AccessList::default();
+        for account in changes.account_changes() {
+            let address = account.address;
+            if covered && address == MANAGER {
+                continue;
+            }
+            let storage_keys: Vec<_> = account
+                .storage
+                .slots
+                .keys()
+                .filter(|&&slot| known.storage.binary_search(&(address, slot)).is_err())
+                .copied()
+                .map(B256::from)
+                .collect();
+            if !storage_keys.is_empty() || known.accounts.binary_search(&address).is_err() {
+                extra.0.push(AccessListItem {
+                    address,
+                    storage_keys,
+                });
+            }
+        }
+        extra
+    }
+
+    /// Any included envelope can supply a key for the whole block.
+    pub(crate) fn supplemental<'a>(
+        extra: AccessList,
+        included: impl Iterator<Item = &'a Recovered<CwTxEnvelope>>,
+    ) -> AccessList {
+        if extra.is_empty() {
+            return extra;
+        }
+
+        // Index only the outstanding reads. A later call may supply any of
+        // these keys, but a candidate left in the pool cannot cover a read.
+        let mut missing = AHashMap::<Address, AHashSet<B256>>::new();
+        for item in extra.0 {
+            missing
+                .entry(item.address)
+                .or_default()
+                .extend(item.storage_keys);
+        }
+
+        // Wallet authorization can only supply slots of the account manager.
+        // Reuse the scratch space for each included transaction.
+        let mut known = Self::default();
+        for tx in included {
+            known.declarations(tx, !missing.contains_key(&MANAGER));
+            for (address, slot) in known.storage.drain(..) {
+                if let Some(slots) = missing.get_mut(&address) {
+                    slots.remove(&B256::from(slot));
+                }
+            }
+            for address in known.accounts.drain(..).chain(BASE_SYSTEM_ACCOUNTS) {
+                if missing.get(&address).is_some_and(|slots| slots.is_empty()) {
+                    missing.remove(&address);
+                }
+            }
+            known.signers.clear();
+            if missing.is_empty() {
+                return AccessList::default();
+            }
+        }
+
+        // Hash table iteration must never influence the block commitment.
+        let mut list = AccessList(
+            missing
+                .into_iter()
+                .map(|(address, slots)| AccessListItem {
+                    address,
+                    storage_keys: slots.into_iter().collect(),
+                })
+                .collect(),
+        );
+        list.sort();
+        list
+    }
+
+    pub(crate) fn missing(&self, parent: &PreloadedDb, misses: &mut StateMisses) {
+        misses.accounts.extend(
+            self.accounts
+                .iter()
+                .copied()
+                .filter(|a| parent.loaded_account(a).is_none()),
+        );
+        misses.storage.extend(
+            self.storage
+                .iter()
+                .copied()
+                .filter(|(a, s)| parent.loaded_storage(a, s).is_none()),
+        );
     }
 
     pub(crate) fn dedup(&mut self, strategy: &impl Strategy) {
@@ -329,7 +468,7 @@ mod tests {
         // missing hint must expand that batch with the parent's slots.
         let resolve = |hint, db: &PreloadedDb| {
             let mut keys = Preload::default();
-            keys.registered(owner, 2, hint);
+            keys.registered(owner, slot_key_meta(owner, 2), id_slot, hint);
             let mut expected = vec![slot_key_meta(owner, 2), id_slot];
             if let Some(id) = hint {
                 expected.extend([wots::slot_label(owner, id), wots::slot_head(owner, id)]);

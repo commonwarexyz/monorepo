@@ -519,16 +519,7 @@ impl Execution {
                 keys.add(&txs[i].tx, txs[i].hint);
             }
         }
-        misses.accounts.extend(
-            keys.accounts
-                .into_iter()
-                .filter(|a| parent.loaded_account(a).is_none()),
-        );
-        misses.storage.extend(
-            keys.storage
-                .into_iter()
-                .filter(|(a, s)| parent.loaded_storage(a, s).is_none()),
-        );
+        keys.missing(parent, misses);
     }
 
     pub(super) const fn gas_used(&self) -> u64 {
@@ -1125,9 +1116,10 @@ mod tests {
             let count = if cut_short { 1 } else { 3 };
             assert_eq!(end, Some(count));
 
-            // An omitted call contributes no gas, nonce, receipt or write.
+            // An omitted call can load state. Its keys and effects stay out of the block.
             let serial = ordered(&expected[..count]);
-            let settled = settle(partial, DEFAULT_BLOCK_GAS_LIMIT, &Sequential).unwrap();
+            let settled =
+                settle(partial, &candidates, DEFAULT_BLOCK_GAS_LIMIT, &Sequential).unwrap();
             let mut result = finish_groups(
                 DEFAULT_CHAIN_ID,
                 &staking,
@@ -1142,6 +1134,7 @@ mod tests {
             .unwrap();
             result.diff.sort_keys(&Sequential);
             assert_eq!(result.included_raws, serial.included_raws);
+            assert_eq!(result.supplemental, serial.supplemental);
             assert_eq!(result.receipts, serial.receipts);
             assert_eq!(result.committed_nonces, serial.committed_nonces);
             assert_eq!(result.diff, serial.diff);

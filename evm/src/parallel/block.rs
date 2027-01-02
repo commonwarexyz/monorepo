@@ -4,10 +4,12 @@ mod independent;
 mod ordered;
 mod pipeline;
 use crate::{
-    state::{PreloadedDb, state_diff_from_accumulator},
+    BlockLimits,
+    state::{PreloadedDb, preload::Preload, state_diff_from_accumulator},
     types::StateDiff,
 };
 use alloy_consensus::{Transaction as _, transaction::Recovered};
+use alloy_eips::eip2930::AccessList;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use commonware_evm_rules::{
     CanonicalReceipt, CwBlockEnv, CwEvmTypes, CwTxEnvelope, EIP2935_HISTORY_ADDRESS, FeePolicy,
@@ -46,6 +48,8 @@ pub(crate) struct InputTx {
 pub struct BlockExecution {
     /// Included raw EIP-2718 transaction bytes.
     pub included_raws: Vec<Bytes>,
+    /// Canonical additional reads of the included calls, independent of cache state.
+    pub supplemental: AccessList,
     /// Pre-recovered senders parallel to `included_raws`.
     pub included_senders: Vec<Address>,
     /// Canonical receipts for included transactions.
@@ -117,7 +121,12 @@ where
             .commit_to(&mut accumulator);
     }
 
+    // Reserve the full signed gas limit and enough space for each selected call.
+    let limits = BlockLimits::new(gas_limit).map_err(|e| ExecutionError::Invalid(e.to_string()))?;
+    let mut remaining = limits.body();
     let mut included_raws = Vec::with_capacity(txs.len());
+    let mut included = Vec::with_capacity(txs.len());
+    let mut extra = AccessList::default();
     let mut included_senders = Vec::with_capacity(txs.len());
     let mut receipts = Vec::with_capacity(txs.len());
     let mut rejected_hashes = Vec::new();
@@ -149,7 +158,25 @@ where
         }
 
         let outcome = match evm.transact(&recovered) {
-            Ok(executed) => executed.commit_to(&mut accumulator),
+            Ok(executed) => {
+                let reads = Preload::unlisted(
+                    &recovered,
+                    executed.changes(),
+                    executed.result().ext.authorization_slots,
+                );
+                if drop_invalid {
+                    let Some(left) = BlockLimits::reserve(remaining, raw, &extra, &reads) else {
+                        if !included.is_empty() {
+                            break;
+                        }
+                        rejected_hashes.push(keccak256(raw));
+                        continue;
+                    };
+                    remaining = left;
+                }
+                extra.0.extend(reads.0);
+                executed.commit_to(&mut accumulator)
+            }
             Err(err) => {
                 if drop_invalid {
                     // A stale balance or nonce must not reserve the next block's budget.
@@ -186,6 +213,15 @@ where
         {
             committed_nonces.insert((*sender, 0), info.nonce);
         }
+        included.push(recovered);
+    }
+
+    // A validator checks the exact union, including declarations by later calls.
+    let supplemental = Preload::supplemental(extra, included.iter());
+    if !limits.fits(included_raws.iter(), &supplemental) {
+        return Err(ExecutionError::Invalid(
+            "block body exceeds byte budget".into(),
+        ));
     }
 
     // Run the staking hook before crediting the block tip.
@@ -224,6 +260,7 @@ where
     let diff = state_diff_from_accumulator(&accumulator, &extra_vec);
 
     Ok(BlockExecution {
+        supplemental,
         included_raws,
         included_senders,
         receipts,
@@ -247,6 +284,7 @@ fn explicit_nonce(tx: &CwTxEnvelope) -> Option<(u16, u64)> {
 }
 
 struct ParallelTxOutcome {
+    extra: AccessList,
     tx_type: u8,
     tx_gas_limit: u64,
     tx_gas: u64,
@@ -281,6 +319,11 @@ fn outcome(
 
     (
         ParallelTxOutcome {
+            extra: Preload::unlisted(
+                recovered,
+                detached.pending_state.changes(),
+                detached.result.ext.authorization_slots,
+            ),
             tx_type,
             tx_gas_limit,
             tx_gas: detached.result.tx_gas_used(),
@@ -409,6 +452,7 @@ where
             0..txs.len(),
         )
         .ok_or_else(|| ExecutionError::Invalid("conflicting or invalid candidate".into()))?;
+    let settled = settle(execution, &txs, gas_limit, strategy)?;
     let mut result = finish_groups(
         chain_id,
         staking,
@@ -418,7 +462,7 @@ where
         block_env,
         parent_eth_hash,
         &mut txs,
-        settle(execution, gas_limit, strategy)?,
+        settled,
     )?;
     result.diff.sort_keys(strategy);
     Ok(result)
@@ -427,6 +471,7 @@ where
 // Gas, logs and nonces are final for this transaction order. They can
 // guide the next selection while the parent header is still being built.
 struct Settled {
+    supplemental: AccessList,
     checks: verification::Verification,
     changes: independent::Changes,
     receipts: Vec<CanonicalReceipt>,
@@ -438,6 +483,7 @@ struct Settled {
 
 fn settle(
     execution: independent::Execution,
+    txs: &[InputTx],
     gas_limit: u64,
     strategy: &impl Strategy,
 ) -> Result<Settled, ExecutionError> {
@@ -448,12 +494,14 @@ fn settle(
     let (mut per_tx_results, changes, checks) = execution.finish();
     let mut extra_key_blobs = BTreeMap::new();
     let mut committed_nonces = Vec::with_capacity(per_tx_results.len());
+    let mut extra = AccessList::default();
     let mut cumulative_gas = 0u64;
     let mut total_priority_fee = U256::ZERO;
     for out in &mut per_tx_results {
         if out.tx_gas_limit > gas_limit - cumulative_gas {
             return Err(ExecutionError::Invalid("block gas limit exceeded".into()));
         }
+        extra.0.append(&mut out.extra.0);
         cumulative_gas += out.tx_gas;
         out.tx_gas = cumulative_gas;
         total_priority_fee = total_priority_fee.saturating_add(out.priority_fee);
@@ -465,13 +513,14 @@ fn settle(
         }
     }
 
-    // Retain the last nonce for each sender and nonce key.
+    // The final order fixes the supplemental list and each lane's last
+    // nonce. Both can be computed alongside the receipt blooms.
     //
     //   in order     A1  B2  A3
     //   reversed     A3  B2  A1
     //   stable sort  A3  A1  B2
     //   distinct     A3      B2
-    let (receipts, committed_nonces) = strategy.join(
+    let (receipts, (committed_nonces, supplemental)) = strategy.join(
         || {
             strategy.map_collect_vec(per_tx_results, |out| {
                 CanonicalReceipt::new(out.tx_type, out.status, out.tx_gas, out.logs)
@@ -481,11 +530,14 @@ fn settle(
             committed_nonces.reverse();
             strategy.sort_by(&mut committed_nonces, |a, b| a.0.cmp(&b.0));
             committed_nonces.dedup_by_key(|entry| entry.0);
-            committed_nonces
+            let supplemental =
+                Preload::supplemental(extra, txs.iter().map(|input| input.tx.as_ref()));
+            (committed_nonces, supplemental)
         },
     );
 
     Ok(Settled {
+        supplemental,
         checks,
         changes,
         receipts,
@@ -516,6 +568,7 @@ where
     let beneficiary = block_env.beneficiary;
     let ext = block_env.ext;
     let Settled {
+        supplemental,
         checks,
         receipts,
         changes,
@@ -524,6 +577,16 @@ where
         cumulative_gas,
         extra_key_blobs,
     } = settled;
+
+    // An oversized proposal must be packed again in order. The transaction
+    // bytes alone cannot predict how many extra keys execution will touch.
+    let limits = BlockLimits::new(block_env.gas_limit.to())
+        .map_err(|e| ExecutionError::Invalid(e.to_string()))?;
+    if !limits.fits(txs.iter().map(|input| &input.raw), &supplemental) {
+        return Err(ExecutionError::Invalid(
+            "block body exceeds byte budget".into(),
+        ));
+    }
 
     // A proposer must be able to drop a bad candidate. A follower with
     // a complete view can pass its checks on to the seal instead.
@@ -634,6 +697,7 @@ where
         },
     );
     Ok(BlockExecution {
+        supplemental,
         included_raws,
         included_senders,
         receipts,

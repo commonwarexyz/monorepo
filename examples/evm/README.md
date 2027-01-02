@@ -128,10 +128,10 @@ The generator writes disposable signing keys, a manifest and the public
 roots for epoch zero. The deployer runs each validator with `--hosts` and
 `--config`.
 
-The local node and the fleet generator accept `--require-access-lists`.
-This selects the [chain rule](../../evm/README.md#requiring-access-lists)
-at genesis. The same transactions work in both modes. Transfers sign an
-empty list and orders name the bid, ask, sequence and trader position.
+Transfers sign an empty EIP-2930 access list. Orders name the bid, ask,
+sequence and trader position. [Access lists are optional](../../evm/README.md#optional-access-lists).
+The proposer includes any additional keys in the block so validators can
+load them from their own state.
 
 ```bash
 umask 077
@@ -313,7 +313,7 @@ Use `--block-gas-limit` to adjust the block budget. When transactions
 use less gas than they reserve, the leader can add more batches to the
 same block. The `applied` event reports charged gas in `gas`, raw
 transaction bytes in `bytes` and the full consensus block size before
-erasure coding in `encoded`.
+erasure coding in `encoded`. The latter includes the supplemental list.
 
 The node and fleet generator both accept `--state-gas-per-byte`. The
 default is 1,530. Use zero for Osaka pricing. These examples keep the

@@ -3,6 +3,7 @@
 use super::{EvmError, VotingCommitment};
 use crate::types::shard::ShardHash;
 use alloy_consensus::Header;
+use alloy_eips::eip2930::AccessList;
 use alloy_primitives::{B256, Bytes};
 use alloy_rlp::{Decodable as _, Encodable as _};
 use bytes::BufMut;
@@ -63,8 +64,35 @@ impl BlockLimits {
         })
     }
 
+    /// Count the RLP list and its codec length prefix against the same
+    /// budget as the signed bytes.
+    fn supplemental_size(keys: &AccessList) -> usize {
+        let len = keys.length();
+        UInt(len as u32).encode_size() + len
+    }
+
+    /// Reserve bytes before an ordered proposer commits a call. Charging each
+    /// nonempty list separately covers the merged list even before deduplication.
+    pub(crate) fn reserve(
+        remaining: usize,
+        raw: &Bytes,
+        prior: &AccessList,
+        added: &AccessList,
+    ) -> Option<usize> {
+        let left = remaining.checked_sub(raw.len())?;
+        if !added.is_empty() {
+            return left.checked_sub(Self::supplemental_size(added));
+        }
+        // Even a block with no additional reads carries a framed empty list.
+        (!prior.is_empty() || left >= Self::supplemental_size(prior)).then_some(left)
+    }
+
     /// Check in-memory blocks that bypass the wire decoder.
-    pub(crate) fn fits(&self, txs: &[Bytes]) -> bool {
+    pub(crate) fn fits<'a>(
+        &self,
+        txs: impl ExactSizeIterator<Item = &'a Bytes>,
+        keys: &AccessList,
+    ) -> bool {
         if txs.len() > self.transactions {
             return false;
         }
@@ -75,7 +103,7 @@ impl BlockLimits {
             }
             remaining -= tx.len();
         }
-        true
+        Self::supplemental_size(keys) <= remaining && canonical(keys)
     }
 
     /// Gas available to user transactions.
@@ -88,10 +116,19 @@ impl BlockLimits {
         self.transactions
     }
 
-    /// Maximum aggregate bytes of signed transactions.
+    /// Maximum bytes of signed envelopes and the framed supplemental list.
     pub const fn body(&self) -> usize {
         self.body
     }
+}
+
+// Signed lists keep their original order and duplicates. The proposer has
+// exactly one encoding for the additional reads of a block.
+fn canonical(keys: &AccessList) -> bool {
+    keys.windows(2).all(|w| w[0].address < w[1].address)
+        && keys
+            .iter()
+            .all(|item| item.storage_keys.windows(2).all(|w| w[0] < w[1]))
 }
 
 impl Default for BlockLimits {
@@ -174,6 +211,9 @@ pub struct EvmBlock<P: Array, C: BlockFormat<P>> {
     pub header: Header,
     /// Raw EIP-2718 encoded transactions.
     pub transactions: Vec<Bytes>,
+    /// Additional accounts and storage keys for validators to load from the parent.
+    /// These hints never enter the EVM's transaction warm set.
+    pub supplemental: AccessList,
     /// Canonical root of `AccountsQmdb` after executing this block.
     pub accounts_root: keccak256::Digest,
     /// Canonical root of `StorageQmdb` after executing this block.
@@ -218,6 +258,8 @@ impl<P: Array, C: BlockFormat<P>> EvmBlock<P, C> {
             raw.as_ref().write(buf);
         }
 
+        UInt(self.supplemental.length() as u32).write(buf);
+        self.supplemental.encode(buf);
         self.accounts_root.write(buf);
         self.storage_root.write(buf);
         self.accounts_target.write(buf);
@@ -248,7 +290,7 @@ impl<P: Array, C: BlockFormat<P>> Digestible for EvmBlock<P, C> {
         let ids = Keccak256::hash_many(&self.transactions, strategy);
         let mut encoded = Vec::with_capacity(1024 + 33 * ids.len());
         self.write_body(&ids, &mut encoded);
-        Keccak256::hash(&[b"_COMMONWARE_EVM_BLOCK_TX_IDS_V2", &encoded])
+        Keccak256::hash(&[b"_COMMONWARE_EVM_BLOCK_TX_IDS_V3", &encoded])
     }
 }
 
@@ -284,7 +326,8 @@ impl<P: Array, C: BlockFormat<P>> EncodeSize for EvmBlock<P, C> {
         for raw in &self.transactions {
             size += raw.as_ref().encode_size();
         }
-        size += self.accounts_root.encode_size()
+        size += BlockLimits::supplemental_size(&self.supplemental)
+            + self.accounts_root.encode_size()
             + self.storage_root.encode_size()
             + self.accounts_target.encode_size()
             + self.storage_target.encode_size()
@@ -340,7 +383,25 @@ impl<P: Array, C: BlockFormat<P>> Read for EvmBlock<P, C> {
             transactions.push(Bytes::from(raw));
         }
 
-        // The state commitments follow the last signed envelope.
+        // Bound the entire RLP value before decoding any nested lists.
+        let before = buf.remaining();
+        let encoded = bytes::Bytes::read_cfg(buf, &RangeCfg::from(..=remaining))?;
+        if before - buf.remaining() > remaining {
+            return Err(CodecError::Invalid(
+                "EvmBlock",
+                "supplemental list exceeds body budget",
+            ));
+        }
+        let supplemental = alloy_rlp::decode_exact::<AccessList>(encoded)
+            .map_err(|_| CodecError::Invalid("EvmBlock", "invalid supplemental list"))?;
+        if !canonical(&supplemental) {
+            return Err(CodecError::Invalid(
+                "EvmBlock",
+                "unordered supplemental keys",
+            ));
+        }
+
+        // Read the authenticated state commitments.
         let accounts_root = keccak256::Digest::read(buf)?;
         let storage_root = keccak256::Digest::read(buf)?;
         let accounts_target = sync::Target::<mmr::Family, keccak256::Digest>::read(buf)?;
@@ -354,6 +415,7 @@ impl<P: Array, C: BlockFormat<P>> Read for EvmBlock<P, C> {
             voting_commitment,
             header,
             transactions,
+            supplemental,
             accounts_root,
             storage_root,
             accounts_target,
@@ -366,7 +428,8 @@ impl<P: Array, C: BlockFormat<P>> Read for EvmBlock<P, C> {
 impl<P: Array, C: BlockFormat<P>> BoundedBlock for EvmBlock<P, C> {
     fn max_encode_size(limits: &Self::Cfg) -> usize {
         // A host may use a name larger than the voting key. Size the context
-        // from its codec independently of the transaction payload budget.
+        // from its codec independently of the body. The supplemental list
+        // shares the body budget, including its own length prefix.
         Context::<C::Commitment, P>::MAX_ENCODE_SIZE
             + <[u8; 32]>::MAX_ENCODE_SIZE
             + Option::<VotingCommitment>::MAX_ENCODE_SIZE

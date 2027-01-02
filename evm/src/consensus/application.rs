@@ -29,6 +29,7 @@ use crate::{
 };
 use ahash::AHashMap;
 use alloy_consensus::{Transaction as _, transaction::Recovered};
+use alloy_eips::eip2930::AccessList;
 use alloy_primitives::{Address, B256, Bloom, Bytes, U256};
 use commonware_codec::{EncodeSize as _, Read};
 use commonware_consensus::{
@@ -269,9 +270,9 @@ struct Next {
 }
 
 // Only a local proposal draws additional transactions from the pool.
-enum Source {
+enum Source<'a> {
     Proposal(Box<Selection>),
-    Block(keccak256::Digest),
+    Block(keccak256::Digest, &'a AccessList),
 }
 
 struct Selection {
@@ -713,7 +714,7 @@ where
             || child.context.round.epoch().get() != parent.ext.epoch
             || header.number != parent.number.to::<u64>().checked_add(1)?
             || header.gas_limit != limits.gas()
-            || !limits.fits(&child.transactions)
+            || !limits.fits(child.transactions.iter(), &child.supplemental)
         {
             return None;
         }
@@ -890,7 +891,7 @@ where
         mut txs: Vec<InputTx>,
         mut image: Option<Image>,
         attempt: Option<Result<Prepared, Preload>>,
-        source: Source,
+        source: Source<'_>,
     ) -> BoxFuture<'static, Result<Execution<E, S>, ExecutionError>> {
         let pool = Arc::clone(&self.mempool);
         let incoming = Arc::clone(&self.incoming);
@@ -899,6 +900,13 @@ where
         let mut block_hashes = self.recent_hashes_map();
         block_hashes.insert(height - 1, parent);
         let mut keys = self.system_reads(height, block.beneficiary, block.ext.fee_policy);
+        let (received, mut selection) = match source {
+            Source::Block(digest, supplemental) => {
+                keys.access_list(supplemental);
+                (Some(digest), None)
+            }
+            Source::Proposal(selection) => (None, Some(selection)),
+        };
         let genesis = Arc::clone(&self.genesis);
         let chain = self.config.chain_id;
         let fees = block.ext.fee_policy;
@@ -912,10 +920,6 @@ where
                 // Advance a private cursor. A replay has neither a pool
                 // selection nor a deadline and must consume the entire body.
                 let mut rejected = Vec::new();
-                let (received, mut selection) = match source {
-                    Source::Block(digest) => (Some(digest), None),
-                    Source::Proposal(selection) => (None, Some(selection)),
-                };
                 let deadline = selection.as_ref().map(|s| s.deadline);
                 let expired = || deadline.is_some_and(|deadline| ctx.current() >= deadline);
                 let mut next = selection.as_mut().map(|selection| {
@@ -976,7 +980,10 @@ where
                     });
                     match trial {
                         Err(observed) => keys.extend(vec![observed]),
-                        Ok(trial) => {
+                        Ok(mut trial) => {
+                            if received.is_some() {
+                                trial.include_reads(&keys, &view.db);
+                            }
                             let finished = trial
                                 .finish::<_, E, S>(
                                     refill.as_deref_mut(),
@@ -1186,6 +1193,7 @@ where
             }),
             header,
             transactions: Vec::new(),
+            supplemental: AccessList::default(),
             accounts_root: acc_target.root,
             storage_root: stor_target.root,
             accounts_target: acc_target,
@@ -1342,7 +1350,7 @@ where
         let included_senders = output.included_senders;
         let gas_used = output.gas_used;
         let committed_nonces = output.committed_nonces;
-        assert!(limits.fits(&output.included_raws));
+        assert!(limits.fits(output.included_raws.iter(), &output.supplemental));
         let transactions = output.included_raws;
 
         // The child can prepare a prefix while this block commits.
@@ -1434,6 +1442,7 @@ where
             voting_commitment,
             header,
             transactions,
+            supplemental: output.supplemental,
             accounts_root,
             storage_root,
             accounts_target,
@@ -1538,7 +1547,7 @@ where
         }
         let limits = BlockLimits::new(fork.block_gas_limit)
             .map_err(|err| ExecutionError::Invalid(err.to_string()))?;
-        if !limits.fits(&block.transactions) {
+        if !limits.fits(block.transactions.iter(), &block.supplemental) {
             return Err(ExecutionError::Invalid(
                 "block exceeds gas-derived wire limits".into(),
             ));
@@ -1599,13 +1608,21 @@ where
                     inputs,
                     image,
                     attempt,
-                    Source::Block(block_digest),
+                    Source::Block(block_digest, &block.supplemental),
                 )
             })
             .await;
         let Ok(done) = pending.get() else {
             return Err(pending.take().err().expect("execution failed"));
         };
+
+        // Compare the transaction journals even on a warm or resumed replay.
+        // A cache hit cannot excuse an omitted key.
+        if done.output.supplemental != block.supplemental {
+            return Err(ExecutionError::Invalid(
+                "supplemental access list mismatch".into(),
+            ));
+        }
 
         // Reuse execution across a canceled seal without reusing the
         // canceled caller's journal positions or relying on its roots.
@@ -1928,6 +1945,7 @@ where
 mod tests {
     use super::*;
     use crate::{BaseFee, BuiltEvmNode, Ed25519Preset, EvmNode, Forks, SchemeBuilder};
+    use alloy_eips::eip2930::AccessListItem;
     use commonware_codec::{Decode as _, Encode as _};
     use commonware_consensus::{BoundedBlock as _, simplex::marshal::ancestry};
     use commonware_cryptography::{Secret, Signer as _, ed25519};
@@ -2321,6 +2339,14 @@ mod tests {
                 child.block.inner().transactions,
                 [hot.clone(), cold.clone(), next.clone()]
             );
+            // Both reads survive the revert. Only the order of the payments
+            // differs between the two proposals.
+            let expected = AccessList(vec![AccessListItem {
+                address: target,
+                storage_keys: vec![B256::ZERO, B256::with_last_byte(1)],
+            }]);
+            assert_eq!(warm.block.inner().supplemental, expected);
+            assert_eq!(child.block.inner().supplemental, expected);
             let outcome = app.finalized_height.executed.lock()[&child.block.digest()]
                 .outcome
                 .clone();
@@ -2360,9 +2386,31 @@ mod tests {
             assert_eq!(replay.1.target(), child.merkleized.1.target());
             assert_eq!(replay.2.target(), child.merkleized.2.target());
 
+            // A validator with both slots in its image still rejects an omission.
+            let mut omitted = child.block.inner().clone();
+            omitted.supplemental.0[0].storage_keys.pop();
+            let omitted = Digested::compute(omitted, &Sequential).await;
+            let mut cached = Image::default();
+            cached.db = image.db.clone_isolated();
+            follower.set_parent(digest, futures::future::ready(Ready {
+                image: Some(cached),
+                preview: None,
+            }).boxed());
+            let result = Box::pin(follower.process(
+                (context.child("warm"), turn(2, digest)),
+                ancestry::from_iter([omitted, parent.block.clone()]),
+                Databases::fork_batches(&parent.merkleized),
+                Finality::Candidate,
+            )).await;
+            assert!(matches!(
+                result,
+                Err(ExecutionError::Invalid(ref reason)) if reason == "supplemental access list mismatch"
+            ));
+
             // An expired selection can seal the ready payment without retiring A.
             let short = propose(true, true).await;
             assert_eq!(short.block.inner().transactions, [hot]);
+            assert!(short.block.inner().supplemental.is_empty());
             let outcome = app.finalized_height.executed.lock()[&short.block.digest()]
                 .outcome
                 .clone();

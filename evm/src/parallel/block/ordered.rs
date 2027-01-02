@@ -9,9 +9,12 @@
 //! ```
 
 use super::{BlockExecution, InputTx, Refill};
-use crate::state::{PreloadedDb, StagedState, StateMisses, state_diff_from_accumulator};
+use crate::{
+    BlockLimits,
+    state::{PreloadedDb, StagedState, StateMisses, preload::Preload, state_diff_from_accumulator},
+};
 use alloy_consensus::Transaction as _;
-use alloy_eips::eip2718::Typed2718 as _;
+use alloy_eips::{eip2718::Typed2718 as _, eip2930::AccessList};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use commonware_evm_rules::{
     CanonicalReceipt, CwEvmExt, CwEvmTypes, EIP2935_HISTORY_ADDRESS, FeePolicy, StakingPolicy,
@@ -206,6 +209,7 @@ fn failure(error: AsyncError<HandlerError>) -> ExecutionError {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_ordered<E, S, P, Staking>(
     chain_id: u64,
+    strategy: &S,
     signatures: &S,
     staking: &Staking,
     fee_policy: FeePolicy,
@@ -230,8 +234,13 @@ where
     let mut nonces = BTreeMap::new();
     let mut tips = U256::ZERO;
     let mut gas = 0;
-    let mut receipts = Vec::with_capacity(txs.len());
+    let mut receipt_inputs = Vec::with_capacity(txs.len());
     let mut included_raws = Vec::with_capacity(txs.len());
+    let mut included = Vec::with_capacity(txs.len());
+    let mut extra = AccessList::default();
+    let mut remaining = BlockLimits::new(block.gas_limit.to())
+        .map_err(|e| ExecutionError::Invalid(e.to_string()))?
+        .body();
     let mut included_senders = Vec::with_capacity(txs.len());
     let mut rejected_hashes = Vec::new();
 
@@ -251,7 +260,7 @@ where
     // advances the overlay and is fatal to a received block.
     let mut batch = Batch::new(signatures);
     let proposing = refill.is_some();
-    loop {
+    'packing: loop {
         for input in txs {
             let tx = input.tx.inner();
             if tx.gas_limit() > block.gas_limit.to::<u64>() - gas {
@@ -264,6 +273,17 @@ where
             let result = batch
                 .ordered(&mut vm, proposing, input.verified, async |vm| {
                     vm.0.transact_async_send(&input.tx).await.map(|out| {
+                        // Dropping the uncommitted call leaves the prefix intact.
+                        let reads = Preload::unlisted(
+                            &input.tx,
+                            out.changes(),
+                            out.result().ext.authorization_slots,
+                        );
+                        if proposing {
+                            remaining =
+                                BlockLimits::reserve(remaining, &input.raw, &extra, &reads)?;
+                        }
+                        extra.0.extend(reads.0);
                         let (lane, nonce) = match super::explicit_nonce(tx) {
                             Some((key, nonce)) => (key, Some(nonce)),
                             None => (
@@ -273,13 +293,19 @@ where
                                     .and_then(|c| c.current.map(|a| a.nonce)),
                             ),
                         };
-                        (lane, nonce, out.commit_to(&mut changes))
+                        Some((lane, nonce, out.commit_to(&mut changes)))
                     })
                 })
                 .await;
             vm.check::<E, S>()?;
             let (lane, nonce, result) = match result.map_err(failure) {
-                Ok(out) => out,
+                Ok(Some(out)) => out,
+                Ok(None) if !included_raws.is_empty() => break 'packing,
+                Ok(None) => {
+                    // Even an otherwise empty block cannot carry this call.
+                    rejected_hashes.push(keccak256(&input.raw));
+                    continue;
+                }
                 Err(ExecutionError::Invalid(_)) if proposing => {
                     rejected_hashes.push(keccak256(&input.raw));
                     continue;
@@ -291,13 +317,9 @@ where
             }
             tips += result.ext.priority_fee;
             gas += result.tx_gas_used();
-            receipts.push(CanonicalReceipt::new(
-                tx.ty(),
-                result.is_success(),
-                gas,
-                result.logs,
-            ));
+            receipt_inputs.push((tx.ty(), result.is_success(), gas, result.logs));
             blobs.extend(result.ext.new_key_blobs);
+            included.push(input.tx);
             included_raws.push(input.raw);
             included_senders.push(sender);
         }
@@ -355,10 +377,24 @@ where
         .await
         .map_err(|_| ExecutionError::Invalid("invalid account signature".into()))?;
 
-    // Publish only writes that survived frame rollback.
-    let diff = state_diff_from_accumulator(&changes, &blobs.into_iter().collect::<Vec<_>>());
+    // Cumulative gas is fixed in transaction order. Build each receipt's log
+    // bloom while collecting the writes that survived frame rollback.
+    let (receipts, (diff, supplemental)) = strategy.join(
+        || {
+            strategy.map_collect_vec(receipt_inputs, |(ty, status, gas, logs)| {
+                CanonicalReceipt::new(ty, status, gas, logs)
+            })
+        },
+        || {
+            let diff =
+                state_diff_from_accumulator(&changes, &blobs.into_iter().collect::<Vec<_>>());
+            let supplemental = Preload::supplemental(extra, included.iter().map(AsRef::as_ref));
+            (diff, supplemental)
+        },
+    );
     Ok((
         BlockExecution {
+            supplemental,
             included_raws,
             included_senders,
             receipts,

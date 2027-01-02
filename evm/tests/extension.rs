@@ -14,7 +14,7 @@ use alloy_eips::{
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, address, bytes, keccak256};
 use alloy_rlp::{Decodable as _, Encodable as _};
 use chain::{Databases, build_next, configured_proposer};
-use commonware_codec::{Copying, DecodeExt as _, FixedSize as _};
+use commonware_codec::{Copying, DecodeExt as _, EncodeSize as _, FixedSize as _};
 use commonware_consensus::simplex::marshal::ancestry;
 use commonware_cryptography::{Digested, Secret, Signer as _, Verifier as _};
 use commonware_cryptography_fn_dsa::{self as falcon, FnDsa512};
@@ -22,6 +22,7 @@ use commonware_evm::{
     BaseFee, EvmConfig, Fork, Forks, GenesisAccount, Mempool, MempoolConfig, MempoolError,
     NodeHandle,
     node::StateReader,
+    parallel::execute_sequential,
     state::PreloadedDb,
     types::state::{account_key, storage_db_key, storage_value_u256},
 };
@@ -34,11 +35,11 @@ use commonware_evm_rules::{
         wots::wallet::Wallet,
     },
     build_evm,
-    evm::{DATA_FLOOR_PER_BYTE, MAX_TX_BYTES, prepaid_handler},
+    evm::{DATA_FLOOR_PER_BYTE, MAX_TX_BYTES},
     signing_key,
     tx::TX_AA_NATIVE_TYPE,
 };
-use commonware_glue::stateful::{Application as _, Finality, db::DatabaseSet as _};
+use commonware_glue::stateful::{Application as _, ExecutionError, Finality, db::DatabaseSet as _};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use commonware_utils::sync::Mutex;
@@ -49,7 +50,13 @@ use evm2::{
     precompiles::{Precompile, PrecompileId, Precompiles},
     registry::{self, HandlerError},
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 const TYPE: u8 = 0x70;
 const DOMAIN: &[u8] = b"_COMMONWARE_EVM_TEST_FALCON_TX";
@@ -60,6 +67,7 @@ const READ: Address = address!("0202020202020202020202020202020202020202");
 const BALANCE: u64 = 10_000_000;
 const BASE_FEE: u64 = 7;
 const TIP: u64 = 2;
+static SCANS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug)]
 struct TestTx(TxEip1559, Witness);
@@ -196,7 +204,7 @@ fn configure(registry: &mut ExtensionRegistry<'_>, precompiles: &mut Precompiles
     registry.register(
         TYPE,
         extract,
-        prepaid_handler(
+        registry::handler(
             |req| {
                 // Even a cached signature must match the live owner.
                 let tx = req.envelope.as_custom::<TestTx>().unwrap();
@@ -206,8 +214,8 @@ fn configure(registry: &mut ExtensionRegistry<'_>, precompiles: &mut Precompiles
                 if active != U256::from_be_bytes(keccak256(witness.public.as_ref()).0) {
                     return Err(HandlerError::external(CryptoError::VerificationFailed));
                 }
-                if let Ok(next) = <[u8; 32]>::try_from(tx.input().as_ref()) {
-                    owner.set(U256::from_be_bytes(next));
+                if let Some(next) = tx.input().first_chunk::<32>() {
+                    owner.set(U256::from_be_bytes(*next));
                 }
                 req.host
                     .ext_mut()
@@ -221,9 +229,23 @@ fn configure(registry: &mut ExtensionRegistry<'_>, precompiles: &mut Precompiles
     precompiles.as_map_mut().insert(Precompile::new(
         TARGET,
         PrecompileId::custom("commonware_test_extension"),
-        |host, _, gas| {
+        |host, message, gas| {
             gas.spend(1)?;
             host.state_mut().storage_slot(&READ, U256::ONE)?;
+
+            // One signed byte asks the contract to scan a range of unlisted slots.
+            if let &[count] = host.message_input(message) {
+                SCANS.fetch_add(1, Ordering::Relaxed);
+                for slot in 3..3 + u16::from(count) {
+                    gas.spend(1)?;
+                    host.state_mut().storage_slot(&READ, U256::from(slot))?;
+                }
+            }
+
+            // The first handoff requests a paid halt after the storage read.
+            if host.message_input(message).get(32) == Some(&0xff) {
+                gas.spend(u64::MAX)?;
+            }
             Ok(PrecompileOutput::new(bytes!("da")))
         },
     ));
@@ -273,11 +295,10 @@ fn decoded(wire: &[u8]) -> Recovered<CwTxEnvelope> {
     Recovered::new_unchecked(tx, sender)
 }
 
-fn block(extension: Option<Extension>, require_access_lists: bool) -> BlockEnv<CwEvmTypes> {
+fn block(extension: Option<Extension>) -> BlockEnv<CwEvmTypes> {
     BlockEnv::<CwEvmTypes> {
         ext: CwBlockEnv {
             extension,
-            require_access_lists,
             ..Default::default()
         },
         basefee: U256::from(BASE_FEE),
@@ -336,7 +357,7 @@ fn custom_wire_requires_exact_type_chain_and_framing() {
 }
 
 #[test]
-fn installed_handler_pays_wire_floor_and_obeys_access_list() {
+fn installed_handler_pays_the_wire_floor_with_optional_hints() {
     let execution_slot = B256::with_last_byte(1);
     let preparation_slot = B256::with_last_byte(2);
     let slots = vec![execution_slot, preparation_slot];
@@ -349,7 +370,7 @@ fn installed_handler_pays_wire_floor_and_obeys_access_list() {
     assert!(paid.inner().as_custom::<TxEip1559>().is_none());
 
     // Dispatch is unavailable until this revision is active.
-    let mut inactive = build_evm(DEFAULT_CHAIN_ID, block(None, true), database(), []);
+    let mut inactive = build_evm(DEFAULT_CHAIN_ID, block(None), database(), []);
     assert_eq!(
         inactive.validate_tx(&paid),
         Err(HandlerError::UnsupportedTransactionType(TYPE))
@@ -362,19 +383,14 @@ fn installed_handler_pays_wire_floor_and_obeys_access_list() {
         id: B256::repeat_byte(2),
         ..EXTENSION
     };
-    let mut changed = build_evm(DEFAULT_CHAIN_ID, block(Some(other), true), database(), []);
+    let mut changed = build_evm(DEFAULT_CHAIN_ID, block(Some(other)), database(), []);
     assert_eq!(
         changed.validate_tx(&paid),
         Err(HandlerError::UnsupportedTransactionType(TYPE))
     );
 
     // Insufficient gas fails before preparation.
-    let mut active = build_evm(
-        DEFAULT_CHAIN_ID,
-        block(Some(EXTENSION), true),
-        database(),
-        [],
-    );
+    let mut active = build_evm(DEFAULT_CHAIN_ID, block(Some(EXTENSION)), database(), []);
     let underpriced = decoded(&raw(30_000, slots));
     assert!(matches!(
         active.validate_tx(&underpriced),
@@ -385,20 +401,15 @@ fn installed_handler_pays_wire_floor_and_obeys_access_list() {
         Err(HandlerError::GasLimitBelowFloor { .. })
     ));
 
-    // Authorization reads its own state. A missing execution slot only
-    // becomes a charged failure after the sender has authorized the call.
-    let implicit = decoded(&raw(GAS, vec![execution_slot]));
-    active.validate_tx(&implicit).unwrap();
-    assert!(active.transact(&implicit).unwrap().result().is_success());
-    let missing = decoded(&raw(GAS, vec![preparation_slot]));
-    active.validate_tx(&missing).unwrap();
-    {
-        let failure = active.transact(&missing).unwrap();
-        assert!(failure.result().is_halt());
-        assert_eq!(failure.result().tx_gas_used(), GAS);
-        assert_eq!(failure.result().ext.priority_fee, U256::from(GAS * TIP));
+    // Either the authorization word or the execution word can be omitted.
+    for slot in [execution_slot, preparation_slot] {
+        let partial = decoded(&raw(GAS, vec![slot]));
+        active.validate_tx(&partial).unwrap();
+        let execution = active.transact(&partial).unwrap();
+        assert!(execution.result().is_success());
+        assert_eq!(execution.result().output, bytes!("da"));
+        assert!(execution.result().tx_gas_used() < GAS);
     }
-    assert!(active.state().bal().is_none());
 
     // The receipt, fee debit, tip and output all come from the installed handler.
     active.validate_tx(&paid).unwrap();
@@ -431,12 +442,7 @@ fn handler_that_skips_wire_floor_cannot_commit() {
         },
         ..EXTENSION
     };
-    let mut evm = build_evm(
-        DEFAULT_CHAIN_ID,
-        block(Some(extension), false),
-        database(),
-        [],
-    );
+    let mut evm = build_evm(DEFAULT_CHAIN_ID, block(Some(extension)), database(), []);
     let tx = decoded(&raw(GAS, vec![]));
     assert!(matches!(evm.transact(&tx), Err(HandlerError::Fatal(_))));
     let sender = evm
@@ -475,7 +481,7 @@ fn native_accounts_are_selected_by_the_host_revision() {
         &ACCOUNT_MANAGER_ADDRESS,
         AccountInfo::default().with_nonce(1),
     );
-    let env = block(Some(combined), true);
+    let env = block(Some(combined));
     let mut vm = build_evm(DEFAULT_CHAIN_ID, env, db, []);
 
     // Both handlers reach the same custom precompile and pay for the call.
@@ -528,7 +534,7 @@ fn native_accounts_are_selected_by_the_host_revision() {
 
     // The same bytes cannot use the cached envelope under another revision.
     for selected in [None, Some(EXTENSION), Some(NATIVE_AA)] {
-        let env = block(selected, true);
+        let env = block(selected);
         let mut other = build_evm(DEFAULT_CHAIN_ID, env, database(), []);
         assert_eq!(
             other.precompiles().contains(&ACCOUNT_MANAGER_ADDRESS),
@@ -545,7 +551,6 @@ fn rules() -> Fork {
     Fork {
         base_fee: BaseFee::Eip1559 { minimum: BASE_FEE },
         extension: Some(EXTENSION),
-        require_access_lists: true,
         ..Fork::default()
     }
 }
@@ -604,15 +609,10 @@ fn custom_witnesses_gate_admission_and_recheck_the_live_owner() {
 
         // The same speculative execution can finish its call before the batch
         // verifier vetoes the block. No detached effects reach the database.
-        let mut vm = build_evm(
-            DEFAULT_CHAIN_ID,
-            block(Some(EXTENSION), true),
-            database(),
-            [],
-        );
+        let mut vm = build_evm(DEFAULT_CHAIN_ID, block(Some(EXTENSION)), database(), []);
         let mut batch = Batch::new(&Sequential);
         let detached = batch.transact(&mut vm, &decoded(&forged), &[]).unwrap();
-        assert!(detached.result.is_halt());
+        assert!(detached.result.is_success());
         assert!(batch.finish().await.is_err());
 
         // A new registry value invalidates the old owner's authorization
@@ -626,7 +626,7 @@ fn custom_witnesses_gate_admission_and_recheck_the_live_owner() {
         assert_eq!(verified.len(), 1);
         let mut changed = database();
         changed.insert_account_storage(&READ, &U256::from(2), &U256::from(11));
-        let mut vm = build_evm(DEFAULT_CHAIN_ID, block(Some(EXTENSION), true), changed, []);
+        let mut vm = build_evm(DEFAULT_CHAIN_ID, block(Some(EXTENSION)), changed, []);
         let mut batch = Batch::new(&Sequential);
         assert!(batch.transact(&mut vm, &tx, &verified).is_err());
         assert_eq!(vm.read_account_info(&SENDER).unwrap().unwrap().nonce, 0);
@@ -639,19 +639,11 @@ fn handoff(
     to: &falcon::PrivateKey<FnDsa512>,
     nonce: u64,
 ) -> Bytes {
-    let list = if nonce == 0 {
-        vec![]
-    } else {
-        vec![B256::with_last_byte(1)]
-    };
-    let hash = keccak256(to.public_key().as_ref());
-    Bytes::from(sign(
-        from,
-        nonce,
-        GAS,
-        list,
-        Bytes::copy_from_slice(hash.as_slice()),
-    ))
+    let mut input = keccak256(to.public_key().as_ref()).to_vec();
+    if nonce == 0 {
+        input.push(0xff);
+    }
+    Bytes::from(sign(from, nonce, GAS, vec![], input.into()))
 }
 
 #[test]
@@ -724,7 +716,7 @@ fn ordinary_calls_use_the_owner_from_the_nonce_prefix() {
 #[test]
 fn pending_falcon_handoffs_require_an_unbroken_funded_prefix() {
     deterministic::Runner::default().start(|_| async move {
-        // The first call omits a storage read. The authenticated key change
+        // The first call exhausts its gas. The authenticated key change
         // still takes effect before the call, just like the account nonce.
         //
         //   nonce    signer    successor     call
@@ -798,12 +790,7 @@ fn pending_falcon_handoffs_require_an_unbroken_funded_prefix() {
         assert_eq!(limited.pending_nonce(SENDER, 0), Some(2));
 
         // Actual execution on the parent reproduces every predicted owner.
-        let mut vm = build_evm(
-            DEFAULT_CHAIN_ID,
-            block(Some(EXTENSION), true),
-            database(),
-            [],
-        );
+        let mut vm = build_evm(DEFAULT_CHAIN_ID, block(Some(EXTENSION)), database(), []);
         for (nonce, wire) in chain.iter().enumerate() {
             let result = vm.transact(&decoded(wire)).unwrap().commit();
             assert_eq!(result.is_success(), nonce != 0);
@@ -849,7 +836,7 @@ fn validators_replay_a_custom_handoff_from_a_pending_parent() {
         )
         .await;
 
-        // The first authorization survives a denied call. B signs against
+        // The first authorization survives a paid halt. B signs against
         // that change before the block that contains it has even been built.
         let [a, b, c] = [99, 100, 101].map(falcon::PrivateKey::<FnDsa512>::from_seed);
         let signed = [handoff(&a, &b, 0), handoff(&b, &c, 1)];
@@ -892,6 +879,104 @@ fn validators_replay_a_custom_handoff_from_a_pending_parent() {
             storage_value_u256(&hash),
             U256::from_be_bytes(keccak256(c.public_key().as_ref()).0)
         );
+    });
+}
+
+#[test]
+fn supplemental_reads_limit_packing_and_preload_the_next_block() {
+    deterministic::Runner::default().start(|context| async move {
+        // Both gas reservations fit. The scan needs enough additional bytes
+        // that it can fit only in the following block.
+        let rules = Fork { block_gas_limit: 2 * GAS, base_fee: BaseFee::Fixed(BASE_FEE), ..rules() };
+        let config = EvmConfig {
+            forks: Forks::new(rules).unwrap(),
+            genesis_alloc: allocation(BALANCE, active_key()),
+            state_cache_bytes: 0,
+            ..Default::default()
+        };
+        let built = configured_proposer(&context, config.clone()).await;
+        let mut app = built.application;
+        let genesis = Digested::compute(app.genesis().await, &Sequential).await;
+        let db = Databases::init(context.child("db"), built.db_config, None).await;
+        let parent = build_next(
+            &context,
+            &app,
+            &genesis,
+            Databases::new_batches(&db.readers()).await.unwrap(),
+        ).await;
+        let send = |nonce, input| Bytes::from(sign(
+            &key(), nonce, GAS, vec![B256::with_last_byte(1)], input,
+        ));
+        let first = send(0, Bytes::new());
+        let scan = send(1, bytes!("50"));
+        let state = snapshot(BALANCE, active_key());
+
+        // The standalone executor can build a prefix, but a validator
+        // replaying both calls must reject the oversized result.
+        let candidates = [(first.clone(), SENDER), (scan.clone(), SENDER)];
+        let execute = |proposing| execute_sequential(
+            DEFAULT_CHAIN_ID, app.staking(), rules.fee_policy, &state, 1, B256::ZERO,
+            1, rules.block_gas_limit, BASE_FEE, Address::ZERO, rules.environment(0),
+            &candidates, proposing, |wire, _| Ok(decoded(wire)),
+        );
+        let packed = execute(true).unwrap();
+        assert_eq!(packed.included_raws.len(), 1);
+        assert_eq!(packed.included_raws[0], first);
+        assert!(packed.supplemental.is_empty());
+        assert!(packed.rejected_hashes.is_empty());
+        assert!(matches!(execute(false), Err(ExecutionError::Invalid(ref reason)) if reason == "block body exceeds byte budget"));
+
+        // Build the same proposal from actual mempool bids.
+        for raw in [&first, &scan] {
+            built.mempool.submit_raw_tx_with_db_at(raw.clone(), &state, &genesis.inner().header, genesis.inner().next_fork).unwrap();
+        }
+
+        // No scan effect or hint leaks from the overflowing candidate.
+        let prefix = build_next(
+            &context, &app, &parent.block, Databases::fork_batches(&parent.merkleized),
+        ).await;
+        assert_eq!(prefix.block.inner().transactions, [first.clone()]);
+        assert!(prefix.block.inner().supplemental.is_empty());
+        let full = build_next(
+            &context, &app, &prefix.block, Databases::fork_batches(&prefix.merkleized),
+        ).await;
+        let block = full.block.inner();
+        assert_eq!(block.transactions, [scan.clone()]);
+        assert_eq!(block.supplemental, AccessList(vec![AccessListItem {
+            address: READ,
+            storage_keys: (3..83).map(B256::with_last_byte).collect(),
+        }]));
+        let limit = rules.block_gas_limit as usize / DATA_FLOOR_PER_BYTE as usize;
+        let keys = alloy_rlp::encode(&block.supplemental).as_slice().encode_size();
+        assert!(first.len() + scan.len() <= limit);
+        assert!(scan.len() + keys <= limit);
+        assert!(first.len() + scan.len() + keys > limit);
+
+        // Without the list the cold interpreter stalls, then repeats the scan.
+        // With it the verifier reaches all 80 slots in one invocation.
+        let mut follower = configured_proposer(&context.child("replica"), config).await.application;
+        for omit in [true, false] {
+            let mut candidate = block.clone();
+            if omit {
+                candidate.supplemental = AccessList::default();
+            }
+            let candidate = Digested::compute(candidate, &Sequential).await;
+            let before = SCANS.load(Ordering::Relaxed);
+            let result = Box::pin(follower.process(
+                (context.child("verify"), block.context.clone()),
+                ancestry::from_iter([candidate, prefix.block.clone()]),
+                Databases::fork_batches(&prefix.merkleized),
+                Finality::Candidate,
+            )).await;
+            let scans = SCANS.load(Ordering::Relaxed) - before;
+            if omit {
+                assert!(matches!(result, Err(ExecutionError::Invalid(ref reason)) if reason == "supplemental access list mismatch"));
+                assert!(scans > 1);
+            } else {
+                assert!(result.unwrap().is_some());
+                assert_eq!(scans, 1);
+            }
+        }
     });
 }
 

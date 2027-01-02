@@ -143,7 +143,6 @@ where
         let forks = Forks::new(Fork {
             blocks_per_epoch: epoch_length,
             rotate_epoch_leader: renewal.is_none(),
-            require_access_lists: renewal.is_some(),
             ..Default::default()
         })
         .unwrap();

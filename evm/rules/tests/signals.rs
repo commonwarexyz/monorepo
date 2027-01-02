@@ -262,7 +262,6 @@ fn falcon_endorsement_requires_the_active_signer_and_is_consumed_once() {
         policy.genesis_storage().unwrap()
     );
     let mut env = block(4);
-    env.ext.require_access_lists = true;
     env.ext.state_gas_per_byte = 500;
     let mut evm = build_evm(CHAIN, env, database(&policy), policy.precompiles());
 

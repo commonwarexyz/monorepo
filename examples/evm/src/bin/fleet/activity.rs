@@ -438,7 +438,6 @@ mod tests {
             Address::ZERO,
             CwBlockEnv {
                 state_gas_per_byte: STATE_GAS_PER_BYTE,
-                require_access_lists: true,
                 ..Default::default()
             },
             &txs,

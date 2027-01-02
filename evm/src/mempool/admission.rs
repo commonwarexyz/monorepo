@@ -278,12 +278,7 @@ impl<E: Context + Spawner, S: Strategy> NodeHandle<E, S> {
                 let mut reads = Preload::default();
                 for entry in entries.iter().flatten() {
                     let hint = decoder.key_hint(&entry.recovered);
-                    if reads.custom(&entry.recovered, hint) {
-                        continue;
-                    }
-                    let owner = entry.recovered.signer();
-                    let native = entry.recovered.inner().as_aa_native();
-                    reads.authorize(owner, native, hint);
+                    reads.authorize(&entry.recovered, hint);
                 }
                 if !reads.accounts.is_empty() {
                     reads.accounts.push(ACCOUNT_MANAGER_ADDRESS);
@@ -1345,7 +1340,6 @@ mod tests {
             block_gas_limit: 50_000,
             base_fee: BaseFee::Eip1559 { minimum: 40 },
             state_gas_per_byte: 100,
-            require_access_lists: true,
             ..genesis
         };
         let mut forks = Forks::new(genesis).unwrap();
@@ -1365,7 +1359,6 @@ mod tests {
         assert_eq!(env.gas_limit, U256::from(50_000));
         assert_eq!(env.basefee, U256::from(40));
         assert_eq!(env.ext.state_gas_per_byte, 100);
-        assert!(env.ext.require_access_lists);
         assert!(matches!(
             child_rules(&forks, 0, &pending, B256::ZERO),
             Err(MempoolError::MissingRules(_))
@@ -1455,10 +1448,6 @@ mod tests {
             },
             ..rules
         };
-        let strict = Fork {
-            require_access_lists: true,
-            ..rules
-        };
         let submit = |rules| {
             Mempool::with_rules(MempoolConfig::default(), DEFAULT_CHAIN_ID, rules)
                 .submit_raw_tx_with_db(raw.clone(), &db, 0)
@@ -1472,7 +1461,7 @@ mod tests {
             Err(MempoolError::InvalidTransaction(_))
         ));
         // A signed empty list is sufficient for a direct transfer.
-        assert_eq!(submit(strict), Ok(hash));
+        assert_eq!(submit(rules), Ok(hash));
         assert!(matches!(
             submit(Fork {
                 extension: None,

@@ -19,7 +19,7 @@ use commonware_consensus::{
     simplex::marshal::ancestry,
     types::{Epoch, View},
 };
-use commonware_cryptography::{Digested, Secret, Signer as _, ed25519};
+use commonware_cryptography::{Digested, Digestible as _, Secret, Signer as _, ed25519};
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey as FnDsaPrivateKey};
 use commonware_cryptography_ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey};
 use commonware_cryptography_wots_c::TreeLayout;
@@ -3579,47 +3579,38 @@ fn a_late_bid_waits_for_the_next_selection() {
 }
 
 #[test]
-fn required_access_lists_bind_each_signed_call_on_cold_and_warm_parents() {
+fn supplemental_keys_cover_only_unlisted_reads_on_cold_and_warm_parents() {
     deterministic::Runner::default().start(|context| async move {
-        // Three wallets follow the same links. The middle call leaves out
-        // slot two even though the preceding call has already loaded it.
+        // All three wallets read the same three slots. Only one wallet
+        // declares the second slot. None declares the third.
         //
-        //   signed keys   [1, 2]   [1]     [1, 2]
-        //   status           1       0         1
-        //   credited        17       0        17 wei
-        let mut alloc = BTreeMap::from([(CHASE_CONTRACT, chase_contract(2))]);
-        let calls = [(71, 2, 3), (72, 1, 2), (73, 2, 1)].map(|(seed, count, tip)| {
+        //   signed lists   [1]   [2, 1, 2]   []
+        //   block union    [1, 2]
+        //   supplemental   [3]
+        let mut alloc = BTreeMap::from([(CHASE_CONTRACT, chase_contract(3))]);
+        let calls = [(71, vec![1], 3), (72, vec![2, 1, 2], 2), (73, vec![], 1)].map(|(seed, keys, tip)| {
             let wallet = Wallet::native(&Secret::new([seed; 32]), DEFAULT_CHAIN_ID);
             fund(&mut alloc, wallet.address());
             let call = TxAaNative {
                 max_priority_fee_per_gas: tip,
                 max_fee_per_gas: u128::from(DEFAULT_BASE_FEE) + tip,
-                access_list: AccessList(vec![AccessListItem {
-                    address: CHASE_CONTRACT,
-                    storage_keys: (1..=count).map(B256::with_last_byte).collect(),
-                }]),
+                access_list: if keys.is_empty() {
+                    AccessList::default()
+                } else {
+                    AccessList(vec![AccessListItem {
+                        address: CHASE_CONTRACT,
+                        storage_keys: keys.into_iter().map(B256::with_last_byte).collect(),
+                    }])
+                },
                 ..payment_call(CHASE_CONTRACT)
             };
             let raw = wallet.payment(call, 1, 0, |_| true).unwrap().encode_2718();
             (raw, wallet.address())
         });
 
-        // Both policies see the same state but commit to different rules.
-        let mut normal = proposer(
-            &context.child("normal"),
-            alloc.clone(),
-            DEFAULT_BLOCK_GAS_LIMIT,
-        )
-        .await
-        .application;
         let built = configured_proposer(
-            &context.child("strict"),
+            &context.child("cold"),
             EvmConfig {
-                forks: Forks::new(Fork {
-                    require_access_lists: true,
-                    ..Default::default()
-                })
-                .unwrap(),
                 state_cache_bytes: 0,
                 genesis_alloc: alloc,
                 ..Default::default()
@@ -3628,17 +3619,13 @@ fn required_access_lists_bind_each_signed_call_on_cold_and_warm_parents() {
         .await;
         let mut app = built.application;
         let genesis = Digested::compute(app.genesis().await, &Sequential).await;
-        assert_ne!(
-            genesis.inner().header.state_root,
-            normal.genesis().await.header.state_root
-        );
 
         // Check the warm path and account for each wallet independently.
         let snapshot = Arc::new(PreloadedDb::from_genesis_alloc(
             app.genesis_alloc(),
             Default::default(),
         ));
-        let replay = |require_access_lists, txs: &[(Bytes, Address)]| {
+        let replay = |txs: &[(Bytes, Address)]| {
             execute_parallel(
                 DEFAULT_CHAIN_ID,
                 app.staking(),
@@ -3651,52 +3638,34 @@ fn required_access_lists_bind_each_signed_call_on_cold_and_warm_parents() {
                 DEFAULT_BLOCK_GAS_LIMIT,
                 DEFAULT_BASE_FEE,
                 Address::ZERO,
-                CwBlockEnv {
-                    require_access_lists,
-                    ..Default::default()
-                },
+                CwBlockEnv::default(),
                 txs,
                 decode_cw_tx,
             )
         };
-        let control = replay(false, &calls).unwrap();
+        let control = replay(&calls).unwrap();
+        let expected = AccessList(vec![AccessListItem {
+            address: CHASE_CONTRACT,
+            storage_keys: vec![B256::with_last_byte(3)],
+        }]);
+        assert_eq!(control.supplemental, expected);
         assert_eq!(control.receipts.len(), calls.len());
         assert!(control.receipts.iter().all(|r| r.status));
-        let strict = replay(true, &calls).unwrap();
-        let receipts = &strict.receipts;
-        assert_eq!(
-            receipts.iter().map(|r| r.status).collect::<Vec<_>>(),
-            [true, false, true]
-        );
-        let failed = TxAaNative::decode_2718(&calls[1].0).unwrap();
-        let cost = U256::from(failed.gas_limit) * U256::from(failed.max_fee_per_gas);
-        assert_eq!(
-            receipts[1].cumulative_gas_used - receipts[0].cumulative_gas_used,
-            failed.gas_limit
-        );
-        assert!(receipts[1].logs.is_empty());
-        let account = |addr| {
-            strict
-                .diff
-                .accounts
-                .iter()
-                .find(|a| a.address == addr)
-                .unwrap()
-        };
-        assert_eq!(account(failed.sender).nonce, 1);
-        assert_eq!(account(failed.sender).balance, U256::from(RICH) - cost);
-        assert_eq!(account(CHASE_CONTRACT).balance, U256::from(34));
-        assert_eq!(receipts[0], control.receipts[0]);
-        assert_eq!(
-            receipts[2].cumulative_gas_used - receipts[1].cumulative_gas_used,
-            control.receipts[2].cumulative_gas_used - control.receipts[1].cumulative_gas_used
-        );
+        let receipts = &control.receipts;
+        let payer = TxAaNative::decode_2718(&calls[1].0).unwrap();
+        let charged = receipts[1].cumulative_gas_used - receipts[0].cumulative_gas_used;
+        assert!(charged < payer.gas_limit);
+        let cost = U256::from(charged) * U256::from(payer.max_fee_per_gas) + payer.value;
+        let account = |addr| control.diff.accounts.iter().find(|a| a.address == addr).unwrap();
+        assert_eq!(account(payer.sender).nonce, 1);
+        assert_eq!(account(payer.sender).balance, U256::from(RICH) - cost);
+        assert_eq!(account(CHASE_CONTRACT).balance, U256::from(51));
 
-        // A forged opening cannot claim the same paid failure.
-        let mut forged = failed.clone();
-        forged.value += U256::ONE;
+        // Hints are optional, but a proposer cannot change a signed list.
+        let mut forged = payer.clone();
+        forged.access_list.0[0].storage_keys.push(B256::with_last_byte(3));
         assert!(matches!(
-            replay(true, &[(forged.encode_2718(), failed.sender)]),
+            replay(&[(forged.encode_2718(), payer.sender)]),
             Err(ExecutionError::Invalid(_))
         ));
 
@@ -3721,18 +3690,49 @@ fn required_access_lists_bind_each_signed_call_on_cold_and_warm_parents() {
         .await;
         let block = proposed.block.inner();
         assert_eq!(block.transactions, calls.map(|(raw, _)| raw));
+        assert_eq!(block.supplemental, expected);
         assert_eq!(
             block.header.receipts_root,
             commonware_evm_rules::compute_receipts_root(receipts).1
         );
         let (accounts, _, _) = Databases::fork_batches(&proposed.merkleized);
         let sender = accounts
-            .get(&account_key(failed.sender))
+            .get(&account_key(payer.sender))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(sender.balance, U256::from(RICH) - cost);
         assert_eq!(sender.nonce, 1);
+
+        // Understatement, a redundant declaration and an unused key all
+        // change the signed proposal without changing its Ethereum header.
+        for keys in [vec![], vec![2, 3], vec![3, 4]] {
+            let mut wrong = block.clone();
+            wrong.supplemental = if keys.is_empty() {
+                AccessList::default()
+            } else {
+                AccessList(vec![AccessListItem {
+                    address: CHASE_CONTRACT,
+                    storage_keys: keys.into_iter().map(B256::with_last_byte).collect(),
+                }])
+            };
+            assert_eq!(wrong.eth_hash(), block.eth_hash());
+            let candidate = Digested::compute(wrong, &Sequential).await;
+            assert_ne!(candidate.digest(), proposed.block.digest());
+            let result = Box::pin(app.process(
+                (context.child("wrong"), block.context.clone()),
+                ancestry::from_iter([candidate, parent.block.clone()]),
+                Databases::fork_batches(&parent.merkleized),
+                Finality::Candidate,
+            ))
+            .await;
+            assert!(matches!(
+                result,
+                Err(ExecutionError::Invalid(ref reason)) if reason == "supplemental access list mismatch"
+            ));
+        }
+
+        // The valid sibling can still be accepted from the same parent.
         let processed = Box::pin(app.process(
             (context.child("replay"), block.context.clone()),
             ancestry::from_iter([proposed.block.clone(), parent.block]),

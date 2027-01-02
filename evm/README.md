@@ -7,7 +7,7 @@ the RPC server and the finalized block consumer.
 ```text
 signed bytes --> mempool --> proposer executes with EVM rules
                                       |
-                       header and signed transactions
+                   header, signed transactions and extra keys
                                       |
                           validators verify the block
                                       |
@@ -71,17 +71,17 @@ can select `Whole` or `Coded` with `components`.
 
 A validator installs implementations locally. The parent block tells it
 which one to use. `Fork` bundles the gas limit, base fee, tip policy, state price,
-access rule, clock and leader settings with the host's consensus ID and
+clock and leader settings with the host's consensus ID and
 execution extension. Changing the set of available implementations leaves
 the existing genesis and history intact.
 
 ```rust,ignore
-use commonware_evm::{EvmConfig, Fork, Forks};
+use commonware_evm::{BaseFee, EvmConfig, Fork, Forks};
 
 let initial = Fork::default();
-let strict = Fork { require_access_lists: true, ..initial };
+let fixed = Fork { base_fee: BaseFee::Fixed(1_000_000_000), ..initial };
 let mut forks = Forks::new(initial)?;
-let strict_id = forks.install(strict)?;
+let fixed_id = forks.install(fixed)?;
 let config = EvmConfig { forks, ..Default::default() };
 ```
 
@@ -91,17 +91,17 @@ The child's rule applies from the first block of its epoch. Switching back
 to EIP-1559 adjusts the last fixed price using the parent's gas usage.
 Both modes enforce the signed fee cap and settle tips under `Fork::fee_policy`.
 
-For a fixed activation, call `forks.schedule(8, strict)?` before moving
-`forks` into the config. For an on-chain decision, the admin can call `scheduleUpgrade(8, strict_id)` on
+For a scheduled activation, call `forks.schedule(8, fixed)?` before moving
+`forks` into the config. For an on-chain decision, the admin can call `scheduleUpgrade(8, fixed_id)` on
 `0x0200` while epoch 7 is still open. Validators accept a future, nonzero
 ID and at most one pending decision. A later activation takes precedence.
 On-chain governance wins a tie.
 
 ```text
                         last block of 7        first block of 8
-execution rules         initial                strict
-registry call           schedule(8, strict)
-parent of next block    next_fork = strict --> read this ID
+execution rules         initial                fixed
+registry call           schedule(8, fixed)
+parent of next block    next_fork = fixed  --> read this ID
 ```
 
 The last block executes under the old rules, even if it includes the
@@ -203,47 +203,54 @@ A write cannot follow a higher numbered read or write to the same key.
 If either check fails, the validator replays in order from the same
 parent. The same checks apply to a call that resumes after a read.
 
-### Requiring access lists
+### Optional access lists
 
-By default the EVM can discover state during execution. A revision with
-`Fork::require_access_lists` requires a signed list in EIP-2930 format.
-A custom type must expose this list to enter the pool in this mode.
-
-The sender, its authorization state and the initial destination are
-implicit. For creation, the destination follows from the sender and nonce.
-An ordinary transfer can sign an empty list. Declare each additional
-account and each persistent storage slot the call will use, including
-those reached through nested calls and precompiles.
+A wallet can sign the EIP-2930 access list it already knows. A trader
+might know the book and market but only discover the next resting order
+when the trade executes. An empty or partial list is valid. The signature
+covers the original order and repetitions of its entries.
 
 ```text
-Alice -> Bob             []                         allowed
-Alice -> Book            [(Book, [7, 9])]           allowed to read 7 and 9
-  Book -> Token          [(Book, [7, 9])]           missing Token
-  Book -> Token[3]       [(Book, [7, 9]), (Token, [3])]
+                                    Book slots
+Alice signs                           1
+Bob signs                             2
+calls touch                           1, 2, 3, 3
+proposer adds                         3
+validator loads from its own parent   1, 2, 3
 ```
 
-Admission authenticates the sender without running the user call. The
-EVM checks the signed list before reading either cached or cold state.
-If a paid call touches an undeclared key, it halts and uses its full
-gas limit. The block includes a failed receipt and can continue with
-the next transaction.
+The proposer derives `EvmBlock::supplemental` from the transaction journals
+of the included calls. It uses the same EIP-2930 address and storage-key
+format. Sender, initial destination, authorization inputs and keys already
+named by the signed transactions need no extra entry. An address with
+additional slots appears once with those slots. A new account read with
+no storage reads has an empty slot list. Both levels are sorted and unique.
+
+Reads from nested calls and paid reverts count. Reads from deferred or
+rejected candidates do not. Simplex commits the list alongside the original
+signed envelopes. Each validator loads the named keys from its own parent,
+executes the calls and checks the exact list, even on a cache hit. Missing,
+unused, repeated or out-of-order entries invalidate the proposal.
+
+Only the signed transaction list affects intrinsic gas and EVM warm access.
+The supplemental list contains no state values and gives no permissions.
+It leaves the Ethereum transaction and receipt formats unchanged.
+
+A native wallet call already warms its destination. Listing storage there
+waives one 2,400 gas address charge. Other addresses and repeated entries
+pay the usual rate. Every listed key costs 1,900 gas, including duplicates
+and keys the call never uses.
 
 ```text
-wallet signs         call reads       receipt   nonce     charged
-[7, 9]               7 and 9          success   4 -> 5    gas used
-[7]                  7 then 9         failed    4 -> 5    gas limit
-invalid signature    no call          none      4 -> 4    zero
+first touch at destination     no hint      signed hint       saving
+read                             2,100      1,900 + 100          100
+write (cold surcharge)           2,100      1,900                200
+unused key                           0      1,900             -1,900
 ```
 
-A halt discards call writes, value and logs. It keeps wallet activation
-and the next one-time spending key. A session spends its own nonce and gas
-allowance. A validator registration authenticates during the registry
-call, so a failed registration cannot earn a free receipt. A database
-failure still stops processing.
-
-Only the current transaction's list applies. Additional listed keys
-increase the signed size and gas cost. Resolve dependencies before signing
-with a one-time key. A corrected call needs the next key and nonce.
+These differences precede refunds and the minimum charge for data.
+The entire encoded list counts toward that minimum, so a larger list
+can still raise the fee. An empty address entry alone earns no waiver.
 
 ### Loading the parent
 
@@ -281,8 +288,8 @@ proposal        B1         A1 resumes at Y        A2
 
 Within a gas reservation the proposer can put completed calls before
 stalled calls and their successors. It keeps the relative order within
-each group. Only the original signed transactions go in the block.
-Validators execute that order regardless of which values they cache.
+each group. Validators execute that order regardless of which values
+they cache.
 An actual conflict can still require ordered replay. A chain of reads
 where each result names the next key still takes successive reads.
 
@@ -341,9 +348,19 @@ hold existing records.
 The leader reserves the signed gas limits of one parallel batch at a time.
 After execution, only the gas charged counts against the next batch.
 The minimum charge for each transaction covers its signed bytes, including
-the access list. This bounds the transaction count and the size of the body.
-Keys discovered during execution stay local. The proposer sends no
-supplemental key list.
+its access list. The signed envelopes and the supplemental list share one
+body budget. The list counts in full, including RLP and its codec length
+prefix. The header, transaction framing and commitments have separate
+bounds in the block codec.
+
+```text
+sum(signed envelope bytes) + framed supplemental bytes <= block gas limit / 64
+```
+
+If the final list would overfill the block, the proposer packs calls in
+order. It reserves space for each call's extra keys before committing the
+call. Shared keys can leave spare room when the lists merge. A deferred
+call can be proposed again. Validators check the exact merged size.
 
 ```text
 block limit       1,000,000 gas
@@ -363,15 +380,15 @@ The decoder uses the local gas budget to bound lengths before allocating.
 
 Only included calls pay. A proposer can read state for a deferred call
 that later loses authorization or takes a cheaper path. A retained parent
-cache can save a repeated read, but cannot guarantee payment. Followers
-receive only the included calls and discover any unlisted keys themselves.
+cache can save a repeated read, but cannot guarantee payment. The supplemental
+list covers only calls that the block includes.
 
 ```text
 data floor  = 21,000 + 64 * variable bytes
 wire floor  = 64 * signed bytes
 gas charged = max(normal gas after refunds, data floor, wire floor)
 
-block gas         count limit           signed bytes
+block gas         count limit           body bytes
 300,000,000       14,285                4,687,500
                   gas / 21,000          gas / 64
 ```
@@ -790,9 +807,9 @@ Implement `CustomTransaction` for the decoded type. An optional
 authorization reads and install the handler with `ExtensionRegistry::register`.
 The same handler runs on validators and replay hosts. Its validation
 path must establish authority without executing the user call. The handler
-owns nonce checks and fee collection. Use `prepaid_handler` with standard
-evm2 preparation or `with_paid_list` after custom prepayment to enforce
-the signed list and charge for undeclared reads.
+owns nonce checks and fee collection. Use `evm2::registry::handler` to
+combine preparation with execution. Settle fees through `CwHooks` and
+expose any signed access list through the transaction type.
 
 A handler can pass any `TransactionWitness` to `verify_witness` for
 concurrent checks. Include the live key, message, signature and verifier

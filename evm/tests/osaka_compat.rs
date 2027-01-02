@@ -1663,6 +1663,7 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
             ..Default::default()
         },
         transactions: vec![Bytes::from_static(&[0x7a, 0xc0])],
+        supplemental: AccessList::default(),
         accounts_root: root,
         storage_root: root,
         accounts_target: target.clone(),
@@ -1687,7 +1688,14 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
         NZUsize!(4),
     ))
     .unwrap();
+    // Only the consensus digest changes when the prefetch keys change.
     let mut specimen = block.clone();
+    specimen.supplemental = AccessList(vec![AccessListItem {
+        address: Address::repeat_byte(7),
+        storage_keys: vec![B256::ZERO, B256::with_last_byte(1)],
+    }]);
+    assert_ne!(specimen.digest(), block.digest());
+    assert_eq!(specimen.eth_hash(), block.eth_hash());
     for count in [0, 1, 2, 7, 8, 9, 127, 128, 129, 1025] {
         specimen.transactions = (0..count)
             .map(|i| {
@@ -1706,7 +1714,7 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
         let encoded = reference.encode();
         let expected = keccak256(
             [
-                b"_COMMONWARE_EVM_BLOCK_TX_IDS_V2".as_slice(),
+                b"_COMMONWARE_EVM_BLOCK_TX_IDS_V3".as_slice(),
                 encoded.as_ref(),
             ]
             .concat(),
@@ -1766,24 +1774,62 @@ fn evm_block_codec_roundtrip_and_digest_sensitivity() {
     block.transactions.push(Bytes::from_static(&[1]));
     assert!(decode(&block).is_err());
 
-    // Fill each independent allocation bound, then exceed just that bound.
+    // A four-slot list needs a multibyte length prefix. Fill the remaining
+    // budget exactly and check the outer codec against the same bound.
     block.header.gas_limit = limits.gas();
-    block.transactions = vec![Bytes::from(vec![1; limits.body() / 2]); 2];
+    block.supplemental = AccessList(vec![AccessListItem {
+        address: Address::repeat_byte(7),
+        storage_keys: (1..=4).map(B256::with_last_byte).collect(),
+    }]);
+    let rlp = alloy_rlp::encode(&block.supplemental);
+    assert!(rlp.len() >= 128);
+    let available = limits.body() - rlp.as_slice().encode().len();
+    block.transactions = vec![
+        Bytes::from(vec![1; available - 1]),
+        Bytes::from_static(&[1]),
+    ];
     assert_eq!(decode(&block).unwrap(), block);
     assert!(
         block.encode().len() <= EvmBlock::<ed25519::PublicKey, Whole>::max_encode_size(&limits)
     );
 
-    // A proposer cannot append a storage key to a full block.
+    // Both an extra envelope byte and one extra key exhaust that same budget.
+    block.transactions[1] = Bytes::from_static(&[1, 2]);
+    assert!(decode(&block).is_err());
+    block.transactions[1] = Bytes::from_static(&[1]);
+    block.supplemental.0[0]
+        .storage_keys
+        .push(B256::with_last_byte(5));
+    assert!(decode(&block).is_err());
+
+    // More space cannot make a duplicate or a different order canonical.
+    block.transactions.remove(0);
+    let mut invalid = block.clone();
+    invalid.supplemental.0[0].storage_keys.swap(0, 1);
+    assert!(decode(&invalid).is_err());
+    invalid.supplemental.0[0].storage_keys[0] = B256::with_last_byte(1);
+    assert!(decode(&invalid).is_err());
+    let item = block.supplemental[0].clone();
+    invalid.supplemental = AccessList(vec![item.clone(), item]);
+    assert!(decode(&invalid).is_err());
+    invalid.supplemental.0[1].address = Address::ZERO;
+    assert!(decode(&invalid).is_err());
+
+    // The empty list also carries its RLP and length prefix.
+    block.supplemental = AccessList::default();
+    let empty = alloy_rlp::encode(&block.supplemental)
+        .as_slice()
+        .encode()
+        .len();
+    block.transactions = vec![Bytes::from(vec![1; limits.body() - empty])];
+    assert_eq!(decode(&block).unwrap(), block);
     let mut extra = block.encode().to_vec();
     extra.extend_from_slice(B256::ZERO.as_slice());
     assert!(matches!(
         EvmBlock::<ed25519::PublicKey, Whole>::decode_cfg(extra, &limits),
         Err(commonware_codec::Error::ExtraData(32))
     ));
-
-    // One extra byte inside the signed body exceeds the same budget.
-    block.transactions[1] = Bytes::from(vec![1; limits.body() / 2 + 1]);
+    block.transactions[0] = Bytes::from(vec![1; limits.body() - empty + 1]);
     assert!(decode(&block).is_err());
     block.transactions = vec![Bytes::from_static(&[1]); 3];
     assert!(decode(&block).is_err());
