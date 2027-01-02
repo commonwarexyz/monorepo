@@ -4,7 +4,7 @@
 //! - [`boxed`] - Heap-allocate an async function's state machine
 //! - [`select!`] - Biased async select over multiple futures (requires `std` feature)
 //! - [`select_loop!`] - Continuous select loop with shutdown handling (requires `std` feature)
-//! - [`requires!`] - Precondition guard for lawful method contracts and laws
+//! - [`requires!`], [`ensures!`] - Precondition and postcondition guards for lawful method contracts and laws
 //! - [`stability`], [`stability_mod!`], [`stability_scope!`] - API stability annotations
 //! - [`test_async`], [`test_traced`], [`test_collect_traces`] - Test utilities
 //! - [`test_group`] - Nextest filter group annotations
@@ -498,6 +498,43 @@ macro_rules! requires {
     ($cond:expr $(,)?) => {
         if !($cond) {
             return true;
+        }
+    };
+}
+
+/// Assert a postcondition clause inside a lawful method contract or law.
+///
+/// Expands to `if !($cond) { return false; }`, allowing multi-clause postconditions
+/// to be stacked flatly with intermediate bindings before returning `true`, while
+/// keeping postcondition polarity distinct from [`requires!`].
+///
+/// # Example
+///
+/// ```rust
+/// use commonware_macros::{ensures, requires};
+///
+/// fn contract_first_element(xs: &[u8]) -> bool {
+///     requires!(!xs.is_empty());
+///     ensures!(xs.len() >= 1);
+///     ensures!(xs.first().is_some());
+///     true
+/// }
+///
+/// assert!(contract_first_element(&[]));
+/// assert!(contract_first_element(&[42]));
+/// ```
+#[cfg(not(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // ALPHA
+#[macro_export]
+macro_rules! ensures {
+    ($cond:expr $(,)?) => {
+        if !($cond) {
+            return false;
         }
     };
 }
