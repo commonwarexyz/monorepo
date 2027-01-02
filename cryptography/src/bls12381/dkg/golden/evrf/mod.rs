@@ -788,10 +788,30 @@ pub mod fuzz {
     pub fn witness(key: &PrivateKey) {
         key.inner.expose(|x| {
             circuit::build_with_values(|ctx| {
-                banderwagon::ExponentBits::witness(ctx, Some(x));
-                Vec::new()
+                banderwagon::exponent_bits(ctx, Some(x));
+                circuit::WipedVec::with_capacity(ctx, 0)
             })
         });
+    }
+
+    /// Records the circuit of an evaluation for one receiver, with an output that need not match.
+    pub fn circuit(
+        key: &PrivateKey,
+        sender: &PublicKey,
+        receiver: &PublicKey,
+        msg: &Summary,
+        output: &Scalar,
+    ) -> circuit::ValuedCircuit<Scalar> {
+        key.inner.expose(|x| {
+            banderwagon::valued_circuit(
+                msg,
+                &sender.point,
+                core::slice::from_ref(&receiver.point),
+                x,
+                core::slice::from_ref(output),
+            )
+            .0
+        })
     }
 }
 

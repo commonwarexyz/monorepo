@@ -233,8 +233,10 @@ fn polynomials() {
     });
     clean("interpolate", |mut seed| {
         let poly = poly(&mut seed);
-        let keys: Set<u32> = (1..=DEGREE + 1).try_collect().unwrap();
-        let at = |key: &u32| Scalar::from(u64::from(*key));
+        // The interpolator pairs each key with a scalar. A key as wide as the alignment of a scalar
+        // leaves no padding, which could hold what other code left on the stack.
+        let keys: Set<u64> = (1..=u64::from(DEGREE) + 1).try_collect().unwrap();
+        let at = |key: &u64| Scalar::from(*key);
         let mut values = Vec::with_capacity(keys.len());
         for key in &keys {
             values.push(poly.eval(&at(key)));

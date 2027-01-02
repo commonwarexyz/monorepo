@@ -22,7 +22,7 @@
 //! # Example
 //!
 //! ```
-//! use commonware_cryptography::zk::circuit::{build_with_values, Var};
+//! use commonware_cryptography::zk::circuit::{build_with_values, Var, WipedVec};
 //! use commonware_math::test::F;
 //!
 //! // Constrain a witness `x` to satisfy `x^3 + x + 5 = 35`.
@@ -30,7 +30,7 @@
 //!     let x = Var::witness(ctx, |_| F::from(3u64));
 //!     let out = x.clone() * &x * &x + &x + &Var::constant(ctx, F::from(5u64));
 //!     out.assert_eq(&Var::constant(ctx, F::from(35u64)));
-//!     Vec::new()
+//!     WipedVec::with_capacity(ctx, 0)
 //! });
 //! assert!(valued.is_satisfied());
 //! ```
@@ -51,6 +51,7 @@
 //! with no error when building. Generic code relying on `inv(0) = 0` will
 //! produce circuits that can never be satisfied.
 
+pub use super::wiped::WipedVec;
 use commonware_math::algebra::{Additive, Field, Multiplicative, Object, Ring};
 use commonware_utils::sync::Mutex;
 use std::{
@@ -137,8 +138,8 @@ impl<F> Circuit<F> {
 /// whether the values satisfy the circuit's assertions.
 pub struct ValuedCircuit<F> {
     pub(crate) circuit: Circuit<F>,
-    pub(crate) witnesses: Vec<F>,
-    pub(crate) nodes: Vec<F>,
+    pub(crate) witnesses: WipedVec<F>,
+    pub(crate) nodes: WipedVec<F>,
 }
 
 #[doc(hidden)]
@@ -166,8 +167,8 @@ impl<F: PartialEq> ValuedCircuit<F> {
 }
 
 struct ValuesBuilder<F> {
-    witnesses: Vec<F>,
-    nodes: Vec<F>,
+    witnesses: WipedVec<F>,
+    nodes: WipedVec<F>,
 }
 
 /// A view of the values assigned so far during prover-mode construction.
@@ -184,7 +185,7 @@ struct ValuesBuilder<F> {
 /// # Example
 ///
 /// ```
-/// use commonware_cryptography::zk::circuit::{build_with_values, Var};
+/// use commonware_cryptography::zk::circuit::{build_with_values, Var, WipedVec};
 /// use commonware_math::{
 ///     algebra::{Field, Ring},
 ///     test::F,
@@ -199,7 +200,7 @@ struct ValuesBuilder<F> {
 ///     });
 ///     // ...and the circuit checks it with a single multiplication.
 ///     (x * &inv).assert_eq(&Var::one());
-///     Vec::new()
+///     WipedVec::with_capacity(ctx, 0)
 /// });
 /// assert!(valued.is_satisfied());
 /// ```
@@ -257,6 +258,11 @@ impl<F> Clone for Context<'_, F> {
 impl<F> Copy for Context<'_, F> {}
 
 impl<'ctx, F> Context<'ctx, F> {
+    /// Whether this records values, as the prover does.
+    pub(crate) const fn has_values(self) -> bool {
+        self.inner.values.is_some()
+    }
+
     fn allocate_constant(self, combine: impl Fn(&[F]) -> F) -> CircuitIdx {
         let mut circuit = self.inner.circuit.lock();
         let combined = combine(&circuit.constants);
@@ -674,7 +680,7 @@ impl<'ctx, F: Field> Field for Var<'ctx, F> {
 /// # Example
 ///
 /// ```
-/// use commonware_cryptography::zk::circuit::{build_with_values, BoolVar, Var};
+/// use commonware_cryptography::zk::circuit::{build_with_values, BoolVar, Var, WipedVec};
 /// use commonware_math::test::F;
 ///
 /// // Use a bit to choose between two values, then check the choice.
@@ -683,7 +689,7 @@ impl<'ctx, F: Field> Field for Var<'ctx, F> {
 ///     let a = Var::constant(ctx, F::from(7u64));
 ///     let b = Var::constant(ctx, F::from(9u64));
 ///     bit.select(&a, &b).assert_eq(&Var::constant(ctx, F::from(7u64)));
-///     Vec::new()
+///     WipedVec::with_capacity(ctx, 0)
 /// });
 /// assert!(valued.is_satisfied());
 /// ```
@@ -821,7 +827,7 @@ impl<'ctx, F: Ring> BitOr for BoolVar<'ctx, F> {
 /// This is a generalization of using a [`BoolVar`] to select among two items,
 /// letting you use `k` bits to select among `2^k` items.
 pub struct Selector<'ctx, F> {
-    monomials: Vec<Var<'ctx, F>>,
+    monomials: WipedVec<Var<'ctx, F>>,
 }
 
 impl<'ctx, F: Ring> Selector<'ctx, F> {
@@ -835,8 +841,8 @@ impl<'ctx, F: Ring> Selector<'ctx, F> {
     /// The selection is made in ascending order, i.e. 0..00, 0..01, 0..10, ...
     /// In other words, if you pass in, e.g. 010 to this function, you then
     /// will always get the 3rd (index 2) of 8 items.
-    pub fn new(bits: &[BoolVar<'ctx, F>]) -> Self {
-        let mut monomials = vec![Var::one(); 1usize << bits.len()];
+    pub fn new(ctx: Context<'ctx, F>, bits: &[BoolVar<'ctx, F>]) -> Self {
+        let mut monomials = WipedVec::filled(ctx, Var::one(), 1usize << bits.len());
         for mask in 1..monomials.len() {
             let bit = mask.trailing_zeros() as usize;
             let prev = mask ^ (1usize << bit);
@@ -873,7 +879,7 @@ impl<'ctx, F: Ring> Selector<'ctx, F> {
 
         values
             .into_iter()
-            .zip(&self.monomials)
+            .zip(self.monomials.iter())
             .map(|(v_i, m_i)| Var::native(v_i) * m_i)
             .reduce(|acc, x| acc + &x)
             .expect("values is non empty")
@@ -886,13 +892,13 @@ impl<'ctx, F: Ring> Selector<'ctx, F> {
 ///
 /// The closure returns the vars whose circuit indices the caller wants back
 /// (e.g. the committed outputs of a circuit); the returned indices are in the
-/// same order. Return an empty vec to ignore this.
+/// same order. Return an empty vector to ignore this.
 ///
 /// # Panics
 ///
 /// Panics if any returned var is native (not backed by the circuit).
 pub fn build<F: Ring>(
-    f: impl for<'ctx> FnOnce(Context<'ctx, F>) -> Vec<Var<'ctx, F>>,
+    f: impl for<'ctx> FnOnce(Context<'ctx, F>) -> WipedVec<Var<'ctx, F>>,
 ) -> (Circuit<F>, Vec<CircuitIdx>) {
     let inner = ContextInner {
         values: None,
@@ -911,22 +917,24 @@ pub fn build<F: Ring>(
 /// Build a circuit while simultaneously computing the assignment (prover mode).
 ///
 /// Each witness's value comes from the `init` closure passed to
-/// [`Var::witness`].
+/// [`Var::witness`]. The blocks of these values are wiped before they are
+/// freed. If `F` holds memory elsewhere, only its own destructor can wipe that.
+/// Keep vars in a [`WipedVec`], because a plain vector of them is not wiped.
 ///
 /// The closure returns the vars whose circuit indices the caller wants back
 /// (e.g. the committed outputs of a circuit); the returned indices are in the
-/// same order. Return an empty vec to ignore this.
+/// same order. Return an empty vector to ignore this.
 ///
 /// # Panics
 ///
 /// Panics if any returned var is native (not backed by the circuit).
 pub fn build_with_values<F: Ring>(
-    f: impl for<'ctx> FnOnce(Context<'ctx, F>) -> Vec<Var<'ctx, F>>,
+    f: impl for<'ctx> FnOnce(Context<'ctx, F>) -> WipedVec<Var<'ctx, F>>,
 ) -> (ValuedCircuit<F>, Vec<CircuitIdx>) {
     let inner = ContextInner {
         values: Some(Mutex::new(ValuesBuilder {
-            witnesses: Vec::new(),
-            nodes: Vec::new(),
+            witnesses: WipedVec::new(true),
+            nodes: WipedVec::new(true),
         })),
         circuit: Mutex::new(Circuit::default()),
     };
@@ -1081,7 +1089,7 @@ pub mod fuzz {
                     };
                     vars.push(var);
                 }
-                Vec::new()
+                WipedVec::with_capacity(ctx, 0)
             })
             .0
         }
@@ -1107,7 +1115,7 @@ mod tests {
                 let x = Var::witness(ctx, move |_| F::from(x_value));
                 let out = x.clone() * &x * &x + &x + &Var::constant(ctx, F::from(5u64));
                 out.assert_eq(&Var::constant(ctx, F::from(35u64)));
-                Vec::new()
+                WipedVec::with_capacity(ctx, 0)
             })
             .0
         };
@@ -1121,7 +1129,7 @@ mod tests {
         for b in [false, true] {
             let (valued, _) = build_with_values(move |ctx| {
                 BoolVar::<F>::witness(ctx, move |_| b);
-                Vec::new()
+                WipedVec::with_capacity(ctx, 0)
             });
             assert!(valued.is_satisfied());
         }
@@ -1130,7 +1138,7 @@ mod tests {
         let (bad, _) = build_with_values(|ctx| {
             let two = Var::witness(ctx, |_| F::from(2u64));
             BoolVar::assert(two);
-            Vec::new()
+            WipedVec::with_capacity(ctx, 0)
         });
         assert!(!bad.is_satisfied());
 
@@ -1139,7 +1147,7 @@ mod tests {
             let (valued, _) = build_with_values(move |ctx| {
                 let x = Var::witness(ctx, move |_| F::from(v));
                 BoolVar::assert(x);
-                Vec::new()
+                WipedVec::with_capacity(ctx, 0)
             });
             assert!(valued.is_satisfied());
         }
@@ -1156,7 +1164,7 @@ mod tests {
                 let selected = bit.select(&on_true, &on_false);
                 let expected = if b { F::from(7u64) } else { F::from(9u64) };
                 selected.assert_eq(&Var::constant(ctx, expected));
-                Vec::new()
+                WipedVec::with_capacity(ctx, 0)
             });
             assert!(valued.is_satisfied());
         }
@@ -1172,7 +1180,7 @@ mod tests {
                     (!a_var.clone()).assert_eq(&BoolVar::constant(!a));
                     (a_var.clone() & b_var.clone()).assert_eq(&BoolVar::constant(a & b));
                     (a_var | b_var).assert_eq(&BoolVar::constant(a | b));
-                    Vec::new()
+                    WipedVec::with_capacity(ctx, 0)
                 });
                 assert!(valued.is_satisfied());
             }
@@ -1189,7 +1197,7 @@ mod tests {
             t.select(&x, &Var::zero())
                 .assert_eq(&Var::constant(ctx, F::from(5u64)));
             f.select(&x, &Var::zero()).assert_eq(&Var::zero());
-            Vec::new()
+            WipedVec::with_capacity(ctx, 0)
         });
         assert!(valued.is_satisfied());
     }

@@ -4,6 +4,8 @@ pub mod bulletproofs;
 pub mod circuit;
 #[cfg(feature = "std")]
 pub mod pedersen_to_plain;
+#[cfg(feature = "std")]
+mod wiped;
 
 #[cfg(all(feature = "std", feature = "fuzz"))]
 pub mod fuzz {

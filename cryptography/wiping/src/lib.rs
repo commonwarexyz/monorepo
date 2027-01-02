@@ -17,7 +17,8 @@
 //! # Rules for a case
 //!
 //! - A case must free its blocks on its own thread. The log leaves out what other threads free, so
-//!   work that a case gives to a thread pool goes unchecked.
+//!   work that a case gives to a thread pool goes unchecked. A block that a pool thread allocated
+//!   and the case frees is checked.
 //! - A case must free the same blocks with the same contents each time it runs with one secret, and
 //!   only addresses may differ. Otherwise it fails as inconclusive. The order of a `HashMap` and
 //!   randomness that does not come from the seed break this rule.
@@ -38,13 +39,15 @@
 //! - An aligned word that points into a block that the same run frees, or into its stack, is
 //!   compared as its distance from the start of that block or from the low end of the stack. Which
 //!   block a word points to is not compared, so a secret that only decides this goes unseen.
-//! - Freed memory is used again, and the recorder does not know when a block was allocated. A word
-//!   counts as a pointer into the first block that holds its address and is freed with the word or
-//!   after it, or else into the last one freed before. This is its target if the target was live
-//!   when the word was freed. For a word that outlived its target, or whose target the run does not
-//!   free, it can be a block that had that memory at another time, so two such words with different
-//!   distances can compare as equal. An address at which any block of the run starts counts as the
-//!   start of a block.
+//! - Freed memory is used again, so several blocks of a run can hold one address. A word counts as
+//!   a pointer into the one that was live when the word was freed. A block that another thread
+//!   allocated, or that is older than the run, counts as live from the start of the run. Where one
+//!   live block ends and another starts, the address counts as the start. If no block was live, the
+//!   word outlived its target or the run does not free it. An address at which any block of the
+//!   run starts then counts as the start of a block, and any other one as a pointer into the last
+//!   block freed before the word that holds it, or else into the first freed after it. That can be
+//!   a block that had the memory at another time, so two such words with different distances can
+//!   compare as equal, and one that points inside a block can change with the state of the heap.
 //! - A word of data with the value of such an address is treated as one. A word of data can also
 //!   equal what an address is compared as, which is the fill bytes combined with its distance.
 //! - Any other address counts as data. If it changes between runs, the case is inconclusive.
@@ -63,3 +66,4 @@ mod owners;
 mod recorder;
 mod residue;
 mod secret;
+mod zk;

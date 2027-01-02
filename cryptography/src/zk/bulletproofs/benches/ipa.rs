@@ -36,7 +36,7 @@ fn make_proof(setup: &Setup<G1>, len: usize) -> (ipa::Claim<Scalar, G1>, Proof<S
     let mut rng = test_rng();
     let y = Scalar::random(&mut rng);
     let (witness, claim) =
-        Witness::new_with_claim(setup, y, make_elements(&mut rng, len)).expect("valid witness");
+        Witness::new_with_claim(setup, y, &make_elements(&mut rng, len)).expect("valid witness");
     let mut transcript = Transcript::new(b"ipa-bench", Version::V1);
     transcript.commit(&b"context"[..]);
     let proof = ipa::prove(&mut transcript, setup, &claim, witness, &Sequential)
@@ -56,7 +56,7 @@ fn bench_prove(c: &mut Criterion) {
                     let y = Scalar::random(&mut rng);
                     let elements = make_elements(&mut rng, len);
                     let (witness, claim) =
-                        Witness::new_with_claim(&setup, y, elements).expect("valid witness");
+                        Witness::new_with_claim(&setup, y, &elements).expect("valid witness");
                     (claim, witness)
                 },
                 |(claim, witness)| {
@@ -81,7 +81,7 @@ fn bench_prove(c: &mut Criterion) {
                     let y = Scalar::random(&mut rng);
                     let elements = make_elements(&mut rng, len);
                     let (witness, claim) =
-                        Witness::new_with_claim(&setup, y, elements).expect("valid witness");
+                        Witness::new_with_claim(&setup, y, &elements).expect("valid witness");
                     (claim, witness)
                 },
                 |(claim, witness)| {

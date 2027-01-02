@@ -97,7 +97,7 @@
 //! let (witness, claim) = Witness::new_with_claim(
 //!     &setup,
 //!     F::one(),
-//!     [
+//!     &[
 //!         (F::from(3u64), F::from(4u64)),
 //!         (F::from(5u64), F::from(6u64)),
 //!         (F::from(7u64), F::from(8u64)),
@@ -135,7 +135,7 @@ use crate::transcript::{Summary, Transcript};
 use bytes::BufMut;
 use commonware_codec::{Buf, Encode, EncodeSize, Error, RangeCfg, Read, ReadExt, Write};
 use commonware_math::{
-    algebra::{CryptoGroup, Field, Random, Space, powers},
+    algebra::{CryptoGroup, Field, Random, SecretSpace, Space, powers},
     synthetic::Synthetic,
 };
 use commonware_parallel::{Sequential, Strategy};
@@ -341,7 +341,8 @@ where
 
 /// The witness contains the actual vectors `a_i` and `b_i` for the inner product argument.
 ///
-/// This struct guarantees that their lengths are equal, and a power of two.
+/// This struct guarantees that their lengths are equal, and a power of two. If
+/// the vectors are secret, `F` must wipe itself on drop.
 #[derive(Clone)]
 pub struct Witness<F> {
     a: Vec<F>,
@@ -351,11 +352,31 @@ pub struct Witness<F> {
 impl<F> Witness<F> {
     /// Create a new witness, from the two vectors whose product we're taking.
     ///
-    /// This function returns `None` if the iterator does not produce a power of
-    /// two number of elements.
-    pub fn new(elements: impl IntoIterator<Item = (F, F)>) -> Option<Self> {
-        let (a, b): (Vec<F>, Vec<F>) = elements.into_iter().collect();
-        if !a.len().is_power_of_two() {
+    /// This function returns `None` if the number of elements is not a power of
+    /// two.
+    ///
+    /// The elements are cloned. They stay with the caller, whose copy wipes itself
+    /// on drop if `F` does. Taking them out of a vector would leave them in its
+    /// block.
+    pub fn new(elements: &[(F, F)]) -> Option<Self>
+    where
+        F: Clone,
+    {
+        if !elements.len().is_power_of_two() {
+            return None;
+        }
+        let mut a = Vec::with_capacity(elements.len());
+        let mut b = Vec::with_capacity(elements.len());
+        for (a_i, b_i) in elements {
+            a.push(a_i.clone());
+            b.push(b_i.clone());
+        }
+        Some(Self { a, b })
+    }
+
+    /// Like [`Self::new`], but takes over the blocks of two vectors.
+    pub(super) fn from_vecs(a: Vec<F>, b: Vec<F>) -> Option<Self> {
+        if a.len() != b.len() || !a.len().is_power_of_two() {
             return None;
         }
         Some(Self { a, b })
@@ -375,7 +396,7 @@ impl<F: Field> Witness<F> {
     pub fn new_with_claim<G: Space<F>>(
         setup: &Setup<G>,
         y: F,
-        elements: impl IntoIterator<Item = (F, F)>,
+        elements: &[(F, F)],
     ) -> Option<(Self, Claim<F, G>)> {
         let witness = Self::new(elements)?;
         // By invariant, h has the same len as g, and b has the same len as a,
@@ -487,7 +508,7 @@ where
 ///
 /// This returns `None` if the setup is too short for the witness, or if the
 /// claim's vector length does not match the witness length.
-pub fn prove<F: Field + Random, G: CryptoGroup<Scalar = F> + Encode>(
+pub fn prove<F: Field + Random, G: CryptoGroup<Scalar = F> + SecretSpace<F> + Encode>(
     transcript: &mut Transcript,
     setup: &Setup<G>,
     claim: &Claim<F, G>,
@@ -609,11 +630,11 @@ where
         let (b_lo, b_hi) = b.split_at_mut(mid);
         let (g_lo, g_hi) = g.split_at(mid);
         let (h_lo, h_hi) = h.split_at(mid);
-        let l = G::msm(g_hi, a_lo, strategy)
-            + &G::msm(h_lo, b_hi, strategy)
+        let l = G::msm_secret(g_hi, a_lo, strategy)
+            + &G::msm_secret(h_lo, b_hi, strategy)
             + &(w_q.clone() * &F::msm(a_lo, b_hi, strategy));
-        let r = G::msm(g_lo, a_hi, strategy)
-            + &G::msm(h_hi, b_lo, strategy)
+        let r = G::msm_secret(g_lo, a_hi, strategy)
+            + &G::msm_secret(h_hi, b_lo, strategy)
             + &(w_q.clone() * &F::msm(a_hi, b_lo, strategy));
         l_r_coms.push((l.clone(), r.clone()));
         transcript.commit(l.encode());
@@ -886,9 +907,9 @@ pub mod fuzz {
 
     impl<'a> Prover<'a> {
         fn new(setup: &'a Setup<G>, y: F, a: &[F], b: &[F]) -> Self {
-            let (witness, claim) =
-                Witness::new_with_claim(setup, y, a.iter().zip(b).map(|(&a, &b)| (a, b)))
-                    .expect("prover expects arguments to match setup");
+            let elements: Vec<_> = a.iter().copied().zip(b.iter().copied()).collect();
+            let (witness, claim) = Witness::new_with_claim(setup, y, &elements)
+                .expect("prover expects arguments to match setup");
             let proof = prove(
                 &mut Transcript::new(NAMESPACE, Version::V1),
                 setup,

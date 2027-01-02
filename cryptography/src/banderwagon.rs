@@ -1,6 +1,6 @@
 use crate::{
     bls12381::primitives::group::{Scalar, ScalarReadCfg},
-    zk::circuit::{BoolVar, Context, Selector, Var},
+    zk::circuit::{BoolVar, Context, Selector, Var, WipedVec},
 };
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
@@ -733,17 +733,18 @@ impl G {
     /// `WINDOW` controls how many bits are selected at a time. Selector
     /// monomials are built once per window and reused across every base.
     pub fn scalar_mul_many_in_circuit<'ctx, const WINDOW: usize>(
+        ctx: Context<'ctx, Scalar>,
         bases: &[Self],
         bits: &[BoolVar<'ctx, Scalar>],
-    ) -> Vec<GVar<'ctx>> {
+    ) -> WipedVec<GVar<'ctx>> {
         const {
             assert!(WINDOW >= 1 && WINDOW <= 8, "window size must be in 1..=8");
         }
 
-        let mut accs = vec![GVar::identity(); bases.len()];
+        let mut accs = WipedVec::filled(ctx, GVar::identity(), bases.len());
         let mut shifted = bases.to_vec();
         for window in bits.chunks(WINDOW) {
-            let selector = Selector::new(window);
+            let selector = Selector::new(ctx, window);
             for (acc, base) in accs.iter_mut().zip(&shifted) {
                 let (xs, ys): (Vec<_>, Vec<_>) = (0..(1usize << window.len()))
                     .scan(Self::zero(), |p, _| {
@@ -1030,17 +1031,15 @@ fn scalar_limbs(x: &Scalar) -> Zeroizing<[u64; 4]> {
 pub fn scalar_bits_le<'ctx>(
     ctx: Context<'ctx, Scalar>,
     x: &Var<'ctx, Scalar>,
-) -> Vec<BoolVar<'ctx, Scalar>> {
+) -> WipedVec<BoolVar<'ctx, Scalar>> {
     // `as_blst_scalar` yields the canonical integer in `[0, p)` as little-endian
     // bytes, so bit `i` is `(bytes[i / 8] >> (i % 8)) & 1`.
-    let bits: Vec<BoolVar<'ctx, Scalar>> = (0..SCALAR_BITS)
-        .map(|i| {
-            let x = x.clone();
-            BoolVar::witness(ctx, move |v| {
-                (x.value(v).as_blst_scalar().b[i / 8] >> (i % 8)) & 1 == 1
-            })
-        })
-        .collect();
+    let mut bits = WipedVec::with_capacity(ctx, SCALAR_BITS);
+    for i in 0..SCALAR_BITS {
+        bits.push(BoolVar::witness(ctx, |v| {
+            (x.value(v).as_blst_scalar().b[i / 8] >> (i % 8)) & 1 == 1
+        }));
+    }
 
     // Constraint 1: recomposition `sum_i b_i * 2^i == x`. Each `b_i * 2^i` is a
     // scaling by a constant, so this whole sum is linear (free in the backend).
@@ -1495,7 +1494,7 @@ mod tests {
             };
             base.scalar_mul(ctx, &s)
                 .assert_eq(&GVar::constant(&expected));
-            Vec::new()
+            WipedVec::with_capacity(ctx, 0)
         });
         valued.is_satisfied()
     }

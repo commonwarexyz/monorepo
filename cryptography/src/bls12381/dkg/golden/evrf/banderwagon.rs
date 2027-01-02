@@ -41,14 +41,13 @@ use crate::{
     bls12381::primitives::group::{DST, Scalar},
     zk::{
         bulletproofs::circuit::{Circuit, Witness, zkc_to_circuit, zkc_to_circuit_and_witness},
-        circuit::{self as zk, BoolVar, Var},
+        circuit::{self as zk, BoolVar, CircuitIdx, ValuedCircuit, Var, WipedVec},
     },
 };
 use commonware_codec::Encode;
 use commonware_math::algebra::{CryptoGroup, HashToGroup};
 use rand::rngs::StdRng;
 use std::sync::LazyLock;
-use zeroize::optimization_barrier;
 
 const BETA_DST: DST = b"_COMMONWARE_CRYPTOGRAPHY_GOLDEN_BANDERWAGON_BETA";
 const POINT_DST: DST = b"_COMMONWARE_CRYPTOGRAPHY_GOLDEN_BANDERWAGON_POINT_HASH";
@@ -110,50 +109,22 @@ pub fn vrf_recv(msg: &[u8], sender: &G, x: &F) -> Scalar {
     vrf_output(&t0, &t1, sender, x)
 }
 
-/// The witnessed bits of a secret exponent.
+/// Witness the secret exponent directly as its bits.
 ///
-/// A variable only refers to its value, but the compiler can copy the value into the unused bytes of
-/// the variable. The prover therefore wipes the whole block before it frees it.
-pub(super) struct ExponentBits<'ctx> {
-    vars: Vec<BoolVar<'ctx, Scalar>>,
-    has_values: bool,
-}
-
-impl<'ctx> ExponentBits<'ctx> {
-    /// Witness the secret exponent directly as its bits.
-    ///
-    /// The bits *are* the scalar (no recomposition or canonicity check, see [`F`]). Their number is
-    /// the same whether or not the prover supplies the secret, so the verifier (`secret = None`)
-    /// records an identical circuit. It never reads their values (see [`BoolVar::witness`]).
-    pub(super) fn witness(ctx: zk::Context<'ctx, Scalar>, secret: Option<&F>) -> Self {
-        let mut bits = Self {
-            vars: Vec::with_capacity(F::BITS),
-            has_values: secret.is_some(),
-        };
-        for index in 0..F::BITS {
-            bits.vars.push(BoolVar::witness(ctx, |_| {
-                secret.expect("prover supplies the secret").bit(index)
-            }));
-        }
-        bits
+/// The bits *are* the scalar (no recomposition or canonicity check, see [`F`]). Their number is the
+/// same whether or not the prover supplies the secret, so the verifier (`secret = None`) records an
+/// identical circuit. It never reads their values (see [`BoolVar::witness`]).
+pub(super) fn exponent_bits<'ctx>(
+    ctx: zk::Context<'ctx, Scalar>,
+    secret: Option<&F>,
+) -> WipedVec<BoolVar<'ctx, Scalar>> {
+    let mut bits = WipedVec::with_capacity(ctx, F::BITS);
+    for index in 0..F::BITS {
+        bits.push(BoolVar::witness(ctx, |_| {
+            secret.expect("prover supplies the secret").bit(index)
+        }));
     }
-}
-
-impl Drop for ExponentBits<'_> {
-    fn drop(&mut self) {
-        if self.has_values {
-            clear_and_wipe(&mut self.vars);
-        }
-    }
-}
-
-/// Drops the elements of a vector and wipes every byte of its block.
-fn clear_and_wipe<T>(values: &mut Vec<T>) {
-    values.clear();
-    let block = values.spare_capacity_mut();
-    // SAFETY: The slice is valid for writes of its length, and `MaybeUninit` accepts any bytes.
-    unsafe { block.as_mut_ptr().write_bytes(0, block.len()) };
-    optimization_barrier(block);
+    bits
 }
 
 /// Record the VRF gadget into `ctx`.
@@ -171,18 +142,17 @@ fn build_circuit<'ctx>(
     msg: &[u8],
     secret: Option<&F>,
     outputs: Option<&[Scalar]>,
-) -> Vec<Var<'ctx, Scalar>> {
-    let output_vars: Vec<Var<'ctx, Scalar>> = (0..receivers.len())
-        .map(|i| {
-            Var::witness(ctx, move |_| {
-                outputs.expect("prover supplies outputs")[i].clone()
-            })
-        })
-        .collect();
+) -> WipedVec<Var<'ctx, Scalar>> {
+    let mut output_vars = WipedVec::with_capacity(ctx, receivers.len());
+    for i in 0..receivers.len() {
+        output_vars.push(Var::witness(ctx, |_| {
+            outputs.expect("prover supplies outputs")[i].clone()
+        }));
+    }
 
     // We allocate the bits once and reuse them below so a single exponent drives
     // every use.
-    let x_bits = ExponentBits::witness(ctx, secret);
+    let x_bits = exponent_bits(ctx, secret);
 
     // Bind the *full* public key, not just its abscissa: the quotient-aware
     // equality (see `GVar::assert_eq`) rejects `-x`, whose product is the
@@ -190,17 +160,16 @@ fn build_circuit<'ctx>(
     let mut x_bases = Vec::with_capacity(receivers.len() + 1);
     x_bases.push(G::generator());
     x_bases.extend_from_slice(receivers);
-    let mut x_points = G::scalar_mul_many_in_circuit::<SECRET_WINDOW>(&x_bases, &x_bits.vars);
-    let shared_points = x_points.split_off(1);
+    let x_points = G::scalar_mul_many_in_circuit::<SECRET_WINDOW>(ctx, &x_bases, &x_bits);
     x_points[0].assert_eq(&GVar::constant(sender));
 
     let beta = Var::native(BETA.clone());
-    for (i, (receiver, shared)) in receivers.iter().zip(shared_points).enumerate() {
+    for (i, (receiver, shared)) in receivers.iter().zip(&x_points[1..]).enumerate() {
         let (t0, t1) = point_hash(sender, receiver, msg);
         // Squared shared abscissa, representative-independent (see module docs).
         let k = shared.x_squared();
         let k_bits = scalar_bits_le(ctx, &k);
-        let t_points = G::scalar_mul_many_in_circuit::<OUTPUT_WINDOW>(&[t0, t1], &k_bits);
+        let t_points = G::scalar_mul_many_in_circuit::<OUTPUT_WINDOW>(ctx, &[t0, t1], &k_bits);
         let t0k = t_points[0].x_squared();
         let t1k = t_points[1].x_squared();
         let out = beta.clone() * &t0k + &t1k;
@@ -210,6 +179,17 @@ fn build_circuit<'ctx>(
     output_vars
 }
 
+/// Record the VRF gadget with its values, and return the indices of the outputs.
+pub(super) fn valued_circuit(
+    msg: &[u8],
+    sender: &G,
+    receivers: &[G],
+    x: &F,
+    outputs: &[Scalar],
+) -> (ValuedCircuit<Scalar>, Vec<CircuitIdx>) {
+    zk::build_with_values(|ctx| build_circuit(ctx, sender, receivers, msg, Some(x), Some(outputs)))
+}
+
 /// Compute the VRF output for each receiver, together with a circuit and witness
 /// that commit to those outputs (prover side).
 ///
@@ -217,14 +197,12 @@ fn build_circuit<'ctx>(
 /// them with [`Witness::values`].
 pub fn vrf_batch_checked(msg: &[u8], x: &F, receivers: &[G]) -> (Circuit<Scalar>, Witness<Scalar>) {
     let sender = G::generator() * x;
-    let outputs: Vec<Scalar> = receivers
-        .iter()
-        .map(|r| vrf_send(msg, &sender, r, x))
-        .collect();
+    let mut outputs = Vec::with_capacity(receivers.len());
+    for receiver in receivers {
+        outputs.push(vrf_send(msg, &sender, receiver, x));
+    }
 
-    let (valued, committed) = zk::build_with_values(|ctx| {
-        build_circuit(ctx, &sender, receivers, msg, Some(x), Some(&outputs))
-    });
+    let (valued, committed) = valued_circuit(msg, &sender, receivers, x, &outputs);
     zkc_to_circuit_and_witness(None::<&mut StdRng>, valued, &committed)
 }
 
@@ -279,22 +257,15 @@ mod tests {
         }
     }
 
-    #[test_group("miri")]
-    #[test]
-    fn clear_and_wipe_reaches_every_byte() {
-        let mut values = Vec::with_capacity(4);
-        values.extend([(u8::MAX, u64::MAX); 4]);
-        clear_and_wipe(&mut values);
-        assert!(values.is_empty());
-
-        // SAFETY: The vector owns the block. The wipe initialized all of it, with the padding.
-        let block = unsafe {
-            core::slice::from_raw_parts(
-                values.as_ptr().cast::<u8>(),
-                size_of::<(u8, u64)>() * values.capacity(),
-            )
-        };
-        assert!(block.iter().all(|&byte| byte == 0));
+    fn bit_vars<'ctx>(
+        ctx: zk::Context<'ctx, Scalar>,
+        bits: &[BoolVar<'ctx, Scalar>],
+    ) -> WipedVec<Var<'ctx, Scalar>> {
+        let mut vars = WipedVec::with_capacity(ctx, bits.len());
+        for bit in bits {
+            vars.push(bit.var().clone());
+        }
+        vars
     }
 
     #[test]
@@ -303,9 +274,9 @@ mod tests {
 
         let x = F::random(test_rng());
         let (valued, committed) = zk::build_with_values(|ctx| {
-            let bits = ExponentBits::witness(ctx, Some(&x));
-            assert_eq!(bits.vars.len(), F::BITS);
-            bits.vars.iter().map(|bit| bit.var().clone()).collect()
+            let bits = exponent_bits(ctx, Some(&x));
+            assert_eq!(bits.len(), F::BITS);
+            bit_vars(ctx, &bits)
         });
         assert!(valued.is_satisfied());
         assert_eq!(committed.len(), F::BITS);
@@ -319,13 +290,7 @@ mod tests {
         }
 
         // The verifier records the same circuit without a key.
-        let (circuit, _) = zk::build::<Scalar>(|ctx| {
-            ExponentBits::witness(ctx, None)
-                .vars
-                .iter()
-                .map(|bit| bit.var().clone())
-                .collect()
-        });
+        let (circuit, _) = zk::build::<Scalar>(|ctx| bit_vars(ctx, &exponent_bits(ctx, None)));
         assert_eq!(circuit.witnesses, valued.circuit.witnesses);
         assert_eq!(circuit.nodes.len(), valued.circuit.nodes.len());
         assert_eq!(circuit.assertions, valued.circuit.assertions);
