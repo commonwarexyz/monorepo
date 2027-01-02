@@ -24,5 +24,5 @@ overflow-checks = true
 [dev-dependencies]
 bytes = "1"
 commonware-codec = { path = "../../.." }
-commonware-macros = { path = "../../../../macros" }
+commonware-macros = { path = "../../../../macros", features = ["test-utils"] }
 ephyra = { git = "https://github.com/datadog-labs/ephyra", rev = "3983b2e339ac5f6b843bef62c7fa6a88eba75370" }

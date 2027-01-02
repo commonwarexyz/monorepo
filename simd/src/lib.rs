@@ -15,13 +15,16 @@ commonware_macros::stability_scope!(BETA {
     pub use dispatch::dispatch;
     pub mod emulated;
     pub mod native;
+    pub mod transpose;
 });
 
-commonware_macros::stability_scope!(ALPHA {
+commonware_macros::stability_scope!(ALPHA, cfg(any(test, feature = "test-utils")) {
     mod consistency;
-    pub mod transpose;
     pub use consistency::{check_consistent, check_dispatch};
     pub use dispatch::test_dispatch;
-    #[cfg(any(test, feature = "fuzz"))]
-    pub mod fuzz;
+    #[cfg(test)]
+    mod tests;
 });
+
+#[cfg(any(test, feature = "fuzz"))]
+commonware_macros::stability_mod!(ALPHA, pub mod fuzz);
