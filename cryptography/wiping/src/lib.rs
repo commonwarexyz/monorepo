@@ -39,16 +39,20 @@
 //! - An aligned word that points into a block that the same run frees, or into its stack, is
 //!   compared as its distance from the start of that block or from the low end of the stack. Which
 //!   block a word points to is not compared, so a secret that only decides this goes unseen.
-//! - A run uses no memory twice, but older blocks and those of other threads can, so several blocks
-//!   can hold one address. A word counts as a pointer into the one that was live when the word was
-//!   freed. A block that another thread allocated, or that is older than the run, counts as live
-//!   from the start of the run. Where one live block ends and another starts, the address counts as
-//!   the start. If no block was live, the word outlived its target or the run does not free it. An
-//!   address at which any block of the run starts then counts as the start of a block, and any
-//!   other one as a pointer into the last block freed before the word that holds it, or else into
-//!   the first freed after it. That can be a block that had the memory at another time, so two such
-//!   words with different distances can compare as equal, and one that points inside a block can
-//!   change with the state of the heap.
+//! - The blocks of a run come from a region of 64 MiB and share no memory. A run fails if it needs
+//!   more. Only a block that is not smaller than the region comes from the allocator of the system
+//!   and can have the memory of an earlier one. So can older blocks and those of other threads.
+//!   Several blocks can then hold one address. A word counts as a pointer into the one that was
+//!   live when the word was freed. A block that another thread allocated, or that is older than the
+//!   run, counts as live from the start of the run. Where one live block ends and another starts,
+//!   the address counts as the start. If no block was live, the word outlived its target or the run
+//!   does not free it. An address at which any block of the run starts then counts as the start of
+//!   a block, and any other one as a pointer into the last block freed before the word that holds
+//!   it, or else into the first freed after it. That can be a block that had the memory at another
+//!   time, so two such words with different distances can compare as equal, and one that points
+//!   inside a block can change with the state of the heap.
+//! - The next run gets the same region only if no block of the last one is left. Otherwise its
+//!   blocks have other addresses, and a word that holds part of one can change between runs.
 //! - A word of data with the value of such an address is treated as one. A word of data can also
 //!   equal what an address is compared as, which is the fill bytes combined with its distance.
 //! - Any other address counts as data. If it changes between runs, the case is inconclusive.

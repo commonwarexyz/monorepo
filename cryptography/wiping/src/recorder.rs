@@ -93,7 +93,8 @@ impl Log {
 struct Recorder;
 
 // SAFETY: Every block comes from a region or, with the layout of the caller, from [System], and
-// returns there. The other methods keep their default, which allocates and frees through these two.
+// returns there. Neither path unwinds. The other methods keep their default, which allocates and
+// frees through these two.
 unsafe impl GlobalAlloc for Recorder {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let mut block = region::allocate(layout);
@@ -316,8 +317,12 @@ pub fn freed(run: impl FnOnce() + Send) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Runs `run` on a thread of its own with the memory of a [Region], and returns the log of that
-/// thread and an address above the frames of the run.
+/// Runs `run` on a thread of its own, and returns the log of that thread and an address above the
+/// frames of the run.
+///
+/// The blocks are in a [Region]. The next run from the same thread gets the same one if no block of
+/// this run is left. Its stack can be at another address. A word that holds part of such an address
+/// then changes between runs, which shows a part that nothing wrote.
 fn record(run: impl FnOnce() + Send) -> (Vec<u8>, usize) {
     #[inline(never)]
     fn call(run: impl FnOnce()) {
@@ -326,7 +331,7 @@ fn record(run: impl FnOnce() + Send) -> (Vec<u8>, usize) {
 
     let mut buffer = vec![MaybeUninit::<u8>::uninit(); CAPACITY];
     let start = buffer.as_mut_ptr() as usize;
-    let region = Region::get();
+    let mut region = Region::get();
     let (len, top) = thread::scope(|scope| {
         thread::Builder::new()
             .stack_size(STACK)
@@ -369,23 +374,32 @@ fn births_of_a_run_are_logged() {
     assert_eq!(born, [(8, 0), (16, 1)]);
 }
 
-/// A run gets no memory twice, and the next run on the same thread gets the same memory. The
-/// allocator of the system would use the first block again, and would know what other threads did.
+/// A small block never gets the memory of an earlier one of the run, and the next run from the same
+/// thread gets the same addresses once nothing of this one is left. The allocator of the system
+/// would use the first block again, and its state depends on other threads.
 #[test]
 fn runs_get_the_same_blocks() {
-    let addresses = || {
+    let run = |kept: &mut Option<Vec<u8>>| {
         let mut addresses = [0; 2];
         freed(|| {
             addresses = addresses.map(|_| {
                 let block = black_box(vec![1u8; 24]);
                 block.as_ptr().addr()
             });
+            *kept = Some(vec![2u8; 24]);
         });
         addresses
     };
-    let [first, second] = addresses();
+    let mut kept = None;
+    let [first, second] = run(&mut kept);
     assert_ne!(first, second);
-    assert_eq!(addresses(), [first, second]);
+    drop(kept.take());
+    assert_eq!(run(&mut kept), [first, second]);
+
+    // The block that is left keeps its memory.
+    let others = run(&mut None);
+    assert_ne!(others, [first, second]);
+    assert_eq!(kept.unwrap(), [2; 24]);
 }
 
 /// A block holds the start, the middle and the end of another one, and an address on the stack.

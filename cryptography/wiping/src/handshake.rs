@@ -844,14 +844,12 @@ fn public<S: Setup>(seed: Seed, fault: Fault, limit: usize) -> Vec<Vec<u8>> {
 
 /// Most words with addresses or small numbers that a case may skip.
 ///
-/// The cases skip at most one. It holds the upper half of an address that is another one in some
-/// runs. A stale word can be in up to four places, because [exchange] moves each half of a
-/// connection to a block of its own and through two places of a future. This leaves room for two
-/// such words.
+/// A part that nothing wrote can hold a word that an earlier frame left. Such a stale word can be
+/// in up to four places, because [exchange] moves each half of a connection to a block of its own
+/// and through two places of a future. This leaves room for two stale words.
 const ADDRESSES: usize = 8;
 
-/// Most other words that a case may skip. The cases skip at most one, which can also be in four
-/// places.
+/// Most other words that a case may skip. This leaves room for one stale word.
 const HALVES: usize = 4;
 
 /// Returns the blocks that hold part of the secret of a case. A failure prints the `case` and the words
