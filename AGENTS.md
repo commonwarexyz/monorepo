@@ -27,6 +27,17 @@ Apply these rules at every storage boundary. Raise any proposed exception with a
 - **Recovery may truncate only an unacknowledged torn tail.** Propagate read errors and damage to durable data.
 - **A failed mutation consumes its handle.** Discard that instance. Do not report its inconsistent state as a defect. Dropping a sync handle does not establish durability. A retained store must still honor its durability guarantees.
 
+## Secret wiping invariants
+
+Apply these rules wherever code holds a key, a seed, a share, a shared secret or a value derived from one. Raise any proposed exception with a maintainer.
+
+- **A secret that outlives a call wipes itself on drop.** Keep it in `commonware_cryptography::Secret`, which holds the value in a heap block, wipes the block before freeing it and moves as a pointer. This covers keys, seeds, shares, shared secrets, transcripts, hasher and cipher state, output readers with their buffers, and key tables. A type that owns other memory wipes that memory in its own destructor, because `Secret` wipes only its block. Do not put a `Vec`, `String`, `Box` or `Bytes` inside a `Secret`.
+- **A working buffer is wiped before the function returns, also on unwind.** A named array, struct or vector that holds a secret or a value derived from one is a `zeroize::Zeroizing`, has a type that wipes itself on drop, or is borrowed by a `secret::WipeOnDrop`. Arm the guard before the first secret byte is written, or right after a callee returned the value. Wipe each buffer once, and wipe a plain array by assigning zeros behind one `zeroize::optimization_barrier`.
+- **Do not move a secret to wipe it.** `Zeroizing::new(value)` and `Secret::new(value)` wipe the destination and leave the source as it was. Create the guard around zeros and fill it in place, or guard a borrow of a parameter or of a value that a callee returned. Return a secret as a `Secret` or a `Zeroizing`.
+- **A secret heap buffer has its final size.** Allocate it once, hold it in `Zeroizing` or in a type that wipes the whole block on drop, and fill it by index or by `push` into the capacity it reserved. Do not grow it past that capacity, `collect` into it, shrink or reallocate it, because the old block is freed as it is.
+- **Nothing else is covered, and public paths pay nothing.** Copies that the compiler makes on the stack, registers, memory of the operating system and memory that a dependency owns are not wiped, and the docs of a type that promises wiping say so. Do not scrub stack frames, add a secret mode to a kernel, give a hasher type a destructor or add a wipe to code that public callers run. Merkle hashing, verification and public transcript packets cost what they cost without this section. A `Transcript` always counts as secret.
+- **Every secret type and secret operation has a case in `cryptography/wiping`.** A case builds its state from a secret, runs and drops everything, and the test fails if a block freed on the way still depends on the secret. Add the case in the change that adds the type, the operation or the buffer. Run `just test -p commonware-cryptography-wiping` on Linux.
+
 ## Public API and compatibility
 
 All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`; exported macros require the manual `cfg(not(any(..., commonware_stability_RESERVED)))` form (`WIP` also requires `commonware_stability_WIP`).

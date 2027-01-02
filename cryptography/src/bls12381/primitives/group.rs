@@ -475,7 +475,7 @@ pub struct Private {
 
 impl Private {
     /// Creates a new private key from a scalar.
-    pub const fn new(private: Scalar) -> Self {
+    pub fn new(private: Scalar) -> Self {
         Self {
             scalar: Secret::new(private),
         }

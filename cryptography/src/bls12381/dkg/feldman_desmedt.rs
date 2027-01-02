@@ -1088,7 +1088,7 @@ pub struct DealerPrivMsg {
 
 impl DealerPrivMsg {
     /// Creates a new `DealerPrivMsg` with the given share.
-    pub const fn new(share: Scalar) -> Self {
+    pub fn new(share: Scalar) -> Self {
         Self {
             share: Secret::new(share),
         }
