@@ -2,13 +2,41 @@
 //! produces at most 32 output bytes.
 
 use super::{
-    ADRS_LEN, Adrs, MAX_N, clear_rows,
+    ADRS_LEN, Adrs, MAX_N,
     lanes::{self, chunks},
 };
 use commonware_cryptography::hash::LaneKernel;
 
 /// Largest staged input in bytes, including the public seed and address.
 pub(super) const MAX_SIMD_INPUT: usize = 128;
+
+/// The staged inputs, outputs and chain values of a batch. A signer wipes them.
+pub struct Lanes {
+    /// The messages in full, of which each lane uses a prefix.
+    pub(super) inputs: [[u8; MAX_SIMD_INPUT]; 16],
+    pub(super) digests: [[u8; 32]; 16],
+    vals: [[u8; MAX_N]; 16],
+    /// Chain values of 16 bytes.
+    short: [[u8; 16]; 16],
+}
+
+impl Lanes {
+    pub(super) const BLANK: Self = Self {
+        inputs: [[0; MAX_SIMD_INPUT]; 16],
+        digests: [[0; 32]; 16],
+        vals: [[0; MAX_N]; 16],
+        short: [[0; 16]; 16],
+    };
+
+    /// Returns whether all buffers hold only zeros.
+    #[cfg(test)]
+    pub(super) fn is_blank(&self) -> bool {
+        self.inputs == Self::BLANK.inputs
+            && self.digests == Self::BLANK.digests
+            && self.vals == Self::BLANK.vals
+            && self.short == Self::BLANK.short
+    }
+}
 
 /// Hashes `count <= 16` equal-length inputs (`in_len <= 128`) using unkeyed BLAKE3, writing
 /// the 32-byte digest of each lane into `outputs[lane]`.
@@ -27,7 +55,7 @@ pub(super) fn hash_many_equal(
     commonware_cryptography_blake3::hash_many_equal(&refs[..count], in_len, &mut outputs[..count]);
 }
 
-/// Advances `count <= 16` BLAKE3 WOTS+ chains by `steps` steps in parallel.
+/// Advances the first `count <= 16` chains in `lanes.vals` by `steps` steps in parallel.
 ///
 /// For `n = 16`, delegates to `commonware_cryptography_blake3::hash_chains`. For `n = 24` or
 /// `n = 32` (2 blocks per step), batches each step through `hash_many_equal`.
@@ -36,11 +64,17 @@ pub(super) fn f_chain_batch(
     pk_seed: &[u8],
     adrs_list: &mut [Adrs; 16],
     count: usize,
-    vals: &mut [[u8; MAX_N]; 16],
     start_step: u32,
     steps: u32,
     n: usize,
+    lanes: &mut Lanes,
 ) {
+    let Lanes {
+        inputs,
+        digests,
+        vals,
+        short,
+    } = lanes;
     if count == 0 || steps == 0 {
         return;
     }
@@ -50,32 +84,30 @@ pub(super) fn f_chain_batch(
         let prefix: &[u8; 16] = pk_seed[..16].try_into().unwrap();
         let mut adrs_bytes: [[u8; ADRS_LEN]; 16] =
             core::array::from_fn(|i| *adrs_list[i].as_bytes());
-        let mut vals16: [[u8; 16]; 16] =
-            core::array::from_fn(|i| vals[i][..16].try_into().unwrap());
+        for (short, val) in short.iter_mut().zip(&vals[..count]) {
+            short.copy_from_slice(&val[..16]);
+        }
         commonware_cryptography_blake3::hash_chains(
             prefix,
             &mut adrs_bytes[..count],
-            &mut vals16[..count],
+            &mut short[..count],
             start_step,
             steps,
         );
         for lane in 0..count {
             adrs_list[lane].set_hash_address(start_step + steps - 1);
-            vals[lane][..16].copy_from_slice(&vals16[lane]);
+            vals[lane][..16].copy_from_slice(&short[lane]);
         }
-        clear_rows(&mut vals16);
         return;
     }
 
     // Larger profiles need two blocks. Keep the public seed and fixed address fields across steps.
     let in_len = n + ADRS_LEN + n;
-    let mut inputs = [[0u8; MAX_SIMD_INPUT]; 16];
     for lane in 0..count {
         inputs[lane][..n].copy_from_slice(&pk_seed[..n]);
         inputs[lane][n..n + ADRS_LEN].copy_from_slice(adrs_list[lane].as_bytes());
         inputs[lane][n + ADRS_LEN..in_len].copy_from_slice(&vals[lane][..n]);
     }
-    let mut simd_out = [[0u8; 32]; 16];
 
     // Update the hash address and feed each result into the next step.
     for s in 0..steps {
@@ -83,9 +115,9 @@ pub(super) fn f_chain_batch(
         for row in inputs.iter_mut().take(count) {
             row[n + 28..n + 32].copy_from_slice(&hash_be);
         }
-        hash_many_equal(&inputs, count, in_len, &mut simd_out);
+        hash_many_equal(inputs, count, in_len, digests);
         for lane in 0..count {
-            inputs[lane][n + ADRS_LEN..in_len].copy_from_slice(&simd_out[lane][..n]);
+            inputs[lane][n + ADRS_LEN..in_len].copy_from_slice(&digests[lane][..n]);
         }
     }
 
@@ -94,13 +126,18 @@ pub(super) fn f_chain_batch(
         adrs_list[lane].set_hash_address(start_step + steps - 1);
         vals[lane][..n].copy_from_slice(&inputs[lane][n + ADRS_LEN..in_len]);
     }
-    clear_rows(&mut inputs);
-    clear_rows(&mut simd_out);
 }
 
 /// Advances each WOTS+ chain in place from its own starting address. Chains with equal starts and
-/// step counts share [f_chain_batch]. The lane scheduler handles mixed chains.
-pub(super) fn chains(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], vals: &mut [[u8; MAX_N]]) {
+/// step counts share [f_chain_batch]. The lane scheduler handles mixed chains. The last inputs and
+/// outputs stay in `lanes`.
+pub(super) fn chains(
+    pk_seed: &[u8],
+    adrs: &[Adrs],
+    steps: &[u8],
+    vals: &mut [[u8; MAX_N]],
+    lanes: &mut Lanes,
+) {
     let n = pk_seed.len();
     let (Some(first), Some(&first_steps)) = (adrs.first(), steps.first()) else {
         return;
@@ -113,24 +150,14 @@ pub(super) fn chains(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], vals: &mut [[u
 
     // With equal starts and lengths, every chain in a group advances in lockstep.
     if uniform {
-        let mut lane_vals = [[0u8; MAX_N]; 16];
         for (adrs, vals) in adrs.chunks(16).zip(vals.chunks_mut(16)) {
             let mut lane_adrs = [Adrs::default(); 16];
             lane_adrs[..adrs.len()].copy_from_slice(adrs);
-            lane_vals[..vals.len()].copy_from_slice(vals);
+            lanes.vals[..vals.len()].copy_from_slice(vals);
             let steps = u32::from(first_steps);
-            f_chain_batch(
-                pk_seed,
-                &mut lane_adrs,
-                adrs.len(),
-                &mut lane_vals,
-                start,
-                steps,
-                n,
-            );
-            vals.copy_from_slice(&lane_vals[..vals.len()]);
+            f_chain_batch(pk_seed, &mut lane_adrs, adrs.len(), start, steps, n, lanes);
+            vals.copy_from_slice(&lanes.vals[..vals.len()]);
         }
-        clear_rows(&mut lane_vals);
         return;
     }
 
@@ -141,12 +168,10 @@ pub(super) fn chains(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], vals: &mut [[u
             adrs: &adrs[jobs.clone()],
             steps: &steps[jobs.clone()],
             vals: &mut vals[jobs.clone()],
-            inputs: [[0; MAX_SIMD_INPUT]; 16],
-            out: [[0; 32]; 16],
+            inputs: &mut lanes.inputs,
+            out: &mut lanes.digests,
         };
         lanes::run(&mut kernel, &steps[jobs]);
-        clear_rows(&mut kernel.inputs);
-        clear_rows(&mut kernel.out);
     }
 }
 
@@ -156,8 +181,8 @@ struct Blake3Lanes<'a> {
     adrs: &'a [Adrs],
     steps: &'a [u8],
     vals: &'a mut [[u8; MAX_N]],
-    inputs: [[u8; MAX_SIMD_INPUT]; 16],
-    out: [[u8; 32]; 16],
+    inputs: &'a mut [[u8; MAX_SIMD_INPUT]; 16],
+    out: &'a mut [[u8; 32]; 16],
 }
 
 impl LaneKernel for Blake3Lanes<'_> {
@@ -189,12 +214,7 @@ impl LaneKernel for Blake3Lanes<'_> {
     }
 
     fn step(&mut self) {
-        hash_many_equal(
-            &self.inputs,
-            16,
-            2 * self.pk_seed.len() + ADRS_LEN,
-            &mut self.out,
-        );
+        hash_many_equal(self.inputs, 16, 2 * self.pk_seed.len() + ADRS_LEN, self.out);
     }
 }
 
@@ -243,9 +263,12 @@ mod tests {
             }
 
             // Start at step two to exercise a nonzero hash address.
-            let mut simd_vals = init_vals;
+            let mut lanes = Lanes {
+                vals: init_vals,
+                ..Lanes::BLANK
+            };
             let mut simd_adrs = adrs_list;
-            f_chain_batch(&pk_seed[..n], &mut simd_adrs, 16, &mut simd_vals, 2, 13, n);
+            f_chain_batch(&pk_seed[..n], &mut simd_adrs, 16, 2, 13, n, &mut lanes);
 
             // Replay each chain with scalar hashes to check its final address and value.
             for lane in 0..16 {
@@ -260,7 +283,7 @@ mod tests {
                     h.update(&cur[..n]);
                     cur[..n].copy_from_slice(&h.finalize().as_bytes()[..n]);
                 }
-                assert_eq!(&simd_vals[lane][..n], &cur[..n]);
+                assert_eq!(&lanes.vals[lane][..n], &cur[..n]);
                 assert_eq!(simd_adrs[lane], a);
             }
         }
@@ -299,16 +322,19 @@ mod tests {
                 }
                 let start_step = u.int_in_range(0u32..=15)?;
                 let steps = u.int_in_range(0u32..=8)?;
-                let mut got_vals = vals;
+                let mut lanes = Lanes {
+                    vals,
+                    ..Lanes::BLANK
+                };
                 let mut got_adrs = adrs_list;
                 f_chain_batch(
                     &pk_seed[..n],
                     &mut got_adrs,
                     count,
-                    &mut got_vals,
                     start_step,
                     steps,
                     n,
+                    &mut lanes,
                 );
 
                 // Recompute each active chain, including the case with no steps.
@@ -324,7 +350,7 @@ mod tests {
                         h.update(&cur[..n]);
                         cur[..n].copy_from_slice(&h.finalize().as_bytes()[..n]);
                     }
-                    assert_eq!(&got_vals[lane][..n], &cur[..n]);
+                    assert_eq!(&lanes.vals[lane][..n], &cur[..n]);
                 }
                 Ok(())
             });

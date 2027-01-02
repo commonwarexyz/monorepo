@@ -6,13 +6,13 @@ use crate::slh_dsa::{
 use alloc::sync::Arc;
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
-    FixedSize, Read, ReadExt, Write,
+    Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, EncodeSize as _,
+    Error as CodecError, FixedSize, Read, ReadExt, Write, varint::MAX_U32_VARINT_SIZE,
 };
 use commonware_cryptography::Secret;
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
-use commonware_utils::{Array, Span, sequence::FixedBytes, union_unique};
+use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{
     fmt::{Debug, Display},
     hash::Hash,
@@ -22,7 +22,6 @@ use core::{
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::sync::Arc;
-use zeroize::Zeroizing;
 
 /// Hash family for an SLH-DSA parameter set.
 ///
@@ -300,31 +299,38 @@ struct Keys<V: Variant> {
 }
 
 impl<V: Variant> PrivateKey<V> {
-    fn expand(seed: &[u8]) -> Self {
-        // The outer key length fixes all three seed boundaries.
-        let n = V::SPEC.n;
-        debug_assert_eq!(seed.len(), 3 * n);
-        let sk_seed = &seed[..n];
-        let pk_seed = &seed[2 * n..3 * n];
-        let pk_root = slh_dsa::keygen_internal::<V::Suite>(sk_seed, pk_seed, &V::SPEC);
+    /// Returns an empty seed for [Self::expand].
+    fn blank() -> Secret<[u8; 3 * MAX_N]> {
+        Secret::new([0; 3 * MAX_N])
+    }
 
-        // The public encoding contains the public seed followed by the derived root.
+    /// Derives the public key from a padded seed.
+    fn expand(seed: Secret<[u8; 3 * MAX_N]>) -> Self {
+        let n = V::SPEC.n;
         let mut pk_bytes = [0u8; 2 * MAX_N];
-        pk_bytes[..n].copy_from_slice(pk_seed);
-        pk_bytes[n..2 * n].copy_from_slice(&pk_root[..n]);
+        seed.expose(|seed| {
+            // The public encoding contains the public seed followed by the derived root.
+            let sk_seed = &seed[..n];
+            let pk_seed = &seed[2 * n..3 * n];
+            let pk_root = slh_dsa::keygen_internal::<V::Suite>(sk_seed, pk_seed, &V::SPEC);
+            pk_bytes[..n].copy_from_slice(pk_seed);
+            pk_bytes[n..2 * n].copy_from_slice(&pk_root[..n]);
+        });
         let public_key = PublicKey::decode(Copying(&pk_bytes[..2 * n]))
             .expect("derived public key must match variant public key size");
 
-        let mut padded = Zeroizing::new([0u8; 3 * MAX_N]);
-        padded[..3 * n].copy_from_slice(seed);
-
         Self {
-            keys: Arc::new(Keys {
-                seed: Secret::new(*padded),
-                public_key,
-            }),
+            keys: Arc::new(Keys { seed, public_key }),
         }
     }
+}
+
+/// Writes the length of a namespace to `buf` as [commonware_utils::union_unique] does, and returns
+/// the written part.
+fn length_prefix<'a>(namespace: &[u8], buf: &'a mut [u8; MAX_U32_VARINT_SIZE]) -> &'a [u8] {
+    let size = namespace.len().encode_size();
+    namespace.len().write(&mut &mut buf[..size]);
+    &buf[..size]
 }
 
 impl<V: Variant> commonware_cryptography::PrivateKey for PrivateKey<V> {}
@@ -335,8 +341,10 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
 
     fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
         // FIPS 205 limits the context to 255 bytes. Frame the namespace with the message so it can
-        // be longer. Pure SLH-DSA still prepends `0x00 || 0x00` for the empty context.
-        let message = union_unique(namespace, msg);
+        // be longer. Pure SLH-DSA still prepends `0x00 || 0x00` for the empty context. The hashes
+        // take the parts, so no copy of the message is made here.
+        let mut length = [0; MAX_U32_VARINT_SIZE];
+        let message = [length_prefix(namespace, &mut length), namespace, msg];
         let n = V::SPEC.n;
         let pk_raw = self.keys.public_key.as_ref();
         let pk_seed = &pk_raw[..n];
@@ -350,7 +358,7 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
                 pk_seed,
                 pk_root,
                 &[],
-                &message,
+                message,
                 &V::SPEC,
             )
         });
@@ -368,10 +376,9 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
 
 impl<V: Variant> Random for PrivateKey<V> {
     fn random(mut rng: impl CryptoRng) -> Self {
-        let len = V::Seed::SIZE;
-        let mut seed = Zeroizing::new([0u8; 3 * MAX_N]);
-        rng.fill_bytes(&mut seed[..len]);
-        Self::expand(&seed[..len])
+        let mut seed = Self::blank();
+        seed.expose_mut(|seed| rng.fill_bytes(&mut seed[..V::Seed::SIZE]));
+        Self::expand(seed)
     }
 }
 
@@ -391,9 +398,9 @@ impl<V: Variant> Read for PrivateKey<V> {
         if buf.remaining() < len {
             return Err(CodecError::EndOfBuffer);
         }
-        let mut seed = Zeroizing::new([0u8; 3 * MAX_N]);
-        buf.copy_to_slice(&mut seed[..len]);
-        Ok(Self::expand(&seed[..len]))
+        let mut seed = Self::blank();
+        seed.expose_mut(|seed| buf.copy_to_slice(&mut seed[..len]));
+        Ok(Self::expand(seed))
     }
 }
 
@@ -424,10 +431,9 @@ impl<V: Variant> Display for PrivateKey<V> {
 #[cfg(feature = "arbitrary")]
 impl<V: Variant> arbitrary::Arbitrary<'_> for PrivateKey<V> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let len = V::Seed::SIZE;
-        let mut seed = Zeroizing::new([0u8; 3 * MAX_N]);
-        u.fill_buffer(&mut seed[..len])?;
-        Ok(Self::expand(&seed[..len]))
+        let mut seed = Self::blank();
+        seed.expose_mut(|seed| u.fill_buffer(&mut seed[..V::Seed::SIZE]))?;
+        Ok(Self::expand(seed))
     }
 }
 
@@ -454,11 +460,13 @@ impl<V: Variant> commonware_cryptography::Verifier for PublicKey<V> {
     fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Self::Signature) -> bool {
         let n = V::SPEC.n;
         let raw = self.raw.as_ref();
+        let mut length = [0; MAX_U32_VARINT_SIZE];
+        let message = [length_prefix(namespace, &mut length), namespace, msg];
         slh_dsa::verify_pure::<V::Suite>(
             &raw[..n],
             &raw[n..2 * n],
             &[],
-            &union_unique(namespace, msg),
+            message,
             sig.as_ref(),
             &V::SPEC,
         )
@@ -683,7 +691,7 @@ mod tests {
     use commonware_cryptography::{Signer as _, Verifier as _};
     use commonware_formatting::{from_hex, hex};
     use commonware_macros::test_group;
-    use commonware_utils::TestRng;
+    use commonware_utils::{TestRng, union_unique};
     use rand_core::Rng as _;
     use rstest::rstest;
 
@@ -752,6 +760,23 @@ mod tests {
         ));
     }
 
+    /// Returns a message in three parts.
+    fn split(message: &[u8]) -> [&[u8]; 3] {
+        let (left, right) = message.split_at(message.len() / 3);
+        [left, &[], right]
+    }
+
+    /// The parts that are hashed are those of the framing in the documentation.
+    #[test]
+    fn framing_matches_union_unique() {
+        for len in [0, 1, 127, 128, 300] {
+            let namespace = vec![7; len];
+            let mut length = [0; MAX_U32_VARINT_SIZE];
+            let parts = [length_prefix(&namespace, &mut length), &namespace, MESSAGE];
+            assert_eq!(parts.concat(), union_unique(&namespace, MESSAGE));
+        }
+    }
+
     /// Verify a vector signature and check that a single flipped bit invalidates it.
     fn check_verify_vector_sig<V: Vectors>(
         mode: &str,
@@ -761,13 +786,16 @@ mod tests {
         message: &[u8],
         sig: &[u8],
     ) {
-        // Verify with the same mode and context.
+        // Verify with the same mode and context. The boundaries of the parts do not matter.
+        let split = split(message);
+        let [m0, m1, m2] = split;
+        let internal = [&[], &[], m0, m1, m2];
         let valid = match mode {
             "ext" => {
-                slh_dsa::verify_pure::<V::Suite>(pk_seed, pk_root, context, message, sig, &V::SPEC)
+                slh_dsa::verify_pure::<V::Suite>(pk_seed, pk_root, context, split, sig, &V::SPEC)
             }
             "int" => {
-                slh_dsa::verify_internal::<V::Suite>(pk_seed, pk_root, &[], message, sig, &V::SPEC)
+                slh_dsa::verify_internal::<V::Suite>(pk_seed, pk_root, &internal, sig, &V::SPEC)
             }
             other => panic!("the vector mode must be ext or int, got {other}"),
         };
@@ -782,15 +810,14 @@ mod tests {
                 pk_seed,
                 pk_root,
                 context,
-                message,
+                split,
                 &tampered,
                 &V::SPEC,
             ),
             "int" => slh_dsa::verify_internal::<V::Suite>(
                 pk_seed,
                 pk_root,
-                &[],
-                message,
+                &internal,
                 &tampered,
                 &V::SPEC,
             ),
@@ -834,7 +861,7 @@ mod tests {
                 pk_seed,
                 pk_root,
                 &context,
-                &message,
+                split(&message),
                 &V::SPEC,
             ),
             "int" => slh_dsa::sign_internal::<V::Suite>(
@@ -842,8 +869,7 @@ mod tests {
                 sk_prf,
                 pk_seed,
                 pk_root,
-                &[],
-                &message,
+                &[&[], &[], &message, &[], &[]],
                 &V::SPEC,
             ),
             other => panic!("the vector mode must be ext or int, got {other}"),

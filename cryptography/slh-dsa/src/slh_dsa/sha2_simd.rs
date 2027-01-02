@@ -25,7 +25,7 @@
 //! The NEON kernel keeps each block in memory and interleaves four streams of SHA-256 instructions.
 
 use super::{
-    Adrs, clear_rows,
+    Adrs,
     lanes::{self, Msgs},
 };
 use commonware_cryptography::hash::{LaneKernel, MAX_LANES};
@@ -64,6 +64,27 @@ pub(super) fn sha256_midstate(pk_seed: &[u8], n: usize) -> [u32; 8] {
     dispatch(Midstate(block))
 }
 
+/// The messages of a batch, which its outputs replace.
+///
+/// The backend decides which of the two layouts holds them. A signer wipes both.
+pub struct Lanes {
+    words: [[u32; MAX_LANES]; 8],
+    blocks: [[u8; 64]; HW_LANES],
+}
+
+impl Lanes {
+    pub(super) const BLANK: Self = Self {
+        words: [[0; MAX_LANES]; 8],
+        blocks: [[0; 64]; HW_LANES],
+    };
+
+    /// Returns whether all buffers hold only zeros.
+    #[cfg(test)]
+    pub(super) fn is_blank(&self) -> bool {
+        self.words == Self::BLANK.words && self.blocks == Self::BLANK.blocks
+    }
+}
+
 /// Lane-parallel state for `NW = n / 4` output words and `MW` message words, one lane per `U32`
 /// lane.
 struct WordLanes<'a, S: Simd, C, const NW: usize, const MW: usize> {
@@ -76,7 +97,7 @@ struct WordLanes<'a, S: Simd, C, const NW: usize, const MW: usize> {
     head: [[u32; MAX_LANES]; 4],
     chain_lo: [u32; MAX_LANES],
     hash: [u32; MAX_LANES],
-    msg: [[u32; MAX_LANES]; MW],
+    msg: &'a mut [[u32; MAX_LANES]; MW],
 }
 
 impl<S: Simd, C, const NW: usize, const MW: usize> LaneKernel for WordLanes<'_, S, C, NW, MW>
@@ -101,8 +122,8 @@ where
             .message(job, NW * 4)
             .into_iter()
             .flat_map(|half| half.as_chunks::<4>().0.iter());
-        for (w, chunk) in chunks.enumerate() {
-            self.msg[w][lane] = u32::from_be_bytes(*chunk);
+        for (words, chunk) in self.msg.iter_mut().zip(chunks) {
+            words[lane] = u32::from_be_bytes(*chunk);
         }
         u32::from(self.steps[job])
     }
@@ -126,7 +147,7 @@ where
         let zero = simd.u32_splat(0);
         let hash = simd.u32_load(&self.hash);
         let mut m = [zero; MW];
-        for (dst, words) in m.iter_mut().zip(&self.msg) {
+        for (dst, words) in m.iter_mut().zip(self.msg.iter()) {
             *dst = simd.u32_load(words);
         }
         let mut w = [zero; 16];
@@ -157,7 +178,7 @@ struct BlockLanes<'a, S: Neon, const NB: usize, const MB: usize> {
     adrs: &'a [Adrs],
     steps: &'a [u8],
     msgs: Msgs<'a>,
-    block: [[u8; 64]; HW_LANES],
+    block: &'a mut [[u8; 64]; HW_LANES],
 }
 
 impl<S: Neon, const NB: usize, const MB: usize> LaneKernel for BlockLanes<'_, S, NB, MB> {
@@ -196,7 +217,7 @@ impl<S: Neon, const NB: usize, const MB: usize> LaneKernel for BlockLanes<'_, S,
         let simd = self.simd;
         let zero = simd.u32x4_load(&[0; 4]);
         let mut w = [[zero; 4]; HW_LANES];
-        for (dst, block) in w.iter_mut().zip(&self.block) {
+        for (dst, block) in w.iter_mut().zip(self.block.iter()) {
             for (i, word) in dst.iter_mut().enumerate() {
                 *word = simd.u32x4_load_be(&block[16 * i..]);
             }
@@ -207,9 +228,11 @@ impl<S: Neon, const NB: usize, const MB: usize> LaneKernel for BlockLanes<'_, S,
         for (block, [abcd, efgh]) in self.block.iter_mut().zip(state) {
             simd.u32x4_store_be(abcd, &mut block[22..38]);
             if NB > 16 {
-                let mut tail = [0u8; 16];
-                simd.u32x4_store_be(efgh, &mut tail);
-                block[38..22 + NB].copy_from_slice(&tail[..NB - 16]);
+                // This always stores 16 bytes, so restore the padding that follows a shorter output.
+                simd.u32x4_store_be(efgh, &mut block[38..54]);
+                if NB == 24 {
+                    block[46..54].copy_from_slice(&[0x80, 0, 0, 0, 0, 0, 0, 0]);
+                }
             }
         }
     }
@@ -221,6 +244,7 @@ struct Sha256Jobs<'a> {
     adrs: &'a [Adrs],
     steps: &'a [u8],
     msgs: Msgs<'a>,
+    lanes: &'a mut Lanes,
 }
 
 impl Sha256Jobs<'_> {
@@ -247,10 +271,9 @@ impl Sha256Jobs<'_> {
                     head: [[0; MAX_LANES]; 4],
                     chain_lo: [0; MAX_LANES],
                     hash: [0; MAX_LANES],
-                    msg: [[0; MAX_LANES]; $mw],
+                    msg: self.lanes.words.first_chunk_mut().unwrap(),
                 };
                 lanes::run(&mut kernel, self.steps);
-                clear_rows(&mut kernel.msg);
             }};
         }
         match (self.n, self.msgs.is_pairs()) {
@@ -275,10 +298,9 @@ impl Sha256Jobs<'_> {
                     adrs: self.adrs,
                     steps: self.steps,
                     msgs: self.msgs,
-                    block: [[0; 64]; HW_LANES],
+                    block: &mut self.lanes.blocks,
                 };
                 lanes::run(&mut kernel, self.steps);
-                clear_rows(&mut kernel.block);
             }};
         }
         match (self.n, self.msgs.is_pairs()) {
@@ -327,9 +349,16 @@ impl<S: Simd> Operation<S> for Sha256Jobs<'_> {
 /// Runs `steps[j]` SHA-256 tweakable-hash calls
 /// `SHA-256(PK.seed || 0^{64-n} || ADRS^c || M)[..n]` for every job `j` (at most
 /// [lanes::MAX_JOBS]), starting from the midstate `mid` of the first block. Pair jobs require
-/// `n = 16`.
+/// `n = 16`. The last messages and outputs stay in `lanes`.
 #[inline]
-pub(super) fn hash_jobs(mid: &[u32; 8], n: usize, adrs: &[Adrs], steps: &[u8], msgs: Msgs<'_>) {
+pub(super) fn hash_jobs(
+    mid: &[u32; 8],
+    n: usize,
+    adrs: &[Adrs],
+    steps: &[u8],
+    msgs: Msgs<'_>,
+    lanes: &mut Lanes,
+) {
     msgs.check(adrs, steps);
     assert!(!msgs.is_pairs() || n == 16);
     if msgs.len() == 0 {
@@ -341,6 +370,7 @@ pub(super) fn hash_jobs(mid: &[u32; 8], n: usize, adrs: &[Adrs], steps: &[u8], m
         adrs,
         steps,
         msgs,
+        lanes,
     });
 }
 
@@ -376,12 +406,14 @@ mod tests {
             } else {
                 Msgs::Chain(&mut out)
             };
+            let mut lanes = Lanes::BLANK;
             simd.execute(Sha256Jobs {
                 mid: &mid,
                 n,
                 adrs: &self.adrs,
                 steps: &self.steps,
                 msgs,
+                lanes: &mut lanes,
             });
             out
         }

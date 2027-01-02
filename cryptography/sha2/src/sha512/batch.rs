@@ -76,7 +76,7 @@ impl<S: Simd> Operation<S> for Group<'_> {
             simd.execute(Blocks(&mut state, blocks));
             let last = pad(tail, self.bytes);
             simd.execute(Blocks(&mut state, &last[..=usize::from(tail.len() >= 112)]));
-            *dst = digest(state);
+            *dst = digest(&state);
         }
     }
 
@@ -102,7 +102,7 @@ impl<S: Simd> Operation<S> for Group<'_> {
             }
             *output = state.map(
                 #[inline(always)]
-                |s| digest(arm::store(simd, s)),
+                |s| digest(&arm::store(simd, s)),
             );
         }
         if !tail.is_empty() {
