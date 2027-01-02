@@ -4,7 +4,7 @@
 //! - [`boxed`] - Heap-allocate an async function's state machine
 //! - [`select!`] - Biased async select over multiple futures (requires `std` feature)
 //! - [`select_loop!`] - Continuous select loop with shutdown handling (requires `std` feature)
-//! - [`requires!`], [`ensures!`] - Precondition and postcondition guards for lawful method contracts and laws
+//! - [`contract`] - Unified decorator for lawful method contracts and functional specifications
 //! - [`stability`], [`stability_mod!`], [`stability_scope!`] - API stability annotations
 //! - [`test_async`], [`test_traced`], [`test_collect_traces`] - Test utilities
 //! - [`test_group`] - Nextest filter group annotations
@@ -467,24 +467,29 @@ pub fn __has_span_directive(filter: &impl Display) -> bool {
     scan.0
 }
 
-/// Guard a lawful method contract or law with a precondition.
+/// Declare a lawful method contract or unified `audit --spec` functional specification.
 ///
-/// Expands to `if !($cond) { return true; }`, so inputs outside the precondition return
-/// `true` vacuously in native Rust tests and peel cleanly into Lean WP preconditions
-/// via `LawfulCheck.Contract`.
+/// Expands a plain Rust function returning the target call's output into `contract_<name>`
+/// with leading precondition guards and postcondition checks. When `spec = "full"` or
+/// `spec = "projected"` is supplied, also generates `<name>_domain`, `<name>_run`,
+/// `<name>_allows`, and a `lawful:spec` doc tag for automatic `cargo lawful audit --spec`
+/// discovery without `lawful.toml` entries.
 ///
 /// # Example
 ///
 /// ```rust
-/// use commonware_macros::requires;
+/// use commonware_macros::contract;
 ///
-/// fn contract_non_empty(xs: &[u8]) -> bool {
-///     requires!(!xs.is_empty());
-///     xs.len() >= 1
+/// #[contract(
+///     requires = !xs.is_empty(),
+///     ensures = |first| first == xs[0],
+/// )]
+/// fn head(xs: &[u8]) -> u8 {
+///     xs[0]
 /// }
 ///
-/// assert!(contract_non_empty(&[]));
-/// assert!(contract_non_empty(&[1, 2]));
+/// assert!(contract_head(&[]));
+/// assert!(contract_head(&[7, 8]));
 /// ```
 #[cfg(not(any(
     commonware_stability_BETA,
@@ -493,51 +498,7 @@ pub fn __has_span_directive(filter: &impl Display) -> bool {
     commonware_stability_EPSILON,
     commonware_stability_RESERVED
 )))] // ALPHA
-#[macro_export]
-macro_rules! requires {
-    ($cond:expr $(,)?) => {
-        if !($cond) {
-            return true;
-        }
-    };
-}
-
-/// Assert a postcondition clause inside a lawful method contract or law.
-///
-/// Expands to `if !($cond) { return false; }`, allowing multi-clause postconditions
-/// to be stacked flatly with intermediate bindings before returning `true`, while
-/// keeping postcondition polarity distinct from [`requires!`].
-///
-/// # Example
-///
-/// ```rust
-/// use commonware_macros::{ensures, requires};
-///
-/// fn contract_first_element(xs: &[u8]) -> bool {
-///     requires!(!xs.is_empty());
-///     ensures!(xs.len() >= 1);
-///     ensures!(xs.first().is_some());
-///     true
-/// }
-///
-/// assert!(contract_first_element(&[]));
-/// assert!(contract_first_element(&[42]));
-/// ```
-#[cfg(not(any(
-    commonware_stability_BETA,
-    commonware_stability_GAMMA,
-    commonware_stability_DELTA,
-    commonware_stability_EPSILON,
-    commonware_stability_RESERVED
-)))] // ALPHA
-#[macro_export]
-macro_rules! ensures {
-    ($cond:expr $(,)?) => {
-        if !($cond) {
-            return false;
-        }
-    };
-}
+pub use commonware_macros_impl::contract;
 
 #[doc(hidden)]
 #[cfg(feature = "std")]

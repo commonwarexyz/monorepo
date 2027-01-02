@@ -348,8 +348,6 @@ charon = [
   "--opaque={impl core::fmt::Display for _}",
 ]
 
-[[package.commonware-simd.spec]]
-law = "xor_one_functional_contract"
 
 # Equivalence of table-driven portable CRC-32C and simd::full_words across the four non-scalar
 # emulated SIMD backends (crc32c::lawful).

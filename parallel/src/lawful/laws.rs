@@ -21,7 +21,9 @@ use terms::{fold_allows, fold_domain, fold_run};
 /// production makes for every accumulator; an implementation that folded an item into a merged
 /// accumulator, or skipped the last item, would return a term that is no fold tree.
 pub(crate) fn sequential_fold_is_fold_tree(input: &inputs::SequentialFoldIsFoldTree) -> bool {
-    commonware_macros::requires!(fold_domain(input));
+    if !fold_domain(input) {
+        return true;
+    }
     let term = fold_run(input);
     fold_allows(input, &term)
 }

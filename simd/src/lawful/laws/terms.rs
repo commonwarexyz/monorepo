@@ -64,26 +64,24 @@ impl<S: Simd> Operation<S> for XorOne {
     }
 }
 
-/// Intended domain of `XorOne::run_portable` (total over all `u32` inputs).
-pub(crate) const fn xor_one_domain(_input: &super::inputs::XorOneConsistent) -> bool {
-    true
-}
-
-/// Independent functional specification for `XorOne::run_portable`: output equals `value ^ 1`.
-pub(crate) const fn xor_one_allows(
-    input: &super::inputs::XorOneConsistent,
-    out: &u32,
-) -> bool {
-    *out == (input.value ^ 1)
-}
-
-/// Production execution under test for `XorOne::run_portable` on `EmulatedScalar`.
-pub(crate) fn xor_one_run(input: &super::inputs::XorOneConsistent) -> u32 {
+/// Unified functional specification and method contract for `XorOne::run_portable` on
+/// `EmulatedScalar`: computes `value ^ 1` over the total `u32` domain.
+/// Generates `xor_one_domain`, `xor_one_run`, `xor_one_allows`, and `contract_xor_one`
+/// (auto-discovered by `cargo lawful audit --spec` without a `lawful.toml` entry).
+#[commonware_macros::contract(
+    spec = "full",
+    law = "xor_one_functional_contract",
+    requires = true,
+    ensures = |out| *out == (input.value ^ 1),
+)]
+pub(crate) fn xor_one(input: &super::inputs::XorOneConsistent) -> u32 {
     XorOne(input.value).run_portable(crate::emulated::EmulatedScalar)
 }
 
 /// Method spec for public `dispatch(XorOne(value))`: returns `value ^ 1` on every `u32`.
-pub(crate) fn contract_dispatch_xor_one(value: u32) -> bool {
-    let out = crate::dispatch(XorOne(value));
-    out == (value ^ 1)
+#[commonware_macros::contract(
+    ensures = |out| out == (value ^ 1),
+)]
+pub(crate) fn dispatch_xor_one(value: u32) -> u32 {
+    crate::dispatch(XorOne(value))
 }

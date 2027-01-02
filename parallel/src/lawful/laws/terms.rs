@@ -88,10 +88,12 @@ pub(crate) fn fold_run(input: &super::inputs::SequentialFoldIsFoldTree) -> Term 
 
 /// Method spec for `Sequential::fold` (chained preconditions + setup call before target):
 /// when `items` is non-empty and has length 1, `Sequential::fold` produces a valid fold tree.
-pub(crate) fn contract_fold_singleton(items: super::super::alloc::vec::Vec<u64>) -> bool {
+#[commonware_macros::contract(
+    requires = !items.is_empty(),
+    requires = items.len() == 1,
+    ensures = |term| is_fold_tree(&term, &items),
+)]
+pub(crate) fn fold_singleton(items: super::super::alloc::vec::Vec<u64>) -> Term {
     use crate::{Sequential, Strategy};
-    commonware_macros::requires!(!items.is_empty());
-    commonware_macros::requires!(items.len() == 1);
-    let term = Sequential.fold(items.iter(), identity, fold, reduce);
-    is_fold_tree(&term, &items)
+    Sequential.fold(items.iter(), identity, fold, reduce)
 }
