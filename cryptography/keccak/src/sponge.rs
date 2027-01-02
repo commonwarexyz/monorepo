@@ -1,6 +1,6 @@
 //! Single-state SHA-3 and SHAKE operations.
 
-use super::permutation::{WORDS, permute, permute_many};
+use super::permutation::{WORDS, permute};
 use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
 use zeroize::{Zeroize, ZeroizeOnDrop, optimization_barrier};
 
@@ -19,35 +19,12 @@ pub(super) const SHA3_SUFFIX: u8 = 0x06;
 /// Use [dispatch] at an entry point without a backend.
 pub struct Permute<'a>(pub &'a mut [u64; WORDS]);
 
-impl Permute<'_> {
-    /// Fills every lane of vector `i` with word `i` of the state, permutes the vectors, and reads
-    /// each word back from lane 0.
-    #[inline(always)]
-    fn vectors<S: Simd>(self, simd: S) {
-        // Replicate the state so the vector kernel can use the full instruction set.
-        let mut a = [simd.u64_splat(0); WORDS];
-        for (vector, word) in a.iter_mut().zip(self.0.iter()) {
-            *vector = simd.u64_splat(*word);
-        }
-        permute_many(simd, &mut a);
-
-        // Every lane holds the same result.
-        for (word, vector) in self.0.iter_mut().zip(a) {
-            *word = simd.u64_extract::<0>(vector);
-        }
-    }
-}
-
 impl<S: Simd> Operation<S> for Permute<'_> {
     type Output = ();
 
     #[inline(always)]
-    fn portable(self, simd: S) {
-        if S::U64_LANES == 1 {
-            self.vectors(simd);
-        } else {
-            permute(self.0);
-        }
+    fn portable(self, _: S) {
+        permute(self.0);
     }
 
     // AVX-512 can use ternary logic and single-instruction rotates even for one state.
