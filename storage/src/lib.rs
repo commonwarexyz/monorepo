@@ -14,6 +14,13 @@
 #[cfg(any(feature = "fuzzing", lawful))]
 use commonware_cryptography::lawful::environment as lawful_hash;
 
+commonware_macros::stability_scope!(ALPHA, cfg(all(feature = "std", any(test, feature = "fuzzing", lawful))) {
+    /// Executable interface laws across storage and runtime.
+    pub mod interfaces {
+        pub mod lawful;
+    }
+});
+
 commonware_macros::stability_scope!(ALPHA, cfg(feature = "std") {
     pub mod cache;
     pub mod queue;

@@ -67,6 +67,8 @@
 
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance;
+#[cfg(any(test, feature = "fuzzing", lawful))]
+pub(crate) mod lawful;
 mod storage;
 
 use crate::Error as StorageError;

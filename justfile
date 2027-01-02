@@ -204,7 +204,7 @@ check-lawful-lint:
 
 # Run the laws against production, including the in-process fuzz tests.
 test-lawful:
-    cargo test --locked -p commonware-storage --features fuzzing --lib -- merkle::lawful index::lawful qmdb::floor::lawful qmdb::current::ordered::lawful qmdb::lawful
+    cargo test --locked -p commonware-storage --features fuzzing --lib -- metadata::lawful interfaces::lawful merkle::lawful index::lawful qmdb::floor::lawful qmdb::current::ordered::lawful qmdb::lawful
     cargo test --locked -p commonware-cryptography --lib -- handshake::sake reed_solomon::lawful blake3::tree::lawful
     cargo test --locked -p commonware-cryptography-blake3 --lib lawful
     cargo test --locked -p commonware-coding --lib reed_solomon
@@ -216,7 +216,7 @@ fuzz-lawful seconds=env("FUZZ_SECONDS", "60"):
     set -euo pipefail
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg commonware_stability_WIP"
     cd storage/fuzz
-    for target in proofs_malleability qmdb_keyless_operations qmdb_any_unordered_operations qmdb_any_ordered_operations qmdb_lawful; do
+    for target in proofs_malleability qmdb_keyless_operations qmdb_any_unordered_operations qmdb_any_ordered_operations qmdb_lawful storage_lawful; do
         cargo {{nightly_version}} fuzz run "$target" --fuzz-dir . -- -max_total_time={{quote(seconds)}} -rss_limit_mb=4000
     done
 
