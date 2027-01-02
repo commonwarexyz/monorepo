@@ -14,7 +14,7 @@ use crate::fn_dsa::PRNG;
 // A sampler state includes a PRNG, from which random bytes are obtained,
 // and the (logarithmic) degree for the overall scheme (some constants
 // depend on the used degree).
-#[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Sampler<T: PRNG> {
     rng: T,
     logn: u32,
@@ -118,9 +118,24 @@ fn mul_small(x: u32, mantissa: u64) -> u64 {
 }
 
 impl<T: PRNG> Sampler<T> {
+    // A sampler without a degree or a seed.
+    pub(crate) fn blank() -> Self {
+        Self {
+            rng: T::blank(),
+            logn: 0,
+        }
+    }
+
     pub(crate) fn new(logn: u32, seed: &[u8]) -> Self {
-        let rng = T::new(seed);
-        Self { rng, logn }
+        let mut sampler = Self::blank();
+        sampler.seed(logn, seed);
+        sampler
+    }
+
+    // Starts over with the provided degree and seed.
+    pub(crate) fn seed(&mut self, logn: u32, seed: &[u8]) {
+        self.rng.seed(seed);
+        self.logn = logn;
     }
 
     // Get some bytes directly from the internal PRNG.

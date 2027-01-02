@@ -13,7 +13,7 @@ use super::{
     },
 };
 use crate::fn_dsa::{
-    DomainContext, HashIdentifier, PRNG, codec, compute_mu, hash_to_point,
+    DomainContext, HASH_ID_EXTMU, HashIdentifier, PRNG, PointHash, codec, hash_to_point,
     kgen::{
         mp31::{P0, REV10, mp_add, mp_mmul, mp_norm, mp_set},
         poly::mp_mkgmigm,
@@ -29,8 +29,9 @@ use crate::fn_dsa::{
 };
 #[cfg(not(feature = "std"))]
 use alloc::vec;
+use commonware_cryptography::secret::WipeOnDrop;
 use commonware_simd::{Operation, Simd, dispatch, emulated::EmulatedScalar};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, Zeroizing, optimization_barrier};
 
 /// Rounded binary64 representation of `1 / 12289`.
 const INV_Q: FLR = FLR::scaled(6004310871091074, -66);
@@ -220,7 +221,12 @@ fn expand_tree<S: Simd>(
         let inv_sigma = INV_SIGMA[root_logn as usize];
         let (dss1, ccs1) = leaf_params(root_logn, d11_re.sqrt() * inv_sigma);
         let (dss0, ccs0) = leaf_params(root_logn, g00_re.sqrt() * inv_sigma);
-        tree[..6].copy_from_slice(&[mu_re.0, (-mu_im).0, dss1.0, ccs1, dss0.0, ccs0]);
+        tree[0] = mu_re.0;
+        tree[1] = (-mu_im).0;
+        tree[2] = dss1.0;
+        tree[3] = ccs1;
+        tree[4] = dss0.0;
+        tree[5] = ccs0;
         return;
     }
 
@@ -373,7 +379,10 @@ fn ffsamp_tree<S: Simd, P: PRNG>(
         // The norm and encoding use the low 16 bits of each signed coefficient.
         let ix0 = samp.next_with(x0, dss0, ccs0);
         let ix1 = samp.next_with(x1, dss0, ccs0);
-        samples.copy_from_slice(&[ix0 as u16, ix1 as u16, iy0 as u16, iy1 as u16]);
+        samples[0] = ix0 as u16;
+        samples[1] = ix1 as u16;
+        samples[2] = iy0 as u16;
+        samples[3] = iy1 as u16;
         if merge {
             t1[0] = y0.0;
             t1[1] = y1.0;
@@ -470,6 +479,9 @@ struct Reconstruct<'a> {
     samples: &'a [u16],
     s1: &'a mut [u16],
     s2: &'a mut [i16],
+
+    /// Space for two polynomials.
+    work: &'a mut [u32],
 }
 
 impl<S: Simd> Operation<S> for Reconstruct<'_> {
@@ -484,13 +496,13 @@ impl<S: Simd> Operation<S> for Reconstruct<'_> {
             samples,
             s1,
             s2,
+            work,
         } = self;
         let n = 1usize << logn;
         let (g, rest) = lattice.split_at(n);
         let (big_g, rest) = rest.split_at(n);
         let (f, big_f) = rest.split_at(n);
         let (p, p0i) = (P0.p, P0.p0i);
-        let mut work = Zeroizing::new([0u32; 2048]);
         let (x, y) = work[..2 * n].split_at_mut(n);
         s2.fill(0);
 
@@ -611,18 +623,84 @@ impl<S: Simd> Operation<S> for ExpandKeyOp<'_> {
     }
 }
 
+/// Largest degree of a supported parameter set.
+const MAX_N: usize = 1024;
+
+/// Length of the header byte and the nonce that precede the encoded second component.
+const S2_OFFSET: usize = 41;
+
+/// Working values of a signature, with those of rejected attempts.
+///
+/// They are blank before and after a signature. The polynomials of the sampler have a heap block of
+/// their own.
+#[cfg_attr(test, derive(PartialEq))]
+struct SignScratch<P: PRNG> {
+    /// Hash of the signing key and the message, which gives the seed.
+    hash: SHAKE256,
+
+    /// The seed, followed by the number of the attempt.
+    seed: [u8; 41],
+    sampler: Sampler<P>,
+
+    /// Nonce of the attempt. It is public only if the attempt succeeds.
+    nonce: [u8; 40],
+    point: PointHash,
+
+    /// The target point, and then the first component.
+    hm: [u16; MAX_N],
+    s2: [i16; MAX_N],
+    samples: [u16; 2 * MAX_N],
+    work: [u32; 2 * MAX_N],
+
+    /// Encoded second component, which can be too long for a signature.
+    encoded: [u8; signature_size(10) - S2_OFFSET],
+}
+
+impl<P: PRNG> SignScratch<P> {
+    fn blank() -> Self {
+        Self {
+            hash: SHAKE256::new(),
+            seed: [0; 41],
+            sampler: Sampler::blank(),
+            nonce: [0; 40],
+            point: PointHash::blank(),
+            hm: [0; MAX_N],
+            s2: [0; MAX_N],
+            samples: [0; 2 * MAX_N],
+            work: [0; 2 * MAX_N],
+            encoded: [0; signature_size(10) - S2_OFFSET],
+        }
+    }
+
+    /// Writes the signature of the accepted attempt.
+    fn write_signature(&self, logn: u32, sig: &mut [u8]) {
+        let len = signature_size(logn);
+        assert_eq!(sig.len(), len);
+        sig[0] = 0x30 + (logn as u8);
+        sig[1..S2_OFFSET].copy_from_slice(&self.nonce);
+        sig[S2_OFFSET..].copy_from_slice(&self.encoded[..len - S2_OFFSET]);
+    }
+}
+
+impl<P: PRNG> Zeroize for SignScratch<P> {
+    fn zeroize(&mut self) {
+        *self = Self::blank();
+        optimization_barrier(self);
+    }
+}
+
+/// Signs with the seed in `scratch` and returns whether an attempt was accepted. Its nonce and its
+/// encoding stay in `scratch`.
+///
+/// The attempts have no access to the signature of the caller, so nothing of a rejected one reaches it.
 struct SignOp<'a, P: PRNG> {
     logn: u32,
-    seed: &'a [u8; 40],
     mu: &'a [u8; 64],
-    sig: &'a mut [u8],
     basis: &'a [u64],
     lattice: &'a [u32],
     tree: &'a [u64],
-    hm: &'a mut [u16],
-    s2: &'a mut [i16],
-    scratch: &'a mut [u64],
-    _prng: core::marker::PhantomData<P>,
+    polynomials: &'a mut [u64],
+    scratch: &'a mut SignScratch<P>,
 }
 
 impl<S: Simd, P: PRNG> Operation<S> for SignOp<'_, P> {
@@ -632,14 +710,11 @@ impl<S: Simd, P: PRNG> Operation<S> for SignOp<'_, P> {
         sign_inner::<S, P>(
             simd,
             self.logn,
-            self.seed,
             self.mu,
-            self.sig,
             self.basis,
             self.lattice,
             self.tree,
-            self.hm,
-            self.s2,
+            self.polynomials,
             self.scratch,
         )
     }
@@ -655,52 +730,60 @@ impl<S: Simd, P: PRNG> Operation<S> for SignOp<'_, P> {
 fn sign_inner<S: Simd, P: PRNG>(
     simd: S,
     logn: u32,
-    seed: &[u8; 40],
     mu: &[u8; 64],
-    sig: &mut [u8],
     basis: &[u64],
     lattice: &[u32],
     tree: &[u64],
-    hm: &mut [u16],
-    s2: &mut [i16],
-    scratch: &mut [u64],
+    polynomials: &mut [u64],
+    scratch: &mut SignScratch<P>,
 ) -> bool {
     let n = 1usize << logn;
-    assert_eq!(sig.len(), signature_size(logn));
+    let SignScratch {
+        hash: _,
+        seed,
+        sampler,
+        nonce,
+        point,
+        hm,
+        s2,
+        samples,
+        work,
+        encoded,
+    } = scratch;
+    let hm = &mut hm[..n];
+    let s2 = &mut s2[..n];
+    let samples = &mut samples[..2 * n];
+    let encoded = &mut encoded[..signature_size(logn) - S2_OFFSET];
 
     // Each attempt starts a fresh sampler from the seed and its counter.
-    let mut seed2 = Zeroizing::new([0u8; 41]);
-    seed2[..40].copy_from_slice(seed);
-    let mut samples = Zeroizing::new([0u16; 2048]);
     for counter in 0..27u8 {
-        seed2[40] = counter;
-        let mut samp = Sampler::<P>::new(logn, &seed2[..]);
+        seed[40] = counter;
+        sampler.seed(logn, seed);
 
         // The nonce binds the target point to this attempt before the sampler draws any
         // coefficients.
-        let mut nonce = [0u8; 40];
-        samp.next_bytes(&mut nonce);
-
-        let hm = &mut hm[..n];
-        hash_to_point(&nonce, mu, hm);
+        sampler.next_bytes(nonce);
+        *point = PointHash::blank();
+        hash_to_point(point, nonce, mu, hm);
 
         simd.execute(SampleOp {
             logn,
-            samp: &mut samp,
+            samp: sampler,
             basis,
             tree,
             hm,
-            scratch,
-            samples: &mut samples[..2 * n],
+            scratch: polynomials,
+            samples,
         });
 
         // Reconstruct both signed components before checking either norm.
         simd.execute(Reconstruct {
             logn,
             lattice,
-            samples: &samples[..2 * n],
+            samples,
             s1: hm,
             s2,
+            work,
         });
 
         // Accumulate the squared norm and check the first component's magnitude.
@@ -714,7 +797,6 @@ fn sign_inner<S: Simd, P: PRNG>(
             ng |= (codec::B_INF + z) as u32;
         }
 
-        let s2 = &mut s2[..n];
         for &coefficient in s2.iter() {
             let z = i32::from(coefficient);
             sqn = sqn.wrapping_add((z * z) as u32);
@@ -728,9 +810,7 @@ fn sign_inner<S: Simd, P: PRNG>(
         }
 
         // Accept only if the second component fits in the signature.
-        if codec::comp_encode(s2, &mut sig[41..]) {
-            sig[0] = 0x30 + (logn as u8);
-            sig[1..41].copy_from_slice(&nonce);
+        if codec::comp_encode(s2, encoded) {
             return true;
         }
     }
@@ -740,8 +820,8 @@ fn sign_inner<S: Simd, P: PRNG>(
 macro_rules! sign_key_impl {
     ($typename:ident, $logn:literal) => {
         /// Decoded signing key. It retains the second FFT column, the full integer basis and the
-        /// LDL tree, and clears them on drop.
-        #[derive(Clone, Zeroize, ZeroizeOnDrop)]
+        /// LDL tree. It has no destructor, so its owner wipes it. It signs a message representative
+        /// only and panics for another hash identifier.
         pub struct $typename {
             vrfy_key: [u8; vrfy_key_size($logn)],
             hashed_vrfy_key: [u8; 64],
@@ -751,17 +831,53 @@ macro_rules! sign_key_impl {
             tree: [u64; tree_size($logn)],
         }
 
+        impl $typename {
+            /// Signs with blank working values, and wipes them on return and unwind.
+            fn sign_with(
+                &self,
+                scratch: &mut SignScratch<SHAKE256_PRNG>,
+                rnd: &[u8; 40],
+                mu: &[u8; 64],
+                sig: &mut [u8],
+            ) -> Option<()> {
+                let mut scratch = WipeOnDrop::new(scratch);
+                let scratch = &mut *scratch;
+
+                // Derive one seed for all attempts. Each attempt appends its own counter.
+                scratch.hash.inject(&self.hashed_sign_key);
+                scratch.hash.inject(mu);
+                scratch.hash.inject(rnd);
+                scratch.hash.flip();
+                scratch.hash.extract(&mut scratch.seed[..40]);
+
+                let mut polynomials = Zeroizing::new(vec![0u64; scratch_size($logn)]);
+                let ok = dispatch(SignOp {
+                    logn: $logn,
+                    mu,
+                    basis: &self.basis,
+                    lattice: &self.lattice,
+                    tree: &self.tree,
+                    polynomials: &mut polynomials,
+                    scratch,
+                });
+                ok.then(|| scratch.write_signature($logn, sig))
+            }
+        }
+
         impl SigningKey for $typename {
-            fn decode(src: &[u8]) -> Option<Self> {
-                // Decode the key into its four small polynomials.
-                let mut sk = Self {
+            fn blank() -> Self {
+                Self {
                     vrfy_key: [0u8; vrfy_key_size($logn)],
                     hashed_vrfy_key: [0u8; 64],
                     hashed_sign_key: [0u8; 40],
                     basis: [0u64; 2 << $logn],
                     lattice: [0u32; 4 << $logn],
                     tree: [0u64; tree_size($logn)],
-                };
+                }
+            }
+
+            fn load(&mut self, src: &[u8]) -> Option<()> {
+                // Decode the key into its four small polynomials.
                 let mut f = Zeroizing::new([0i8; 1 << $logn]);
                 let mut g = Zeroizing::new([0i8; 1 << $logn]);
                 let mut big_f = Zeroizing::new([0i8; 1 << $logn]);
@@ -774,9 +890,9 @@ macro_rules! sign_key_impl {
                     &mut *g,
                     &mut *big_f,
                     &mut *big_g,
-                    &mut sk.vrfy_key,
-                    &mut sk.hashed_vrfy_key,
-                    &mut sk.hashed_sign_key,
+                    &mut self.vrfy_key,
+                    &mut self.hashed_vrfy_key,
+                    &mut self.hashed_sign_key,
                     &mut *tmp_u16,
                     src,
                 )?;
@@ -793,13 +909,13 @@ macro_rules! sign_key_impl {
                     big_f: &*big_f,
                     big_g: &*big_g,
                     basis,
-                    lattice: &mut sk.lattice,
-                    tree: &mut sk.tree,
+                    lattice: &mut self.lattice,
+                    tree: &mut self.tree,
                     tmp,
                 });
-                sk.basis[..n].copy_from_slice(&basis[n..2 * n]);
-                sk.basis[n..].copy_from_slice(&basis[3 * n..]);
-                Some(sk)
+                self.basis[..n].copy_from_slice(&basis[n..2 * n]);
+                self.basis[n..].copy_from_slice(&basis[3 * n..]);
+                Some(())
             }
 
             fn sign(
@@ -816,49 +932,18 @@ macro_rules! sign_key_impl {
             fn sign_shared(
                 &self,
                 rnd: &[u8; 40],
-                ctx: &DomainContext<'_>,
+                _: &DomainContext<'_>,
                 id: &HashIdentifier<'_>,
                 hv: &[u8],
                 sig: &mut [u8],
             ) -> Option<()> {
-                // An external message representative is already bound to the verifying key and
-                // context.
-                let mu = if id.0.len() == 1 && id.0[0] == 0xFE {
-                    assert_eq!(hv.len(), 64);
-                    let mut mubuf = [0u8; 64];
-                    mubuf.copy_from_slice(hv);
-                    mubuf
-                } else {
-                    compute_mu(&self.hashed_vrfy_key, ctx, id, hv)
-                };
-
-                // Derive one seed for all attempts. Each attempt appends its own counter.
-                let mut sh = SHAKE256::new();
-                sh.inject(&self.hashed_sign_key);
-                sh.inject(&mu);
-                sh.inject(rnd);
-                sh.flip();
-                let mut seed = Zeroizing::new([0u8; 40]);
-                sh.extract(&mut *seed);
-
-                // The hash buffer also holds the first component of rejected signatures.
-                let mut hm = Zeroizing::new([0u16; 1 << $logn]);
-                let mut s2 = Zeroizing::new([0i16; 1 << $logn]);
-                let mut scratch = Zeroizing::new(vec![0u64; scratch_size($logn)]);
-                let ok = dispatch(SignOp::<SHAKE256_PRNG> {
-                    logn: $logn,
-                    seed: &seed,
-                    mu: &mu,
-                    sig,
-                    basis: &self.basis,
-                    lattice: &self.lattice,
-                    tree: &self.tree,
-                    hm: &mut *hm,
-                    s2: &mut *s2,
-                    scratch: &mut scratch,
-                    _prng: core::marker::PhantomData,
-                });
-                ok.then_some(())
+                // The caller hashes the message. Its representative is already bound to the verifying
+                // key and the context.
+                assert_eq!(id.0, HASH_ID_EXTMU.0);
+                let mu = hv
+                    .try_into()
+                    .expect("a message representative has 64 bytes");
+                self.sign_with(&mut SignScratch::blank(), rnd, mu, sig)
             }
 
             fn get_logn(&self) -> u32 {
@@ -877,14 +962,18 @@ sign_key_impl!(SigningKey1024, 10);
 
 #[cfg(test)]
 mod tests {
-    use super::{super::kgen::KeygenOp, *};
+    use super::{
+        super::kgen::{KeyPairGenerator512, KeyPairGenerator1024, KeygenOp},
+        *,
+    };
     use crate::fn_dsa::{
-        DOMAIN_NONE, HASH_ID_RAW,
+        DOMAIN_NONE, HASH_ID_RAW, compute_mu,
         kgen::{KeyPairGenerator, KeyPairGeneratorStandard, KeyPairGeneratorWeak},
         sign::{SigningKeyStandard, SigningKeyWeak, decode_inner},
         sign_key_size,
     };
     use commonware_simd::check_consistent;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     /// Runs key expansion and one sampling attempt with the selected backend.
     struct PipelineOp<'a> {
@@ -950,6 +1039,7 @@ mod tests {
                 samples: &samples,
                 s1: &mut s1,
                 s2: &mut s2,
+                work: &mut vec![0u32; 2 * n],
             });
             (basis, tree, s1, s2)
         }
@@ -1036,6 +1126,7 @@ mod tests {
                 seed: self.keygen_seed,
                 sign_key: &mut sk,
                 vrfy_key: &mut vk,
+                rng: &mut SHAKE256_PRNG::blank(),
                 tmp_i8: &mut tmp_i8,
                 tmp_u16: &mut tmp_u16,
                 tmp_u32: &mut tmp_u32,
@@ -1087,26 +1178,21 @@ mod tests {
             sh.inject(&mu);
             sh.inject(self.sign_rnd);
             sh.flip();
-            let mut sign_seed = [0u8; 40];
-            sh.extract(&mut sign_seed);
+            let mut scratch = SignScratch::<SHAKE256_PRNG>::blank();
+            sh.extract(&mut scratch.seed[..40]);
 
-            let mut hm = vec![0u16; n];
-            let mut s2 = vec![0i16; n];
-            let mut scratch = vec![0u64; scratch_size(logn)];
+            let mut polynomials = vec![0u64; scratch_size(logn)];
             let mut sig = vec![0u8; signature_size(logn)];
-            assert!(simd.execute(SignOp::<SHAKE256_PRNG> {
+            assert!(simd.execute(SignOp {
                 logn,
-                seed: &sign_seed,
                 mu: &mu,
-                sig: &mut sig,
                 basis: &target,
                 lattice: &lattice,
                 tree: &tree,
-                hm: &mut hm,
-                s2: &mut s2,
+                polynomials: &mut polynomials,
                 scratch: &mut scratch,
-                _prng: core::marker::PhantomData,
             }));
+            scratch.write_signature(logn, &mut sig);
             (sk, vk, sig)
         }
     }
@@ -1200,6 +1286,7 @@ mod tests {
             samples: &samples,
             s1: &mut s1,
             s2: &mut s2,
+            work: &mut vec![0u32; 2 * n],
         });
         for i in 0..n {
             assert_eq!(
@@ -1225,5 +1312,46 @@ mod tests {
         check_full_pipeline::<KeyPairGeneratorStandard, SigningKeyStandard>(9);
         check_pipeline::<KeyPairGeneratorStandard>(10);
         check_full_pipeline::<KeyPairGeneratorStandard, SigningKeyStandard>(10);
+    }
+
+    /// Generates a key and decodes it.
+    fn decode_key<KG: KeyPairGenerator, SK: SigningKey>(logn: u32) -> SK {
+        let mut sign_key = vec![0u8; sign_key_size(logn)];
+        let mut vrfy_key = vec![0u8; vrfy_key_size(logn)];
+        KG::default().keygen(logn, &[7; 32], &mut sign_key, &mut vrfy_key);
+        SK::decode(&sign_key).unwrap()
+    }
+
+    /// The working values must be blank after a signature, after 27 rejected attempts and after a
+    /// panic. A rejected attempt must not reach the caller.
+    #[test]
+    fn signing_wipes_its_working_values() {
+        macro_rules! check {
+            ($generator:ident, $key:ident, $logn:literal) => {
+                let mut key: $key = decode_key::<$generator, _>($logn);
+                let sign = |key: &$key, sig: &mut [u8]| {
+                    let mut scratch = SignScratch::blank();
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        key.sign_with(&mut scratch, &[1; 40], &[2; 64], sig)
+                    }));
+                    assert!(scratch == SignScratch::blank());
+                    result
+                };
+
+                let mut sig = [0xA5u8; signature_size($logn)];
+                assert_eq!(sign(&key, &mut sig).unwrap(), Some(()));
+
+                // The signature is too short for the accepted attempt.
+                assert!(sign(&key, &mut sig[1..]).is_err());
+
+                // With a zero basis the first component is the target, which is too long.
+                key.lattice.fill(0);
+                sig.fill(0xA5);
+                assert_eq!(sign(&key, &mut sig).unwrap(), None);
+                assert_eq!(sig, [0xA5; signature_size($logn)]);
+            };
+        }
+        check!(KeyPairGenerator512, SigningKey512, 9);
+        check!(KeyPairGenerator1024, SigningKey1024, 10);
     }
 }

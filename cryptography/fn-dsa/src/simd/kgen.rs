@@ -5,6 +5,7 @@
 //! so a seed expands to the same key on every backend.
 
 use super::{
+    Buffer,
     fxp::{vect_fft, vect_ifft, vect_mul_fft, vect_mul_realconst, vect_mul_selfadj_fft},
     mp31::{mp_add_vec, mp_div_vec, mp_intt, mp_mmul_vec, mp_ntt, mp_rev_powers, mp_sub_vec},
     mq::mqpoly_small_is_invertible,
@@ -26,10 +27,13 @@ use crate::fn_dsa::{
         },
         zint31::{zint_bezout, zint_mul_small, zint_sub_scaled},
     },
-    mq, shake, sign_key_size, vrfy_key_size,
+    mq,
+    shake::SHAKE256_PRNG,
+    sign_key_size, vrfy_key_size,
 };
+use commonware_cryptography::secret::WipeOnDrop;
 use commonware_simd::{Operation, Simd, dispatch};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, optimization_barrier};
 
 /// Modulus on the right of `f G - g F = q`.
 const Q: u32 = 12289;
@@ -417,6 +421,7 @@ pub(super) struct KeygenOp<'a> {
     pub(super) seed: &'a [u8; 32],
     pub(super) sign_key: &'a mut [u8],
     pub(super) vrfy_key: &'a mut [u8],
+    pub(super) rng: &'a mut SHAKE256_PRNG,
     pub(super) tmp_i8: &'a mut [i8],
     pub(super) tmp_u16: &'a mut [u16],
     pub(super) tmp_u32: &'a mut [u32],
@@ -433,6 +438,7 @@ impl<S: Simd> Operation<S> for KeygenOp<'_> {
             self.seed,
             self.sign_key,
             self.vrfy_key,
+            self.rng,
             self.tmp_i8,
             self.tmp_u16,
             self.tmp_u32,
@@ -443,22 +449,39 @@ impl<S: Simd> Operation<S> for KeygenOp<'_> {
 
 macro_rules! kgen_impl {
     ($typename:ident, $logn:literal) => {
-        #[derive(Zeroize, ZeroizeOnDrop)]
+        /// Working values of a key generation, with those of rejected attempts. They are blank
+        /// before and after it.
+        #[cfg_attr(test, derive(PartialEq))]
         pub struct $typename {
+            rng: SHAKE256_PRNG,
             tmp_i8: [i8; 4 * (1 << $logn)],
             tmp_u16: [u16; 2 * (1 << $logn)],
             tmp_u32: [u32; 5 * (1 << $logn)],
             tmp_fxr: [u64; 5 * (1 << ($logn - 1))],
         }
 
-        impl Default for $typename {
-            fn default() -> Self {
+        impl $typename {
+            fn blank() -> Self {
                 Self {
+                    rng: SHAKE256_PRNG::blank(),
                     tmp_i8: [0i8; 4 * (1 << $logn)],
                     tmp_u16: [0u16; 2 * (1 << $logn)],
                     tmp_u32: [0u32; 5 * (1 << $logn)],
                     tmp_fxr: [0u64; 5 * (1 << ($logn - 1))],
                 }
+            }
+        }
+
+        impl Default for $typename {
+            fn default() -> Self {
+                Self::blank()
+            }
+        }
+
+        impl Zeroize for $typename {
+            fn zeroize(&mut self) {
+                *self = Self::blank();
+                optimization_barrier(self);
             }
         }
 
@@ -471,15 +494,18 @@ macro_rules! kgen_impl {
                 vrfy_key: &mut [u8],
             ) {
                 assert!(logn == $logn);
+                let mut scratch = WipeOnDrop::new(self);
+                let scratch = &mut *scratch;
                 dispatch(KeygenOp {
                     logn,
                     seed,
                     sign_key,
                     vrfy_key,
-                    tmp_i8: &mut self.tmp_i8,
-                    tmp_u16: &mut self.tmp_u16,
-                    tmp_u32: &mut self.tmp_u32,
-                    tmp_fxr: &mut self.tmp_fxr,
+                    rng: &mut scratch.rng,
+                    tmp_i8: &mut scratch.tmp_i8,
+                    tmp_u16: &mut scratch.tmp_u16,
+                    tmp_u32: &mut scratch.tmp_u32,
+                    tmp_fxr: &mut scratch.tmp_fxr,
                 });
             }
         }
@@ -603,24 +629,9 @@ impl<S: Simd> Operation<S> for InvMul2eOp<'_> {
         let e = self.e;
         let (lo, hi) = self.a[..2 * hn].split_at_mut(hn);
         let lanes = S::U64_LANES;
-        const { assert!(S::U64_LANES <= MAX_U64_LANES) };
-        let mut re = [0u64; MAX_U64_LANES];
-        let mut im = [0u64; MAX_U64_LANES];
-        let mut z = [0u64; MAX_U64_LANES];
         let mut i = 0;
-        while fxr_div_vectorized::<S>() && i + lanes <= hn {
-            for l in 0..lanes {
-                let (x, y) = (FXR(lo[i + l]), FXR(hi[i + l]));
-                re[l] = x.mul2e(e).0;
-                im[l] = (-y).mul2e(e).0;
-                z[l] = (x.sqr() + y.sqr()).0;
-            }
-            let vz = simd.u64_load(&z);
-            let qre = fxr_div_vec(simd, simd.u64_load(&re), vz);
-            let qim = fxr_div_vec(simd, simd.u64_load(&im), vz);
-            simd.u64_store(qre, &mut lo[i..]);
-            simd.u64_store(qim, &mut hi[i..]);
-            i += lanes;
+        if fxr_div_vectorized::<S>() && lanes <= hn {
+            i = inv_mul2e_lanes(simd, lo, hi, e, &mut Buffer::blank());
         }
         for (x, y) in lo[i..].iter_mut().zip(&mut hi[i..]) {
             let re = FXR(*x);
@@ -630,6 +641,37 @@ impl<S: Simd> Operation<S> for InvMul2eOp<'_> {
             *y = (im.mul2e(e) / z).0;
         }
     }
+}
+
+/// Vector part of [InvMul2eOp]. Returns the number of points that it wrote.
+#[inline(always)]
+fn inv_mul2e_lanes<S: Simd>(
+    simd: S,
+    lo: &mut [u64],
+    hi: &mut [u64],
+    e: u32,
+    buffer: &mut Buffer<[u64; MAX_U64_LANES], 3>,
+) -> usize {
+    const { assert!(S::U64_LANES <= MAX_U64_LANES) };
+    let mut buffer = WipeOnDrop::new(buffer);
+    let [re, im, z] = &mut buffer.0;
+    let lanes = S::U64_LANES;
+    let mut i = 0;
+    while i + lanes <= lo.len() {
+        for l in 0..lanes {
+            let (x, y) = (FXR(lo[i + l]), FXR(hi[i + l]));
+            re[l] = x.mul2e(e).0;
+            im[l] = (-y).mul2e(e).0;
+            z[l] = (x.sqr() + y.sqr()).0;
+        }
+        let vz = simd.u64_load(z);
+        let qre = fxr_div_vec(simd, simd.u64_load(re), vz);
+        let qim = fxr_div_vec(simd, simd.u64_load(im), vz);
+        simd.u64_store(qre, &mut lo[i..]);
+        simd.u64_store(qim, &mut hi[i..]);
+        i += lanes;
+    }
+    i
 }
 
 /// `a <- a / b` for the `n/2` complex FFT points of `a`, where `b` is self-adjoint.
@@ -1477,6 +1519,7 @@ fn keygen_inner<S: Simd>(
     seed: &[u8; 32],
     sign_key: &mut [u8],
     vrfy_key: &mut [u8],
+    rng: &mut SHAKE256_PRNG,
     tmp_i8: &mut [i8],
     tmp_u16: &mut [u16],
     tmp_u32: &mut [u32],
@@ -1494,13 +1537,13 @@ fn keygen_inner<S: Simd>(
     let (h, t16) = tmp_u16.split_at_mut(n);
 
     // Sample f first. A rejected f must consume no randomness for g.
-    let mut rng = <shake::SHAKE256_PRNG as PRNG>::new(seed);
+    rng.seed(seed);
     loop {
-        gauss::sample_f(logn, &mut rng, f);
+        gauss::sample_f(logn, rng, f);
         if !simd.execute(MqInvertibleOp { logn, f, tmp: t16 }) {
             continue;
         }
-        gauss::sample_f(logn, &mut rng, g);
+        gauss::sample_f(logn, rng, g);
         let mut sn = 0i32;
         for i in 0..n {
             let xf = f[i] as i32;
@@ -1543,6 +1586,7 @@ fn keygen_inner<S: Simd>(
 mod tests {
     use super::*;
     use commonware_simd::check_consistent;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     fn xorshift(state: &mut u64) -> u64 {
         *state ^= *state << 13;
@@ -1721,5 +1765,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Runs the inversion that keeps secret lanes in memory.
+    struct InvLanes;
+
+    impl<S: Simd> Operation<S> for InvLanes {
+        type Output = ();
+
+        fn portable(self, simd: S) {
+            let mut lanes = Buffer::blank();
+            let (lo, hi) = (&mut [5u64 << 32; 64], &mut [7u64 << 32; 64]);
+            assert_eq!(inv_mul2e_lanes(simd, lo, hi, 3, &mut lanes), 64);
+            assert!(lanes == Buffer::blank());
+        }
+    }
+
+    #[test]
+    fn inversion_wipes_its_lanes() {
+        check_consistent(|| InvLanes);
+        dispatch(InvLanes);
+    }
+
+    /// The working values must be blank after a key and after a panic.
+    #[test]
+    fn generator_wipes_its_working_values() {
+        macro_rules! check {
+            ($generator:ident, $logn:literal) => {
+                // A short key makes the generator panic before it overwrites the old values.
+                for missing in [0, 1] {
+                    let mut generator = $generator::blank();
+                    generator.rng.seed(b"old");
+                    generator.tmp_i8[0] = 1;
+                    assert!(generator != $generator::blank());
+
+                    let mut sign_key = vec![0u8; sign_key_size($logn) - missing];
+                    let mut vrfy_key = vec![0u8; vrfy_key_size($logn)];
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        generator.keygen($logn, &[7; 32], &mut sign_key, &mut vrfy_key);
+                    }));
+                    assert_eq!(result.is_err(), missing == 1);
+                    assert!(generator == $generator::blank());
+                }
+            };
+        }
+        check!(KeyPairGenerator512, 9);
+        check!(KeyPairGenerator1024, 10);
     }
 }

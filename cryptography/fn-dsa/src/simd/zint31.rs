@@ -8,7 +8,10 @@
 //!                a0 b0    a1 b1    a2 b2
 //! ```
 
-use super::mp31::{mp_add_vec, mp_mmul_vec, mp_sub_vec, tbmask_vec};
+use super::{
+    Buffer,
+    mp31::{mp_add_vec, mp_mmul_vec, mp_sub_vec, tbmask_vec},
+};
 use crate::fn_dsa::kgen::{
     mp31::{PRIMES, mp_add, mp_half, mp_mmul, mp_sub},
     poly::{divrem31, poly_sub_scaled as ref_poly_sub_scaled},
@@ -17,7 +20,9 @@ use crate::fn_dsa::kgen::{
         zint_norm_zero,
     },
 };
+use commonware_cryptography::secret::WipeOnDrop;
 use commonware_simd::{Operation, Simd};
+use zeroize::{Zeroize, optimization_barrier};
 
 /// Mask for the 31 data bits of each word.
 const W31: u32 = 0x7FFF_FFFF;
@@ -153,6 +158,59 @@ fn fill_pow_table<S: Simd>(
     j
 }
 
+/// [mod_small_signed_many] for sets of fewer integers than a vector has lanes. `acc_lanes` receives
+/// the residues of the words that share a lane.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mod_small_narrow<S: Simd>(
+    simd: S,
+    src: &[u32],
+    dlen: usize,
+    p: u32,
+    p0i: u32,
+    r2: u32,
+    rx: u32,
+    out: &mut [u32],
+    acc_lanes: &mut Buffer<u32, MAX_LANES>,
+) {
+    let mut acc_lanes = WipeOnDrop::new(acc_lanes);
+    let lanes = S::U32_LANES;
+    let n = out.len();
+    let top = (dlen - 1) * n;
+
+    // Dot product of the interleaved words with the power table.
+    let mut pow = [0u32; SMALL_TABLE];
+    fill_pow_table(simd, &mut pow, dlen, p, p0i, r2);
+    let mut idx = [0u32; MAX_LANES];
+    for (l, v) in idx[..lanes].iter_mut().enumerate() {
+        *v = (l / n) as u32;
+    }
+    let vidx = simd.u32_load(&idx);
+    let vp = simd.u32_splat(p);
+    let vp0i = simd.u32_splat(p0i);
+    let words = lanes / n;
+    let mut acc = simd.u32_splat(0);
+    let (mut m0, mut w0) = (0, 0);
+    while m0 + lanes <= dlen * n {
+        let w = simd.u32_load(&src[m0..]);
+        let c = simd.u32_permute(simd.u32_load(&pow[w0..]), vidx);
+        acc = mp_add_vec(simd, acc, mp_mmul_vec(simd, w, c, vp, vp0i), vp);
+        m0 += lanes;
+        w0 += words;
+    }
+    simd.u32_store(acc, &mut acc_lanes.0);
+    for (k, o) in out.iter_mut().enumerate() {
+        let mut r = 0;
+        for &a in acc_lanes.0[..lanes].iter().skip(k).step_by(n) {
+            r = mp_add(r, a, p);
+        }
+        for j in w0..dlen {
+            r = mp_add(r, mp_mmul(src[j * n + k], pow[j], p, p0i), p);
+        }
+        *o = mp_sub(r, rx & (src[top + k] >> 30).wrapping_neg(), p);
+    }
+}
+
 /// Writes `zint31::zint_mod_small_signed(&src[k..], dlen, n, ..)` into `out[k]` for every
 /// `k < n`, where `rx = 2^(31 dlen) mod p`.
 #[inline(always)]
@@ -176,38 +234,7 @@ pub(crate) fn mod_small_signed_many<S: Simd>(
     let lanes = S::U32_LANES;
     let top = (dlen - 1) * n;
     if n < lanes && lanes % n == 0 && lanes <= MAX_LANES && dlen + lanes <= SMALL_TABLE {
-        // Dot product of the interleaved words with the power table.
-        let mut pow = [0u32; SMALL_TABLE];
-        fill_pow_table(simd, &mut pow, dlen, p, p0i, r2);
-        let mut idx = [0u32; MAX_LANES];
-        for (l, v) in idx[..lanes].iter_mut().enumerate() {
-            *v = (l / n) as u32;
-        }
-        let vidx = simd.u32_load(&idx);
-        let vp = simd.u32_splat(p);
-        let vp0i = simd.u32_splat(p0i);
-        let words = lanes / n;
-        let mut acc = simd.u32_splat(0);
-        let (mut m0, mut w0) = (0, 0);
-        while m0 + lanes <= dlen * n {
-            let w = simd.u32_load(&src[m0..]);
-            let c = simd.u32_permute(simd.u32_load(&pow[w0..]), vidx);
-            acc = mp_add_vec(simd, acc, mp_mmul_vec(simd, w, c, vp, vp0i), vp);
-            m0 += lanes;
-            w0 += words;
-        }
-        let mut acc_lanes = [0u32; MAX_LANES];
-        simd.u32_store(acc, &mut acc_lanes);
-        for (k, o) in out.iter_mut().enumerate() {
-            let mut r = 0;
-            for &a in acc_lanes[..lanes].iter().skip(k).step_by(n) {
-                r = mp_add(r, a, p);
-            }
-            for j in w0..dlen {
-                r = mp_add(r, mp_mmul(src[j * n + k], pow[j], p, p0i), p);
-            }
-            *o = mp_sub(r, rx & (src[top + k] >> 30).wrapping_neg(), p);
-        }
+        mod_small_narrow(simd, src, dlen, p, p0i, r2, rx, out, &mut Buffer::blank());
         return;
     }
 
@@ -325,11 +352,54 @@ pub(crate) fn poly_sub_scaled<S: Simd>(
     let big_f = &mut big_f[sch * n..flen_big * n];
     let flen = flen.min(flen_big - sch);
     match n {
-        2 => sub_scaled_words::<S, 2>(simd, big_f, f, flen, k, scl),
-        4 => sub_scaled_words::<S, 4>(simd, big_f, f, flen, k, scl),
-        8 => sub_scaled_words::<S, 8>(simd, big_f, f, flen, k, scl),
-        16 => sub_scaled_words::<S, 16>(simd, big_f, f, flen, k, scl),
+        2 => sub_scaled_words(simd, big_f, f, flen, k, scl, &mut SubScaled::<2>::blank()),
+        4 => sub_scaled_words(simd, big_f, f, flen, k, scl, &mut SubScaled::<4>::blank()),
+        8 => sub_scaled_words(simd, big_f, f, flen, k, scl, &mut SubScaled::<8>::blank()),
+        16 => sub_scaled_words(simd, big_f, f, flen, k, scl, &mut SubScaled::<16>::blank()),
         _ => ref_poly_sub_scaled(logn, big_f, flen_big - sch, f, flen, k, scl),
+    }
+}
+
+/// Working values of [sub_scaled_words].
+#[cfg_attr(test, derive(PartialEq))]
+struct SubScaled<const N: usize> {
+    /// Sign extension of each coefficient of `f`.
+    sign: [u32; N],
+    /// Magnitude, sign and bias of `k` for each term, the last two by even and odd lanes.
+    abs_a: [[u32; MAX_LANES]; N],
+    sign_e: [[u64; MAX_LANES / 2]; N],
+    sign_o: [[u64; MAX_LANES / 2]; N],
+    bias_e: [[u64; MAX_LANES / 2]; N],
+    bias_o: [[u64; MAX_LANES / 2]; N],
+    /// Words that do not fill a vector.
+    words: [u32; MAX_LANES],
+    /// Carry of each coefficient, and the sums that it is added to.
+    cc: [i64; N],
+    sum_e: [u64; MAX_LANES / 2],
+    sum_o: [u64; MAX_LANES / 2],
+}
+
+impl<const N: usize> SubScaled<N> {
+    const fn blank() -> Self {
+        Self {
+            sign: [0; N],
+            abs_a: [[0; MAX_LANES]; N],
+            sign_e: [[0; MAX_LANES / 2]; N],
+            sign_o: [[0; MAX_LANES / 2]; N],
+            bias_e: [[0; MAX_LANES / 2]; N],
+            bias_o: [[0; MAX_LANES / 2]; N],
+            words: [0; MAX_LANES],
+            cc: [0; N],
+            sum_e: [0; MAX_LANES / 2],
+            sum_o: [0; MAX_LANES / 2],
+        }
+    }
+}
+
+impl<const N: usize> Zeroize for SubScaled<N> {
+    fn zeroize(&mut self) {
+        *self = Self::blank();
+        optimization_barrier(self);
     }
 }
 
@@ -343,11 +413,24 @@ fn sub_scaled_words<S: Simd, const N: usize>(
     flen: usize,
     k: &[u32],
     scl: u32,
+    scratch: &mut SubScaled<N>,
 ) {
+    let mut scratch = WipeOnDrop::new(scratch);
+    let SubScaled {
+        sign,
+        abs_a,
+        sign_e,
+        sign_o,
+        bias_e,
+        bias_o,
+        words,
+        cc,
+        sum_e,
+        sum_o,
+    } = &mut *scratch;
     let lanes = S::U32_LANES;
     let total = fw.len();
     let fend = flen * N;
-    let mut sign = [0u32; N];
     for (c, s) in sign.iter_mut().enumerate() {
         *s = (f[fend - N + c] >> 30).wrapping_neg() >> 1;
     }
@@ -356,11 +439,6 @@ fn sub_scaled_words<S: Simd, const N: usize>(
     const BIAS: u64 = 1 << 62;
 
     let mut perm = [[0u32; MAX_LANES]; N];
-    let mut abs_a = [[0u32; MAX_LANES]; N];
-    let mut sign_e = [[0u64; MAX_LANES / 2]; N];
-    let mut sign_o = [[0u64; MAX_LANES / 2]; N];
-    let mut bias_e = [[0u64; MAX_LANES / 2]; N];
-    let mut bias_o = [[0u64; MAX_LANES / 2]; N];
 
     // Only the public indices choose the rotation and the negacyclic sign. Extract the sign of the
     // secret coefficient with a mask, including for i32::MIN.
@@ -398,15 +476,12 @@ fn sub_scaled_words<S: Simd, const N: usize>(
 
     let mut hi_e_prev = unbias;
     let mut hi_o_prev = unbias;
-    let mut cc = [0i64; N];
-    let mut sum_e = [0u64; MAX_LANES / 2];
-    let mut sum_o = [0u64; MAX_LANES / 2];
     let mut m0 = 0;
     while m0 < total {
         // fs = ((w << scl) mod 2^31) | (w_prev >> (31 - scl)), where w_prev is the word
         // below w in the same coefficient.
-        let w = load_sign_extended::<S, N>(simd, f, fend, &sign, m0 + N);
-        let wp = load_sign_extended::<S, N>(simd, f, fend, &sign, m0);
+        let w = load_sign_extended(simd, f, fend, sign, m0 + N, words);
+        let wp = load_sign_extended(simd, f, fend, sign, m0, words);
         let up_e = simd.u64_shr::<32>(simd.u32_mul_even(wp, rsh));
         let up_o = simd.u64_and(simd.u32_mul_odd(wp, rsh), hi32);
         let fs = simd.u32_or(
@@ -440,9 +515,9 @@ fn sub_scaled_words<S: Simd, const N: usize>(
         let d = if count == lanes {
             simd.u32_load(&fw[m0..])
         } else {
-            let mut last = [0u32; MAX_LANES];
-            last[..count].copy_from_slice(&fw[m0..]);
-            simd.u32_load(&last)
+            words.fill(0);
+            words[..count].copy_from_slice(&fw[m0..]);
+            simd.u32_load(words)
         };
         let d = simd.u32_as_u64(d);
         let in_e = simd.u32_as_u64(simd.u32_permute2(
@@ -463,8 +538,8 @@ fn sub_scaled_words<S: Simd, const N: usize>(
             simd.u64_add(simd.u64_shr::<32>(d), lo_o),
             simd.u64_sub(in_o, unbias),
         );
-        simd.u64_store(te, &mut sum_e);
-        simd.u64_store(to, &mut sum_o);
+        simd.u64_store(te, sum_e);
+        simd.u64_store(to, sum_o);
         hi_e_prev = hi_e;
         hi_o_prev = hi_o;
 
@@ -497,19 +572,20 @@ fn load_sign_extended<S: Simd, const N: usize>(
     fend: usize,
     sign: &[u32; N],
     p: usize,
+    words: &mut [u32; MAX_LANES],
 ) -> S::U32 {
     let lanes = S::U32_LANES;
     if p >= N && p - N + lanes <= fend {
         return simd.u32_load(&f[p - N..]);
     }
-    let mut words = [0u32; MAX_LANES];
+    words.fill(0);
     for (l, w) in words[..lanes].iter_mut().enumerate() {
         let q = p + l;
         if q >= N {
             *w = if q - N < fend { f[q - N] } else { sign[q % N] };
         }
     }
-    simd.u32_load(&words)
+    simd.u32_load(words)
 }
 
 struct PolySubScaledOp<'a> {
@@ -623,6 +699,36 @@ fn rebuild_wide<S: Simd>(
     }
 }
 
+/// Working values of [rebuild_narrow].
+#[cfg_attr(test, derive(PartialEq))]
+struct Narrow {
+    /// Copies of all sets.
+    buf: [u32; SMALL_BUF],
+    /// Partial residues by lane.
+    acc_lanes: [u32; MAX_LANES],
+    /// Garner's digit of each integer, and its repetition over a vector.
+    t: [u32; MAX_LANES],
+    t_lanes: [u32; MAX_LANES],
+}
+
+impl Narrow {
+    const fn blank() -> Self {
+        Self {
+            buf: [0; SMALL_BUF],
+            acc_lanes: [0; MAX_LANES],
+            t: [0; MAX_LANES],
+            t_lanes: [0; MAX_LANES],
+        }
+    }
+}
+
+impl Zeroize for Narrow {
+    fn zeroize(&mut self) {
+        *self = Self::blank();
+        optimization_barrier(self);
+    }
+}
+
 /// CRT reconstruction for `n < U32_LANES`, with `n` dividing `U32_LANES`.
 ///
 /// A vector holds `U32_LANES / n` consecutive words of all `n` integers. This layout evaluates
@@ -637,6 +743,7 @@ fn rebuild_wide<S: Simd>(
 /// Each intermediate word fits in 32 bits. One final pass propagates the carries. If the inputs
 /// exceed the local buffers, return `false` without modifying them.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn rebuild_narrow<S: Simd>(
     simd: S,
     xx: &mut [u32],
@@ -645,6 +752,7 @@ fn rebuild_narrow<S: Simd>(
     num_sets: usize,
     normalize_signed: bool,
     tmp: &mut [u32],
+    scratch: &mut Narrow,
 ) -> bool {
     let lanes = S::U32_LANES;
     let seg = (n * xlen).next_multiple_of(lanes) + lanes;
@@ -656,8 +764,15 @@ fn rebuild_narrow<S: Simd>(
         return false;
     }
 
+    let mut scratch = WipeOnDrop::new(scratch);
+    let Narrow {
+        buf,
+        acc_lanes,
+        t,
+        t_lanes,
+    } = &mut *scratch;
+
     // Copy every set into a zero-padded buffer so that whole vectors stay in bounds.
-    let mut buf = [0u32; SMALL_BUF];
     for (dst, src) in buf
         .chunks_exact_mut(seg)
         .zip(xx.chunks_exact(n * xlen))
@@ -684,9 +799,6 @@ fn rebuild_narrow<S: Simd>(
     let mut pow = [0u32; SMALL_TABLE];
     let mut q = [0u32; SMALL_TABLE];
     q[0] = PRIMES[0].p;
-    let mut acc_lanes = [0u32; MAX_LANES];
-    let mut t_lanes = [0u32; MAX_LANES];
-    let mut t = [0u32; MAX_LANES];
     for i in 1..xlen {
         let pr = &PRIMES[i];
         let (p, p0i, r2, s) = (pr.p, pr.p0i, pr.R2, pr.s);
@@ -707,7 +819,7 @@ fn rebuild_narrow<S: Simd>(
                 m0 += lanes;
                 w0 += words;
             }
-            simd.u32_store(acc, &mut acc_lanes);
+            simd.u32_store(acc, acc_lanes);
             for (k, tk) in t.iter_mut().enumerate().take(n) {
                 let mut r = 0;
                 for &a in acc_lanes[..lanes].iter().skip(k).step_by(n) {
@@ -719,7 +831,7 @@ fn rebuild_narrow<S: Simd>(
             for (l, tl) in t_lanes[..lanes].iter_mut().enumerate() {
                 *tl = t[l % n];
             }
-            let vt = simd.u32_load(&t_lanes);
+            let vt = simd.u32_load(t_lanes);
 
             // Add t * q to words 0..=i. Words above i hold residues below 2^31 and meet zero
             // multipliers and carries, so whole vectors leave them unchanged.
@@ -784,7 +896,18 @@ pub(crate) fn rebuild_crt<S: Simd>(
     normalize_signed: bool,
     tmp: &mut [u32],
 ) {
-    if n < S::U32_LANES && rebuild_narrow(simd, xx, xlen, n, num_sets, normalize_signed, tmp) {
+    if n < S::U32_LANES
+        && rebuild_narrow(
+            simd,
+            xx,
+            xlen,
+            n,
+            num_sets,
+            normalize_signed,
+            tmp,
+            &mut Narrow::blank(),
+        )
+    {
         return;
     }
     rebuild_wide(simd, xx, xlen, n, num_sets, normalize_signed, tmp);
@@ -1162,5 +1285,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Runs the kernels for short sets, which keep secret words in memory.
+    struct ShortSets;
+
+    impl<S: Simd> Operation<S> for ShortSets {
+        type Output = ();
+
+        fn portable(self, simd: S) {
+            let (n, len) = (2, 32);
+            let words = residues(len, n, 2, 7);
+            let pr = &PRIMES[0];
+            let rx = mp_Rx31(len as u32, pr.p, pr.p0i, pr.R2);
+            let mut acc_lanes = Buffer::blank();
+            mod_small_narrow(
+                simd,
+                &words[..len * n],
+                len,
+                pr.p,
+                pr.p0i,
+                pr.R2,
+                rx,
+                &mut [0; 2],
+                &mut acc_lanes,
+            );
+            assert!(acc_lanes == Buffer::blank());
+
+            // The number of words does not fill a vector, which also uses the buffer for them.
+            let mut scratch = SubScaled::<2>::blank();
+            let mut big_f = words;
+            sub_scaled_words(
+                simd,
+                &mut big_f[..(len + 1) * n],
+                &words[len * n..][..9 * n],
+                9,
+                &[3, 5],
+                4,
+                &mut scratch,
+            );
+            assert!(scratch == SubScaled::blank());
+
+            let mut scratch = Narrow::blank();
+            let mut sets = words;
+            assert!(rebuild_narrow(
+                simd,
+                &mut sets,
+                len,
+                n,
+                2,
+                true,
+                &mut [0; 400],
+                &mut scratch,
+            ));
+            assert!(scratch == Narrow::blank());
+        }
+    }
+
+    #[test]
+    fn kernels_for_short_sets_wipe_their_memory() {
+        check_consistent(|| ShortSets);
+        dispatch(ShortSets);
     }
 }

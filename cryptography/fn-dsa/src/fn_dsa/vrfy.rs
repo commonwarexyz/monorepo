@@ -38,8 +38,8 @@
 //! the FN-DSA standard when published (before the 1.0 version release).**
 
 use crate::fn_dsa::{
-    DomainContext, HashIdentifier, codec, compute_mu, hash_to_point, hashed_vrfykey_from_vrfykey,
-    mq, signature_size, vrfy_key_size,
+    DomainContext, HashIdentifier, PointHash, codec, compute_mu, hash_to_point,
+    hashed_vrfykey_from_vrfykey, mq, signature_size, vrfy_key_size,
 };
 
 /// Verifying key handler.
@@ -209,7 +209,7 @@ fn verify_inner(
     }
 
     // t1 <- c = hashed message (external format)
-    hash_to_point(&sig[1..41], mu, t1);
+    hash_to_point(&mut PointHash::blank(), &sig[1..41], mu, t1);
 
     // Fused NTT verification kernel:
     // norm2 = ||s2||^2, norm1 = ||c - s2 * h||^2 (with L-infinity check).
@@ -276,7 +276,7 @@ mod tests {
         let mut s2_ntt = [0u16; 1024];
 
         // Solve h = (c - s1) * s2^(-1) in NTT form
-        hash_to_point(salt, mu, &mut h[..n]);
+        hash_to_point(&mut PointHash::blank(), salt, mu, &mut h[..n]);
         mq::mqpoly_ext_to_int(logn, &mut h[..n]);
         mq::mqpoly_int_to_NTT(logn, &mut h[..n]);
 

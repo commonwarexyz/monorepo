@@ -2,8 +2,8 @@
 
 use super::mq::{mqpoly_ext_to_mont_u32, mqpoly_verify_poly};
 use crate::fn_dsa::{
-    DomainContext, HashIdentifier, codec, compute_mu, hash_to_point, hashed_vrfykey_from_vrfykey,
-    mq::SQBETA, signature_size, vrfy::VerifyingKey, vrfy_key_size,
+    DomainContext, HashIdentifier, PointHash, codec, compute_mu, hash_to_point,
+    hashed_vrfykey_from_vrfykey, mq::SQBETA, signature_size, vrfy::VerifyingKey, vrfy_key_size,
 };
 use commonware_simd::{Operation, Simd, dispatch};
 
@@ -102,7 +102,7 @@ macro_rules! vrfy_key_impl {
 
                 // Recover the target from the nonce and compute the two squared norms.
                 let mut c_ext = [0u16; 1 << $logn];
-                hash_to_point(&sig[1..41], &mu, &mut c_ext[..n]);
+                hash_to_point(&mut PointHash::blank(), &sig[1..41], &mu, &mut c_ext[..n]);
 
                 let mut t2 = [0u16; 1 << $logn];
                 let (norm1, norm2) = dispatch(VerifyPolyOp {
