@@ -17,7 +17,6 @@ use commonware_consensus::simplex::marshal::{
     core::{Mailbox as MarshalMailbox, Variant},
 };
 use commonware_macros::select;
-use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Spawner};
 use commonware_utils::{Array, futures::Pool};
 use futures::FutureExt as _;
@@ -91,7 +90,7 @@ type Completion<E, A> = Option<(
 )>;
 
 /// Runs speculative requests concurrently, each through its phases.
-pub(super) struct Handler<E, A, V, T, N>
+pub(super) struct Handler<E, A, V, N>
 where
     A: Application<E>,
     V: Variant,
@@ -103,8 +102,6 @@ where
     verifier: Verifier<E, A>,
     /// Provider cloned into each build.
     provider: A::Provider,
-    /// Computes the digest of each built block.
-    strategy: T,
     /// Runtime context for acquisition, shared processing, and application tasks. Shared
     /// processing may outlive any individual request, so it uses the actor's context.
     context: E,
@@ -112,27 +109,24 @@ where
     jobs: Pool<'static, Completion<E, A>>,
 }
 
-impl<E, A, V, T, N> Handler<E, A, V, T, N>
+impl<E, A, V, N> Handler<E, A, V, N>
 where
     E: Spawner + Clock,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
     N: Array,
     MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
-    T: Strategy,
 {
     pub(super) fn new(
         marshal: MarshalMailbox<A::Verifier, V, N>,
         verifier: Verifier<E, A>,
         provider: A::Provider,
-        strategy: T,
         context: E,
     ) -> Self {
         Self {
             marshal,
             verifier,
             provider,
-            strategy,
             context,
             jobs: Pool::default(),
         }
@@ -279,11 +273,10 @@ where
         };
         let verifier = self.verifier.clone();
         let actor = self.context.child("build");
-        let strategy = self.strategy.clone();
         self.jobs.push(
             async move {
                 match verifier
-                    .build(actor, strategy, context, ancestry, input, &mut proposal)
+                    .build(actor, context, ancestry, input, &mut proposal)
                     .await
                 {
                     Ok(built) => proposal.respond(built),

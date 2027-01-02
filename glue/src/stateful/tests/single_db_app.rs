@@ -39,7 +39,7 @@ use commonware_consensus::{
     types::{Epoch, Epocher as _, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_cryptography::{
-    Digest as _, Digestible, Hasher, Sha256, Signer as _,
+    Digest as _, Digested, Digestible, Hasher, Sha256, Signer as _,
     certificate::{ConstantProvider, Provider, ScopeCfg, mocks::Fixture},
     ed25519, sha256,
 };
@@ -284,7 +284,10 @@ where
             state_root: merkleized.root(),
             range: merkleized.target().range,
         };
-        Ok(Some(Proposed { block, merkleized }))
+        Ok(Some(Proposed {
+            block: digested(block),
+            merkleized,
+        }))
     }
 
     async fn process(
@@ -304,7 +307,7 @@ where
     async fn capture(
         &mut self,
         _context: (E, Self::Context),
-        _block: &Self::Block,
+        _block: &Digested<Self::Block>,
         _batches: &<Self::Databases as DatabaseSet<E>>::Merkleized,
         _readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) {
@@ -313,10 +316,11 @@ where
     async fn finalized(
         &mut self,
         _context: (E, Self::Context),
-        block: &Self::Block,
+        block: &Digested<Self::Block>,
         _captured: Self::Captured,
         readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) {
+        let block = block.inner();
         self.handoff.finalized(block.height);
         if let Some(observations) = &self.observations {
             let applied = readers.read().await.unwrap().sync_target();
@@ -687,7 +691,6 @@ where
                     retained_marshal_blocks: retention,
                     retained_qmdb_blocks: 0,
                 }),
-                strategy: Sequential,
             },
         );
 

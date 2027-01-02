@@ -2788,9 +2788,9 @@ impl Sha3Block {
     }
 }
 
-pub(crate) struct Sha3GrindOp<'a>(pub(crate) Grind<'a>);
+pub(crate) struct Sha3GrindOp<'a, const SUFFIX: u8>(pub(crate) Grind<'a>);
 
-impl Sha3GrindOp<'_> {
+impl<const SUFFIX: u8> Sha3GrindOp<'_, SUFFIX> {
     /// Packs the constant SHA3-256 salt block words and returns `(words, ctr_word_idx)`.
     #[inline(always)]
     fn base_words(&self) -> ([u64; SHA3_RATE / 8], usize) {
@@ -2799,7 +2799,7 @@ impl Sha3GrindOp<'_> {
         let mut base = [0u8; SHA3_RATE];
         base[..32].copy_from_slice(op.base_key);
         base[32..in_len - 4].copy_from_slice(&op.salt_prefix[..op.n - 4]);
-        base[in_len] = 0x06;
+        base[in_len] = SUFFIX;
         base[SHA3_RATE - 1] = 0x80;
         let mut words = [0u64; SHA3_RATE / 8];
         for (dst, bytes) in words.iter_mut().zip(base.as_chunks::<8>().0) {
@@ -2853,7 +2853,7 @@ impl Sha3GrindOp<'_> {
     }
 }
 
-impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
+impl<S: Simd, const SUFFIX: u8> Operation<S> for Sha3GrindOp<'_, SUFFIX> {
     type Output = (u32, [u8; MAX_N]);
 
     #[inline(always)]
@@ -3048,13 +3048,13 @@ impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
     }
 }
 
-struct Sha3ChainsOp<'a> {
+struct Sha3ChainsOp<'a, const SUFFIX: u8> {
     jobs: &'a mut [ChainJob],
     n: usize,
     table: Option<(&'a mut [u32], usize)>,
 }
 
-impl Sha3ChainsOp<'_> {
+impl<const SUFFIX: u8> Sha3ChainsOp<'_, SUFFIX> {
     #[inline(always)]
     fn run(mut self, lanes: usize, permute: impl Fn(&Sha3Block) -> [Sha3Words; 4]) {
         let words = self.n / 8;
@@ -3079,7 +3079,8 @@ impl Sha3ChainsOp<'_> {
                 #[inline(always)]
                 |block, step, all_active| {
                     for (lane, job) in jobs.iter().enumerate() {
-                        block.0[pos][lane] = u64::from(job.start_pos + step) | (0x06 << 32);
+                        block.0[pos][lane] =
+                            u64::from(job.start_pos + step) | (u64::from(SUFFIX) << 32);
                     }
                     let digest = permute(block);
                     for (lane, job) in jobs.iter().enumerate() {
@@ -3117,7 +3118,7 @@ impl Sha3ChainsOp<'_> {
     }
 }
 
-impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
+impl<S: Simd, const SUFFIX: u8> Operation<S> for Sha3ChainsOp<'_, SUFFIX> {
     type Output = ();
 
     #[inline(always)]
@@ -3136,7 +3137,7 @@ impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
             && let Some((table, stride)) = &mut self.table
         {
             let (pairs, tail) = self.jobs.split_at_mut(self.jobs.len() - 1);
-            EmulatedScalar.execute(Sha3ChainsOp {
+            EmulatedScalar.execute(Sha3ChainsOp::<SUFFIX> {
                 jobs: tail,
                 n: self.n,
                 table: Some((&mut table[pairs.len()..], *stride)),
@@ -3160,14 +3161,14 @@ impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
 }
 
 /// SHA3-256 keeps key and node words in vectors within each burst.
-struct Sha3PortableGear<S: Simd, const WORDS: usize> {
+struct Sha3PortableGear<S: Simd, const WORDS: usize, const SUFFIX: u8> {
     simd: S,
     keys: [Sha3Words; 4],
     nodes: [Sha3Words; WORDS],
     pos: Sha3Words,
 }
 
-impl<S: Simd, const WORDS: usize> Sha3PortableGear<S, WORDS> {
+impl<S: Simd, const WORDS: usize, const SUFFIX: u8> Sha3PortableGear<S, WORDS, SUFFIX> {
     #[inline(always)]
     const fn new(simd: S) -> Self {
         Self {
@@ -3179,7 +3180,9 @@ impl<S: Simd, const WORDS: usize> Sha3PortableGear<S, WORDS> {
     }
 }
 
-impl<S: Simd, const WORDS: usize> GearKernel for Sha3PortableGear<S, WORDS> {
+impl<S: Simd, const WORDS: usize, const SUFFIX: u8> GearKernel
+    for Sha3PortableGear<S, WORDS, SUFFIX>
+{
     #[inline(always)]
     fn lanes(&self) -> usize {
         S::U64_LANES
@@ -3193,7 +3196,7 @@ impl<S: Simd, const WORDS: usize> GearKernel for Sha3PortableGear<S, WORDS> {
         for (row, bytes) in self.nodes.iter_mut().zip(job.val.as_chunks::<8>().0) {
             row[lane] = u64::from_le_bytes(*bytes);
         }
-        self.pos[lane] = u64::from(job.start_pos) | (0x06 << 32);
+        self.pos[lane] = u64::from(job.start_pos) | (u64::from(SUFFIX) << 32);
     }
 
     #[inline(always)]
@@ -3246,13 +3249,13 @@ impl<S: Simd, const WORDS: usize> GearKernel for Sha3PortableGear<S, WORDS> {
 }
 
 /// Armv9 hybrid SHA3-256 gear (2 vector lanes + 1 scalar register lane).
-struct Sha3ArmV9Gear<S: ArmV9, const WORDS: usize> {
+struct Sha3ArmV9Gear<S: ArmV9, const WORDS: usize, const SUFFIX: u8> {
     simd: S,
     block: Sha3Block,
     pos: [u32; MAX_U64_LANES],
 }
 
-impl<S: ArmV9, const WORDS: usize> Sha3ArmV9Gear<S, WORDS> {
+impl<S: ArmV9, const WORDS: usize, const SUFFIX: u8> Sha3ArmV9Gear<S, WORDS, SUFFIX> {
     #[inline(always)]
     fn new(simd: S) -> Self {
         let mut block = Sha3Block([[0; MAX_U64_LANES]; SHA3_RATE / 8]);
@@ -3265,7 +3268,9 @@ impl<S: ArmV9, const WORDS: usize> Sha3ArmV9Gear<S, WORDS> {
     }
 }
 
-impl<S: ArmV9, const WORDS: usize> GearKernel for Sha3ArmV9Gear<S, WORDS> {
+impl<S: ArmV9, const WORDS: usize, const SUFFIX: u8> GearKernel
+    for Sha3ArmV9Gear<S, WORDS, SUFFIX>
+{
     #[inline(always)]
     fn lanes(&self) -> usize {
         S::U64_LANES + 1
@@ -3308,10 +3313,10 @@ impl<S: ArmV9, const WORDS: usize> GearKernel for Sha3ArmV9Gear<S, WORDS> {
         }
         let mut pos_arr = [0u64; MAX_U64_LANES];
         for lane in 0..extra_lane {
-            pos_arr[lane] = u64::from(self.pos[lane]) | (0x06 << 32);
+            pos_arr[lane] = u64::from(self.pos[lane]) | (u64::from(SUFFIX) << 32);
         }
         let mut pos_v = simd.u64_load(&pos_arr);
-        let mut pos_s = u64::from(self.pos[extra_lane]) | (0x06 << 32);
+        let mut pos_s = u64::from(self.pos[extra_lane]) | (u64::from(SUFFIX) << 32);
 
         for _ in 0..steps {
             let mut state = [zero; keccak::WORDS];
@@ -3362,30 +3367,30 @@ impl<S: ArmV9, const WORDS: usize> GearKernel for Sha3ArmV9Gear<S, WORDS> {
     }
 }
 
-/// Refills SHA3-256 lanes as chains finish.
-struct Sha3GearOp<'a> {
+/// Refills SHA3-256 or Keccak-256 lanes as chains finish.
+struct Sha3GearOp<'a, const SUFFIX: u8> {
     jobs: &'a mut [ChainJob],
     active: &'a mut [usize],
     n_active: usize,
     n: usize,
 }
 
-impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
+impl<S: Simd, const SUFFIX: u8> Operation<S> for Sha3GearOp<'_, SUFFIX> {
     type Output = ();
 
     #[inline(always)]
     fn portable(self, simd: S) {
         match self.n {
             16 => {
-                let mut gear = Sha3PortableGear::<S, 2>::new(simd);
+                let mut gear = Sha3PortableGear::<S, 2, SUFFIX>::new(simd);
                 run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
             }
             24 => {
-                let mut gear = Sha3PortableGear::<S, 3>::new(simd);
+                let mut gear = Sha3PortableGear::<S, 3, SUFFIX>::new(simd);
                 run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
             }
             32 => {
-                let mut gear = Sha3PortableGear::<S, 4>::new(simd);
+                let mut gear = Sha3PortableGear::<S, 4, SUFFIX>::new(simd);
                 run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
             }
             _ => unreachable!("unsupported WOTS+C node length"),
@@ -3399,10 +3404,10 @@ impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
         }
 
         // The scalar pass handles a lone chain or a short queue skipped by the two-lane pass.
-        let mut gear = Sha3PortableGear::<S, 2>::new(simd);
+        let mut gear = Sha3PortableGear::<S, 2, SUFFIX>::new(simd);
         let left = run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 2);
         if left > 0 {
-            let mut tail = Sha3PortableGear::<_, 2>::new(EmulatedScalar);
+            let mut tail = Sha3PortableGear::<_, 2, SUFFIX>::new(EmulatedScalar);
             run_gear_lpt(&mut tail, self.jobs, self.active, left, 1);
         }
     }
@@ -3414,15 +3419,15 @@ impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
     {
         match self.n {
             16 => {
-                let mut gear = Sha3ArmV9Gear::<S, 2>::new(simd);
+                let mut gear = Sha3ArmV9Gear::<S, 2, SUFFIX>::new(simd);
                 run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
             }
             24 => {
-                let mut gear = Sha3ArmV9Gear::<S, 3>::new(simd);
+                let mut gear = Sha3ArmV9Gear::<S, 3, SUFFIX>::new(simd);
                 run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
             }
             32 => {
-                let mut gear = Sha3ArmV9Gear::<S, 4>::new(simd);
+                let mut gear = Sha3ArmV9Gear::<S, 4, SUFFIX>::new(simd);
                 run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
             }
             _ => unreachable!("unsupported WOTS+C node length"),
@@ -3430,16 +3435,20 @@ impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
     }
 }
 
-pub(crate) fn sha3_run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
+pub(crate) fn sha3_run_chains<const SUFFIX: u8>(
+    jobs: &mut [ChainJob],
+    n: usize,
+    table: Option<(&mut [u32], usize)>,
+) {
     if jobs.is_empty() {
         return;
     }
     if table.is_some() {
-        dispatch(Sha3ChainsOp { jobs, n, table });
+        dispatch(Sha3ChainsOp::<SUFFIX> { jobs, n, table });
         return;
     }
     with_lpt_schedule(jobs, |jobs, active, n_active| {
-        dispatch(Sha3GearOp {
+        dispatch(Sha3GearOp::<SUFFIX> {
             jobs,
             active,
             n_active,
@@ -3451,7 +3460,7 @@ pub(crate) fn sha3_run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheme::{Blake3, MAX_L, Sha3, Sha256, private::HashSuite as _};
+    use crate::scheme::{Blake3, Keccak, MAX_L, Sha3, Sha256, private::HashSuite as _};
     use commonware_invariants::minifuzz;
     use commonware_simd::{
         check_dispatch,
@@ -3460,7 +3469,7 @@ mod tests {
     use commonware_utils::TestRng;
     use rand_core::Rng as _;
     use sha2::{Digest as _, Sha256 as ReferenceSha256};
-    use sha3::Sha3_256;
+    use sha3::{Keccak256, Sha3_256};
 
     /// Computes the first `n` bytes of a keyed BLAKE3 hash over one full block.
     ///
@@ -3491,15 +3500,18 @@ mod tests {
         out[..n].copy_from_slice(&d[..n]);
     }
 
-    /// Returns the first `n` bytes of `SHA3-256(key || node || pos_le)`.
-    #[inline]
-    fn sha3_chain_step_scalar(key: &[u8; 32], val: &[u8], pos: u32, n: usize, out: &mut [u8]) {
-        let mut h = Sha3_256::new();
+    fn sponge_step<H: sha3::Digest>(
+        key: &[u8; 32],
+        val: &[u8],
+        pos: u32,
+        n: usize,
+        out: &mut [u8],
+    ) {
+        let mut h = H::new();
         h.update(key);
         h.update(&val[..n]);
         h.update(pos.to_le_bytes());
-        let d = h.finalize();
-        out[..n].copy_from_slice(&d[..n]);
+        out[..n].copy_from_slice(&h.finalize()[..n]);
     }
 
     fn make_jobs(count: usize, n: usize, same_key: bool) -> Vec<ChainJob> {
@@ -3578,13 +3590,13 @@ mod tests {
         }
     }
 
-    struct RunSha3Chains<'a> {
+    struct RunSha3Chains<'a, const SUFFIX: u8> {
         jobs: &'a [ChainJob],
         n: usize,
         with_table: bool,
     }
 
-    impl<S: Simd> Operation<S> for &RunSha3Chains<'_> {
+    impl<S: Simd, const SUFFIX: u8> Operation<S> for &RunSha3Chains<'_, SUFFIX> {
         type Output = (Vec<[u8; MAX_N]>, Vec<u32>);
 
         fn portable(self, simd: S) -> Self::Output {
@@ -3596,7 +3608,7 @@ mod tests {
                 Vec::new()
             };
             let total = jobs.len();
-            simd.execute(Sha3ChainsOp {
+            simd.execute(Sha3ChainsOp::<SUFFIX> {
                 jobs: &mut jobs,
                 n: self.n,
                 table: self.with_table.then_some((&mut tbl[..], total)),
@@ -3629,6 +3641,7 @@ mod tests {
                 expected = match self.kind {
                     0 => Blake3::salt_hash(&key.into(), &salt, self.n),
                     1 => Sha256::salt_hash(&key.into(), &salt, self.n),
+                    3 => Keccak::salt_hash(&key.into(), &salt, self.n),
                     _ => Sha3::salt_hash(&key.into(), &salt, self.n),
                 };
                 assert_eq!(
@@ -3667,7 +3680,8 @@ mod tests {
             match self.kind {
                 0 => simd.execute(Blake3GrindOp(grind)),
                 1 => simd.execute(Sha256GrindOp(grind)),
-                _ => simd.execute(Sha3GrindOp(grind)),
+                3 => simd.execute(Sha3GrindOp::<0x01>(grind)),
+                _ => simd.execute(Sha3GrindOp::<0x06>(grind)),
             }
         }
     }
@@ -4099,6 +4113,80 @@ mod tests {
         }
     }
 
+    fn check_sponge_chains<H: sha3::Digest, const SUFFIX: u8>(n: usize) {
+        // Compare chains of unequal lengths with independent scalar steps.
+        let init = make_jobs(12, n, false);
+        let (got_vals, _) = check_dispatch(&RunSha3Chains::<SUFFIX> {
+            jobs: &init,
+            n,
+            with_table: false,
+        });
+        let mut simd_jobs = init.clone();
+        sha3_run_chains::<SUFFIX>(&mut simd_jobs, n, None);
+        for ((orig, got_api), got_emul) in init.iter().zip(&simd_jobs).zip(&got_vals) {
+            let mut cur = orig.val;
+            let mut next = [0u8; MAX_N];
+            for step in 0..orig.steps {
+                sponge_step::<H>(&orig.key, &cur, orig.start_pos + step, n, &mut next);
+                cur = next;
+            }
+            assert_eq!(&got_api.val[..n], &cur[..n]);
+            assert_eq!(&got_emul[..n], &cur[..n]);
+        }
+
+        // Equal chain lengths fill every row. An odd stride leaves one unpaired column.
+        for stride in [11, 12] {
+            let mut tbl_jobs = make_jobs(stride, n, true);
+            for j in &mut tbl_jobs {
+                j.start_pos = 0;
+                j.steps = 5;
+            }
+            let (tips, expected) = check_dispatch(&RunSha3Chains::<SUFFIX> {
+                jobs: &tbl_jobs,
+                n,
+                with_table: true,
+            });
+
+            // The two schedules must reach the same tip for each chain.
+            let mut table = vec![u32::MAX; expected.len()];
+            let mut without_table = tbl_jobs.clone();
+            sha3_run_chains::<SUFFIX>(&mut tbl_jobs, n, Some((&mut table, stride)));
+            sha3_run_chains::<SUFFIX>(&mut without_table, n, None);
+            assert_eq!(table, expected);
+            for (i, tip) in tips.iter().enumerate() {
+                assert_eq!(&tbl_jobs[i].val, tip);
+                assert_eq!(&without_table[i].val, tip);
+            }
+        }
+    }
+
+    #[test]
+    fn keccak_w512_matches_ethereum_hash() {
+        check_sponge_chains::<Keccak256, 0x01>(16);
+
+        // Check the first matching counter and its digest independently of SIMD width.
+        let key = [0x77u8; 32];
+        let mut salt = [0x11u8; 16];
+        salt[..4].copy_from_slice(&8741u32.to_le_bytes());
+        let counter = RunGrind {
+            base_key: &key,
+            salt_prefix: &salt,
+            n: 16,
+            w: 512,
+            target_sum: 4900,
+            kind: 3,
+        }
+        .check_first_match();
+        assert_eq!(counter, 1314);
+        salt[12..].copy_from_slice(&counter.to_le_bytes());
+        let digest = Keccak::salt_hash(&key.into(), &salt, 16);
+        let reference = Keccak256::new()
+            .chain_update(key)
+            .chain_update(salt)
+            .finalize();
+        assert_eq!(&digest[..16], &reference[..16]);
+    }
+
     #[test]
     fn sha3_chains_and_grind_match_scalar_and_all_profiles() {
         // Use a fixed key and salt prefix for all SHA3-256 parameter sets.
@@ -4111,50 +4199,7 @@ mod tests {
             (24, 256, 3060),
             (32, 256, 4080),
         ] {
-            // Compare chains of unequal lengths with independent scalar steps.
-            let init = make_jobs(12, n, false);
-            let (got_vals, _) = check_dispatch(&RunSha3Chains {
-                jobs: &init,
-                n,
-                with_table: false,
-            });
-            let mut simd_jobs = init.clone();
-            sha3_run_chains(&mut simd_jobs, n, None);
-            for ((orig, got_api), got_emul) in init.iter().zip(&simd_jobs).zip(&got_vals) {
-                let mut cur = orig.val;
-                let mut next = [0u8; MAX_N];
-                for step in 0..orig.steps {
-                    sha3_chain_step_scalar(&orig.key, &cur, orig.start_pos + step, n, &mut next);
-                    cur = next;
-                }
-                assert_eq!(&got_api.val[..n], &cur[..n]);
-                assert_eq!(&got_emul[..n], &cur[..n]);
-            }
-
-            // Equal chain lengths fill every row. An odd stride leaves one unpaired column.
-            for stride in [11, 12] {
-                let mut tbl_jobs = make_jobs(stride, n, true);
-                for j in &mut tbl_jobs {
-                    j.start_pos = 0;
-                    j.steps = 5;
-                }
-                let (tips, expected) = check_dispatch(&RunSha3Chains {
-                    jobs: &tbl_jobs,
-                    n,
-                    with_table: true,
-                });
-
-                // The two schedules must reach the same tip for each chain.
-                let mut table = vec![u32::MAX; expected.len()];
-                let mut without_table = tbl_jobs.clone();
-                sha3_run_chains(&mut tbl_jobs, n, Some((&mut table, stride)));
-                sha3_run_chains(&mut without_table, n, None);
-                assert_eq!(table, expected);
-                for (i, tip) in tips.iter().enumerate() {
-                    assert_eq!(&tbl_jobs[i].val, tip);
-                    assert_eq!(&without_table[i].val, tip);
-                }
-            }
+            check_sponge_chains::<Sha3_256, 0x06>(n);
 
             // The first matching salt counter must be independent of the batch width.
             // For W512, prefix 8741 hits counter 71 (lane 7 of 8, lane 3 of 4, lane 2 of 3, lane 1
@@ -4252,7 +4297,7 @@ mod tests {
             fn portable(self, simd: S) -> Self::Output {
                 let mut jobs = self.0.to_vec();
                 with_lpt_schedule(&mut jobs, |jobs, active, n_active| {
-                    simd.execute(Sha3GearOp {
+                    simd.execute(Sha3GearOp::<0x06> {
                         jobs,
                         active,
                         n_active,
@@ -4280,7 +4325,7 @@ mod tests {
                 c3 = next;
                 sha256_chain_step_scalar(&orig.key, &c2, pos, n, &mut next);
                 c2 = next;
-                sha3_chain_step_scalar(&orig.key, &ck, pos, n, &mut next);
+                sponge_step::<Sha3_256>(&orig.key, &ck, pos, n, &mut next);
                 ck = next;
             }
             let exp_pos = orig.start_pos + orig.steps;

@@ -30,8 +30,8 @@ pub use parking_lot::{
 pub use tokio::sync::{
     Barrier, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify,
     OwnedMutexGuard as OwnedAsyncMutexGuard, OwnedRwLockReadGuard as OwnedAsyncRwLockReadGuard,
-    RwLock as AsyncRwLock, RwLockReadGuard as AsyncRwLockReadGuard,
-    RwLockWriteGuard as AsyncRwLockWriteGuard,
+    OwnedRwLockWriteGuard as OwnedAsyncRwLockWriteGuard, RwLock as AsyncRwLock,
+    RwLockReadGuard as AsyncRwLockReadGuard, RwLockWriteGuard as AsyncRwLockWriteGuard,
 };
 
 mod exclusive;

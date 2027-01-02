@@ -22,6 +22,7 @@ _Primitives are designed for deployment in adversarial environments. If you find
 * [consensus](./consensus/README.md): Order opaque messages in a Byzantine environment.
 * [cryptography](./cryptography/README.md): Generate keys, sign arbitrary messages, and deterministically verify signatures.
 * [deployer](./deployer/README.md): Deploy infrastructure across cloud providers.
+* [evm](./evm/README.md): Execute Ethereum and native account transactions with Simplex consensus.
 * [glue](./glue/README.md): Default constructions that span multiple primitives.
 * [math](./math/README.md): Create and manipulate mathematical objects.
 * [p2p](./p2p/README.md): Communicate with authenticated peers.
@@ -41,6 +42,7 @@ _Examples may include insecure code (i.e. deriving keypairs from an integer argu
 * [bridge](./examples/bridge/README.md): Send succinct consensus certificates between two networks.
 * [chat](./examples/chat/README.md): Send encrypted messages to a group of friends.
 * [estimator](./examples/estimator/README.md): Simulate mechanism performance under realistic network conditions.
+* [evm](./examples/evm/README.md): Finalize WOTS+C payments locally and optionally publish them to Exoware.
 * [log](./examples/log/README.md): Commit to a secret log and agree to its hash with Simplex.
 * [multilog](./examples/multilog/README.md): Order blocks from independent producers in a single log with Multimmit.
 * [upgrade](./examples/upgrade/README.md): Upgrade a running network to new cryptography.

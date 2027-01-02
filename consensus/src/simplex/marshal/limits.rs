@@ -23,12 +23,16 @@ fn max_backfill_size<V: Variant, S: Verifier>(participants: u32, application: us
         Notarization::<S, V::Commitment>::max_encode_size(participants).saturating_add(block);
     let finalized =
         Finalization::<S, V::Commitment>::max_encode_size(participants).saturating_add(application);
-    max_message_size::<Key<V::Commitment>>(block.max(notarized).max(finalized))
+    let value = block.max(notarized).max(finalized);
+
+    // A resolver value has a u32 length prefix. At that limit the response
+    // already exceeds the largest network message by its framing bytes.
+    max_message_size::<Key<V::Commitment>>(value.min(u32::MAX as usize))
 }
 
-/// Returns an upper bound on the payloads marshal sends for committees of at most `participants`
-/// members and blocks decoded under `block_codec_config`: the larger of the backfill and buffer
-/// bounds.
+/// Bounds backfill and broadcast payloads for committees of up to `participants` members
+/// and blocks decoded under `block_codec_config`. A bound above `u32::MAX` exceeds the
+/// network's message limit.
 pub fn max_payload_size<V: Variant, S: Verifier>(
     participants: u32,
     block_codec_config: &<V::ApplicationBlock as Read>::Cfg,
@@ -37,8 +41,14 @@ where
     V::ApplicationBlock: BoundedBlock,
 {
     let application = V::ApplicationBlock::max_encode_size(block_codec_config);
-    max_backfill_size::<V, S>(participants, application)
-        .max(V::max_buffer_payload_size(participants, application))
+    let backfill = max_backfill_size::<V, S>(participants, application);
+
+    // Report an impossible network budget before asking the coder to
+    // split a block it may be unable to encode.
+    if backfill > u32::MAX as usize {
+        return backfill;
+    }
+    backfill.max(V::max_buffer_payload_size(participants, application))
 }
 
 #[cfg(test)]
@@ -343,16 +353,11 @@ mod tests {
         let largest = widest - (empty - MAX_RESPONSE_OVERHEAD);
         let backfill = max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, largest);
         assert_eq!(backfill, widest + MAX_RESPONSE_OVERHEAD);
-    }
 
-    #[test]
-    #[should_panic(expected = "value must fit the u32 length prefix")]
-    fn response_overflow() {
-        // One more block byte pushes the response-value bound past `u32::MAX`.
-        let empty = max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, 0);
-        let widest: usize = Widen::widen(u32::MAX);
-        let largest = widest - (empty - MAX_RESPONSE_OVERHEAD);
-        max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, largest + 1);
+        // The largest encodable response still rules out a wider block budget.
+        let larger =
+            max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, largest + 1);
+        assert_eq!(larger, backfill);
     }
 
     #[test]

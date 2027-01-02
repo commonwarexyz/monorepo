@@ -29,16 +29,16 @@ async fn serial_chain(
         None,
     )
     .await;
-    let mut parent = multi_genesis();
+    let mut parent = digested(multi_genesis());
     let mut chain = Vec::with_capacity(views.len());
 
     for view in views {
         // Build on the applied databases with the same input as the actor.
-        let round = build_context((parent.context.round.view(), parent.digest()), view);
+        let round = build_context((parent.inner().context.round.view(), parent.digest()), view);
         let proposed = app
             .propose(
                 (context.child("propose"), round),
-                ancestry::from_iter([digested(parent)]),
+                ancestry::from_iter([parent]),
                 Databases::new_batches(&databases.readers()).await.unwrap(),
                 Input {
                     upstream: (),
@@ -55,7 +55,7 @@ async fn serial_chain(
         assert!(barrier.durable().await);
         databases = next;
         parent = proposed.block;
-        chain.push(parent.clone());
+        chain.push(parent.inner().clone());
     }
     chain.try_into().unwrap()
 }

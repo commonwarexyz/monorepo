@@ -1,0 +1,69 @@
+[package]
+name = "commonware-evm"
+edition.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "Run an EVM with Simplex consensus, authenticated state and native account abstraction."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/evm"
+documentation = "https://docs.rs/commonware-evm"
+rust-version = "1.100"
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[features]
+default = []
+submission = [ "dep:axum", "dep:serde" ]
+
+[dependencies]
+ahash.workspace = true
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+alloy-primitives = { workspace = true, features = ["map-indexmap"] }
+alloy-rlp.workspace = true
+alloy-trie.workspace = true
+axum = { workspace = true, optional = true }
+bytes.workspace = true
+commonware-actor.workspace = true
+commonware-broadcast.workspace = true
+commonware-codec = { workspace = true, features = ["std"] }
+commonware-coding.workspace = true
+commonware-coding-reed-solomon = { workspace = true, features = ["std"] }
+commonware-consensus.workspace = true
+commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-fn-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-keccak = { workspace = true, features = ["std"] }
+commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-ml-kem = { workspace = true, features = ["std"] }
+commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
+commonware-evm-rules.workspace = true
+commonware-glue.workspace = true
+commonware-macros.workspace = true
+commonware-p2p.workspace = true
+commonware-parallel = { workspace = true, features = ["std"] }
+commonware-runtime.workspace = true
+commonware-storage = { workspace = true, features = ["std"] }
+commonware-stream.workspace = true
+commonware-stream-wots-c.workspace = true
+commonware-utils = { workspace = true, features = ["std"] }
+evm2 = { workspace = true, features = ["async"] }
+futures.workspace = true
+prometheus-client.workspace = true
+rand_core.workspace = true
+serde = { workspace = true, features = ["derive"], optional = true }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+alloy-sol-types.workspace = true
+commonware-glue = { workspace = true, features = ["test-utils"] }
+commonware-macros = { workspace = true, features = ["test-utils"] }
+commonware-math.workspace = true
+k256 = { workspace = true, features = ["ecdsa", "std"] }
+tower-service = "0.3.3"

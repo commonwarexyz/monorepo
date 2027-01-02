@@ -19,7 +19,6 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digested, Digestible, certificate::Verifier as CertificateVerifier};
 use commonware_macros::select;
-use commonware_parallel::Strategy;
 use commonware_runtime::{
     Clock, Error, Spawner,
     telemetry::{metrics::histogram::Timer, traces::TracedExt as _},
@@ -299,8 +298,8 @@ where
     /// actor                              supervised child
     /// fork from the parent
     /// spawn with batches and ancestry -> prepare or propose on a clone
-    /// check parent, round, commitments <- proposal
-    /// hash the block
+    ///                                    compute the finished block's digest
+    /// check parent, round, commitments <- digested block and batches
     /// check the branch and cache the result in one poll
     /// ```
     ///
@@ -316,10 +315,9 @@ where
     ///
     /// Panics if the application panics, returns a fatal error, or builds a block with
     /// the wrong parent, round or state commitments.
-    pub(in crate::stateful::actor) async fn build<T: Strategy>(
+    pub(in crate::stateful::actor) async fn build(
         self,
         context: E,
-        strategy: T,
         consensus_context: A::Context,
         ancestry: BoxedAncestry<A::Block>,
         input: Input<A::Input, A::Provider>,
@@ -422,9 +420,7 @@ where
         };
 
         // Cache only a live build whose parent still belongs to the selected branch.
-        let decision = execution
-            .cache_built(&strategy, round, parent, built, proposal)
-            .await?;
+        let decision = execution.cache_built(round, parent, built, proposal)?;
         if !decision.is_wait() {
             timer.observe(&context);
         }

@@ -25,7 +25,6 @@ use commonware_consensus::simplex::{
 };
 use commonware_cryptography::certificate::Roster;
 use commonware_macros::{boxed, select};
-use commonware_parallel::Strategy;
 use commonware_runtime::{
     ContextCell, Error as RuntimeError, Handle, Spawner, spawn_cell, telemetry::metrics::GaugeExt,
 };
@@ -102,7 +101,7 @@ impl PruneConfig {
 ///
 /// `N` is the peer type of the marshal mailbox in [`Config::marshal`]. It defaults to the
 /// participant name of a roster and is stated as on that [mailbox](MarshalMailbox).
-pub struct Config<E, A, V, R, T, N = <<A as Application<E>>::Verifier as Roster>::Name>
+pub struct Config<E, A, V, R, N = <<A as Application<E>>::Verifier as Roster>::Name>
 where
     E: Context,
     A: Application<E>,
@@ -151,9 +150,6 @@ where
     /// them. Marshal must retain at least as many blocks as QMDB (see
     /// [`PruneConfig::assert_valid`]).
     pub prune_config: Option<PruneConfig>,
-
-    /// Strategy for computing the digests of blocks built by the application.
-    pub strategy: T,
 }
 
 /// Actor that maintains speculative and finalized state for an [`Application`].
@@ -162,7 +158,7 @@ where
 /// for the protocol.
 ///
 /// `N` is the peer type of the marshal mailbox it holds (see [`Config`]).
-pub struct Stateful<E, A, V, R, T, N = <<A as Application<E>>::Verifier as Roster>::Name>
+pub struct Stateful<E, A, V, R, N = <<A as Application<E>>::Verifier as Roster>::Name>
 where
     E: Context,
     A: Application<E>,
@@ -191,11 +187,9 @@ where
     sync_config: SyncEngineConfig,
     /// Pruning schedule from [`Config::prune_config`], with a random phase.
     pruning: Option<Pruning<SyncTargets<A, E>>>,
-    /// Strategy for computing the digests of blocks built by the application.
-    strategy: T,
 }
 
-impl<E, A, V, R, T, N> Stateful<E, A, V, R, T, N>
+impl<E, A, V, R, N> Stateful<E, A, V, R, N>
 where
     E: Rng + Spawner + Context,
     A: Application<E>,
@@ -203,7 +197,6 @@ where
     V: Variant<ApplicationBlock = A::Block>,
     R: Send + 'static,
     MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
-    T: Strategy,
     N: Array,
 {
     /// Creates a [`Stateful`] actor and its [`Mailbox`].
@@ -213,7 +206,7 @@ where
     /// # Panics
     ///
     /// Panics if [`Config::prune_config`] fails [`PruneConfig::assert_valid`].
-    pub fn new(mut context: E, config: Config<E, A, V, R, T, N>) -> (Self, Mailbox<E, A>) {
+    pub fn new(mut context: E, config: Config<E, A, V, R, N>) -> (Self, Mailbox<E, A>) {
         let pruning = config.prune_config.map(|prune_config| {
             Pruning::random(
                 prune_config,
@@ -236,7 +229,6 @@ where
                 snapshot_publisher: config.snapshot_publisher,
                 sync_config: config.sync_config,
                 pruning,
-                strategy: config.strategy,
             },
             Mailbox::new(sender),
         )
@@ -299,7 +291,6 @@ where
             pending_finalizations: Default::default(),
             pruning: self.pruning,
             metrics,
-            strategy: self.strategy,
         };
 
         // A closed completion channel can mean a cleanly interrupted floor.
@@ -360,7 +351,6 @@ where
             context: self.context,
             mailbox: self.mailbox,
             provider: self.provider,
-            strategy: self.strategy,
             marshal,
             processor,
             deferred_verifications: Vec::new(),
@@ -390,7 +380,6 @@ mod tests {
     };
     use commonware_cryptography::{Digestible as _, sha256::Digest as Sha256Digest};
     use commonware_macros::select;
-    use commonware_parallel::Sequential;
     use commonware_runtime::{
         Clock, Handle, Runner as _, Supervisor as _, deterministic, reschedule,
     };
@@ -459,7 +448,6 @@ mod tests {
                     max_outstanding_requests: NZUsize!(1),
                 },
                 prune_config: None,
-                strategy: Sequential,
             },
         );
         (mailbox, stateful.start(), marshal.guards)
@@ -558,7 +546,6 @@ mod tests {
                         max_outstanding_requests: NZUsize!(1),
                     },
                     prune_config: None,
-                    strategy: Sequential,
                 },
             );
             let handle = stateful.start();
@@ -613,7 +600,6 @@ mod tests {
                         max_outstanding_requests: NZUsize!(1),
                     },
                     prune_config: None,
-                    strategy: Sequential,
                 },
             );
             let handle = stateful.start();
@@ -674,7 +660,6 @@ mod tests {
                         max_outstanding_requests: NZUsize!(1),
                     },
                     prune_config: None,
-                    strategy: Sequential,
                 },
             );
             let actor = stateful.start();

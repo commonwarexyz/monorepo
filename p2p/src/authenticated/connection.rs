@@ -38,6 +38,8 @@ pub(crate) enum Error {
     Disconnected,
     #[error("invalid channel")]
     InvalidChannel,
+    #[error("payload exceeds the channel limit")]
+    OversizedPayload,
 }
 
 /// Counter label for the messages of one connection.
@@ -215,10 +217,16 @@ impl<N: Array, T: Control> Outbox<N, T> {
     }
 }
 
+type InboundChannel<E, N> = (
+    Throttle<E>,
+    u32,
+    mailbox::UnreliableSender<channels::Inbound<N>>,
+);
+
 /// Inbound rate limiters, application senders and the invalid counter for one connection.
 pub(crate) struct Inbox<E: Clock, N: Array> {
     peer: N,
-    channels: BTreeMap<Channel, (Throttle<E>, mailbox::UnreliableSender<channels::Inbound<N>>)>,
+    channels: BTreeMap<Channel, InboundChannel<E, N>>,
     invalid: Counter,
 }
 
@@ -232,7 +240,7 @@ impl<E: Clock + Supervisor, N: Array> Inbox<E, N> {
         limited: &CounterFamily<L>,
     ) -> Self {
         let mut inbound = BTreeMap::new();
-        for (channel, (rate, sender)) in channels.collect() {
+        for (channel, (rate, max_size, sender)) in channels.collect() {
             let label = L::data(&peer, channel);
             let limiter = RateLimiter::new(
                 rate,
@@ -241,7 +249,7 @@ impl<E: Clock + Supervisor, N: Array> Inbox<E, N> {
                     .with_attribute("channel", channel),
             );
             let throttle = Throttle::new(limiter, received, limited, &label);
-            inbound.insert(channel, (throttle, sender));
+            inbound.insert(channel, (throttle, max_size, sender));
         }
         let invalid = received.get_or_create_owned(&L::invalid(&peer));
         Self {
@@ -264,13 +272,17 @@ impl<E: Clock + Supervisor, N: Array> Inbox<E, N> {
     /// Rate limits `data` and enqueues it on its channel, dropping it if the channel is full or
     /// closed.
     ///
-    /// Returns [Error::InvalidChannel] if `data` names an unregistered channel.
+    /// Unknown channels and payloads over the registered limit end the connection.
     pub(crate) async fn deliver(&mut self, data: Data) -> Result<(), Error> {
-        let Some((throttle, sender)) = self.channels.get_mut(&data.channel) else {
+        let Some((throttle, max_size, sender)) = self.channels.get_mut(&data.channel) else {
             debug!(peer = ?self.peer, channel = data.channel, "invalid channel");
             self.invalid.inc();
             return Err(Error::InvalidChannel);
         };
+        if data.message.len() > *max_size as usize {
+            self.invalid.inc();
+            return Err(Error::OversizedPayload);
+        }
         throttle.receive(true).await;
 
         // Send message to application without blocking.

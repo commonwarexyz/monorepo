@@ -1,0 +1,111 @@
+//! Private HTTP adapters for an RPC server and a fixed validator relay.
+//!
+//! A trusted client can query the active roster and proposal view at
+//! `GET /v1/validators`. An indexed client can instead follow certificates.
+//! A public HTTPS relay forwards only `POST /v1/transactions`
+//! to its own validator. The host authenticates those connections and limits
+//! request rates, open connections and body read time before these handlers.
+
+use crate::{MempoolError, NodeHandle, types::MAX_TX_BYTES};
+use alloy_primitives::{B256, Bytes};
+use axum::{
+    Json, Router,
+    body::to_bytes,
+    extract::Request,
+    http::{StatusCode, header},
+    response::IntoResponse,
+    routing::{get, post},
+};
+use commonware_parallel::Strategy;
+use commonware_runtime::{Handle, Spawner};
+use commonware_storage::Context as StorageContext;
+use commonware_utils::channel::{mpsc, oneshot};
+
+/// Serve the chain publisher's current routing information.
+/// Mount this route only on the trusted interface used by the RPC server.
+pub fn discovery<E: StorageContext + Spawner, S: Strategy>(node: &NodeHandle<E, S>) -> Router {
+    let routes = node.routes.clone();
+    Router::new().route(
+        "/v1/validators",
+        get(move || async move {
+            let current = routes
+                .upgrade()
+                .and_then(|live| live.lock().clone())
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            Ok::<_, StatusCode>(([(header::CACHE_CONTROL, "no-store")], Json(current)))
+        }),
+    )
+}
+
+pub use commonware_evm_rules::aa::verification::{RelayKey, RelayRequest, VerifiedByRelay};
+
+type RequestResult = Result<B256, MempoolError>;
+type Pending = (
+    (Bytes, Option<VerifiedByRelay>),
+    oneshot::Sender<RequestResult>,
+);
+
+/// Admit raw EIP-2718 bytes against the latest executed branch rooted
+/// at the applied block. Use the applied block itself if no branch qualifies.
+/// Keep the returned worker alive for as long as the route is served.
+/// The default verifies every signature. A matching [`VerifiedByRelay`]
+/// can delegate native wallet signature checks during pool admission.
+/// Only authenticated middleware may install the verdict in request extensions.
+/// Never populate it from public request headers. Validator submissions and
+/// custom extensions always use local checks.
+pub fn relay<E: StorageContext + Spawner, S: Strategy>(
+    context: E,
+    node: &NodeHandle<E, S>,
+    strategy: S,
+) -> (Router, Handle<()>) {
+    // Reserve space before buffering the body. One worker drains batches
+    // in queue order, including when an HTTP client stops waiting.
+    let (tx, mut rx) = mpsc::channel::<Pending>(256);
+    let router = Router::new().route(
+        "/v1/transactions",
+        post(move |request: Request| async move {
+            let permit = tx
+                .try_reserve()
+                .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+            let approval = request.extensions().get::<VerifiedByRelay>().copied();
+            let raw = to_bytes(request.into_body(), MAX_TX_BYTES)
+                .await
+                .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+            let (reply, result) = oneshot::channel();
+            permit.send(((raw.into(), approval), reply));
+            match result.await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+                Ok(hash) | Err(MempoolError::AlreadyKnown(hash)) => {
+                    Ok(bytes::Bytes::copy_from_slice(hash.as_slice()).into_response())
+                }
+                Err(
+                    MempoolError::StateAuthenticationRequired
+                    | MempoolError::MissingRules(_)
+                    | MempoolError::ForkChanged,
+                ) => Err(StatusCode::SERVICE_UNAVAILABLE),
+                Err(MempoolError::Full | MempoolError::SenderLimit) => {
+                    Err(StatusCode::TOO_MANY_REQUESTS)
+                }
+                Err(
+                    MempoolError::InvalidNonce
+                    | MempoolError::ReplacementUnderpriced
+                    | MempoolError::InsufficientFunds,
+                ) => Err(StatusCode::CONFLICT),
+                Err(_) => Err(StatusCode::UNPROCESSABLE_ENTITY),
+            }
+        }),
+    );
+
+    // HTTP and authenticated batch clients use the same admission checks.
+    let node = node.clone();
+    let handle = context.child("submission").spawn(move |_| async move {
+        let mut batch = Vec::new();
+        while rx.recv_many(&mut batch, 64).await > 0 {
+            let (entries, replies): (Vec<_>, Vec<_>) = batch.drain(..).unzip();
+            let results = node.admit(entries, &strategy).await;
+            for (reply, result) in replies.into_iter().zip(results) {
+                let _ = reply.send(result);
+            }
+        }
+    });
+    (router, handle)
+}

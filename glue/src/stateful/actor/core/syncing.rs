@@ -24,7 +24,6 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digested, Digestible};
 use commonware_macros::{boxed, select, select_loop};
-use commonware_parallel::Strategy;
 use commonware_runtime::{ContextCell, Spawner, telemetry::metrics::GaugeExt};
 use commonware_storage::Context;
 use commonware_utils::{
@@ -59,7 +58,7 @@ pub(super) struct PendingFinalization<B> {
 }
 
 /// Serves application requests while coordinating state sync and its handoff.
-pub(super) struct Syncing<E, A, V, T, N>
+pub(super) struct Syncing<E, A, V, N>
 where
     E: Context,
     A: Application<E>,
@@ -89,8 +88,6 @@ where
 
     /// Publishes the latest snapshots.
     pub(super) snapshot_publisher: Publisher<SnapshotsOf<A::Databases, E>>,
-    /// Strategy for computing the digests of blocks built by the application.
-    pub(super) strategy: T,
 
     /// Receives the converged [`Artifact`] from the syncer.
     pub(super) completion: oneshot::Receiver<Artifact<E, A>>,
@@ -104,14 +101,13 @@ where
     pub(super) metrics: StatefulMetrics,
 }
 
-impl<E, A, V, T, N> Syncing<E, A, V, T, N>
+impl<E, A, V, N> Syncing<E, A, V, N>
 where
     E: Spawner + Context,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
     N: Array,
     MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
-    T: Strategy,
 {
     pub async fn run(mut self) {
         let mut converged = None;
@@ -347,7 +343,6 @@ where
             context: self.context,
             mailbox: self.mailbox,
             provider: self.provider,
-            strategy: self.strategy,
             marshal: self.marshal,
             processor,
             deferred_verifications: self.deferred_verifications,
@@ -455,7 +450,6 @@ mod tests {
         sha256::{Digest as Sha256Digest, Sha256},
     };
     use commonware_macros::select;
-    use commonware_parallel::Sequential;
     use commonware_runtime::{
         ContextCell, Error as RuntimeError, Handle, Runner as _, Spawner as _, Supervisor as _,
         deterministic,
@@ -495,7 +489,7 @@ mod tests {
     where
         E: commonware_storage::Context,
     {
-        syncing: Syncing<E, TestApp, TestVariant, Sequential, ed25519::PublicKey>,
+        syncing: Syncing<E, TestApp, TestVariant, ed25519::PublicKey>,
     }
 
     impl TestHarness<deterministic::Context> {
@@ -613,7 +607,6 @@ mod tests {
                     pending_finalizations: VecDeque::new(),
                     pruning: None,
                     metrics: StatefulMetrics::new(&context),
-                    strategy: Sequential,
                 },
             };
             (

@@ -20,7 +20,6 @@ use commonware_consensus::{
     types::Height,
 };
 use commonware_macros::{boxed, select, select_loop};
-use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Handle, Spawner};
 use commonware_utils::{
     Acknowledgement as _, Array, acknowledgement::Exact, channel::fallible::OneshotExt,
@@ -158,10 +157,10 @@ impl Durability {
 ///
 /// Speculative work keeps running while the barrier waits for database access. Returns `false` if
 /// the actor stops before the barrier starts. Panics unless [`Durability::needs_barrier`] holds.
-async fn start_barrier<E, A, V, T, N>(
+async fn start_barrier<E, A, V, N>(
     context: &E,
     durability: &mut Durability,
-    verifications: &mut Verifications<E, A, V, T, N>,
+    verifications: &mut Verifications<E, A, V, N>,
     processor: &mut Processor<E, A>,
 ) -> bool
 where
@@ -170,7 +169,6 @@ where
     V: Variant<ApplicationBlock = A::Block>,
     N: Array,
     MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
-    T: Strategy,
 {
     assert!(
         durability.needs_barrier(),
@@ -191,7 +189,7 @@ where
 /// The loop handles one message, prune or durability barrier at a time. It polls speculative
 /// requests while it waits. Proposal builds run in child tasks, so the actor can apply and
 /// acknowledge finalized blocks while a build runs.
-pub(super) struct Processing<E, A, V, T, N>
+pub(super) struct Processing<E, A, V, N>
 where
     A: Application<E>,
     V: Variant,
@@ -203,8 +201,6 @@ where
     pub(super) mailbox: actor_mailbox::Receiver<Message<E, A>>,
     /// Provider cloned into each proposal.
     pub(super) provider: A::Provider,
-    /// Strategy for computing the digests of blocks built by the application.
-    pub(super) strategy: T,
     /// Marshal mailbox used for lazy block lookup.
     pub(super) marshal: MarshalMailbox<A::Verifier, V, N>,
     /// The processing state of the actor.
@@ -214,14 +210,13 @@ where
     pub(super) deferred_verifications: Vec<VerificationRequest<E, A>>,
 }
 
-impl<E, A, V, T, N> Processing<E, A, V, T, N>
+impl<E, A, V, N> Processing<E, A, V, N>
 where
     E: Spawner + Clock,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
     N: Array,
     MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
-    T: Strategy,
 {
     /// Serves requests until the mailbox closes or the actor stops.
     ///
@@ -257,7 +252,6 @@ where
             self.marshal.clone(),
             self.processor.verifier(),
             self.provider,
-            self.strategy,
             self.context.as_present().child("verifications"),
         );
         for request in std::mem::take(&mut self.deferred_verifications) {
@@ -457,7 +451,6 @@ mod tests {
     };
     use commonware_cryptography::{Digested, Digestible as _, ed25519};
     use commonware_macros::select;
-    use commonware_parallel::{Sequential, Strategy};
     use commonware_runtime::{
         Clock, ContextCell, Error as RuntimeError, Handle, Metrics as RuntimeMetrics, Name,
         Runner as _, Spawner, Storage, Supervisor as _, deterministic,
@@ -589,7 +582,7 @@ mod tests {
         async fn capture(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            _block: &Self::Block,
+            _block: &Digested<Self::Block>,
             _batches: &TestMerkleized,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
         ) {
@@ -598,7 +591,7 @@ mod tests {
         async fn finalized(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            _block: &Self::Block,
+            _block: &Digested<Self::Block>,
             _captured: Self::Captured,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
         ) {
@@ -665,7 +658,7 @@ mod tests {
         async fn capture(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            _block: &Self::Block,
+            _block: &Digested<Self::Block>,
             _batches: &TestMerkleized,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
         ) {
@@ -674,7 +667,7 @@ mod tests {
         async fn finalized(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            _block: &Self::Block,
+            _block: &Digested<Self::Block>,
             _captured: Self::Captured,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
         ) {
@@ -689,6 +682,7 @@ mod tests {
         instances: Arc<()>,
         gates: ProcessGates,
         proposal_gate: Arc<Mutex<Option<ApplicationGate>>>,
+        digest_strategy: GatedStrategy,
         build_context: Arc<Mutex<Option<(deterministic::Context, Span)>>>,
         finalized_gate: Arc<Mutex<Option<ApplicationGate>>>,
         unexecutable: Option<Height>,
@@ -706,6 +700,7 @@ mod tests {
                 instances: Arc::default(),
                 gates: Arc::default(),
                 proposal_gate: Arc::default(),
+                digest_strategy: GatedStrategy::default(),
                 build_context: Arc::default(),
                 finalized_gate: Arc::default(),
                 unexecutable: None,
@@ -776,7 +771,11 @@ mod tests {
                 return Ok(None);
             };
             Ok(Some(Proposed {
-                block: TestBlock::child(parent.inner(), 9),
+                block: Digested::compute(
+                    TestBlock::child(parent.inner(), 9),
+                    &self.digest_strategy,
+                )
+                .await,
                 merkleized: TestMerkleized,
             }))
         }
@@ -810,7 +809,7 @@ mod tests {
         async fn capture(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            block: &Self::Block,
+            block: &Digested<Self::Block>,
             _batches: &TestMerkleized,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
         ) -> Self::Captured {
@@ -821,7 +820,7 @@ mod tests {
         async fn finalized(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            _block: &Self::Block,
+            _block: &Digested<Self::Block>,
             height: Self::Captured,
             _readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
         ) {
@@ -889,7 +888,7 @@ mod tests {
     ) -> (
         Mailbox<E, A>,
         Box<dyn std::any::Any>,
-        Processing<E, A, TestVariant, Sequential, ed25519::PublicKey>,
+        Processing<E, A, TestVariant, ed25519::PublicKey>,
     )
     where
         E: CryptoRng + Spawner + RuntimeMetrics + Clock + Storage,
@@ -926,7 +925,6 @@ mod tests {
             context: ContextCell::new(context.child("processing")),
             mailbox: receiver,
             provider: (),
-            strategy: Sequential,
             marshal: marshal.mailbox,
             processor,
             deferred_verifications: Vec::new(),
@@ -1012,7 +1010,6 @@ mod tests {
             context: ContextCell::new(context.child("processing")),
             mailbox: receiver,
             provider: (),
-            strategy: Sequential,
             marshal: marshal.mailbox,
             processor,
             deferred_verifications: Vec::new(),
@@ -1083,7 +1080,6 @@ mod tests {
             context: ContextCell::new(context.child("processing")),
             mailbox: receiver,
             provider: (),
-            strategy: Sequential,
             marshal: marshal.mailbox,
             processor,
             deferred_verifications: Vec::new(),
@@ -1404,23 +1400,6 @@ mod tests {
         Box<dyn std::any::Any>,
         Handle<()>,
     ) {
-        spawn_replay_gated_processing_with(context, prefix, genesis, app, Sequential).await
-    }
-
-    /// Like [`spawn_replay_gated_processing`], computing the digests of built blocks on
-    /// `strategy`.
-    async fn spawn_replay_gated_processing_with<T: Strategy>(
-        context: &deterministic::Context,
-        prefix: &str,
-        genesis: &TestBlock,
-        app: ReplayGatedApp,
-        strategy: T,
-    ) -> (
-        Mailbox<deterministic::Context, ReplayGatedApp>,
-        MarshalMailbox<TestScheme, TestVariant>,
-        Box<dyn std::any::Any>,
-        Handle<()>,
-    ) {
         let mut signing = context.child("signing");
         let scheme = scheme_mocks::fixture(&mut signing, prefix.as_bytes(), 1).schemes[0].clone();
         let marshal = fixtures::marshal_fixture_with_finalized_block(
@@ -1445,7 +1424,6 @@ mod tests {
             context: ContextCell::new(context.child("processing")),
             mailbox: receiver,
             provider: (),
-            strategy,
             marshal: marshal.mailbox.clone(),
             processor,
             deferred_verifications: Vec::new(),
@@ -3315,22 +3293,16 @@ mod tests {
     fn build_cancelled_during_digest_caches_nothing(#[case] inline: bool) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             let genesis = TestBlock::new(0, 0);
-            let app = ReplayGatedApp::new(Height::new(1), []);
+            let mut app = ReplayGatedApp::new(Height::new(1), []);
             let process_calls = app.process_calls.clone();
             let (entered, started) = oneshot::channel();
             let (release, gate) = oneshot::channel::<Option<PendingRequest>>();
-            let strategy = GatedStrategy::new(async move {
+            app.digest_strategy = GatedStrategy::new(async move {
                 let _ = entered.send(());
                 drop(gate.await);
             });
-            let (mut mailbox, _marshal, guards, actor) = spawn_replay_gated_processing_with(
-                &context,
-                "cancelled-digest",
-                &genesis,
-                app,
-                strategy,
-            )
-            .await;
+            let (mut mailbox, _marshal, guards, actor) =
+                spawn_replay_gated_processing(&context, "cancelled-digest", &genesis, app).await;
 
             // The caller stays alive until hashing begins.
             let mut build = send_managed(
@@ -3631,7 +3603,6 @@ mod tests {
                 context: ContextCell::new(context.child("processing")),
                 mailbox: receiver,
                 provider: (),
-                strategy: Sequential,
                 marshal: marshal.mailbox.clone(),
                 processor,
                 deferred_verifications: Vec::new(),
@@ -3710,7 +3681,6 @@ mod tests {
                 context: ContextCell::new(context.child("processing")),
                 mailbox: receiver,
                 provider: (),
-                strategy: Sequential,
                 marshal: marshal.mailbox.clone(),
                 processor,
                 deferred_verifications: Vec::new(),
@@ -3916,7 +3886,6 @@ mod tests {
                 context: ContextCell::new(context.child("processing")),
                 mailbox: receiver,
                 provider: (),
-                strategy: Sequential,
                 marshal: marshal.mailbox,
                 processor,
                 deferred_verifications: Vec::new(),
@@ -4225,7 +4194,6 @@ mod tests {
                 context: ContextCell::new(context.child("processing")),
                 mailbox: receiver,
                 provider: (),
-                strategy: Sequential,
                 marshal: marshal.mailbox,
                 processor,
                 deferred_verifications: Vec::new(),
@@ -4304,7 +4272,6 @@ mod tests {
                 context: ContextCell::new(context.child("processing")),
                 mailbox: receiver,
                 provider: (),
-                strategy: Sequential,
                 marshal: marshal.mailbox,
                 processor,
                 deferred_verifications: Vec::new(),
@@ -4381,7 +4348,6 @@ mod tests {
                 context: ContextCell::new(context.child("processing")),
                 mailbox: receiver,
                 provider: (),
-                strategy: Sequential,
                 marshal: marshal.mailbox,
                 processor,
                 deferred_verifications: vec![request],
@@ -4517,7 +4483,6 @@ mod tests {
                 context: ContextCell::new(context.child("processing")),
                 mailbox: receiver,
                 provider: (),
-                strategy: Sequential,
                 marshal: marshal.mailbox,
                 processor,
                 deferred_verifications: Vec::new(),
@@ -4715,7 +4680,6 @@ mod tests {
                 context: ContextCell::new(context.child("processing")),
                 mailbox: receiver,
                 provider: (),
-                strategy: Sequential,
                 marshal: marshal.mailbox,
                 processor,
                 deferred_verifications: Vec::new(),
@@ -4865,7 +4829,6 @@ mod tests {
                 context: ContextCell::new(context.child("processing")),
                 mailbox: receiver,
                 provider: (),
-                strategy: Sequential,
                 marshal: marshal.mailbox.clone(),
                 processor: Processor::new(
                     GatedApp {
@@ -5050,7 +5013,6 @@ mod tests {
                 context: ContextCell::new(context.child("processing")),
                 mailbox: receiver,
                 provider: (),
-                strategy: Sequential,
                 marshal: marshal.mailbox.clone(),
                 processor: Processor::new(
                     GatedApp {
@@ -6420,7 +6382,6 @@ mod tests {
                 marshal.mailbox.clone(),
                 processor.verifier(),
                 (),
-                Sequential,
                 context.child("verifications"),
             );
             let (sender, mut receiver) = actor_mailbox::new(context.child("mailbox"), NZUsize!(1));
