@@ -1,17 +1,19 @@
 //! FAEST v3.0 degree-7 meet-in-the-middle QuickSilver prover and verifier for AES / EM OWFs.
 
 use super::{
-    fields::{Bf128, Bf192, Bf256, BinaryField, get_bit},
+    buffer::Buffer,
+    fields::{Bf128, Bf192, Bf256, BinaryField, Products, get_bit},
     params::{D_ZK, Params},
     vole_hash::{ZkHash, ZkHash7},
 };
 use alloc::vec;
+use commonware_cryptography::secret::WipeOnDrop;
 use commonware_cryptography_aes::{
     Aes128, RCON,
     rijndael::{Rijndael192, Rijndael256},
 };
 use commonware_simd::{Operation, Simd, dispatch};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, optimization_barrier};
 
 const MAX_N_ST: usize = 8;
 const MAX_BLOCK_BYTES: usize = MAX_N_ST * 4;
@@ -83,27 +85,118 @@ fn add_round_key_prover<Bf: BinaryField>(
     add_round_key_verifier(out_tag, in_tag, k_tag, n_st);
 }
 
+/// Values of the constraints for one byte. The prover wipes them with its other working values.
+#[cfg_attr(test, derive(PartialEq))]
+struct ByteScratch<Bf> {
+    /// Conjugates of a byte and of its tag.
+    conj: [Bf; 8],
+    conj_tag: [Bf; 8],
+    /// Squares of the bit tags of a byte.
+    squares: [Bf; 8],
+    /// Bit tags of a byte before and after the inverse affine map.
+    tag: [Bf; 8],
+    affine_tag: [Bf; 8],
+    /// Factors of the S-box polynomial by degree, for each pair and each half of the conjugates.
+    p1_deg: [[Bf; 3]; 2],
+    f1_deg: [[Bf; 2]; 2],
+    p2_deg: [[Bf; 5]; 2],
+    f2_deg: [[Bf; 4]; 2],
+    /// Difference between the two sides of a round pair by degree.
+    diff: [Bf; D_ZK],
+}
+
+impl<Bf: BinaryField> ByteScratch<Bf> {
+    fn blank() -> Self {
+        let zero = Bf::zero();
+        Self {
+            conj: [zero; 8],
+            conj_tag: [zero; 8],
+            squares: [zero; 8],
+            tag: [zero; 8],
+            affine_tag: [zero; 8],
+            p1_deg: [[zero; 3]; 2],
+            f1_deg: [[zero; 2]; 2],
+            p2_deg: [[zero; 5]; 2],
+            f2_deg: [[zero; 4]; 2],
+            diff: [zero; D_ZK],
+        }
+    }
+}
+
+/// Doubles of the bytes of a column, with the tags of their bits.
+#[cfg_attr(test, derive(PartialEq))]
+struct ColumnScratch<Bf> {
+    bits: [u8; 4],
+    tags: [Bf; 32],
+}
+
+/// Working values of the prover that are not in a [Buffer].
+#[cfg_attr(test, derive(PartialEq))]
+struct ProverScratch<Bf: BinaryField> {
+    products: Products,
+    hasher: ZkHash7<Bf>,
+    byte: ByteScratch<Bf>,
+    column: ColumnScratch<Bf>,
+    /// Input, outputs and round keys of the cipher.
+    inp: [u8; MAX_BLOCK_BYTES],
+    out: [u8; MAX_BETA * MAX_BLOCK_BYTES],
+    rkeys: [u8; MAX_RKEYS_BYTES],
+    /// States in the steps of a round pair.
+    states: [[u8; MAX_BLOCK_BYTES]; 4],
+    /// Masks of the proof.
+    x1_sum: [Bf; D_ZK],
+}
+
+impl<Bf: BinaryField> ProverScratch<Bf> {
+    fn blank() -> Self {
+        Self {
+            products: Products::blank(),
+            hasher: ZkHash7::blank(),
+            byte: ByteScratch::blank(),
+            column: ColumnScratch {
+                bits: [0; 4],
+                tags: [Bf::zero(); 32],
+            },
+            inp: [0; MAX_BLOCK_BYTES],
+            out: [0; MAX_BETA * MAX_BLOCK_BYTES],
+            rkeys: [0; MAX_RKEYS_BYTES],
+            states: [[0; MAX_BLOCK_BYTES]; 4],
+            x1_sum: [Bf::zero(); D_ZK],
+        }
+    }
+}
+
+impl<Bf: BinaryField> Zeroize for ProverScratch<Bf> {
+    fn zeroize(&mut self) {
+        *self = Self::blank();
+        optimization_barrier(self);
+    }
+}
+
 #[inline(always)]
-fn f256_conjugates_byte_1<Bf: BinaryField>(state: u8) -> [Bf; 8] {
-    let mut y = [Bf::zero(); 8];
+fn f256_conjugates_byte_1<Bf: BinaryField>(y: &mut [Bf; 8], state: u8) {
     y[0] = Bf::byte_combine_bits(state);
     for j in 1..8 {
         y[j] = y[j - 1].square();
     }
-    y
 }
 
+/// Computes the conjugates of a byte in `y` and leaves the squares of its bits in `x`.
 #[inline(always)]
-fn f256_conjugates_byte<Bf: BinaryField, S: Simd>(state: &[Bf], simd: S) -> [Bf; 8] {
-    let mut y = [Bf::zero(); 8];
-    y[0] = Bf::byte_combine(state, simd);
-    let mut x = Bf::sq_bit(state);
+fn f256_conjugates_byte<Bf: BinaryField, S: Simd>(
+    y: &mut [Bf; 8],
+    x: &mut [Bf; 8],
+    state: &[Bf],
+    p: &mut Products,
+    simd: S,
+) {
+    y[0] = Bf::byte_combine(state, p, simd);
+    Bf::sq_bit(x, state);
     for yj in &mut y[1..7] {
-        *yj = Bf::byte_combine(&x, simd);
-        Bf::sq_bit_inplace(&mut x);
+        *yj = Bf::byte_combine(x, p, simd);
+        Bf::sq_bit_inplace(x);
     }
-    y[7] = Bf::byte_combine(&x, simd);
-    y
+    y[7] = Bf::byte_combine(x, p, simd);
 }
 
 #[inline(always)]
@@ -111,10 +204,11 @@ fn state_to_bytes_verifier<Bf: BinaryField, S: Simd>(
     out_key: &mut [Bf],
     k_key: &[Bf],
     n_st: usize,
+    p: &mut Products,
     simd: S,
 ) {
     for i in 0..(n_st * 4) {
-        out_key[i] = Bf::byte_combine(&k_key[i * 8..i * 8 + 8], simd);
+        out_key[i] = Bf::byte_combine(&k_key[i * 8..i * 8 + 8], p, simd);
     }
 }
 
@@ -124,71 +218,85 @@ fn state_to_bytes_prover<Bf: BinaryField, S: Simd>(
     k: &[u8],
     k_tag: &[Bf],
     n_st: usize,
+    p: &mut Products,
     simd: S,
 ) {
     for i in 0..(n_st * 4) {
         out_deg[i][1] = Bf::byte_combine_bits(k[i]);
-        out_deg[i][0] = Bf::byte_combine(&k_tag[i * 8..i * 8 + 8], simd);
+        out_deg[i][0] = Bf::byte_combine(&k_tag[i * 8..i * 8 + 8], p, simd);
     }
 }
 
 #[inline(always)]
 fn sbox_eval_prover<Bf: BinaryField, S: Simd>(
+    scratch: &mut ByteScratch<Bf>,
     state_deg7: &mut [[Bf; 8]],
     state_bits: &[u8],
     state_bits_tag: &[Bf],
     n_st: usize,
+    p: &mut Products,
     simd: S,
 ) {
+    let ByteScratch {
+        conj: state_conj,
+        conj_tag: state_conj_tag,
+        squares,
+        p1_deg,
+        f1_deg,
+        p2_deg,
+        f2_deg,
+        ..
+    } = scratch;
     let n_st_bytes = n_st * 4;
     for j in 0..n_st_bytes {
-        let state_conj = f256_conjugates_byte_1::<Bf>(state_bits[j]);
-        let state_conj_tag = f256_conjugates_byte(&state_bits_tag[j * 8..j * 8 + 8], simd);
+        f256_conjugates_byte_1(state_conj, state_bits[j]);
+        let tags = &state_bits_tag[j * 8..j * 8 + 8];
+        f256_conjugates_byte(state_conj_tag, squares, tags, p, simd);
 
         state_deg7[j] = [Bf::zero(); 8];
         state_deg7[j][7] = Bf::SBOX_C[8];
 
-        let mut p2_deg = [[Bf::zero(); 5]; 2];
-        let mut f2_deg = [[Bf::zero(); 4]; 2];
+        *p2_deg = [[Bf::zero(); 5]; 2];
+        *f2_deg = [[Bf::zero(); 4]; 2];
 
         for i in 0..2 {
-            let mut p1_deg = [[Bf::zero(); 3]; 2];
-            let mut f1_deg = [[Bf::zero(); 2]; 2];
             for k in 0..2 {
                 let idx = 4 * i + 2 * k;
-                p1_deg[k][0] = state_conj_tag[idx].mul(state_conj_tag[idx + 1], simd);
+                p1_deg[k][0] = state_conj_tag[idx].mul(state_conj_tag[idx + 1], p, simd);
                 p1_deg[k][1] = state_conj_tag[idx]
-                    .mul(state_conj[idx + 1], simd)
-                    .add(state_conj[idx].mul(state_conj_tag[idx + 1], simd));
-                p1_deg[k][2] = state_conj[idx].mul(state_conj[idx + 1], simd);
+                    .mul(state_conj[idx + 1], p, simd)
+                    .add(state_conj[idx].mul(state_conj_tag[idx + 1], p, simd));
+                p1_deg[k][2] = state_conj[idx].mul(state_conj[idx + 1], p, simd);
 
                 let c0 = Bf::SBOX_C[idx];
                 let c1 = Bf::SBOX_C[idx + 1];
-                f1_deg[k][0] = c0
-                    .mul(state_conj_tag[idx + 1], simd)
-                    .add(c1.mul(state_conj_tag[idx], simd));
-                f1_deg[k][1] = c0
-                    .mul(state_conj[idx + 1], simd)
-                    .add(c1.mul(state_conj[idx], simd));
+                f1_deg[k][0] = c0.mul(state_conj_tag[idx + 1], p, simd).add(c1.mul(
+                    state_conj_tag[idx],
+                    p,
+                    simd,
+                ));
+                f1_deg[k][1] =
+                    c0.mul(state_conj[idx + 1], p, simd)
+                        .add(c1.mul(state_conj[idx], p, simd));
             }
 
             for m in 0..3 {
                 for n in 0..3 {
-                    p2_deg[i][m + n].add_assign(p1_deg[0][m].mul(p1_deg[1][n], simd));
+                    p2_deg[i][m + n].add_assign(p1_deg[0][m].mul(p1_deg[1][n], p, simd));
                 }
             }
             for m in 0..2 {
                 for n in 0..3 {
-                    f2_deg[i][m + n].add_assign(f1_deg[0][m].mul(p1_deg[1][n], simd));
-                    f2_deg[i][m + n].add_assign(f1_deg[1][m].mul(p1_deg[0][n], simd));
+                    f2_deg[i][m + n].add_assign(f1_deg[0][m].mul(p1_deg[1][n], p, simd));
+                    f2_deg[i][m + n].add_assign(f1_deg[1][m].mul(p1_deg[0][n], p, simd));
                 }
             }
         }
 
         for m in 0..4 {
             for n in 0..5 {
-                state_deg7[j][m + n].add_assign(f2_deg[0][m].mul(p2_deg[1][n], simd));
-                state_deg7[j][m + n].add_assign(f2_deg[1][m].mul(p2_deg[0][n], simd));
+                state_deg7[j][m + n].add_assign(f2_deg[0][m].mul(p2_deg[1][n], p, simd));
+                state_deg7[j][m + n].add_assign(f2_deg[1][m].mul(p2_deg[0][n], p, simd));
             }
         }
     }
@@ -200,34 +308,38 @@ fn sbox_eval_verifier<Bf: BinaryField, S: Simd>(
     state_bits_key: &[Bf],
     delta_i: &[Bf; D_ZK],
     n_st: usize,
+    p: &mut Products,
     simd: S,
 ) {
     let n_st_bytes = n_st * 4;
-    let zeta_delta = Bf::SBOX_C[8].mul(delta_i[6], simd);
+    let zeta_delta = Bf::SBOX_C[8].mul(delta_i[6], p, simd);
 
+    let (mut conj, mut squares) = ([Bf::zero(); 8], [Bf::zero(); 8]);
     for j in 0..n_st_bytes {
-        let conj = f256_conjugates_byte(&state_bits_key[j * 8..j * 8 + 8], simd);
+        let keys = &state_bits_key[j * 8..j * 8 + 8];
+        f256_conjugates_byte(&mut conj, &mut squares, keys, p, simd);
         let mut p1 = [Bf::zero(); 4];
         let mut f1 = [Bf::zero(); 4];
         for i in 0..4 {
-            p1[i] = conj[2 * i].mul(conj[2 * i + 1], simd);
+            p1[i] = conj[2 * i].mul(conj[2 * i + 1], p, simd);
             f1[i] = Bf::SBOX_C[2 * i]
-                .mul(conj[2 * i + 1], simd)
-                .add(Bf::SBOX_C[2 * i + 1].mul(conj[2 * i], simd));
+                .mul(conj[2 * i + 1], p, simd)
+                .add(Bf::SBOX_C[2 * i + 1].mul(conj[2 * i], p, simd));
         }
 
         let mut p2 = [Bf::zero(); 2];
         let mut f2 = [Bf::zero(); 2];
         for i in 0..2 {
-            p2[i] = p1[2 * i].mul(p1[2 * i + 1], simd);
-            f2[i] = f1[2 * i]
-                .mul(p1[2 * i + 1], simd)
-                .add(f1[2 * i + 1].mul(p1[2 * i], simd));
+            p2[i] = p1[2 * i].mul(p1[2 * i + 1], p, simd);
+            f2[i] =
+                f1[2 * i]
+                    .mul(p1[2 * i + 1], p, simd)
+                    .add(f1[2 * i + 1].mul(p1[2 * i], p, simd));
         }
 
         state_key[j] = f2[0]
-            .mul(p2[1], simd)
-            .add(f2[1].mul(p2[0], simd))
+            .mul(p2[1], p, simd)
+            .add(f2[1].mul(p2[0], p, simd))
             .add(zeta_delta);
     }
 }
@@ -265,20 +377,17 @@ fn mix_columns_prover<Bf: BinaryField, S: Simd>(
     out_deg: &mut [[Bf; 8]],
     in_deg: &[[Bf; 8]],
     n_st: usize,
+    p: &mut Products,
     simd: S,
 ) {
     for c in 0..n_st {
         let base = 4 * c;
         for m in 0..8 {
-            let s0 = in_deg[base][m];
-            let s1 = in_deg[base + 1][m];
-            let s2 = in_deg[base + 2][m];
-            let s3 = in_deg[base + 3][m];
-            let sum = s0.add(s1).add(s2).add(s3);
-            let col = [s0, s1, s2, s3];
+            let col = |r: usize| in_deg[base + r][m];
+            let sum = col(0).add(col(1)).add(col(2)).add(col(3));
             for r in 0..4 {
-                let adj = col[r].add(col[(r + 1) % 4]);
-                out_deg[base + r][m] = col[r].add(sum).add(Bf::BC_2.mul(adj, simd));
+                let adj = col(r).add(col((r + 1) % 4));
+                out_deg[base + r][m] = col(r).add(sum).add(Bf::BC_2.mul(adj, p, simd));
             }
         }
     }
@@ -289,6 +398,7 @@ fn mix_columns_verifier<Bf: BinaryField, S: Simd>(
     out_key: &mut [Bf],
     in_key: &[Bf],
     n_st: usize,
+    p: &mut Products,
     simd: S,
 ) {
     for c in 0..n_st {
@@ -302,7 +412,7 @@ fn mix_columns_verifier<Bf: BinaryField, S: Simd>(
         let sum = col[0].add(col[1]).add(col[2]).add(col[3]);
         for r in 0..4 {
             let adj = col[r].add(col[(r + 1) % 4]);
-            out_key[base + r] = col[r].add(sum).add(Bf::BC_2.mul(adj, simd));
+            out_key[base + r] = col[r].add(sum).add(Bf::BC_2.mul(adj, p, simd));
         }
     }
 }
@@ -328,10 +438,11 @@ fn add_round_key_bytes_verifier<Bf: BinaryField, S: Simd>(
     k_key: &[Bf],
     delta_i: &[Bf; D_ZK],
     n_st: usize,
+    p: &mut Products,
     simd: S,
 ) {
     for i in 0..(n_st * 4) {
-        out_key[i] = in_key[i].add(k_key[i].mul(delta_i[5], simd));
+        out_key[i] = in_key[i].add(k_key[i].mul(delta_i[5], p, simd));
     }
 }
 
@@ -387,17 +498,20 @@ fn bitwise_mix_column_tags<Bf: BinaryField>(out: &mut [Bf], a: &[Bf], b: &[Bf]) 
 
 #[inline(always)]
 fn bitwise_mix_column_prover<Bf: BinaryField>(
+    scratch: &mut ColumnScratch<Bf>,
     out: &mut [u8],
     out_tag: &mut [Bf],
     s: &[u8],
     s_tag: &[Bf],
     n_st: usize,
 ) {
+    let ColumnScratch {
+        bits: b_bits,
+        tags: b_tag,
+    } = scratch;
     for c in 0..n_st {
         let a_bits = &s[4 * c..4 * c + 4];
         let a_tag = &s_tag[32 * c..32 * c + 32];
-        let mut b_bits = [0u8; 4];
-        let mut b_tag = [Bf::zero(); 32];
         for r in 0..4 {
             let hi_mask = 0u8.wrapping_sub(a_bits[r] >> 7);
             b_bits[r] = (a_bits[r] << 1) ^ (hi_mask & 0x1b);
@@ -413,9 +527,7 @@ fn bitwise_mix_column_prover<Bf: BinaryField>(
         for r in 0..4 {
             out[4 * c + r] = a_bits[r] ^ col_sum ^ b_bits[r] ^ b_bits[(r + 1) % 4];
         }
-        bitwise_mix_column_tags(&mut out_tag[32 * c..32 * c + 32], a_tag, &b_tag);
-        b_bits.zeroize();
-        b_tag.zeroize();
+        bitwise_mix_column_tags(&mut out_tag[32 * c..32 * c + 32], a_tag, b_tag);
     }
 }
 
@@ -455,15 +567,17 @@ fn constant_to_vole_verifier<Bf: BinaryField>(
 }
 
 #[inline(always)]
-fn inverse_affine_byte_prover<Bf: BinaryField>(x_bits: u8, x_tag: &[Bf]) -> (u8, [Bf; 8]) {
-    let y = x_bits.rotate_right(7) ^ x_bits.rotate_right(5) ^ x_bits.rotate_right(2) ^ 0x05;
-    let mut y_tag = [Bf::zero(); 8];
+fn inverse_affine_byte_prover<Bf: BinaryField>(
+    y_tag: &mut [Bf; 8],
+    x_bits: u8,
+    x_tag: &[Bf],
+) -> u8 {
     for b in 0..8 {
         y_tag[b] = x_tag[(b + 7) % 8]
             .add(x_tag[(b + 5) % 8])
             .add(x_tag[(b + 2) % 8]);
     }
-    (y, y_tag)
+    x_bits.rotate_right(7) ^ x_bits.rotate_right(5) ^ x_bits.rotate_right(2) ^ 0x05
 }
 
 #[inline(always)]
@@ -481,26 +595,37 @@ fn inverse_affine_byte_verifier<Bf: BinaryField>(x_key: &[Bf], delta: Bf) -> [Bf
 
 #[inline(always)]
 fn inverse_sbox_eval_prover<Bf: BinaryField, S: Simd>(
+    scratch: &mut ByteScratch<Bf>,
     b_deg: &mut [[Bf; 8]],
     s_dd: &[u8],
     s_dd_tag: &[Bf],
     n_st: usize,
+    p: &mut Products,
     simd: S,
 ) {
+    let ByteScratch {
+        conj,
+        conj_tag,
+        squares,
+        affine_tag: s_tag,
+        ..
+    } = scratch;
     for j in 0..(n_st * 4) {
-        let (s, s_tag) = inverse_affine_byte_prover(s_dd[j], &s_dd_tag[j * 8..j * 8 + 8]);
-        let conj = f256_conjugates_byte_1::<Bf>(s);
-        let conj_tag = f256_conjugates_byte(&s_tag, simd);
+        let s = inverse_affine_byte_prover(s_tag, s_dd[j], &s_dd_tag[j * 8..j * 8 + 8]);
+        f256_conjugates_byte_1(conj, s);
+        f256_conjugates_byte(conj_tag, squares, s_tag, p, simd);
         b_deg[j][0] = conj_tag[1];
         b_deg[j][1] = conj[1];
         for i in 2..8 {
             let t = conj_tag[i];
             let v = conj[i];
-            b_deg[j][i] = b_deg[j][i - 1].mul(v, simd);
+            b_deg[j][i] = b_deg[j][i - 1].mul(v, p, simd);
             for m in (1..i).rev() {
-                b_deg[j][m] = b_deg[j][m].mul(t, simd).add(b_deg[j][m - 1].mul(v, simd));
+                b_deg[j][m] = b_deg[j][m]
+                    .mul(t, p, simd)
+                    .add(b_deg[j][m - 1].mul(v, p, simd));
             }
-            b_deg[j][0] = b_deg[j][0].mul(t, simd);
+            b_deg[j][0] = b_deg[j][0].mul(t, p, simd);
         }
     }
 }
@@ -511,14 +636,16 @@ fn inverse_sbox_eval_verifier<Bf: BinaryField, S: Simd>(
     s_dd_key: &[Bf],
     delta_i: &[Bf; D_ZK],
     n_st: usize,
+    p: &mut Products,
     simd: S,
 ) {
+    let (mut conj_tag, mut squares) = ([Bf::zero(); 8], [Bf::zero(); 8]);
     for j in 0..(n_st * 4) {
         let s_tag = inverse_affine_byte_verifier(&s_dd_key[j * 8..j * 8 + 8], delta_i[0]);
-        let conj_tag = f256_conjugates_byte(&s_tag, simd);
+        f256_conjugates_byte(&mut conj_tag, &mut squares, &s_tag, p, simd);
         let mut acc = conj_tag[1];
         for &ct in &conj_tag[2..8] {
-            acc = acc.mul(ct, simd);
+            acc = acc.mul(ct, p, simd);
         }
         b_key[j] = acc;
     }
@@ -572,16 +699,25 @@ fn keyexp_forward_verifier<Bf: BinaryField>(y_key: &mut [Bf], w_key: &[Bf], roun
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn keyexp_constraints_prover<Bf: BinaryField, S: Simd>(
     hasher: &mut ZkHash7<Bf>,
+    scratch: &mut ByteScratch<Bf>,
     k: &mut [u8],
     k_tag: &mut [Bf],
     w: &[u8],
     w_tag: &[Bf],
     params: &Params,
+    p: &mut Products,
     simd: S,
 ) {
+    let ByteScratch {
+        squares,
+        tag: x_tilde_tag,
+        affine_tag: w_flat_tag,
+        ..
+    } = scratch;
     keyexp_forward_prover(k, k_tag, w, w_tag, params.r);
     let x = &w[Bf::NUM_BYTES..];
     let x_tag = &w_tag[Bf::LAMBDA..];
@@ -592,14 +728,13 @@ fn keyexp_constraints_prover<Bf: BinaryField, S: Simd>(
             let jr = j + r;
             let key_offset = (jr / 4) * Bf::IWD_INC + (jr % 4) * 8;
             let mut x_tilde = x[jr] ^ k[key_offset / 8];
-            let mut x_tilde_tag = [Bf::zero(); 8];
             for bit in 0..8 {
                 x_tilde_tag[bit] = x_tag[jr * 8 + bit].add(k_tag[key_offset + bit]);
             }
             if jr % Bf::RCON_EVERY == 0 {
                 x_tilde ^= RCON[jr / Bf::RCON_EVERY];
             }
-            let (w_flat, w_flat_tag) = inverse_affine_byte_prover(x_tilde, &x_tilde_tag);
+            let w_flat = inverse_affine_byte_prover(w_flat_tag, x_tilde, x_tilde_tag);
 
             let r_prime = if Bf::LAMBDA == 256 && j % 8 != 0 {
                 r
@@ -612,24 +747,24 @@ fn keyexp_constraints_prover<Bf: BinaryField, S: Simd>(
             let w_hat = Bf::byte_combine_bits(w_flat);
             let w_hat_sq = w_hat.square();
 
-            let k_hat_tag = Bf::byte_combine(&k_tag[k_off..k_off + 8], simd);
-            let k_hat_tag_sq = Bf::byte_combine_sq(&k_tag[k_off..k_off + 8], simd);
-            let w_hat_tag = Bf::byte_combine(&w_flat_tag, simd);
-            let w_hat_tag_sq = Bf::byte_combine_sq(&w_flat_tag, simd);
+            let k_hat_tag = Bf::byte_combine(&k_tag[k_off..k_off + 8], p, simd);
+            let k_hat_tag_sq = Bf::byte_combine_sq(&k_tag[k_off..k_off + 8], squares, p, simd);
+            let w_hat_tag = Bf::byte_combine(w_flat_tag, p, simd);
+            let w_hat_tag_sq = Bf::byte_combine_sq(w_flat_tag, squares, p, simd);
 
             let v1 = k_hat_sq
-                .mul(w_hat_tag, simd)
-                .add(k_hat_tag_sq.mul(w_hat, simd))
+                .mul(w_hat_tag, p, simd)
+                .add(k_hat_tag_sq.mul(w_hat, p, simd))
                 .add(k_hat_tag);
-            let v0 = k_hat_tag_sq.mul(w_hat_tag, simd);
-            hasher.raise_and_update(v0, v1, simd);
+            let v0 = k_hat_tag_sq.mul(w_hat_tag, p, simd);
+            hasher.raise_and_update(v0, v1, p, simd);
 
             let v1 = k_hat
-                .mul(w_hat_tag_sq, simd)
-                .add(k_hat_tag.mul(w_hat_sq, simd))
+                .mul(w_hat_tag_sq, p, simd)
+                .add(k_hat_tag.mul(w_hat_sq, p, simd))
                 .add(w_hat_tag);
-            let v0 = k_hat_tag.mul(w_hat_tag_sq, simd);
-            hasher.raise_and_update(v0, v1, simd);
+            let v0 = k_hat_tag.mul(w_hat_tag_sq, p, simd);
+            hasher.raise_and_update(v0, v1, p, simd);
         }
         iwd += Bf::IWD_INC;
     }
@@ -642,6 +777,7 @@ fn keyexp_constraints_verifier<Bf: BinaryField, S: Simd>(
     w_key: &[Bf],
     delta_i: &[Bf; D_ZK],
     params: &Params,
+    p: &mut Products,
     simd: S,
 ) {
     keyexp_forward_verifier(k_key, w_key, params.r);
@@ -669,22 +805,23 @@ fn keyexp_constraints_verifier<Bf: BinaryField, S: Simd>(
                 (r + 1) % 4
             };
             let k_off = iwd + 8 * r_prime;
-            let k_hat_key = Bf::byte_combine(&k_key[k_off..k_off + 8], simd);
-            let k_hat_key_sq = Bf::byte_combine_sq(&k_key[k_off..k_off + 8], simd);
-            let w_hat_key = Bf::byte_combine(&w_flat_key, simd);
-            let w_hat_key_sq = Bf::byte_combine_sq(&w_flat_key, simd);
+            let k_hat_key = Bf::byte_combine(&k_key[k_off..k_off + 8], p, simd);
+            let mut squares = [Bf::zero(); 8];
+            let k_hat_key_sq = Bf::byte_combine_sq(&k_key[k_off..k_off + 8], &mut squares, p, simd);
+            let w_hat_key = Bf::byte_combine(&w_flat_key, p, simd);
+            let w_hat_key_sq = Bf::byte_combine_sq(&w_flat_key, &mut squares, p, simd);
 
             let v = k_hat_key_sq
-                .mul(w_hat_key, simd)
-                .add(delta_i[0].mul(k_hat_key, simd))
-                .mul(delta_i[4], simd);
-            hasher.update(v, simd);
+                .mul(w_hat_key, p, simd)
+                .add(delta_i[0].mul(k_hat_key, p, simd))
+                .mul(delta_i[4], p, simd);
+            hasher.update(v, p, simd);
 
             let v = k_hat_key
-                .mul(w_hat_key_sq, simd)
-                .add(delta_i[0].mul(w_hat_key, simd))
-                .mul(delta_i[4], simd);
-            hasher.update(v, simd);
+                .mul(w_hat_key_sq, p, simd)
+                .add(delta_i[0].mul(w_hat_key, p, simd))
+                .mul(delta_i[4], p, simd);
+            hasher.update(v, p, simd);
         }
         iwd += Bf::IWD_INC;
     }
@@ -694,6 +831,9 @@ fn keyexp_constraints_verifier<Bf: BinaryField, S: Simd>(
 #[inline(always)]
 fn enc_constraints_prover<Bf: BinaryField, S: Simd>(
     hasher: &mut ZkHash7<Bf>,
+    byte: &mut ByteScratch<Bf>,
+    column: &mut ColumnScratch<Bf>,
+    states: &mut [[u8; MAX_BLOCK_BYTES]; 4],
     owf_in: &[u8],
     owf_in_tag: &[Bf],
     owf_out: &[u8],
@@ -707,20 +847,14 @@ fn enc_constraints_prover<Bf: BinaryField, S: Simd>(
     k_deg: &mut [[Bf; 2]],
     n_st: usize,
     rounds: usize,
+    p: &mut Products,
     simd: S,
 ) {
     let n_st_bits = 32 * n_st;
     let n_st_bytes = n_st * 4;
 
-    let mut state_bits_buf = [0u8; MAX_BLOCK_BYTES];
-    let mut s_tilde_buf = [0u8; MAX_BLOCK_BYTES];
-    let mut s_dd_buf = [0u8; MAX_BLOCK_BYTES];
-    let mut s_tmp_buf = [0u8; MAX_BLOCK_BYTES];
-
-    let state_bits = &mut state_bits_buf[..n_st_bytes];
-    let s_tilde = &mut s_tilde_buf[..n_st_bytes];
-    let s_dd = &mut s_dd_buf[..n_st_bytes];
-    let s_tmp = &mut s_tmp_buf[..n_st_bytes];
+    let [state_bits, s_tilde, s_dd, s_tmp] =
+        states.each_mut().map(|state| &mut state[..n_st_bytes]);
 
     let (state_bits_tag, rest) = enc_tags.split_at_mut(n_st_bits);
     let (s_tilde_tag, rest) = rest.split_at_mut(n_st_bits);
@@ -739,15 +873,16 @@ fn enc_constraints_prover<Bf: BinaryField, S: Simd>(
 
     // Advance through the odd round of each pair using the forward S-box.
     for r in 0..(rounds / 2) {
-        sbox_eval_prover(state_deg7, state_bits, state_bits_tag, n_st, simd);
+        sbox_eval_prover(byte, state_deg7, state_bits, state_bits_tag, n_st, p, simd);
         shiftrows_prover(state_deg7_tmp, state_deg7, n_st);
-        mix_columns_prover(state_deg7, state_deg7_tmp, n_st, simd);
+        mix_columns_prover(state_deg7, state_deg7_tmp, n_st, p, simd);
 
         state_to_bytes_prover(
             k_deg,
             &k[(2 * r + 1) * n_st_bytes..],
             &k_tag[(2 * r + 1) * n_st_bits..],
             n_st,
+            p,
             simd,
         );
         add_round_key_bytes_prover_deg7(state_deg7_tmp, state_deg7, k_deg, n_st);
@@ -770,20 +905,19 @@ fn enc_constraints_prover<Bf: BinaryField, S: Simd>(
         }
 
         inverse_shiftrows_prover(s_dd, s_dd_tag, s_tilde, s_tilde_tag, n_st);
-        inverse_sbox_eval_prover(state_deg7, s_dd, s_dd_tag, n_st, simd);
+        inverse_sbox_eval_prover(byte, state_deg7, s_dd, s_dd_tag, n_st, p, simd);
 
         // The forward and backward states must agree byte by byte at the meeting point.
         for byte_i in 0..n_st_bytes {
-            let mut z = [Bf::zero(); D_ZK];
             for m in 0..D_ZK {
-                z[m] = state_deg7[byte_i][m].add(state_deg7_tmp[byte_i][m]);
+                byte.diff[m] = state_deg7[byte_i][m].add(state_deg7_tmp[byte_i][m]);
             }
-            hasher.update(&z, simd);
+            hasher.update(&byte.diff, p, simd);
         }
 
         // Finish the even round only if another pair follows.
         if r != rounds / 2 - 1 {
-            bitwise_mix_column_prover(s_tmp, s_tmp_tag, s_tilde, s_tilde_tag, n_st);
+            bitwise_mix_column_prover(column, s_tmp, s_tmp_tag, s_tilde, s_tilde_tag, n_st);
             add_round_key_prover(
                 state_bits,
                 state_bits_tag,
@@ -795,11 +929,6 @@ fn enc_constraints_prover<Bf: BinaryField, S: Simd>(
             );
         }
     }
-
-    state_bits.zeroize();
-    s_tilde.zeroize();
-    s_dd.zeroize();
-    s_tmp.zeroize();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -814,6 +943,7 @@ fn enc_constraints_verifier<Bf: BinaryField, S: Simd>(
     delta_i: &[Bf; D_ZK],
     n_st: usize,
     rounds: usize,
+    p: &mut Products,
     simd: S,
 ) {
     let n_st_bits = 32 * n_st;
@@ -830,17 +960,26 @@ fn enc_constraints_verifier<Bf: BinaryField, S: Simd>(
 
     // Evaluate the forward side of each round pair at the challenge.
     for r in 0..(rounds / 2) {
-        sbox_eval_verifier(state_key, state_bits_key, delta_i, n_st, simd);
+        sbox_eval_verifier(state_key, state_bits_key, delta_i, n_st, p, simd);
         shiftrows_verifier(state_key_tmp, state_key, n_st);
-        mix_columns_verifier(state_key, state_key_tmp, n_st, simd);
+        mix_columns_verifier(state_key, state_key_tmp, n_st, p, simd);
 
         state_to_bytes_verifier(
             k_key_bytes,
             &rkeys_key[(2 * r + 1) * n_st_bits..],
             n_st,
+            p,
             simd,
         );
-        add_round_key_bytes_verifier(state_key_tmp, state_key, k_key_bytes, delta_i, n_st, simd);
+        add_round_key_bytes_verifier(
+            state_key_tmp,
+            state_key,
+            k_key_bytes,
+            delta_i,
+            n_st,
+            p,
+            simd,
+        );
 
         // Recover the backward side from the witness or the final output.
         if r == rounds / 2 - 1 {
@@ -855,11 +994,11 @@ fn enc_constraints_verifier<Bf: BinaryField, S: Simd>(
         }
 
         inverse_shiftrows_verifier(s_dd_key, s_tilde_key, n_st);
-        inverse_sbox_eval_verifier(state_key, s_dd_key, delta_i, n_st, simd);
+        inverse_sbox_eval_verifier(state_key, s_dd_key, delta_i, n_st, p, simd);
 
         // Hash the differences in the same byte order as the prover.
         for byte_i in 0..n_st_bytes {
-            hasher.update(state_key[byte_i].add(state_key_tmp[byte_i]), simd);
+            hasher.update(state_key[byte_i].add(state_key_tmp[byte_i]), p, simd);
         }
 
         // Prepare the next pair with MixColumns and the even round key.
@@ -878,6 +1017,7 @@ fn enc_constraints_verifier<Bf: BinaryField, S: Simd>(
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn aes_prover_generic<Bf: BinaryField, S: Simd>(
+    scratch: &mut ProverScratch<Bf>,
     a0_tilde: &mut [u8],
     a1toi_tilde: &mut [u8],
     w: &[u8],
@@ -911,28 +1051,35 @@ fn aes_prover_generic<Bf: BinaryField, S: Simd>(
         *tag = Bf::load(&v_row[row * nb..(row + 1) * nb]);
     }
 
-    let mut hasher = ZkHash7::<Bf>::new(chall_2);
+    let ProverScratch {
+        products: p,
+        hasher,
+        byte,
+        column,
+        inp,
+        out,
+        rkeys,
+        states,
+        x1_sum,
+    } = scratch;
+    *hasher = ZkHash7::new(chall_2);
 
     // Enforce `w * (1 - w) = 0` for every witness bit. In characteristic two the linear coefficient
     // of `(v + wX)(v + (w + 1)X)` is `v`, the bit tag.
     for tag in &*w_tag {
-        hasher.raise_and_update(tag.square(), *tag, simd);
+        hasher.raise_and_update(tag.square(), *tag, p, simd);
     }
 
     // The first two key bits cannot both be set.
     let v1 = w_tag[0]
         .mul_bit(get_bit(w, 1))
         .add(w_tag[1].mul_bit(get_bit(w, 0)));
-    let v0 = w_tag[0].mul(w_tag[1], simd);
-    hasher.raise_and_update(v0, v1, simd);
+    let v0 = w_tag[0].mul(w_tag[1], p, simd);
+    hasher.raise_and_update(v0, v1, p, simd);
 
-    let mut inp_buf = [0u8; MAX_BLOCK_BYTES];
-    let mut out_buf = [0u8; MAX_BETA * MAX_BLOCK_BYTES];
-    let mut rkeys_buf = [0u8; MAX_RKEYS_BYTES];
-
-    let inp = &mut inp_buf[..block_bytes];
-    let out = &mut out_buf[..beta * block_bytes];
-    let rkeys = &mut rkeys_buf[..(r + 1) * block_bytes];
+    let inp = &mut inp[..block_bytes];
+    let out = &mut out[..beta * block_bytes];
+    let rkeys = &mut rkeys[..(r + 1) * block_bytes];
 
     // Even-Mansour expands a public key schedule. Standard AES must prove its secret key expansion.
     if params.is_em {
@@ -946,7 +1093,7 @@ fn aes_prover_generic<Bf: BinaryField, S: Simd>(
     } else {
         inp.copy_from_slice(&owf_in[..block_bytes]);
         out.copy_from_slice(&owf_out[..beta * block_bytes]);
-        keyexp_constraints_prover(&mut hasher, rkeys, rkeys_tag, w, w_tag, params, simd);
+        keyexp_constraints_prover(hasher, byte, rkeys, rkeys_tag, w, w_tag, params, p, simd);
     }
 
     // Check each encrypted block against its own witness segment.
@@ -956,7 +1103,10 @@ fn aes_prover_generic<Bf: BinaryField, S: Simd>(
         }
         let w_bit_off = params.l_ke + b * params.l_enc;
         enc_constraints_prover(
-            &mut hasher,
+            hasher,
+            byte,
+            column,
+            states,
             inp,
             in_tag,
             &out[b * block_bytes..(b + 1) * block_bytes],
@@ -970,12 +1120,12 @@ fn aes_prover_generic<Bf: BinaryField, S: Simd>(
             k_deg,
             n_st,
             r,
+            p,
             simd,
         );
     }
 
     // Mask the seven coefficient streams before deriving the proof.
-    let mut x1_sum = [Bf::zero(); D_ZK];
     x1_sum[0] = Bf::load(&v_bar[..nb]);
     for j in 1..(D_ZK - 1) {
         x1_sum[j] =
@@ -983,11 +1133,7 @@ fn aes_prover_generic<Bf: BinaryField, S: Simd>(
     }
     x1_sum[D_ZK - 1] = Bf::load(&u_bar[(D_ZK - 2) * nb..(D_ZK - 1) * nb]);
 
-    hasher.finalize(a0_tilde, a1toi_tilde, &x1_sum, simd);
-    x1_sum.zeroize();
-    inp.zeroize();
-    out.zeroize();
-    rkeys.zeroize();
+    hasher.finalize(a0_tilde, a1toi_tilde, x1_sum, p, simd);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1023,17 +1169,18 @@ fn aes_verifier_generic<Bf: BinaryField, S: Simd>(
         *key = Bf::load(&q_row[row * nb..(row + 1) * nb]);
     }
 
+    let p = &mut Products::blank();
     let mut b_ctx = ZkHash::<Bf>::new(chall_2);
 
     // Reuse the first seven powers of the challenge across constraints.
     let mut delta_i = [Bf::zero(); D_ZK];
     delta_i[0] = Bf::load(&delta[..nb]);
     delta_i[1] = delta_i[0].square();
-    delta_i[2] = delta_i[1].mul(delta_i[0], simd);
+    delta_i[2] = delta_i[1].mul(delta_i[0], p, simd);
     delta_i[3] = delta_i[1].square();
-    delta_i[4] = delta_i[3].mul(delta_i[0], simd);
+    delta_i[4] = delta_i[3].mul(delta_i[0], p, simd);
     delta_i[5] = delta_i[2].square();
-    delta_i[6] = delta_i[5].mul(delta_i[0], simd);
+    delta_i[6] = delta_i[5].mul(delta_i[0], p, simd);
 
     // Correct the VOLE keys with the masked witness, eight bits at a time.
     let full_bits = ell & !7;
@@ -1049,13 +1196,13 @@ fn aes_verifier_generic<Bf: BinaryField, S: Simd>(
 
     // Evaluate the bit constraints at the challenge.
     for &qk in &*q_key {
-        let u = qk.add(delta_i[0]).mul(qk, simd).mul(delta_i[4], simd);
-        b_ctx.update(u, simd);
+        let u = qk.add(delta_i[0]).mul(qk, p, simd).mul(delta_i[4], p, simd);
+        b_ctx.update(u, p, simd);
     }
 
     // Check the product of the first two key bits at the same challenge.
-    let v = q_key[0].mul(q_key[1], simd).mul(delta_i[4], simd);
-    b_ctx.update(v, simd);
+    let v = q_key[0].mul(q_key[1], p, simd).mul(delta_i[4], p, simd);
+    b_ctx.update(v, p, simd);
 
     // Build the public Even-Mansour schedule or evaluate the AES key constraints.
     if params.is_em {
@@ -1073,7 +1220,7 @@ fn aes_verifier_generic<Bf: BinaryField, S: Simd>(
     } else {
         constant_to_vole_verifier(in_key, owf_in, delta_i[0], block_bits);
         constant_to_vole_verifier(out_key, owf_out, delta_i[0], beta * block_bits);
-        keyexp_constraints_verifier(&mut b_ctx, rkeys_key, q_key, &delta_i, params, simd);
+        keyexp_constraints_verifier(&mut b_ctx, rkeys_key, q_key, &delta_i, params, p, simd);
     }
 
     // Evaluate the encryption constraints in block order.
@@ -1092,6 +1239,7 @@ fn aes_verifier_generic<Bf: BinaryField, S: Simd>(
             &delta_i,
             n_st,
             r,
+            p,
             simd,
         );
     }
@@ -1099,21 +1247,23 @@ fn aes_verifier_generic<Bf: BinaryField, S: Simd>(
     // Combine the masked evaluation with the supplied coefficients to recover the constant term.
     let mut q_star = Bf::load(&q_bar[..nb]);
     for j in 1..(D_ZK - 1) {
-        q_star.add_assign(Bf::load(&q_bar[j * nb..(j + 1) * nb]).mul(delta_i[j - 1], simd));
+        q_star.add_assign(Bf::load(&q_bar[j * nb..(j + 1) * nb]).mul(delta_i[j - 1], p, simd));
     }
-    let q_tilde = b_ctx.finalize(q_star, simd);
+    let q_tilde = b_ctx.finalize(q_star, p, simd);
 
     let mut acc = Bf::load(&a1toi_tilde[..nb])
-        .mul(delta_i[0], simd)
+        .mul(delta_i[0], p, simd)
         .add(q_tilde);
     for j in 1..(D_ZK - 1) {
-        acc.add_assign(Bf::load(&a1toi_tilde[j * nb..(j + 1) * nb]).mul(delta_i[j], simd));
+        acc.add_assign(Bf::load(&a1toi_tilde[j * nb..(j + 1) * nb]).mul(delta_i[j], p, simd));
     }
     acc.store(&mut a0_tilde[..nb]);
 }
 
+/// Runs the prover over one field and wipes `scratch` on return and unwind.
 #[allow(clippy::too_many_arguments)]
 fn prove_for_field<Bf: BinaryField>(
+    scratch: &mut ProverScratch<Bf>,
     a0_tilde: &mut [u8],
     a1toi_tilde: &mut [u8],
     w: &[u8],
@@ -1126,6 +1276,7 @@ fn prove_for_field<Bf: BinaryField>(
     params: &Params,
 ) {
     struct ProveOp<'a, Bf: BinaryField> {
+        scratch: &'a mut ProverScratch<Bf>,
         a0_tilde: &'a mut [u8],
         a1toi_tilde: &'a mut [u8],
         w: &'a [u8],
@@ -1147,6 +1298,7 @@ fn prove_for_field<Bf: BinaryField>(
         #[inline(always)]
         fn portable(self, simd: S) {
             aes_prover_generic::<Bf, S>(
+                self.scratch,
                 self.a0_tilde,
                 self.a1toi_tilde,
                 self.w,
@@ -1167,10 +1319,12 @@ fn prove_for_field<Bf: BinaryField>(
 
     let block_bits = 32 * params.n_st;
     let block_bytes = 4 * params.n_st;
-    let mut bf_scratch = vec![Bf::zero(); params.ell + (params.r + 6 + params.beta) * block_bits];
-    let mut deg7_scratch = vec![[Bf::zero(); 8]; 2 * block_bytes];
-    let mut k_deg = vec![[Bf::zero(); 2]; block_bytes];
+    let mut scratch = WipeOnDrop::new(scratch);
+    let mut bf_scratch = Buffer::new(params.ell + (params.r + 6 + params.beta) * block_bits);
+    let mut deg7_scratch = Buffer::new(2 * block_bytes);
+    let mut k_deg = Buffer::new(block_bytes);
     dispatch(ProveOp {
+        scratch: &mut scratch,
         a0_tilde,
         a1toi_tilde,
         w,
@@ -1185,9 +1339,6 @@ fn prove_for_field<Bf: BinaryField>(
         k_deg: &mut k_deg,
         params,
     });
-    bf_scratch.zeroize();
-    deg7_scratch.zeroize();
-    k_deg.zeroize();
 }
 
 /// Runs the FAEST v3.0 QuickSilver AES/EM prover inside a single SIMD dispatch.
@@ -1206,6 +1357,7 @@ pub(crate) fn aes_prove(
 ) {
     match params.lambda {
         128 => prove_for_field::<Bf128>(
+            &mut ProverScratch::blank(),
             a0_tilde,
             a1toi_tilde,
             w,
@@ -1218,6 +1370,7 @@ pub(crate) fn aes_prove(
             params,
         ),
         192 => prove_for_field::<Bf192>(
+            &mut ProverScratch::blank(),
             a0_tilde,
             a1toi_tilde,
             w,
@@ -1230,6 +1383,7 @@ pub(crate) fn aes_prove(
             params,
         ),
         256 => prove_for_field::<Bf256>(
+            &mut ProverScratch::blank(),
             a0_tilde,
             a1toi_tilde,
             w,
@@ -1365,5 +1519,55 @@ pub(crate) fn aes_verify(
             params,
         ),
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::params::{
+            FAEST_128F, FAEST_192F, FAEST_256F, FAEST_EM_128F, FAEST_EM_192F, FAEST_EM_256F,
+        },
+        *,
+    };
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// Runs the prover on inputs that no statement holds for. A witness that ends too early stops
+    /// it in the last rounds.
+    fn check<Bf: BinaryField>(params: &Params) {
+        let lb = params.lambda_bytes();
+        let rows = vec![0x5a; params.ell * lb];
+        let witness = vec![0x3c; params.ell_bytes()];
+        for missing in [0, 1] {
+            let mut scratch = ProverScratch::<Bf>::blank();
+            let (mut a0, mut a1toi) = (vec![0; lb], vec![0; 6 * lb]);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                prove_for_field(
+                    &mut scratch,
+                    &mut a0,
+                    &mut a1toi,
+                    &witness[..witness.len() - missing],
+                    &rows,
+                    &rows[..10 * lb],
+                    &rows[..10 * lb],
+                    &[7; 32],
+                    &[9; 64],
+                    &[3; 104],
+                    params,
+                );
+            }));
+            assert_eq!(result.is_err(), missing == 1);
+            assert!(scratch == ProverScratch::blank());
+        }
+    }
+
+    #[test]
+    fn prover_wipes_its_working_values() {
+        check::<Bf128>(&FAEST_128F);
+        check::<Bf128>(&FAEST_EM_128F);
+        check::<Bf192>(&FAEST_192F);
+        check::<Bf192>(&FAEST_EM_192F);
+        check::<Bf256>(&FAEST_256F);
+        check::<Bf256>(&FAEST_EM_256F);
     }
 }

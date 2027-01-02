@@ -85,18 +85,23 @@ pub enum Inconclusive {
     Contents { block: usize, size: usize },
 }
 
+/// Takes one block that holds exactly the value out of `blocks`.
+fn take_out(blocks: &mut Vec<Vec<u8>>, value: &[u8]) {
+    let block = blocks.iter().position(|block| *block == value);
+    blocks.remove(block.expect("the case must free every published value"));
+}
+
 /// Runs the case once for each secret, in an order that depends on `number`, and takes out the
-/// blocks that the case may free.
-fn pass(number: usize, published: Public, run: &(impl Fn(Seed) + Sync)) -> Blocks {
+/// blocks that hold the `published` values of that secret.
+fn pass(number: usize, published: &Blocks, run: &(impl Fn(Seed) + Sync)) -> Blocks {
     let mut rng = TestRng::new(number as u64);
     let mut order: [usize; SECRETS] = array::from_fn(|index| index);
     order.sort_by_cached_key(|_| rng.next_u64());
     let mut runs = [const { Vec::new() }; SECRETS];
     for index in order {
         let mut blocks = freed(|| run(TestRng::new(index as u64)));
-        for value in published(TestRng::new(index as u64)) {
-            let block = blocks.iter().position(|block| *block == value);
-            blocks.remove(block.expect("the case must free every published value"));
+        for value in &published[index] {
+            take_out(&mut blocks, value);
         }
         runs[index] = blocks;
     }
@@ -128,9 +133,11 @@ fn passes(
     published: Public,
     run: &(impl Fn(Seed) + Sync),
 ) -> Result<[Blocks; PASSES], Inconclusive> {
+    let published = array::from_fn(|index| published(TestRng::new(index as u64)));
+
     // The first runs can initialize state that later ones only read.
-    pass(0, published, run);
-    let passes: [Blocks; PASSES] = array::from_fn(|number| pass(number, published, run));
+    pass(0, &published, run);
+    let passes: [Blocks; PASSES] = array::from_fn(|number| pass(number, &published, run));
     let shifted = (0..count(&passes)).find(|&block| {
         let mut passes = passes.iter();
         let first = sizes(passes.next().unwrap(), block);
@@ -231,6 +238,67 @@ pub fn residue_beside(
         }
     }
     Ok(found)
+}
+
+/// Works like [residue] for an operation with two secrets that takes too long for many runs. A byte
+/// counts if any run differs from the first one. Each of the two secrets takes the given number of
+/// values, which must be at least two:
+///
+/// ```text
+///     run        0     1     2     3     4    ...
+///     secret     a0    a1    a0    a2    a3         a byte that depends on it differs in run 1
+///     other      b0    b0    b1    b2    b3         a byte that depends on it differs in run 2
+/// ```
+///
+/// `run` returns the value that it publishes, and what it leaves in use. One block that holds
+/// exactly the value does not count. What is left in use is dropped after the run. It is not
+/// checked, and the next run gets the same memory.
+///
+/// This sees less than [residue]:
+///
+/// - A byte that is the same for all values of a secret does not count. With two values, this finds
+///   a whole copy and can miss a flag or a path.
+/// - No run is repeated. A leak that only some runs show can go unseen, and a byte that changes for
+///   another reason than the secret counts.
+/// - No other public value is excused.
+///
+/// # Panics
+///
+/// Panics if no block holds the published value.
+pub fn residue_in_few_runs<T: Send>(
+    secrets: u64,
+    run: impl Fn(Seed, Seed) -> (Vec<u8>, T) + Sync,
+) -> Result<Vec<Residue>, Inconclusive> {
+    let seeds = [[0, 0], [1, 0], [0, 1]].into_iter();
+    let mut runs = seeds
+        .chain((2..secrets).map(|index| [index; 2]))
+        .map(|[secret, other]| {
+            // No value of one secret is a value of the other one.
+            let (secret, other) = (TestRng::new(secret), TestRng::new(secrets + other));
+            let mut result = None;
+            let mut blocks = freed(|| result = Some(run(secret, other)));
+            let (value, _in_use) = result.expect("the run is complete");
+            take_out(&mut blocks, &value);
+            blocks
+        });
+    let first = runs.next().unwrap();
+    let others: Vec<_> = runs.collect();
+
+    let size = |blocks: &[Vec<u8>], block: usize| blocks.get(block).map(Vec::len);
+    for other in &others {
+        let mut blocks = 0..first.len().max(other.len());
+        if let Some(block) = blocks.find(|&block| size(&first, block) != size(other, block)) {
+            return Err(Inconclusive::Sizes { block });
+        }
+    }
+
+    let found = first.iter().enumerate().map(|(block, first)| Residue {
+        size: first.len(),
+        bytes: (0..first.len())
+            .filter(|&at| others.iter().any(|other| other[block][at] != first[at]))
+            .count(),
+    });
+    Ok(found.filter(|residue| residue.bytes > 0).collect())
 }
 
 /// Returns the part of a block or value that starts at a position.
@@ -470,6 +538,111 @@ pub fn bytes(mut seed: Seed) -> Zeroizing<[u8; 64]> {
     let mut bytes = Zeroizing::new([0; 64]);
     seed.fill_bytes(&mut bytes[..]);
     bytes
+}
+
+/// Few runs show a freed copy of either secret, a second block that holds the published value, and a
+/// size that depends on a secret.
+#[test]
+fn few_runs_find_a_freed_copy() {
+    type Secret = Zeroizing<[u8; 64]>;
+
+    fn found(
+        secrets: u64,
+        run: impl Fn(Secret, Secret) + Sync,
+    ) -> Result<Vec<Residue>, Inconclusive> {
+        residue_in_few_runs(secrets, |secret, other| {
+            let (secret, other) = (bytes(secret), bytes(other));
+            let public: Vec<u8> = secret.iter().map(|byte| !byte).collect();
+            drop(black_box(public.clone()));
+            run(secret, other);
+            (public, ())
+        })
+    }
+    for secrets in [2, 8] {
+        // Some bytes of two values can be equal.
+        let copy = |first: u64| {
+            let values = (first..first + secrets).map(|seed| bytes(TestRng::new(seed)));
+            let values: Vec<_> = values.collect();
+            let differs = |at: &usize| values.iter().any(|value| value[*at] != values[0][*at]);
+            let bytes = (0..64).filter(differs).count();
+            assert!(bytes > 60);
+            one(64, bytes)
+        };
+        assert_eq!(found(secrets, |_, _| ()), Ok(vec![]));
+        let secret = found(secrets, |secret, _| drop(black_box(secret.to_vec())));
+        assert_eq!(secret, copy(0));
+        let other = found(secrets, |_, other| drop(black_box(other.to_vec())));
+        assert_eq!(other, copy(secrets));
+        let published = found(secrets, |secret, _| {
+            drop(black_box(secret.map(|byte| !byte).to_vec()));
+        });
+        assert_eq!(published, copy(0));
+
+        for index in [0, 1] {
+            let sizes = found(secrets, |secret, other| {
+                let size = 1 + usize::from([secret, other][index][0]);
+                drop(black_box(vec![0u8; size]));
+            });
+            assert_eq!(sizes, Err(Inconclusive::Sizes { block: 0 }));
+        }
+    }
+}
+
+/// The freed flag would be the same if both secrets changed at once.
+#[test]
+fn few_runs_change_one_secret_at_a_time() {
+    let found = residue_in_few_runs(2, |secret, other| {
+        let changed = [(secret, 0), (other, 2)]
+            .map(|(seed, first)| *bytes(seed) != *bytes(TestRng::new(first)));
+        drop(black_box(vec![u8::from(changed[0] != changed[1])]));
+        drop(black_box(vec![7u8; 2]));
+        (vec![7; 2], ())
+    });
+    assert_eq!(found, one(1, 1));
+}
+
+/// Only the last of eight values sets the flag, so two values miss it.
+#[test]
+fn more_values_find_a_rare_flag() {
+    let found = |secrets| {
+        residue_in_few_runs(secrets, |secret, _| {
+            let rare = index(&bytes(secret)) == 7;
+            drop(black_box(vec![u8::from(rare)]));
+            drop(black_box(vec![7u8; 2]));
+            (vec![7; 2], ())
+        })
+    };
+    assert_eq!(found(2), Ok(vec![]));
+    assert_eq!(found(8), one(1, 1));
+}
+
+/// What a run leaves in use holds a secret, which does not count. It is dropped before the next run,
+/// which then gets the same memory.
+#[test]
+fn few_runs_drop_what_they_leave_in_use() {
+    struct InUse<'a>(Vec<u8>, &'a AtomicUsize);
+
+    impl Drop for InUse<'_> {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let drops = AtomicUsize::new(0);
+    // The list must not grow in a run, because its block would stay in use.
+    let addresses = Mutex::new(Vec::with_capacity(9));
+    let found = residue_in_few_runs(8, |secret, _| {
+        let in_use = InUse(bytes(secret).to_vec(), &drops);
+        let mut addresses = addresses.lock();
+        assert_eq!(drops.load(Ordering::Relaxed), addresses.len());
+        addresses.push(in_use.0.as_ptr().addr());
+        drop(black_box(vec![7u8]));
+        (vec![7], in_use)
+    });
+    assert_eq!(found, Ok(vec![]));
+    assert_eq!(drops.into_inner(), 9);
+    let addresses = addresses.into_inner();
+    assert_eq!(addresses, [addresses[0]; 9]);
 }
 
 /// Checks what [residue] says about a case, and that [residue_in_noise] says the same.

@@ -28,8 +28,12 @@
 //! # Limits
 //!
 //! - The checks do not see the stack, registers or memory that C code allocates.
-//! - The eight secrets are fixed. A path that none of them takes goes unchecked, and so does a
-//!   value that is the same for all of them.
+//! - The secrets of a case are fixed, and most cases have eight. A path that none of them takes goes
+//!   unchecked, and so does a value that is the same for all of them.
+//! - Eight of the twelve parameter sets of FAEST, and among them all with 256 bits, have few runs
+//!   (see `residue::residue_in_few_runs`). The key and the message take eight values each for 256f
+//!   and its Even-Mansour form, and two for the others. With two, a flag is often the same for both.
+//!   No run is repeated, so a leak that only some runs show can go unseen.
 //! - A public value excuses every byte that equals it for all eight secrets, wherever the byte is,
 //!   if the public position has at least five different values. The byte need not be a copy of the
 //!   public value.
@@ -94,6 +98,7 @@ mod bls;
 mod classical;
 mod dkg;
 mod evrf;
+mod faest;
 mod fn_dsa;
 mod handshake;
 mod hashers;

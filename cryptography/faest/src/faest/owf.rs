@@ -1,11 +1,11 @@
 //! FAEST v3.0 one-way function and degree-7 witness.
 
 use super::params::Params;
+use commonware_cryptography::secret::WipeOnDrop;
 use commonware_cryptography_aes::{
     Aes128, Aes192, Aes256,
     rijndael::{Rijndael192, Rijndael256},
 };
-use zeroize::Zeroizing;
 
 /// Derives the public output and the witness from one expanded key.
 pub(crate) fn expand(
@@ -25,8 +25,8 @@ pub(crate) fn expand(
             ($cipher:ty) => {{
                 let cipher = <$cipher>::new(input.try_into().unwrap());
                 let block = key.try_into().unwrap();
-                let encrypted =
-                    Zeroizing::new(cipher.trace_even_shift_rows(block, rest.try_into().unwrap()));
+                let mut encrypted = cipher.trace_even_shift_rows(block, rest.try_into().unwrap());
+                let encrypted = WipeOnDrop::new(&mut encrypted);
                 for (i, dst) in output.iter_mut().enumerate() {
                     *dst = encrypted[i] ^ key[i];
                 }
