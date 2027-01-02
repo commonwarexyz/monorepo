@@ -49,11 +49,7 @@ where
     /// Takes proven positions into the window and resolves their blocks, fetching what is
     /// missing.
     pub(super) fn drive_order(&mut self) -> Result<(), Error> {
-        if self
-            .install
-            .as_ref()
-            .is_some_and(|install| install.fenced())
-        {
+        if self.fenced() {
             return Ok(());
         }
         self.order
@@ -84,11 +80,7 @@ where
 
     /// Dispatches every position that is ready, in order.
     pub(super) fn drive_dispatch(&mut self) -> Result<(), Error> {
-        if self
-            .install
-            .as_ref()
-            .is_some_and(|install| install.fenced())
-        {
+        if self.fenced() {
             return Ok(());
         }
         self.durability_wanted = false;
@@ -204,13 +196,7 @@ where
     /// Writes the acknowledged cut once the previous write is durable.
     pub(super) fn drive_meta(&mut self) {
         // A fenced install and a prune waiting on its record hold acknowledgement writes back.
-        if self.writing.is_some()
-            || self
-                .install
-                .as_ref()
-                .is_some_and(|install| install.fenced())
-            || self.pruning()
-        {
+        if self.writing.is_some() || self.fenced() || self.pruning() {
             return;
         }
         let durable = self.meta.durable();

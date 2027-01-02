@@ -197,11 +197,7 @@ where
     /// queued one. The index keeps L-QCs by their history's ordinal, so choosing reads only the
     /// L-QCs at that ordinal. Their facts and their record are read first when not in memory.
     pub(super) fn drive_feed(&mut self) -> Result<(), Error> {
-        if self
-            .install
-            .as_ref()
-            .is_some_and(|install| install.fenced())
-        {
+        if self.fenced() {
             return Ok(());
         }
         self.settle_ends();

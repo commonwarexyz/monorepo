@@ -7,10 +7,10 @@
 //!
 //! An install is verified before any state changes: the certificate, its record, and the
 //! boundary blocks, each of which must be the ancestor at its height of the tip the L-QC (or its
-//! record) authenticates. It is then fenced: dispatch stops, the progress write in flight
-//! completes, and freshness is checked again against the durable acknowledgement before the
-//! floor's parts and the new progress record are written. Nothing older is deleted until that
-//! record is durable.
+//! record) authenticates. It is then fenced: dispatch and acknowledgement draining stop, the
+//! progress write in flight completes, and freshness is checked again against the acknowledged
+//! and delivered cuts before the floor's parts and the new progress record are written. Nothing
+//! older is deleted until that record is durable.
 
 use super::{Error, Ledger, PartKey, failed, order::Order};
 use crate::{
@@ -86,7 +86,8 @@ pub(super) enum Stage<D: Digest> {
     Verifying,
     /// The boundary blocks are being resolved from their authenticated tips.
     Boundary(Arc<SweepFact<D>>),
-    /// Dispatch is fenced while the progress write in flight completes.
+    /// Dispatch and acknowledgement draining are fenced while the progress write in flight
+    /// completes.
     Fencing,
     /// The floor's parts and boundary blocks are being made durable.
     Storing,
@@ -111,13 +112,21 @@ impl<S: Scheme, D: Digest> Install<S, D> {
         self.commitment
     }
 
-    /// Returns whether dispatch is fenced.
+    /// Returns whether dispatch and acknowledgement draining are fenced.
     pub(super) const fn fenced(&self) -> bool {
         matches!(
             self.stage,
             Stage::Fencing | Stage::Storing | Stage::Publishing(_)
         )
     }
+}
+
+/// Returns whether `theirs` is at or ahead of `ours` on every chain without conflicting at an
+/// equal height.
+fn frontier_not_behind<D: Digest>(ours: &[BlockRef<D>], theirs: &[BlockRef<D>]) -> bool {
+    ours.iter().zip(theirs).all(|(ours, theirs)| {
+        theirs.height() > ours.height() || (theirs.height() == ours.height() && theirs == ours)
+    })
 }
 
 /// Returns the acknowledged cut of a floor.
@@ -209,8 +218,9 @@ where
         self.verify(super::Verify::Floor, id, lqc);
     }
 
-    /// Checks that `floor` is newer than the durable floor and not behind the durable
-    /// acknowledgement.
+    /// Checks that `floor` is newer than the durable floor, strictly ahead of the acknowledged
+    /// cut (including drained acknowledgements not yet durable), and not behind any delivered
+    /// output or dispatched boundary.
     fn fresh(
         &self,
         floor: &Floor<S, H::Digest>,
@@ -223,32 +233,56 @@ where
         {
             return Err("the floor is not newer than the installed floor");
         }
-        let ack = &durable.ack;
         let index = floor.checked_index(self.codec.chains())?;
-        if index > ack.index() {
-            for (ours, theirs) in ack.emitted.iter().zip(floor.emitted()) {
-                if theirs.height() < ours.height()
-                    || (theirs.height() == ours.height() && theirs != ours)
-                {
-                    return Err("the floor conflicts with or is behind delivered blocks");
-                }
-            }
-            return Ok(());
+        let ordinals = self.proofs.index();
+
+        // The floor must strictly advance the acknowledged cut, including acknowledgements
+        // drained into the delivery window while a progress write is in flight.
+        let ack = self.delivery.acknowledged();
+        let ack_index = ack.index();
+        if index < ack_index {
+            return Err("the floor is behind the acknowledged output");
         }
-        if index == ack.index() {
+        if index == ack_index {
             // Only records that emit nothing may lie between the acknowledgement and the floor,
-            // so the floor's history must descend from the acknowledged one.
-            let ordinals = self.proofs.index();
-            if let (Some(ours), Some(theirs)) = (
-                ordinals.ordinal(&ack.history),
-                ordinals.ordinal(&commitment),
-            ) && theirs > ours
-                && floor.emitted() == ack.emitted.as_slice()
-            {
-                return Ok(());
+            // so the floor's history must descend from the acknowledged one (or close it when its
+            // boundary is still owed).
+            let advances = floor.emitted() == ack.emitted.as_slice()
+                && match (
+                    ordinals.ordinal(&ack.history),
+                    ordinals.ordinal(&commitment),
+                ) {
+                    (Some(ours), Some(theirs)) => theirs > ours || (!ack.closed && theirs == ours),
+                    _ => false,
+                };
+            if !advances {
+                return Err("the floor is behind the acknowledged output");
             }
         }
-        Err("the floor is behind the acknowledged output")
+
+        // Delivery must not have passed the floor: no block above its emitted frontier and no
+        // boundary past its history may have been dispatched.
+        let delivered = self.delivery.delivered();
+        if index < delivered.index() {
+            return Err("the floor is behind the delivered output");
+        }
+        if !frontier_not_behind(&delivered.emitted, floor.emitted()) {
+            return Err("the floor conflicts with or is behind delivered blocks");
+        }
+        if let (Some(ours), Some(theirs)) = (
+            ordinals.ordinal(&delivered.history),
+            ordinals.ordinal(&commitment),
+        ) {
+            let passed = if delivered.closed {
+                theirs < ours
+            } else {
+                theirs.saturating_add(1) < ours
+            };
+            if passed {
+                return Err("the floor is behind the delivered output");
+            }
+        }
+        Ok(())
     }
 
     /// Takes a verified floor certificate.
