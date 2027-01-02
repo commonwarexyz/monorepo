@@ -1,12 +1,12 @@
 //! Augment the development of primitives with procedural macros.
 //!
-//! This crate provides:
-//! - [`boxed`] - Heap-allocate an async function's state machine
-//! - [`select!`] - Biased async select over multiple futures (requires `std` feature)
-//! - [`select_loop!`] - Continuous select loop with shutdown handling (requires `std` feature)
-//! - [`stability`], [`stability_mod!`], [`stability_scope!`] - API stability annotations
-//! - [`test_async`], [`test_traced`], [`test_collect_traces`] - Test utilities
-//! - [`test_group`] - Nextest filter group annotations
+//! The stability macros are always available. Use [`stability`] for one item,
+//! [`stability_mod!`] for a module, and [`stability_scope!`] for a group of items.
+//!
+//! The default `std` feature adds `boxed`, `select!`, and `select_loop!` for async code.
+//!
+//! To use `test_async`, `test_group`, `test_traced`, or `test_collect_traces`, enable
+//! `test-utils` on your `commonware-macros` dev-dependency.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
@@ -365,6 +365,7 @@ pub use commonware_macros_impl::stability_scope;
 ///    assert_eq!(2 + 2, 4);
 /// }
 /// ```
+#[cfg(feature = "test-utils")]
 pub use commonware_macros_impl::test_async;
 /// Capture logs from a test run into an in-memory store.
 ///
@@ -394,6 +395,7 @@ pub use commonware_macros_impl::test_async;
 ///     assert_eq!(traces.get_all().len(), 2);
 /// }
 /// ```
+#[cfg(feature = "test-utils")]
 pub use commonware_macros_impl::test_collect_traces;
 /// Suffix a test name with a nextest filter group.
 ///
@@ -403,6 +405,7 @@ pub use commonware_macros_impl::test_collect_traces;
 /// module reports the new name, so conformance fixture keys for tests there include the suffix.
 /// The nextest profiles in `nextest.toml` select tests by that suffix, whether it ends the test
 /// name or a module in its path. Place it above every other test attribute.
+#[cfg(feature = "test-utils")]
 pub use commonware_macros_impl::test_group;
 /// Capture logs from a test run using
 /// [libtest's output capture functionality](https://doc.rust-lang.org/book/ch11-02-running-tests.html#showing-function-output).
@@ -429,6 +432,7 @@ pub use commonware_macros_impl::test_group;
 ///     assert_eq!(2 + 2, 4);
 /// }
 /// ```
+#[cfg(feature = "test-utils")]
 pub use commonware_macros_impl::test_traced;
 
 /// Retains one silent, `LevelFilter::OFF` tracing dispatcher for process lifetime.

@@ -29,6 +29,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 [features]
 default = [ "std" ]
 std = [ "tokio" ]
+test-utils = [ "commonware-macros-impl/test-utils" ]
 
 [package.metadata.cargo-udeps.ignore]
 # `futures-timer` is exercised only in doctests, so cargo-udeps flags it falsely.

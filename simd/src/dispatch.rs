@@ -30,6 +30,7 @@ use crate::{Operation, Simd, emulated::EmulatedScalar};
 ///
 /// assert_eq!(test_dispatch(Add(u64::MAX, 1)), 0);
 /// ```
+#[cfg(any(test, feature = "test-utils"))]
 #[commonware_macros::stability(ALPHA)]
 #[inline]
 pub fn test_dispatch<O, R>(operation: O) -> R

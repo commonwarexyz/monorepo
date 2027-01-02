@@ -32,6 +32,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 commonware-conformance.workspace = true
+commonware-macros = { workspace = true, features = ["test-utils"] }
 commonware-parallel.workspace = true
 commonware-resolver = { path = ".", features = ["mocks"] }
 commonware-runtime = { workspace = true, features = ["test-utils"] }

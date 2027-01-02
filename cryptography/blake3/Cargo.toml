@@ -29,6 +29,7 @@ commonware-allocator = { workspace = true, features = ["mimalloc"] }
 commonware-cryptography = { workspace = true, features = ["mocks"] }
 commonware-invariants.workspace = true
 commonware-parallel = { workspace = true, features = ["test-utils"] }
+commonware-simd = { workspace = true, features = ["test-utils"] }
 commonware-utils = { workspace = true, features = ["std"] }
 criterion.workspace = true
 rand.workspace = true

@@ -5314,6 +5314,87 @@ pub(crate) fn hash_slice_single_dispatch(
     }
 }
 
+/// Computes the chaining value of two full chunks below the root.
+#[derive(Clone, Copy)]
+pub(crate) struct Hash2ChunksOp<'a> {
+    pub key: &'a [u32; 8],
+    pub input: &'a [u8; 2048],
+    pub base_counter: u64,
+    pub flags: u32,
+}
+
+impl Hash2ChunksOp<'_> {
+    #[inline(always)]
+    fn parent<S: Simd>(self, simd: S, children: &[[u8; 32]; 2]) -> [u8; 32] {
+        compress_parent_one_u32x4(
+            simd,
+            simd.u32x4_load(&self.key[..4]),
+            simd.u32x4_load(&self.key[4..]),
+            simd.u32x4_load(&IV[..4]),
+            &children.as_flattened().as_chunks::<64>().0[0],
+            self.flags | PARENT,
+        )
+    }
+
+    // Both Arm profiles hash two chunks individually. Share one copy of the scalar rounds.
+    #[inline(never)]
+    fn hash_two_chunks_scalar(self) -> [u8; 32] {
+        let (a, b) = self.input.split_at(1024);
+        let left = hash_single_chunk_scalar(self.key, a, self.base_counter, self.flags, false);
+        let right = hash_single_chunk_scalar(self.key, b, self.base_counter + 1, self.flags, false);
+
+        // Chunk counters apply only to leaves. The parent counter is zero.
+        let children = [left, right];
+        let block = &children.as_flattened().as_chunks::<64>().0[0];
+        let flags = self.flags | PARENT;
+        le_bytes_from_words_32(&compress_cv_scalar(self.key, block, 0, 64, flags))
+    }
+}
+
+impl<S: Simd> Operation<S> for Hash2ChunksOp<'_> {
+    type Output = [u8; 32];
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> [u8; 32] {
+        let mut cvs = [[0u8; 32]; 2];
+        hash_chunks_in_portable(
+            simd,
+            self.key,
+            self.input.as_chunks::<1024>().0,
+            self.base_counter,
+            self.flags,
+            &mut cvs,
+        );
+        self.parent(simd, &cvs)
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S) -> [u8; 32]
+    where
+        S: X86V4C,
+    {
+        // Two inputs fill the low lanes of a single four-lane group.
+        let mut cvs = [[0u8; 32]; 2];
+        hash_chunks_in_x86_v4c(
+            simd,
+            self.key,
+            self.input.as_chunks::<1024>().0,
+            self.base_counter,
+            self.flags,
+            &mut cvs,
+        );
+        self.parent(simd, &cvs)
+    }
+
+    #[inline(always)]
+    fn neon(self, _: S) -> [u8; 32]
+    where
+        S: Neon,
+    {
+        self.hash_two_chunks_scalar()
+    }
+}
+
 struct Hash4ChunksOp<'a> {
     key: &'a [u32; 8],
     chunks: &'a [[u8; 1024]; 4],
@@ -9926,6 +10007,23 @@ mod tests {
 
     #[test]
     fn all_profiles_agree_on_hash_slice() {
+        // Two full chunks can start a larger tree or follow an earlier subtree.
+        let data = pattern(2048);
+        for base_counter in [0, 1u64 << 32] {
+            let expected = check_dispatch(&RunHashSlice {
+                data: &data,
+                base_counter,
+                is_root: false,
+            });
+            let actual = check_dispatch(Hash2ChunksOp {
+                key: &IV,
+                input: data.as_slice().try_into().unwrap(),
+                base_counter,
+                flags: 0,
+            });
+            assert_eq!(actual, expected);
+        }
+
         // Check the dedicated paths for complete subtrees of 4, 8 and 16 chunks.
         {
             let data4 = pattern(4096);

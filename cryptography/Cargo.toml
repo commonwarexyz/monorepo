@@ -77,6 +77,7 @@ commonware-allocator = { workspace = true, features = ["mimalloc"] }
 commonware-bench.workspace = true
 commonware-conformance.workspace = true
 commonware-invariants.workspace = true
+commonware-macros = { workspace = true, features = ["test-utils"] }
 commonware-math = { workspace = true, features = ["arbitrary"] }
 commonware-parallel = { workspace = true, features = ["test-utils"] }
 criterion.workspace = true

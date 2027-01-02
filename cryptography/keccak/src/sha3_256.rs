@@ -1,7 +1,7 @@
 //! SHA3-256 and Keccak-256 share the same rate and use distinct domain suffixes.
 
 use crate::{
-    Permute, SHAKE256, Sha3, Shake, Squeeze, hash_parts, permute_hybrid, permute_many,
+    Permute, SHAKE256, Shake, Squeeze, hash_parts, permute_hybrid, permute_many,
     sponge::{SHA3_SUFFIX, copy_bytes},
 };
 use commonware_cryptography::{StridedLayout, strided};
@@ -196,6 +196,33 @@ impl<S: Simd> Operation<S> for Pair<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
+        self.run(
+            simd,
+            #[inline(always)]
+            |states| {
+                for chunk in states.chunks_mut(S::U64_LANES) {
+                    permute_group(simd, chunk);
+                }
+            },
+        );
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S)
+    where
+        S: X86V4C,
+    {
+        self.run(
+            simd,
+            #[inline(always)]
+            |[a, b]| crate::permutation::permute_narrow(simd, &mut a.state, Some(&mut b.state)),
+        );
+    }
+}
+
+impl Pair<'_> {
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S, permute: impl FnOnce(&mut [Shake<RATE>; 2])) {
         // Each message has its own part boundaries and buffered byte count.
         let mut states = [const { Shake::<RATE>::new() }; 2];
         for (state, parts) in states.iter_mut().zip([self.left, self.right]) {
@@ -208,9 +235,7 @@ impl<S: Simd> Operation<S> for Pair<'_> {
         for state in states.iter_mut() {
             state.pad_block(SHA3_SUFFIX);
         }
-        for chunk in states.chunks_mut(S::U64_LANES) {
-            permute_group(simd, chunk);
-        }
+        permute(&mut states);
         for (state, dst) in states.iter().zip(self.out.iter_mut()) {
             copy_bytes(&state.state, 0, dst);
         }
@@ -237,6 +262,18 @@ impl<S: Simd> Operation<S> for PermuteGroup<'_> {
     #[inline(always)]
     fn portable(self, simd: S) {
         permute_group(simd, self.0);
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S)
+    where
+        S: X86V4C,
+    {
+        if let [a, b] = self.0 {
+            crate::permutation::permute_narrow(simd, &mut a.state, Some(&mut b.state));
+        } else {
+            permute_group(simd, self.0);
+        }
     }
 
     #[inline(always)]
@@ -290,14 +327,15 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
     #[inline(always)]
     fn run<S: Simd, const N: usize>(self, simd: S, width: usize) {
         for (inputs, out) in self.inputs.chunks(width).zip(self.out.chunks_mut(width)) {
-            // The single-message SHA3 path always applies the FIPS 202 suffix.
-            if let [input] = inputs
-                && self.suffix == SHA3_SUFFIX
-            {
-                simd.execute(Sha3 {
-                    parts: &[input.as_ref()],
-                    output: &mut out[0],
-                });
+            if let [input] = inputs {
+                let mut state = Shake::<RATE>::new();
+                state.absorb(simd, input.as_ref());
+                state.digest(
+                    self.suffix,
+                    &mut out[0],
+                    #[inline(always)]
+                    |a| simd.execute(Permute(a)),
+                );
                 continue;
             }
 

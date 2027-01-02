@@ -25,6 +25,7 @@ parking_lot.workspace = true
 
 [dev-dependencies]
 commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-macros = { workspace = true, features = ["test-utils"] }
 commonware-utils = { workspace = true, features = ["std"] }
 criterion.workspace = true
 futures.workspace = true
