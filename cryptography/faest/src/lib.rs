@@ -54,11 +54,14 @@
 //! Key generation and signing zeroize their copies of the seed of a key, the seed tree, the VOLE
 //! masks, the values of the prover, and the hash states that absorb the OWF key, the message or the
 //! proof. They do so on every way out. A message can be secret, so signing makes no copy of it and
-//! also zeroizes its hash. Verification treats the message as public and zeroizes nothing.
+//! also zeroizes its hash. Verification treats the message as public, and this crate zeroizes
+//! nothing there. The AES kernel that expands the seeds clears its own buffers after each batch, for
+//! a verifier too.
 //!
-//! Anyone with the message and the signature can compute the IV of the seed tree, the evaluation
-//! points of the VOLE hash and the hashes of the commitments. Signing does not zeroize the arrays
-//! that these are computed in.
+//! Anyone with the message and the signature can compute the IV of the seed tree, the hash key that
+//! follows from it, the evaluation points of the VOLE hash, the hashes of the commitments and the
+//! candidates for the last challenge. Signing does not zeroize the arrays that these are computed
+//! in.
 //!
 //! Field elements that are passed by value, vectors that a kernel works on, temporaries that the
 //! compiler spills on the stack and values left in registers are not cleared. The AES and Keccak
