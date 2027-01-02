@@ -3015,6 +3015,20 @@ mod tests {
         assert!(lc.verify_certificate::<N3f1>(subject, &aligned_cert, &aligned_proof, &strategy));
     }
 
+    /// A slot signer has no padding beside its fields, where a move would take along old stack.
+    #[test]
+    fn slot_signer_has_no_padding() {
+        type Signer = SlotSigner<EdPublicKey, QuasiBlake3Q16, TreeLayout<4, 0>, TestNs>;
+        const fn size<T>(_: fn(&Signer) -> &T) -> usize {
+            size_of::<T>()
+        }
+
+        let fields = size(|signer| &signer.participants)
+            + size(|signer| &signer.core)
+            + size(|signer| &signer.namespace);
+        assert_eq!(size_of::<Signer>(), fields);
+    }
+
     /// Checks that signing under a restored height-zero tree detects a corrupted root and disables
     /// the signer.
     #[test]
