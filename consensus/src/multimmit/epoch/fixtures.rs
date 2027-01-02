@@ -16,7 +16,7 @@ use bytes::Bytes;
 use commonware_codec::{Decode, Encode};
 use commonware_cryptography::{Sha256, sha256::Digest as D};
 use commonware_parallel::Sequential;
-use commonware_utils::{TestRng, test_rng};
+use commonware_utils::test_rng;
 use std::{num::NonZeroU64, sync::Arc};
 
 /// Builds a six-member payment committee with `chains` producers whose epoch closes at view 5.
@@ -41,8 +41,8 @@ pub(crate) fn payment_committee<S: Fixture>(epoch: u64, chains: usize) -> Commit
 
 /// Binds `committee` to `protocol` with signers and a verifier derived from the epoch number.
 pub(crate) fn configure<S: Fixture>(committee: &mut Committee<S>, protocol: Protocol<D>) {
-    (committee.signers, committee.verifier) = S::committee(
-        &mut TestRng::new(protocol.epoch().get()),
+    (committee.signers, committee.verifier) = S::seeded_committee(
+        protocol.epoch().get(),
         protocol.parameters(),
         &committee.network_keys,
     );
