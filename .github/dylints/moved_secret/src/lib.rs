@@ -11,7 +11,8 @@ extern crate rustc_trait_selection;
 
 use rustc_errors::DiagDecorator;
 use rustc_hir::{
-    Body, Expr, ExprKind, HirId, Node, StructTailExpr, UnOp,
+    BindingMode, Block, Body, Expr, ExprKind, HirId, Mutability, Node, Pat, PatKind,
+    StructTailExpr, UnOp,
     def::{DefKind, Res},
     def_id::DefId,
     intravisit::{self, Visitor},
@@ -65,7 +66,11 @@ dylint_linting::impl_late_lint! {
     /// - a copy out of a type that wipes itself but is not one of the three guards
     /// - words (integers and enums without fields), and what a `Vec`, `Box` or other pointer
     ///   type holds, however it was built
-    /// - an assignment through a reference that the function did not create from a local
+    /// - an assignment through a reference that the function did not create from a local. A
+    ///   reference can have several sources, from an `if` and from later assignments. A write
+    ///   is accepted if all of them belong to a caller, and a read is rejected if one is in a
+    ///   guard. The lint does not look at the order, and it does not follow a `match`, the value
+    ///   of a loop or an assignment in a closure
     /// - an array that is built from words (`Secret::new([a, b])`), and the value of a call
     ///   without arguments (`Secret::new(random_seed())`), which looks like `Scalar::zero()`
     /// - code that the build leaves out, and test builds
@@ -401,15 +406,13 @@ fn is_copied(cx: &LateContext<'_>, place: HirId, source: HirId) -> bool {
                 .last()
                 .map(|last| &last.kind)
             {
-                None => is_inside_guard(cx, place),
-                Some(Adjust::Deref(_)) => {
-                    guard_of(cx, results.expr_ty(place)).is_some() || is_inside_guard(cx, place)
-                }
+                None => is_inside_guard(cx, place, &mut Vec::new()),
+                Some(Adjust::Deref(_)) => is_guarded(cx, place, &mut Vec::new()),
                 Some(_) => false,
             };
             inside && !stays_in_guard(cx, place)
         }
-        (Node::Pat(_), Node::Expr(source)) => is_inside_guard(cx, source),
+        (Node::Pat(_), Node::Expr(source)) => is_inside_guard(cx, source, &mut Vec::new()),
         (Node::Pat(_), Node::Param(source)) => is_exposed(cx, source.hir_id),
         _ => false,
     }
@@ -423,22 +426,29 @@ fn is_copied(cx: &LateContext<'_>, place: HirId, source: HirId) -> bool {
 ///     let Scratch { state, .. } = &mut *guard;    *state
 ///     secret.expose(|key| sign(*key))
 /// ```
-fn is_inside_guard(cx: &LateContext<'_>, mut expr: &Expr<'_>) -> bool {
-    loop {
-        expr = match expr.kind {
-            ExprKind::Path(_) => {
-                return local(cx, expr).is_some_and(|binding| is_borrowed(cx, binding));
-            }
-            ExprKind::AddrOf(_, _, base) => base,
-            _ => match base(expr) {
-                Some(base) => base,
-                None => return false,
-            },
-        };
-        if guard_of(cx, cx.typeck_results().expr_ty(expr)).is_some() {
-            return true;
-        }
+fn is_inside_guard(cx: &LateContext<'_>, expr: &Expr<'_>, seen: &mut Vec<HirId>) -> bool {
+    match expr.kind {
+        ExprKind::Path(_) => local(cx, expr).is_some_and(|binding| is_borrowed(cx, binding, seen)),
+        ExprKind::AddrOf(_, _, base) => is_guarded(cx, base, seen),
+        _ => base(expr).is_some_and(|base| is_guarded(cx, base, seen)),
     }
+}
+
+/// Returns whether `expr` is a guard or reaches into one, in one of its branches if it has some.
+fn is_guarded(cx: &LateContext<'_>, expr: &Expr<'_>, seen: &mut Vec<HirId>) -> bool {
+    guard_of(cx, cx.typeck_results().expr_ty(expr)).is_some()
+        || match expr.kind {
+            ExprKind::If(_, first, Some(second)) => {
+                is_guarded(cx, first, seen) || is_guarded(cx, second, seen)
+            }
+            ExprKind::Block(
+                Block {
+                    expr: Some(value), ..
+                },
+                _,
+            ) => is_guarded(cx, value, seen),
+            _ => is_inside_guard(cx, expr, seen),
+        }
 }
 
 /// Returns the place that `expr` is a part of, or points from.
@@ -468,35 +478,58 @@ enum Source<'tcx> {
     Param(HirId),
 }
 
-fn source<'tcx>(cx: &LateContext<'tcx>, binding: HirId) -> Option<Source<'tcx>> {
+/// Returns each value that `binding` can have, at its declaration and from later assignments in the
+/// same function.
+///
+/// `seen` holds the bindings that were asked for. Two references can take their values from each
+/// other, and the second question adds nothing.
+fn sources<'tcx>(
+    cx: &LateContext<'tcx>,
+    binding: HirId,
+    seen: &mut Vec<HirId>,
+) -> Vec<Source<'tcx>> {
+    if seen.contains(&binding) {
+        return Vec::new();
+    }
+    seen.push(binding);
+
     let (_, parent) = cx
         .tcx
         .hir_parent_iter(binding)
         .find(|(_, node)| !matches!(node, Node::Pat(_) | Node::PatField(_)))
         .expect("a binding has an owner");
-    match parent {
-        Node::LetStmt(statement) => statement
-            .init
-            .or_else(|| assigned_once(cx, binding))
-            .map(Source::Expr),
+    let declared = match parent {
+        Node::LetStmt(statement) => match statement.init {
+            Some(value) => Source::Expr(value),
+            None => return assigned(cx, binding),
+        },
         Node::Expr(Expr {
             kind: ExprKind::Let(condition),
             ..
-        }) => Some(Source::Expr(condition.init)),
+        }) => Source::Expr(condition.init),
         Node::Arm(arm) => match cx.tcx.parent_hir_node(arm.hir_id) {
             Node::Expr(Expr {
                 kind: ExprKind::Match(scrutinee, ..),
                 ..
-            }) => Some(Source::Expr(scrutinee)),
-            _ => None,
+            }) => Source::Expr(scrutinee),
+            _ => return Vec::new(),
         },
-        Node::Param(param) => Some(Source::Param(param.hir_id)),
-        _ => None,
+        Node::Param(param) => Source::Param(param.hir_id),
+        _ => return Vec::new(),
+    };
+    let mut sources = vec![declared];
+    if let Node::Pat(Pat {
+        kind: PatKind::Binding(BindingMode(_, Mutability::Mut), ..),
+        ..
+    }) = cx.tcx.hir_node(binding)
+    {
+        sources.extend(assigned(cx, binding));
     }
+    sources
 }
 
-/// Returns the value of `binding`, which has none at its `let`, if the function assigns one value.
-fn assigned_once<'tcx>(cx: &LateContext<'tcx>, binding: HirId) -> Option<&'tcx Expr<'tcx>> {
+/// Returns the values that the function assigns to `binding`.
+fn assigned<'tcx>(cx: &LateContext<'tcx>, binding: HirId) -> Vec<Source<'tcx>> {
     let body = cx.tcx.hir_enclosing_body_owner(binding);
     let mut assigned = Assigned {
         cx,
@@ -504,41 +537,36 @@ fn assigned_once<'tcx>(cx: &LateContext<'tcx>, binding: HirId) -> Option<&'tcx E
         values: Vec::new(),
     };
     assigned.visit_expr(cx.tcx.hir_body_owned_by(body).value);
-    match assigned.values[..] {
-        [value] => Some(value),
-        _ => None,
-    }
+    assigned.values
 }
 
 /// Collects the values that a function assigns to a local.
 struct Assigned<'a, 'tcx> {
     cx: &'a LateContext<'tcx>,
     binding: HirId,
-    values: Vec<&'tcx Expr<'tcx>>,
+    values: Vec<Source<'tcx>>,
 }
 
 impl<'tcx> Visitor<'tcx> for Assigned<'_, 'tcx> {
     fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
         if let ExprKind::Assign(place, value, _) = expr.kind {
             if local(self.cx, place) == Some(self.binding) {
-                self.values.push(value);
+                self.values.push(Source::Expr(value));
             }
         }
         intravisit::walk_expr(self, expr);
     }
 }
 
-/// Returns whether `binding` is a reference that comes from a guard.
-fn is_borrowed(cx: &LateContext<'_>, binding: HirId) -> bool {
+/// Returns whether `binding` is a reference that can come from a guard.
+fn is_borrowed(cx: &LateContext<'_>, binding: HirId, seen: &mut Vec<HirId>) -> bool {
     cx.typeck_results().node_type(binding).is_ref()
-        && match source(cx, binding) {
-            Some(Source::Expr(source)) => {
-                guard_of(cx, cx.typeck_results().expr_ty(source)).is_some()
-                    || is_inside_guard(cx, source)
-            }
-            Some(Source::Param(param)) => is_exposed(cx, param),
-            None => false,
-        }
+        && sources(cx, binding, seen)
+            .into_iter()
+            .any(|source| match source {
+                Source::Expr(source) => is_guarded(cx, source, seen),
+                Source::Param(param) => is_exposed(cx, param),
+            })
 }
 
 /// Returns whether a parameter belongs to a closure that a function of [Guard::Secret], such as
@@ -577,7 +605,7 @@ fn stays_in_guard(cx: &LateContext<'_>, expr: &Expr<'_>) -> bool {
         return false;
     };
     match parent.kind {
-        ExprKind::Assign(place, ..) => is_lent(cx, place),
+        ExprKind::Assign(place, ..) => is_lent(cx, place, &mut Vec::new()),
         _ => constructed(cx, parent).is_some(),
     }
 }
@@ -588,27 +616,42 @@ fn stays_in_guard(cx: &LateContext<'_>, expr: &Expr<'_>) -> bool {
 ///     *guard    *output    state.output[0]       with `output` from a caller
 ///     *alias                                     not with `let alias = &mut local`
 ///     *(&mut local)                              not this either
+///     *(if first { output } else { alias })      not if one branch is not
 /// ```
-fn is_lent<'tcx>(cx: &LateContext<'tcx>, mut place: &'tcx Expr<'tcx>) -> bool {
+fn is_lent<'tcx>(
+    cx: &LateContext<'tcx>,
+    mut place: &'tcx Expr<'tcx>,
+    seen: &mut Vec<HirId>,
+) -> bool {
     loop {
         let ty = cx.typeck_results().expr_ty(place);
         if guard_of(cx, ty).is_some() {
             return true;
         }
         if ty.is_ref() {
-            if let ExprKind::AddrOf(_, _, target) = place.kind {
-                place = target;
-                continue;
-            }
-            // A field or a call lends the place.
-            let Some(binding) = local(cx, place) else {
-                return true;
+            place = match place.kind {
+                ExprKind::AddrOf(_, _, target) => target,
+                ExprKind::If(_, first, Some(second)) => {
+                    return is_lent(cx, first, seen) && is_lent(cx, second, seen);
+                }
+                ExprKind::Block(
+                    Block {
+                        expr: Some(value), ..
+                    },
+                    _,
+                ) => value,
+                _ => {
+                    // A field or a call lends the place.
+                    return local(cx, place).is_none_or(|binding| {
+                        sources(cx, binding, seen)
+                            .into_iter()
+                            .all(|source| match source {
+                                Source::Expr(source) => is_lent(cx, source, seen),
+                                Source::Param(_) => true,
+                            })
+                    });
+                }
             };
-            match source(cx, binding) {
-                Some(Source::Expr(source)) => place = source,
-                Some(Source::Param(_)) => return true,
-                None => return false,
-            }
             continue;
         }
         match base(place) {

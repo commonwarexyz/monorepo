@@ -300,6 +300,82 @@ enum SkippedVariant {
 
 impl ZeroizeOnDrop for SkippedVariant {}
 
+/// The fields of `Inner` are not those of a type that dereferences to it.
+struct Inner {
+    tag: u8,
+    key: [u8; 32],
+}
+
+impl Inner {
+    fn clear(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+macro_rules! dereferences {
+    ($($outer:ident),+) => {
+        $(impl std::ops::Deref for $outer {
+            type Target = Inner;
+
+            fn deref(&self) -> &Inner {
+                &self.0
+            }
+        }
+
+        impl std::ops::DerefMut for $outer {
+            fn deref_mut(&mut self) -> &mut Inner {
+                &mut self.0
+            }
+        }
+
+        impl ZeroizeOnDrop for $outer {})+
+    };
+}
+
+struct Outer(Inner); //~ ERROR
+
+/// The index of `key` is that of the last field here.
+struct Shifted(Inner, [u8; 32]); //~ ERROR
+
+struct Method(Inner); //~ ERROR
+
+struct Explicit(Inner); //~ ERROR
+
+struct Projected(Inner);
+
+dereferences!(Outer, Shifted, Method, Explicit, Projected);
+
+impl Drop for Outer {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl Drop for Shifted {
+    fn drop(&mut self) {
+        self.0.key.zeroize();
+        self.key.zeroize();
+    }
+}
+
+impl Drop for Method {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl Drop for Explicit {
+    fn drop(&mut self) {
+        (**self).key.zeroize();
+    }
+}
+
+impl Drop for Projected {
+    fn drop(&mut self) {
+        self.0.key.zeroize();
+    }
+}
+
 /// Types without the promise.
 struct NoMarker([u8; 32]);
 

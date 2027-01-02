@@ -2,7 +2,8 @@
 
 # Check that no crate of the workspace turns on the `zeroize` feature of the RustCrypto hash crates.
 # Cargo unifies features, so one crate that does makes every hasher of a build wipe itself on drop,
-# which public callers pay for. Dev-dependencies are left out, because no consumer builds them.
+# which public callers pay for. Dev-dependencies are left out, because no consumer builds them. The
+# check compares which hash crates have the feature, and not which dependency turned it on.
 
 set -euo pipefail
 

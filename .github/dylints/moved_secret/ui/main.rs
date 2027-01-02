@@ -636,7 +636,7 @@ fn lend<R>(_: &Secret<[u8; 32]>, raw: &[u8; 32], f: impl FnOnce(&[u8; 32]) -> R)
 }
 
 /// The reference gets its place later, or has no name.
-fn copied_through_late_aliases(seed: &Zeroizing<[u8; 32]>, output: &mut [u8; 32], first: bool) {
+fn copied_through_late_aliases(seed: &Zeroizing<[u8; 32]>, output: &mut [u8; 32]) {
     let mut raw = [0u8; 32];
     let dst;
     dst = &mut raw;
@@ -651,15 +651,90 @@ fn copied_through_late_aliases(seed: &Zeroizing<[u8; 32]>, output: &mut [u8; 32]
     dst = output;
     *dst = **seed;
     *(&mut *dst) = **seed;
-    // Two places are followed to none of them.
-    let either;
+}
+
+/// An output belongs to the caller if each place that the reference can point to does.
+fn copied_through_branches(
+    seed: &Zeroizing<[u8; 32]>,
+    (output, other): (&mut [u8; 32], &mut [u8; 32]),
+    first: bool,
+) {
+    let mut raw = [0u8; 32];
+    let assigned;
     if first {
-        either = &mut *dst;
+        assigned = &mut *output;
     } else {
-        either = &mut raw;
+        assigned = &mut raw;
     }
-    *either = **seed; //~ ERROR
+    *assigned = **seed; //~ ERROR
+    let initialized = if first { &mut *output } else { &mut raw };
+    *initialized = **seed; //~ ERROR
+    *(if first { &mut *output } else { &mut raw }) = **seed; //~ ERROR
+    let mut moved = &mut *output;
+    moved[0] = 0;
+    moved = &mut raw;
+    *moved = **seed; //~ ERROR
     take(raw);
+
+    let assigned;
+    if first {
+        assigned = &mut *output;
+    } else {
+        assigned = &mut *other;
+    }
+    *assigned = **seed;
+    let initialized = if first { &mut *output } else { &mut *other };
+    *initialized = **seed;
+    let guarded = if first {
+        &mut *output
+    } else {
+        return;
+    };
+    *guarded = **seed;
+    let mut moved = &mut *output;
+    moved[0] = 0;
+    moved = &mut *other;
+    *moved = **seed;
+}
+
+/// A read copies out of a guard if one place that the reference can point to is in one.
+fn read_through_branches(seed: &Zeroizing<[u8; 32]>, plain: &[u8; 32], first: bool) {
+    let assigned;
+    if first {
+        assigned = &**seed;
+    } else {
+        assigned = &ZERO;
+    }
+    take(*assigned); //~ ERROR
+    let initialized = if first { &ZERO } else { &**seed };
+    take(*initialized); //~ ERROR
+    take(*(if first { &ZERO } else { &**seed })); //~ ERROR
+    let nested = if first {
+        plain
+    } else if plain[0] == 0 {
+        let inner = &**seed;
+        inner
+    } else {
+        plain
+    };
+    take(*nested); //~ ERROR
+    let mut moved = plain;
+    take(moved[0]);
+    moved = &**seed;
+    take(*moved); //~ ERROR
+
+    let initialized = if first { &ZERO } else { plain };
+    take(*initialized);
+    let mut moved = plain;
+    take(moved[0]);
+    moved = &ZERO;
+    take(*moved);
+    // Each of these comes from the other.
+    let mut left = plain;
+    let mut right = left;
+    left = right;
+    right = left;
+    take((*left, *right));
 }
 
 /// A function that returns a reference lends the place.
