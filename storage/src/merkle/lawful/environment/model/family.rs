@@ -1,4 +1,4 @@
-//! What the laws assume of a Merkle family: the assumptions of [`AssumedFamily`].
+//! What the laws assume of a Merkle family: the assumptions of [`LawfulFamily`].
 //!
 //! The functions of a [`Family`] panic outside their domain, such as `children` on a leaf, so that they
 //! return on every input would be a false assumption. The assumptions say on which inputs they return, that
@@ -103,7 +103,7 @@ pub(crate) use peaks_tile;
 
 /// A [`Family`] with the domain of its functions. The laws assume of an implementation only that
 /// its provided methods return `true` on every input, and that its constants have a value.
-pub trait AssumedFamily: Family {
+pub trait LawfulFamily: Family {
     /// Whether the node at `position` with `height` has children that [`Family::children`] finds.
     fn splits(position: Position<Self>, height: u32) -> bool;
 

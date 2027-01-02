@@ -1,7 +1,7 @@
 //! Tests that run the laws of [`super`] on production's MMR and MMB, through [`super::fuzz`].
 
 use super::{
-    environment::model::family::AssumedFamily,
+    environment::model::family::LawfulFamily,
     fuzz::{
         check, check_multi_verifier, check_range_verifier, multi_binding_laws,
         multi_completeness_law, range_completeness_law, range_laws,
@@ -16,7 +16,7 @@ use crate::merkle::{
 };
 use commonware_cryptography::{Sha256, sha256::Digest};
 
-fn multi_completeness_holds<F: AssumedFamily>() {
+fn multi_completeness_holds<F: LawfulFamily>() {
     for bagging in [ForwardFold, BackwardFold] {
         let hasher = Standard::<Sha256>::new(bagging);
         for leaves in 1..70u8 {
@@ -52,7 +52,7 @@ fn multi_completeness_holds_on_mmb() {
 
 /// `range_completeness` holds for every range of small structures under
 /// both baggings and every inactive-peak count.
-fn range_completeness_holds<F: AssumedFamily>() {
+fn range_completeness_holds<F: LawfulFamily>() {
     for bagging in [ForwardFold, BackwardFold] {
         let hasher = Standard::<Sha256>::new(bagging);
         for leaves in 1..16u8 {
@@ -85,7 +85,7 @@ fn range_completeness_holds_on_mmb() {
 /// Production's verifiers give the verdicts of the reconstructions the laws are about on honest
 /// and altered single-element, range and multi-proofs, and the laws about the verifiers hold on
 /// them, under both baggings.
-fn verifiers_agree<F: AssumedFamily>() {
+fn verifiers_agree<F: LawfulFamily>() {
     for bagging in [ForwardFold, BackwardFold] {
         let hasher = Standard::<Sha256>::new(bagging);
         for leaves in 1..24u8 {
@@ -182,7 +182,7 @@ fn verifiers_agree_on_mmb() {
 
 /// The trait laws hold on every node of small structures, near the largest leaf count and on positions and
 /// heights that are no node's.
-fn laws_hold<F: AssumedFamily>() {
+fn laws_hold<F: LawfulFamily>() {
     let max = F::MAX_LEAVES.as_u64();
     for leaves in (0..300)
         .chain((0..64).map(|bit| 1 << bit))

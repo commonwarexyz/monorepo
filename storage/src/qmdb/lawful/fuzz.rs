@@ -9,7 +9,7 @@ use super::{
     laws::{self, attacker, inputs},
 };
 use crate::{
-    merkle::{Family, Location, Proof, lawful::AssumedFamily},
+    merkle::{Family, Location, Proof, lawful::LawfulFamily},
     qmdb::{
         keyless::Operation,
         value::{FixedEncoding, FixedValue, VariableEncoding, VariableValue},
@@ -47,7 +47,7 @@ pub enum Law<F: Family, D: commonware_cryptography::Digest> {
 /// Whether `law` holds, the binding laws on production's nodes of family `F` under the
 /// database hasher of `H`. Lean proves every law true: with SHA-256, a binding law that fails
 /// would show a hash collision.
-pub fn check<F: AssumedFamily, H: Hasher>(law: &Law<F, H::Digest>) -> bool {
+pub fn check<F: LawfulFamily, H: Hasher>(law: &Law<F, H::Digest>) -> bool {
     match law {
         Law::VariableInjective(input) => laws::variable_injective::<F>(input),
         Law::FixedInjective(input) => laws::fixed_injective::<F, Fixed8>(input),

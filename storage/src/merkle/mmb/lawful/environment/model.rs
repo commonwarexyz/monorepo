@@ -2,9 +2,9 @@
 //! this module say that it meets the assumptions.
 
 use super::super::{super::Family, laws::terms};
-use crate::merkle::{Location, Position, lawful::environment::model::family::AssumedFamily};
+use crate::merkle::{Location, Position, lawful::environment::model::family::LawfulFamily};
 
-impl AssumedFamily for Family {
+impl LawfulFamily for Family {
     fn splits(position: Position<Self>, height: u32) -> bool {
         terms::splits(position, height)
     }

@@ -8,7 +8,7 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     journal::{authenticated::Config as MerkleConfig, contiguous::variable::Config as VConfig},
-    merkle::{Family, Location, lawful::AssumedFamily, mmb, mmr},
+    merkle::{Family, Location, lawful::LawfulFamily, mmb, mmr},
     qmdb::{
         Error, ProofExt as _,
         keyless::variable::{Config, Db as Keyless},
@@ -235,7 +235,7 @@ async fn reopen<F: Family, S: Strategy>(
     db
 }
 
-fn fuzz_family<F: AssumedFamily, S: Strategy>(
+fn fuzz_family<F: LawfulFamily, S: Strategy>(
     input: &FuzzInput,
     suffix: &str,
     strategy: impl FnOnce(&deterministic::Context) -> S,
