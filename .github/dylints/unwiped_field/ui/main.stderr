@@ -354,7 +354,7 @@ LL |     length: [u8; 32],  //~ ERROR
    |     ^^^^^^^^^^^^^^^^
    |
 help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
-  --> $DIR/main.rs:270:1
+  --> $DIR/main.rs:275:1
    |
 LL | impl ZeroizeOnDrop for Read {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -366,7 +366,7 @@ LL |     shared: [u8; 32],  //~ ERROR
    |     ^^^^^^^^^^^^^^^^
    |
 help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
-  --> $DIR/main.rs:270:1
+  --> $DIR/main.rs:275:1
    |
 LL | impl ZeroizeOnDrop for Read {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -378,7 +378,7 @@ LL |     matched: [u8; 32], //~ ERROR
    |     ^^^^^^^^^^^^^^^^^
    |
 help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
-  --> $DIR/main.rs:270:1
+  --> $DIR/main.rs:275:1
    |
 LL | impl ZeroizeOnDrop for Read {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -390,67 +390,79 @@ LL |     copied: [u8; 32],  //~ ERROR
    |     ^^^^^^^^^^^^^^^^
    |
 help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
-  --> $DIR/main.rs:270:1
+  --> $DIR/main.rs:275:1
    |
 LL | impl ZeroizeOnDrop for Read {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error: field that nobody wipes
-  --> $DIR/main.rs:274:5
+  --> $DIR/main.rs:251:5
+   |
+LL |     locked: std::sync::Mutex<[u8; 32]>, //~ ERROR
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
+  --> $DIR/main.rs:275:1
+   |
+LL | impl ZeroizeOnDrop for Read {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field that nobody wipes
+  --> $DIR/main.rs:279:5
    |
 LL |     scheme: Scheme, //~ ERROR
    |     ^^^^^^^^^^^^^^
    |
 help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
-  --> $DIR/main.rs:278:1
+  --> $DIR/main.rs:283:1
    |
 LL | impl ZeroizeOnDrop for Signer {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error: field that nobody wipes
-  --> $DIR/main.rs:287:5
+  --> $DIR/main.rs:292:5
    |
 LL |     bounded: [u8; 32], //~ ERROR
    |     ^^^^^^^^^^^^^^^^^
    |
 help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
-  --> $DIR/main.rs:292:1
+  --> $DIR/main.rs:297:1
    |
 LL | impl ZeroizeOnDrop for Skipped {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error: field that nobody wipes
-  --> $DIR/main.rs:289:5
+  --> $DIR/main.rs:294:5
    |
 LL |     other: [u8; 32], //~ ERROR
    |     ^^^^^^^^^^^^^^^
    |
 help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
-  --> $DIR/main.rs:292:1
+  --> $DIR/main.rs:297:1
    |
 LL | impl ZeroizeOnDrop for Skipped {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error: field that nobody wipes
-  --> $DIR/main.rs:298:15
+  --> $DIR/main.rs:303:15
    |
 LL |     Forgotten([u8; 32]), //~ ERROR
    |               ^^^^^^^^
    |
 help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
-  --> $DIR/main.rs:301:1
+  --> $DIR/main.rs:306:1
    |
 LL | impl ZeroizeOnDrop for SkippedVariant {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error: field that nobody wipes
-  --> $DIR/main.rs:335:14
+  --> $DIR/main.rs:340:14
    |
 LL | struct Outer(Inner); //~ ERROR
    |              ^^^^^
    |
 help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
-  --> $DIR/main.rs:331:9
+  --> $DIR/main.rs:336:9
    |
 LL |         impl ZeroizeOnDrop for $outer {})+
    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -460,13 +472,13 @@ LL | dereferences!(Outer, Shifted, Method, Explicit, Projected);
    = note: this error originates in the macro `dereferences` (in Nightly b$DIRlds, run with -Z macro-backtrace for more info)
 
 error: field that nobody wipes
-  --> $DIR/main.rs:338:23
+  --> $DIR/main.rs:343:23
    |
 LL | struct Shifted(Inner, [u8; 32]); //~ ERROR
    |                       ^^^^^^^^
    |
 help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
-  --> $DIR/main.rs:331:9
+  --> $DIR/main.rs:336:9
    |
 LL |         impl ZeroizeOnDrop for $outer {})+
    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -476,13 +488,13 @@ LL | dereferences!(Outer, Shifted, Method, Explicit, Projected);
    = note: this error originates in the macro `dereferences` (in Nightly b$DIRlds, run with -Z macro-backtrace for more info)
 
 error: field that nobody wipes
-  --> $DIR/main.rs:340:15
+  --> $DIR/main.rs:345:15
    |
 LL | struct Method(Inner); //~ ERROR
    |               ^^^^^
    |
 help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
-  --> $DIR/main.rs:331:9
+  --> $DIR/main.rs:336:9
    |
 LL |         impl ZeroizeOnDrop for $outer {})+
    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -492,13 +504,13 @@ LL | dereferences!(Outer, Shifted, Method, Explicit, Projected);
    = note: this error originates in the macro `dereferences` (in Nightly b$DIRlds, run with -Z macro-backtrace for more info)
 
 error: field that nobody wipes
-  --> $DIR/main.rs:342:17
+  --> $DIR/main.rs:347:17
    |
 LL | struct Explicit(Inner); //~ ERROR
    |                 ^^^^^
    |
 help: this promises a wipe, so wipe the field on drop, or hold it in a `Secret` or a `Zeroizing`
-  --> $DIR/main.rs:331:9
+  --> $DIR/main.rs:336:9
    |
 LL |         impl ZeroizeOnDrop for $outer {})+
    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -536,5 +548,5 @@ LL -         drop(Other::blank().forgotten);
 LL +         let _ = Other::blank().forgotten;
    |
 
-error: aborting due to 41 previous errors; 2 warnings emitted
+error: aborting due to 42 previous errors; 2 warnings emitted
 

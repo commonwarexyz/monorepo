@@ -57,12 +57,17 @@ dylint_linting::declare_late_lint! {
     ///
     /// ### Known limits
     ///
-    /// The lint does not check what the destructor does with a field that it changes: a write to
-    /// one element (`self.seed[0] = 0`) and a mutable binding that nothing uses both count as a
-    /// wipe. It does not follow `self` into a generic function, through a `Deref` of the type or
-    /// into another variable (`let alias = &mut *self`), and then reports a field that is wiped
-    /// there. A single word can be a secret and passes. A type that holds itself, such as a list, is reported unless it has the marker.
-    /// The lint does not see a type with secrets that has no marker.
+    /// The lint does not check what the destructor does with a field that it changes. These count
+    /// as a wipe and are none: a write to one element (`self.seed[0] = 0`), a mutable binding that
+    /// nothing uses, `Vec::clear`, `Vec::truncate`, `Option::take`, and `mem::take` of a vector.
+    ///
+    /// It does not follow `self` into a generic function, through a `Deref` of the type or into
+    /// another variable (`let alias = &mut *self`), and it does not see a wipe through a shared
+    /// reference, such as that of a lock or a cell. It reports a field that is wiped there.
+    ///
+    /// A single word can be a secret and passes. A type that holds itself, such as a list, is
+    /// reported unless it has the marker. The lint does not see a type with secrets that has no
+    /// marker.
     ///
     /// ### Example
     ///

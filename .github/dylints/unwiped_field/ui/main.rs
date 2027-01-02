@@ -247,6 +247,8 @@ struct Read {
     added: [u8; 32],
     borrowed: [u8; 32],
     iterated: Vec<u8>,
+    cleared: Vec<u8>,                   // a change, although the bytes stay
+    locked: std::sync::Mutex<[u8; 32]>, //~ ERROR
     nested: Other,
 }
 
@@ -264,6 +266,9 @@ impl Drop for Read {
         borrowed.zeroize();
         self.iterated.iter_mut().for_each(|byte| *byte = 0);
         self.nested.forgotten.zeroize();
+        self.cleared.clear();
+        // The lint does not see a wipe through a shared reference.
+        self.locked.lock().unwrap().zeroize();
     }
 }
 

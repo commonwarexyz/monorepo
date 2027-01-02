@@ -882,7 +882,15 @@ LL |     take(*(if first { &ZERO } else { &**seed })); //~ ERROR
    = help: pass a reference, or copy into a place that is guarded as well
 
 error: secret copied out of a guard
-  --> $DIR/main.rs:720:10
+  --> $DIR/main.rs:712:9
+   |
+LL |     let &copy = if first { &ZERO } else { &**seed }; //~ ERROR
+   |         ^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:724:10
    |
 LL |     take(*nested); //~ ERROR
    |          ^^^^^^^
@@ -890,7 +898,7 @@ LL |     take(*nested); //~ ERROR
    = help: pass a reference, or copy into a place that is guarded as well
 
 error: secret copied out of a guard
-  --> $DIR/main.rs:724:10
+  --> $DIR/main.rs:728:10
    |
 LL |     take(*moved); //~ ERROR
    |          ^^^^^^
@@ -898,7 +906,15 @@ LL |     take(*moved); //~ ERROR
    = help: pass a reference, or copy into a place that is guarded as well
 
 error: secret copied out of a guard
-  --> $DIR/main.rs:769:15
+  --> $DIR/main.rs:762:15
+   |
+LL |     *output = **seed; //~ ERROR
+   |               ^^^^^^
+   |
+   = help: pass a reference, or copy into a place that is guarded as well
+
+error: secret copied out of a guard
+  --> $DIR/main.rs:805:15
    |
 LL |     alias.0 = **seed; //~ ERROR
    |               ^^^^^^
@@ -906,7 +922,7 @@ LL |     alias.0 = **seed; //~ ERROR
    = help: pass a reference, or copy into a place that is guarded as well
 
 error: secret copied out of a guard
-  --> $DIR/main.rs:772:15
+  --> $DIR/main.rs:808:15
    |
 LL |     *second = **seed; //~ ERROR
    |               ^^^^^^
@@ -914,7 +930,7 @@ LL |     *second = **seed; //~ ERROR
    = help: pass a reference, or copy into a place that is guarded as well
 
 error: secret copied out of a guard
-  --> $DIR/main.rs:774:14
+  --> $DIR/main.rs:810:14
    |
 LL |     *inner = **seed; //~ ERROR
    |              ^^^^^^
@@ -922,7 +938,7 @@ LL |     *inner = **seed; //~ ERROR
    = help: pass a reference, or copy into a place that is guarded as well
 
 error: secret copied out of a guard
-  --> $DIR/main.rs:775:18
+  --> $DIR/main.rs:811:18
    |
 LL |     holder.own = **seed; //~ ERROR
    |                  ^^^^^^
@@ -930,28 +946,28 @@ LL |     holder.own = **seed; //~ ERROR
    = help: pass a reference, or copy into a place that is guarded as well
 
 error: secret moved into a guard
-  --> $DIR/main.rs:805:27
+  --> $DIR/main.rs:841:27
    |
 LL |     let _: Secret<Word> = other.into(); //~ ERROR
    |                           ^^^^^^^^^^^^
    |
 help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
-  --> $DIR/main.rs:805:27
+  --> $DIR/main.rs:841:27
    |
 LL |     let _: Secret<Word> = other.into(); //~ ERROR
    |                           ^^^^^
 
 error: secret moved into a guard
-  --> $DIR/main.rs:818:10
+  --> $DIR/main.rs:854:10
    |
 LL |     take(word.guard()); //~ ERROR
    |          ^^^^^^^^^^^^
    |
 help: create the guard around zeros and fill it in place, or borrow this value with `WipeOnDrop`
-  --> $DIR/main.rs:818:10
+  --> $DIR/main.rs:854:10
    |
 LL |     take(word.guard()); //~ ERROR
    |          ^^^^
 
-error: aborting due to 96 previous errors
+error: aborting due to 98 previous errors
 

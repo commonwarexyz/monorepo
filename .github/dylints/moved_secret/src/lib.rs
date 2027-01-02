@@ -11,7 +11,7 @@ extern crate rustc_trait_selection;
 
 use rustc_errors::DiagDecorator;
 use rustc_hir::{
-    BindingMode, Block, Body, Expr, ExprKind, HirId, Mutability, Node, Pat, PatKind,
+    BindingMode, Block, Body, ByRef, Expr, ExprKind, HirId, Mutability, Node, Pat, PatKind,
     StructTailExpr, UnOp,
     def::{DefKind, Res},
     def_id::DefId,
@@ -60,20 +60,26 @@ dylint_linting::impl_late_lint! {
     /// The lint does not know which values are secret, so it cannot report a secret that never
     /// gets a guard. It reads one function at a time and does not see
     ///
+    /// - a value that is assigned into a guard (`*guard = derive(key)`, `*guard = local`). It stays
+    ///   behind in the same way as with `Zeroizing::new(derive(key))`
     /// - a copy that a method returns (`guard.clone()`, `guard.to_bytes()`), or that a function
     ///   makes behind a reference
-    /// - a reference that comes from an iterator, or a closure that is not written in the call
+    /// - a reference that comes from a method or an iterator (`*guard.deref()`), a reference that
+    ///   a tuple or struct local keeps, or a closure that is not written in the call
     /// - a copy out of a type that wipes itself but is not one of the three guards
     /// - words (integers and enums without fields), and what a `Vec`, `Box` or other pointer
     ///   type holds, however it was built
     /// - an assignment through a reference that the function did not create from a local. A
     ///   reference can have several sources, from an `if` and from later assignments. A write
-    ///   is accepted if all of them belong to a caller, and a read is rejected if one is in a
-    ///   guard. The lint does not look at the order, and it does not follow a `match`, the value
-    ///   of a loop or an assignment in a closure
+    ///   is accepted if all of them belong to a caller or a guard, and a read is rejected if one
+    ///   is in a guard. The lint does not look at the order, and it does not follow a `match`,
+    ///   the value of a loop or an assignment in a closure
     /// - an array that is built from words (`Secret::new([a, b])`), and the value of a call
     ///   without arguments (`Secret::new(random_seed())`), which looks like `Scalar::zero()`
     /// - code that the build leaves out, and test builds
+    ///
+    /// It reports a copy from a guard into a local whose type wipes itself but is not one of the
+    /// three guards, although no bytes stay behind.
     ///
     /// Types that implement `commonware_cryptography::Verifier` are public keys and may move.
     ///
@@ -412,6 +418,10 @@ fn is_copied(cx: &LateContext<'_>, place: HirId, source: HirId) -> bool {
             };
             inside && !stays_in_guard(cx, place)
         }
+        // A branch that yields a value copies it itself, and is reported there.
+        (Node::Pat(_), Node::Expr(source)) if cx.typeck_results().expr_ty(source).is_ref() => {
+            is_guarded(cx, source, &mut Vec::new())
+        }
         (Node::Pat(_), Node::Expr(source)) => is_inside_guard(cx, source, &mut Vec::new()),
         (Node::Pat(_), Node::Param(source)) => is_exposed(cx, source.hir_id),
         _ => false,
@@ -526,6 +536,17 @@ fn sources<'tcx>(
         sources.extend(assigned(cx, binding));
     }
     sources
+}
+
+/// Returns whether `binding` is a `ref` binding, which borrows its part of a value.
+fn borrows(cx: &LateContext<'_>, binding: HirId) -> bool {
+    matches!(
+        cx.tcx.hir_node(binding),
+        Node::Pat(Pat {
+            kind: PatKind::Binding(BindingMode(ByRef::Yes(..), _), ..),
+            ..
+        })
+    )
 }
 
 /// Returns the values that the function assigns to `binding`.
@@ -646,7 +667,12 @@ fn is_lent<'tcx>(
                         sources(cx, binding, seen)
                             .into_iter()
                             .all(|source| match source {
-                                Source::Expr(source) => is_lent(cx, source, seen),
+                                // A reference that a pattern takes out of a value was lent with it.
+                                Source::Expr(source) => {
+                                    !cx.typeck_results().expr_ty(source).is_ref()
+                                        && !borrows(cx, binding)
+                                        || is_lent(cx, source, seen)
+                                }
                                 Source::Param(_) => true,
                             })
                     });

@@ -8,7 +8,7 @@ extern crate zeroize;
 
 use commonware_cryptography::{Point, PublicKey, Secret, Verifier, WipeOnDrop};
 use dependency::SigningKey;
-use std::{rc::Rc, sync::Arc};
+use std::{ops::Deref, rc::Rc, sync::Arc};
 use zeroize::Zeroizing;
 
 const ZERO: [u8; 32] = [0; 32];
@@ -709,6 +709,10 @@ fn read_through_branches(seed: &Zeroizing<[u8; 32]>, plain: &[u8; 32], first: bo
     let initialized = if first { &ZERO } else { &**seed };
     take(*initialized); //~ ERROR
     take(*(if first { &ZERO } else { &**seed })); //~ ERROR
+    let &copy = if first { &ZERO } else { &**seed }; //~ ERROR
+    take(copy);
+    let &copy = if first { &ZERO } else { plain };
+    take(copy);
     let nested = if first {
         plain
     } else if plain[0] == 0 {
@@ -735,6 +739,38 @@ fn read_through_branches(seed: &Zeroizing<[u8; 32]>, plain: &[u8; 32], first: bo
     left = right;
     right = left;
     take((*left, *right));
+}
+
+/// A caller can lend an output inside another value.
+fn copied_to_wrapped_outputs(
+    seed: &Zeroizing<[u8; 32]>,
+    optional: Option<&mut [u8; 32]>,
+    pair: (&mut [u8; 32], u8),
+    lent: &mut Bytes,
+) {
+    if let Some(output) = optional {
+        *output = **seed;
+    }
+    let (output, _) = pair;
+    *output = **seed;
+    let Bytes(ref mut output) = *lent;
+    *output = **seed;
+
+    // This pattern borrows a local.
+    let mut plain = Bytes([0; 32]);
+    let Bytes(ref mut output) = plain;
+    *output = **seed; //~ ERROR
+    take(plain);
+}
+
+/// Forms that the lint does not see, although each leaves a copy that no guard covers.
+fn missed(seed: &Zeroizing<[u8; 32]>, key: &[u8], plain: [u8; 32]) {
+    let mut guard = Zeroizing::new([0; 32]);
+    *guard = derive(key);
+    *guard = plain;
+    take(*seed.deref());
+    let pair = (&**seed, 0);
+    take(*pair.0);
 }
 
 /// A function that returns a reference lends the place.

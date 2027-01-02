@@ -30,4 +30,4 @@ check wasm32-unknown-unknown "block-buffer digest"
 
 echo "Without dev-dependencies, no crate turns on the zeroize feature of sha2, sha3, digest or"
 echo "block-buffer on: ${native[*]}"
-echo "On wasm32-unknown-unknown, ml-dsa turns on that of digest and block-buffer, as expected."
+echo "On wasm32-unknown-unknown, digest and block-buffer have it, as expected with ml-dsa."
