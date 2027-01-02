@@ -1400,8 +1400,10 @@ pub const HONEST_LOCAL: &str = "HONEST-LOCAL violated";
 ///
 /// 1. No honest engine reported a certificate (notarization, certification,
 ///    nullification or finalization) that does not verify under the run's
-///    scheme: its audit log, which verifies every activity it records, holds
-///    none, and its reporter counted none ([`check_no_invalid_certificates`]).
+///    scheme: its audit log, which records the mock reporter's verdict on each
+///    activity, holds no certificate judged invalid (that check names the kind
+///    and view), and its reporter counted none
+///    ([`check_no_invalid_certificates`]).
 /// 2. No honest signer equivocates, in the votes any honest audit log holds as
 ///    valid and, for an attributable scheme, in the signers of the
 ///    certificates it holds: two notarized or two finalized proposals in one

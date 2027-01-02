@@ -1059,7 +1059,7 @@ fn signer(vote: &Ballot) -> Participant {
 }
 
 fn verifies(verifier: &Scheme, vote: &Ballot) -> bool {
-    // A verifier of its own, as the audit recorder has: it draws nothing from a run.
+    // A verifier of its own: it draws nothing from a run.
     let mut rng = TestRng::new(0);
     match vote {
         Vote::Notarize(vote) => vote.verify(&mut rng, verifier, &Sequential),
@@ -1729,8 +1729,8 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Outcome {
                 },
             );
             let forwarded = Log::default();
-            // The wrapper verifies with an RNG of its own, as the audit recorder
-            // does, so it draws nothing from the run.
+            // The wrapper verifies with an RNG of its own, so it draws nothing
+            // from the run.
             let export: Export = AttributableReporter::new(
                 TestRng::new(0),
                 scheme.clone(),
