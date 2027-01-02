@@ -52,6 +52,12 @@ use zeroize::Zeroize;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod simd;
 
+// Only timelock encryption hashes secrets with this implementation.
+#[cfg(feature = "bls12381")]
+mod secret;
+#[cfg(feature = "bls12381")]
+pub(crate) use secret::hash_secret;
+
 /// Re-export `sha2::Sha256` as `CoreSha256` for external use if needed.
 pub type CoreSha256 = ISha256;
 

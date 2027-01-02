@@ -58,6 +58,7 @@
 
 mod bls;
 mod evrf;
+mod hashers;
 mod owners;
 mod recorder;
 mod residue;

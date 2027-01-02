@@ -5,15 +5,16 @@ use crate::hazmat::{
 use alloc::{vec, vec::Vec};
 use commonware_cryptography::{
     Hasher, SecretHasher, StridedLayout,
-    blake3::{self, Digest, XofReader},
+    blake3::{self, Digest, XofReader, XofRng},
     hash::hash_many_bytes,
+    secret::WipeOnDrop,
     strided, transcript,
 };
 use commonware_parallel::Strategy;
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
 use core::num::NonZeroUsize;
 use rand_core::CryptoRng;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 // Two independent vectors share each round. Armv9 also runs one scalar compression.
 struct Layout(usize);
@@ -51,18 +52,14 @@ pub struct Blake3 {
 
 impl SecretHasher for Blake3 {
     fn snapshot(&self) -> Self::Digest {
-        Digest(*self.hasher.finalize().as_bytes())
+        Digest(*self.hasher.snapshot().as_bytes())
     }
 }
 
 impl transcript::Hasher for Blake3 {
-    fn derive(tag: u8, parent: &[u8; 32]) -> Self {
+    fn derive(&mut self, tag: u8, parent: &[u8; 32]) {
         // BLAKE3 keys each branch with its parent and absorbs the operation tag first.
-        let mut state = Self {
-            hasher: crate::Hasher::new_keyed(parent),
-        };
-        state.update(&[tag]);
-        state
+        self.hasher.start_keyed(parent, tag);
     }
 
     fn noise(
@@ -70,9 +67,13 @@ impl transcript::Hasher for Blake3 {
         parent: &[u8; 32],
         [label, length]: [&[u8]; 2],
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
-        let mut state = Zeroizing::new(Self::derive(tag, parent));
+        let mut state = Self::default();
+        let mut state = WipeOnDrop::new(&mut state);
+        state.derive(tag, parent);
         state.update(label).update(length);
-        state.hasher.finalize_xof().into_rng()
+        XofRng::new(crate::OutputReader::empty(), |reader| {
+            state.hasher.finalize_xof_in(reader);
+        })
     }
 }
 
@@ -167,10 +168,14 @@ impl Hasher for Blake3 {
         self
     }
 
-    fn finalize(mut self) -> (Self, Digest) {
+    fn finalize(self) -> (Self, Digest) {
         let digest = Digest(*self.hasher.finalize().as_bytes());
-        self.hasher.reset();
-        (self, digest)
+        let fresh = const {
+            Self {
+                hasher: crate::Hasher::new(),
+            }
+        };
+        (fresh, digest)
     }
 }
 
@@ -245,6 +250,7 @@ mod tests {
     fn matches_reference() {
         test::same_digest::<Blake3, commonware_cryptography::Blake3>();
         test::secret_hasher::<Blake3>();
+        test::finalize_derived::<Blake3>();
         test::hash_strided::<Blake3>();
     }
 

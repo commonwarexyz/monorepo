@@ -1,6 +1,6 @@
 //! Shared checks for implementations of [Hasher].
 
-use crate::{Digest as _, Hasher, SecretHasher, StridedLayout};
+use crate::{Digest as _, Hasher, SecretHasher, StridedLayout, transcript};
 use commonware_codec::{DecodeExt, FixedSize};
 use commonware_parallel::mocks::explore;
 
@@ -33,10 +33,13 @@ pub fn hasher_multiple_runs<H: Hasher>() {
     assert_ne!(digest, digest_mars);
 }
 
-/// Compare secret and public hashing across padding, block and chunk boundaries.
+/// Compare secret and public hashing across padding, block and chunk boundaries, and for an input
+/// whose second part ends on a complete BLAKE3 subtree.
 pub fn secret_hasher<H: SecretHasher>() {
-    let data = [0x42; 1025];
-    for len in [0, 1, 55, 56, 63, 64, 65, 135, 136, 137, 1023, 1024, 1025] {
+    let data = [0x42; 8192];
+    for len in [
+        0, 1, 55, 56, 63, 64, 65, 135, 136, 137, 1023, 1024, 1025, 8192,
+    ] {
         // Splitting the input must preserve the digest.
         let message = &data[..len];
         let (a, b) = message.split_at(len / 3);
@@ -51,6 +54,16 @@ pub fn secret_hasher<H: SecretHasher>() {
         assert_eq!(state.snapshot(), expected);
         state.zeroize();
     }
+}
+
+/// Check that finalizing a derived state returns a hasher that behaves like a new one.
+pub fn finalize_derived<H: transcript::Hasher>() {
+    let mut state = H::default();
+    state.derive(1, &[0x42; 32]);
+    let (mut state, _) = state.finalize();
+    assert_eq!(state.snapshot(), H::hash(&[]));
+    state.update(b"fresh");
+    assert_eq!(state.finalize().1, H::hash(&[b"fresh"]));
 }
 
 /// Check the advertised dimensions even when scalar hashing would give the same digests.

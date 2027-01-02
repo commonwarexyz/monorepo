@@ -1,6 +1,6 @@
 use crate::{
     keccak256_many,
-    sha3_256::{LANES, strided_layout},
+    sha3_256::{KECCAK_SUFFIX, LANES, strided_layout},
 };
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
@@ -19,7 +19,7 @@ pub struct Keccak256(crate::Hasher);
 
 impl SecretHasher for Keccak256 {
     fn snapshot(&self) -> Self::Digest {
-        Digest(self.0.finalize_keccak256())
+        Digest(self.0.snapshot(KECCAK_SUFFIX))
     }
 }
 
@@ -79,6 +79,7 @@ mod tests {
     fn matches_reference() {
         test::same_digest::<Keccak256, commonware_cryptography::Keccak256>();
         test::secret_hasher::<Keccak256>();
+        test::finalize_derived::<Keccak256>();
         assert_eq!(Keccak256::strided_pair_layout(72), strided_layout(72, 2));
         test::hash_strided::<Keccak256>();
     }

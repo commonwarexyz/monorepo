@@ -28,6 +28,10 @@ pub type CoreKeccak256 = sha3::Keccak256;
 const DIGEST_LENGTH: usize = 32;
 
 /// Keccak-256 with the original domain suffix. Transcripts use SHAKE256 for noise.
+///
+/// The `sha3` crate computes the digests and does not wipe the buffers that it uses for them.
+/// `commonware_cryptography_keccak::Keccak256` returns the same digests and wipes the
+/// buffers of its secret operations.
 #[derive(Clone, Debug, Default)]
 pub struct Keccak256(pub(super) CoreKeccak256);
 

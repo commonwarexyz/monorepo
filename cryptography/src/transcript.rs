@@ -8,7 +8,7 @@
 //! constructor, as in `Transcript::<Blake3>::new`. Other built-in hashers include [crate::Sha3_256]
 //! and [crate::Keccak256].
 
-use crate::{Blake3, Signer, Verifier};
+use crate::{Blake3, Secret, Signer, Verifier, secret::WipeOnDrop};
 use commonware_codec::{
     Buf, EncodeSize, FixedArray, FixedSize, Read, ReadExt, Write,
     varint::{MAX_U64_VARINT_SIZE, UInt},
@@ -22,7 +22,7 @@ use core::num::NonZeroU64;
 use core::{fmt::Display, ops::Deref};
 use ctutils::CtEq;
 use rand_core::CryptoRng;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// A streaming [crate::Hasher] that can link transcripts and derive randomness.
 ///
@@ -31,16 +31,22 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 ///
 /// Clones start with the same state. Updating or clearing one must leave the other unchanged.
 ///
-/// Implementations must wipe temporary hashers after deriving noise.
+/// Implementations must wipe every buffer that they derive noise in. The stream that they return
+/// must keep its state in a [Secret], so that a move copies none of it.
+///
+/// Dropping a [Transcript] drops its hasher and wipes the storage of the hasher. It does not call
+/// [Zeroize::zeroize]. A hasher that keeps state outside its storage must wipe that state in its own
+/// destructor.
 pub trait Hasher: crate::SecretHasher<Digest: FixedArray<32>> + Clone {
-    /// Start a derived state bound to the operation tag and parent summary.
+    /// Turn a default hasher into a state bound to the operation tag and parent summary.
     ///
-    /// The default feeds `tag` and then `parent` to `update`. If `update` can panic after
-    /// absorbing a secret parent, the hasher must clear the partial state on unwind.
-    fn derive(tag: u8, parent: &[u8; 32]) -> Self {
-        let mut hasher = Self::default();
-        hasher.update(&[tag]).update(parent);
-        hasher
+    /// `self` must equal `Self::default()`. The result for any other hasher is unspecified.
+    ///
+    /// The parent can be key material. The owner of the hasher wipes it in the place where it is,
+    /// so write the state there and move no copy of it. The default feeds `tag` and then `parent`
+    /// to `update`.
+    fn derive(&mut self, tag: u8, parent: &[u8; 32]) {
+        self.update(&[tag]).update(parent);
     }
 
     /// Derive a deterministic byte stream from the tag, parent summary and label. The
@@ -195,11 +201,54 @@ impl Version {
 /// Distinct tags separate new transcripts, resumptions, forks and noise streams. Dropping
 /// a transcript or noise reader clears its running state.
 #[derive(ZeroizeOnDrop)]
-pub struct Transcript<H: Hasher = Blake3> {
+pub struct Transcript<H: Hasher = Blake3>(Secret<State<H>>);
+
+/// The state of a [Transcript], which its [Secret] wipes.
+struct State<H: Hasher> {
     hasher: H,
+    /// Number of bytes in the open packet.
     pending: u64,
-    #[zeroize(skip)]
     version: Version,
+}
+
+impl<H: Hasher> State<H> {
+    /// Close the current packet, even if empty, and reset the byte count for the next one.
+    fn flush(&mut self) {
+        flush(&mut self.hasher, self.pending, self.version);
+        self.pending = 0;
+    }
+
+    /// Add bytes to the current packet.
+    fn append(&mut self, mut data: impl bytes::Buf) {
+        let length: u64 = Widen::widen(data.remaining());
+        let pending = self
+            .pending
+            .checked_add(length)
+            .expect("transcript packet exceeds u64::MAX bytes");
+
+        while data.has_remaining() {
+            let chunk = data.chunk();
+            self.hasher.update(chunk);
+            data.advance(chunk.len());
+        }
+        self.pending = pending;
+    }
+
+    fn summarize(&self) -> Summary {
+        if self.pending == 0 {
+            return Summary {
+                hash: self.hasher.snapshot().into(),
+            };
+        }
+
+        // Frame the open packet on a copy so the caller can keep appending.
+        let mut hasher = self.hasher.clone();
+        let mut hasher = WipeOnDrop::new(&mut hasher);
+        flush(&mut *hasher, self.pending, self.version);
+        Summary {
+            hash: hasher.snapshot().into(),
+        }
+    }
 }
 
 impl<H: Hasher> Transcript<H> {
@@ -216,15 +265,21 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(first.summarize(), second.summarize());
     /// ```
     pub fn new(namespace: &[u8], version: Version) -> Self {
-        let mut hasher = H::default();
-        hasher.update(&[StartTag::New as u8]);
-        let mut out = Self {
-            hasher,
-            pending: 0,
-            version,
-        };
+        let mut out = Self::empty(version);
+        out.0.expose_mut(|state| {
+            state.hasher.update(&[StartTag::New as u8]);
+        });
         out.commit(namespace);
         out
+    }
+
+    /// Return a transcript whose hasher has absorbed nothing yet.
+    fn empty(version: Version) -> Self {
+        Self(Secret::new(State {
+            hasher: H::default(),
+            pending: 0,
+            version,
+        }))
     }
 
     /// Start a new transcript from a summary using the same hasher and framing.
@@ -240,23 +295,18 @@ impl<H: Hasher> Transcript<H> {
     /// let resumed = Transcript::<Blake3>::resume(summary, Version::V1);
     /// assert_ne!(summary, resumed.summarize());
     /// ```
-    pub fn resume(summary: Summary, version: Version) -> Self {
+    pub fn resume(mut summary: Summary, version: Version) -> Self {
+        let summary = WipeOnDrop::new(&mut summary);
         Self::derive(StartTag::Resume, &summary, version)
     }
 
     /// Start at a packet boundary. The tag distinguishes resuming from forking the same summary.
     fn derive(tag: StartTag, summary: &Summary, version: Version) -> Self {
-        Self {
-            hasher: H::derive(tag as u8, &summary.hash),
-            pending: 0,
-            version,
-        }
-    }
-
-    /// Close the current packet, even if empty, and reset the byte count for the next one.
-    fn flush(&mut self) {
-        flush(&mut self.hasher, self.pending, self.version);
-        self.pending = 0;
+        // The summary can be key material, so it only enters the block that wipes it.
+        let mut out = Self::empty(version);
+        out.0
+            .expose_mut(|state| state.hasher.derive(tag as u8, &summary.hash));
+        out
     }
 
     /// Append `data` and close the current packet, even if it is empty.
@@ -276,8 +326,10 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(before, whole.summarize());
     /// ```
     pub fn commit(&mut self, data: impl bytes::Buf) -> &mut Self {
-        self.append(data);
-        self.flush();
+        self.0.expose_mut(|state| {
+            state.append(data);
+            state.flush();
+        });
         self
     }
 
@@ -298,26 +350,14 @@ impl<H: Hasher> Transcript<H> {
     /// whole.commit(b"AB".as_slice());
     /// assert_eq!(parts.summarize(), whole.summarize());
     /// ```
-    pub fn append(&mut self, mut data: impl bytes::Buf) -> &mut Self {
-        let length: u64 = Widen::widen(data.remaining());
-        let pending = self
-            .pending
-            .checked_add(length)
-            .expect("transcript packet exceeds u64::MAX bytes");
-
-        while data.has_remaining() {
-            let chunk = data.chunk();
-            self.hasher.update(chunk);
-            data.advance(chunk.len());
-        }
-        self.pending = pending;
+    pub fn append(&mut self, data: impl bytes::Buf) -> &mut Self {
+        self.0.expose_mut(|state| state.append(data));
         self
     }
 
-    /// Wipe the parent summary before the fork absorbs its label.
-    #[inline(never)]
-    fn start_fork(&self) -> Self {
-        Self::derive(StartTag::Fork, &self.parent(), self.version)
+    /// Returns the framing of the packets.
+    fn version(&self) -> Version {
+        self.0.expose(|state| state.version)
     }
 
     /// Start a branch from the current summary and commit `label` as its first packet.
@@ -330,7 +370,10 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(t.fork(b"A").summarize(), t.fork(b"B").summarize());
     /// ```
     pub fn fork(&self, label: &'static [u8]) -> Self {
-        let mut out = self.start_fork();
+        // The summary can be key material.
+        let mut parent = self.summarize();
+        let parent = WipeOnDrop::new(&mut parent);
+        let mut out = Self::derive(StartTag::Fork, &parent, self.version());
         out.commit(label);
         out
     }
@@ -342,14 +385,13 @@ impl<H: Hasher> Transcript<H> {
     pub fn noise(&self, label: &'static [u8]) -> impl CryptoRng + use<H> {
         let mut buf = [0; MAX_U64_VARINT_SIZE];
         let length = self
-            .version
+            .version()
             .encode_length(Widen::widen(label.len()), &mut buf);
-        H::noise(StartTag::Noise as u8, &self.parent().hash, [label, length])
-    }
 
-    /// Fork and noise can use the summary as key material. Wipe it even if the provider panics.
-    fn parent(&self) -> Zeroizing<Summary> {
-        Zeroizing::new(self.summarize())
+        // The summary can be key material.
+        let mut parent = self.summarize();
+        let parent = WipeOnDrop::new(&mut parent);
+        H::noise(StartTag::Noise as u8, &parent.hash, [label, length])
     }
 
     /// Shuffle a slice deterministically, based on this transcript.
@@ -407,15 +449,7 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(open.summarize(), closed.summarize());
     /// ```
     pub fn summarize(&self) -> Summary {
-        let hash = if self.pending == 0 {
-            self.hasher.snapshot()
-        } else {
-            // Frame the open packet on a copy so the caller can keep appending.
-            let mut hasher = Zeroizing::new(self.hasher.clone());
-            flush(&mut *hasher, self.pending, self.version);
-            hasher.snapshot()
-        };
-        Summary { hash: hash.into() }
+        self.0.expose(State::summarize)
     }
 
     /// Use a signer to create a signature over this transcript.
@@ -424,12 +458,14 @@ impl<H: Hasher> Transcript<H> {
     /// - signing the operations that have been performed on the transcript,
     /// - or, equivalently, signing randomness or a summary extracted from the transcript.
     pub fn sign<S: Signer>(&self, s: &S) -> <S as Signer>::Signature {
-        self.summarize().sign(s)
+        let mut summary = self.summarize();
+        WipeOnDrop::new(&mut summary).sign(s)
     }
 
     /// Verify a signature produced by [Transcript::sign].
     pub fn verify<V: Verifier>(&self, v: &V, sig: &<V as Verifier>::Signature) -> bool {
-        self.summarize().verify(v, sig)
+        let mut summary = self.summarize();
+        WipeOnDrop::new(&mut summary).verify(v, sig)
     }
 }
 
@@ -697,16 +733,18 @@ mod test {
     #[test]
     fn test_append_overflow_does_not_hash() {
         let mut transcript = v1(b"test");
-        transcript.pending = u64::MAX - 1;
-        let before = transcript.hasher.snapshot();
+        transcript
+            .0
+            .expose_mut(|state| state.pending = u64::MAX - 1);
+        let before = transcript.0.expose(|state| state.hasher.snapshot());
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             transcript.append(b"A".as_slice().chain(b"B".as_slice()));
         }));
 
         assert!(result.is_err());
-        assert_eq!(transcript.pending, u64::MAX - 1);
-        assert_eq!(transcript.hasher.snapshot(), before);
+        assert_eq!(transcript.0.expose(|state| state.pending), u64::MAX - 1);
+        assert_eq!(transcript.0.expose(|state| state.hasher.snapshot()), before);
     }
 
     #[test]
@@ -754,6 +792,17 @@ mod test {
             let mut noise = v0(b"test").noise(b"NOISE");
             noise.fill_bytes(&mut s_prime[..i]);
             noise.fill_bytes(&mut s_prime[i..]);
+            assert_eq!(s, s_prime);
+
+            // Integers continue the same stream, inside a block and across the end of one.
+            let mut noise = v0(b"test").noise(b"NOISE");
+            noise.fill_bytes(&mut s_prime[..i]);
+            let (words, rest) = s_prime[i..].as_chunks_mut::<12>();
+            for word in words {
+                word[..4].copy_from_slice(&noise.next_u32().to_le_bytes());
+                word[4..].copy_from_slice(&noise.next_u64().to_le_bytes());
+            }
+            noise.fill_bytes(rest);
             assert_eq!(s, s_prime);
         }
     }

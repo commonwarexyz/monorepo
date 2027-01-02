@@ -9,13 +9,13 @@ use crate::{
     simd::{Hash2ChunksOp, fill_xof_blocks, hash_slice_single_dispatch},
 };
 use commonware_simd::dispatch;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, optimization_barrier};
 
 /// Maximum Merkle tree depth for a 2^64-byte input (54 chaining values).
 pub(crate) const MAX_STACK_DEPTH: usize = 54;
 
 /// The last compression input. A root can produce any output block by varying its counter.
-#[derive(Clone, Zeroize)]
+#[derive(Clone)]
 pub(crate) struct Output {
     pub input_cv: [u32; 8],
     pub block: [u8; BLOCK_LEN],
@@ -24,32 +24,79 @@ pub(crate) struct Output {
     pub flags: u32,
 }
 
+impl Zeroize for Output {
+    fn zeroize(&mut self) {
+        *self = Self::empty();
+        optimization_barrier(self);
+    }
+}
+
 impl Output {
+    /// Returns an output that holds nothing yet.
+    pub(crate) const fn empty() -> Self {
+        Self {
+            input_cv: [0; 8],
+            block: [0; BLOCK_LEN],
+            block_len: 0,
+            counter: 0,
+            flags: 0,
+        }
+    }
+
     #[inline]
-    pub(crate) fn chaining_value(&self) -> [u8; 32] {
-        let words = compress_cv_scalar(
+    pub(crate) const fn chaining_words(&self) -> [u32; 8] {
+        compress_cv_scalar(
             &self.input_cv,
             &self.block,
             self.counter,
             self.block_len as u32,
             self.flags,
-        );
-        le_bytes_from_words_32(&words)
+        )
+    }
+
+    #[inline]
+    pub(crate) fn chaining_value(&self) -> [u8; 32] {
+        le_bytes_from_words_32(&self.chaining_words())
+    }
+
+    /// Works like [parent_output] and leaves no copy of the block outside `self`.
+    pub(crate) fn set_parent(
+        &mut self,
+        left: &[u8; 32],
+        right: &[u32; 8],
+        key: &[u32; 8],
+        flags: u32,
+    ) {
+        self.input_cv = *key;
+        let (first, second) = self.block.split_at_mut(32);
+        first.copy_from_slice(left);
+        for (bytes, word) in second.as_chunks_mut().0.iter_mut().zip(right) {
+            *bytes = word.to_le_bytes();
+        }
+        self.block_len = 64;
+        self.counter = 0;
+        self.flags = flags | PARENT;
     }
 
     #[inline]
     pub(crate) fn root_hash_bytes(&self) -> [u8; 32] {
-        debug_assert_eq!(self.counter, 0);
         let mut out = [0u8; 64];
+        self.root_block(&mut out);
+        out[..32].try_into().unwrap()
+    }
+
+    /// Writes the first output block, which starts with the digest.
+    #[inline]
+    pub(crate) fn root_block(&self, out: &mut [u8; BLOCK_LEN]) {
+        debug_assert_eq!(self.counter, 0);
         fill_xof_blocks(
             &self.input_cv,
             &self.block,
             self.block_len as u32,
             self.flags,
             0,
-            &mut out,
+            out,
         );
-        out[..32].try_into().unwrap()
     }
 
     pub(crate) fn root_output_bytes(
@@ -165,10 +212,11 @@ pub(crate) fn parent_cv(
 }
 
 /// Incremental state for a single 1024-byte chunk.
-#[derive(Clone, Zeroize)]
+#[derive(Clone)]
 pub(crate) struct ChunkState {
     pub cv: [u32; 8],
     pub chunk_counter: u64,
+    /// Bytes past `buf_len` are zero, as the padding of the last block requires.
     pub buf: [u8; BLOCK_LEN],
     pub buf_len: u8,
     pub blocks_compressed: u8,
@@ -244,6 +292,16 @@ impl ChunkState {
             self.buf[..input.len()].copy_from_slice(input);
             self.buf_len = input.len() as u8;
         }
+    }
+
+    /// Works like [Self::output] and leaves no copy of the block outside `output`.
+    #[inline]
+    pub(crate) const fn output_in(&self, output: &mut Output) {
+        output.input_cv = self.cv;
+        output.block = self.buf;
+        output.block_len = self.buf_len;
+        output.counter = self.chunk_counter;
+        output.flags = self.flags | self.start_flag() | CHUNK_END;
     }
 
     #[inline]

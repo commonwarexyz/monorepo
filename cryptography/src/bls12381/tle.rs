@@ -83,11 +83,13 @@
 //! * <https://github.com/drand/tlock> tlock: Timelock Encryption/Decryption Made Practical
 
 use crate::{
+    Secret,
     bls12381::primitives::{
         group::{DST, GT, Scalar},
         ops::hash_with_namespace,
         variant::Variant,
     },
+    secret::WipeOnDrop,
     sha256::Digest,
 };
 #[cfg(not(feature = "std"))]
@@ -175,14 +177,15 @@ where
 /// Hash functions for IBE.
 mod hash {
     use super::*;
-    use crate::{Hasher, Sha256};
+    use crate::{bls12381::primitives::group::GT_ELEMENT_BYTE_LENGTH, sha256::hash_secret};
 
     /// H2: GT -> Block
     ///
     /// Used to mask the random sigma value.
     pub fn h2(gt: &GT) -> Block {
-        let gt = Zeroizing::new(gt.as_slice());
-        Sha256::hash(&[b"h2", gt.as_ref()]).into()
+        let mut bytes = Zeroizing::new([0; GT_ELEMENT_BYTE_LENGTH]);
+        gt.write_slice(&mut bytes);
+        hash_secret::<10>(&[b"h2", bytes.as_ref()]).into()
     }
 
     /// H3: (sigma, M) -> Scalar
@@ -202,7 +205,7 @@ mod hash {
     ///
     /// Used to mask the message.
     pub fn h4(sigma: &Block) -> Block {
-        Sha256::hash(&[b"h4", sigma.as_ref()]).into()
+        hash_secret::<1>(&[b"h4", sigma.as_ref()]).into()
     }
 }
 
@@ -249,7 +252,8 @@ pub fn encrypt<R: CryptoRng, V: Variant>(
     // Generate random sigma
     let mut sigma_array = Zeroizing::new([0u8; BLOCK_SIZE]);
     rng.fill_bytes(sigma_array.as_mut());
-    let sigma = Zeroizing::new(Block::new(*sigma_array));
+    let mut sigma = Block::new(*sigma_array);
+    let sigma = WipeOnDrop::new(&mut sigma);
 
     // Derive scalar r from sigma and message
     let r = hash::h3(&sigma, message.as_ref());
@@ -261,16 +265,22 @@ pub fn encrypt<R: CryptoRng, V: Variant>(
     // Compute e(P_pub, Q_id)^r = e(r * P_pub, Q_id).
     //
     // The latter expression is more efficient to compute.
-    let mut r_pub = public;
-    r_pub *= &r;
-    let gt = V::pairing(&r_pub, &q_id);
+    //
+    // Either the point or the pairing reveals the mask to anyone who knows the target.
+    let mut r_pub = Secret::new(public);
+    r_pub.expose_mut(|r_pub| *r_pub *= &r);
+    let mut gt = GT::blank();
+    let mut gt = WipeOnDrop::new(&mut gt);
+    r_pub.expose(|r_pub| V::secret_pairing(r_pub, &q_id, &mut gt));
 
     // Compute V = sigma XOR H2(e(P_pub, Q_id)^r)
-    let h2_value = Zeroizing::new(hash::h2(&gt));
+    let mut h2_value = hash::h2(&gt);
+    let h2_value = WipeOnDrop::new(&mut h2_value);
     let v = xor(&sigma, &h2_value);
 
     // Compute W = M XOR H4(sigma)
-    let h4_value = Zeroizing::new(hash::h4(&sigma));
+    let mut h4_value = hash::h4(&sigma);
+    let h4_value = WipeOnDrop::new(&mut h4_value);
     let w = xor(message, &h4_value);
 
     Ok(Ciphertext { u, v, w })
@@ -298,33 +308,45 @@ pub fn decrypt<V: Variant>(signature: &V::Signature, ciphertext: &Ciphertext<V>)
     }
 
     // Compute e(U, signature)
-    let gt = V::pairing(&ciphertext.u, signature);
+    let mut gt = GT::blank();
+    let mut gt = WipeOnDrop::new(&mut gt);
+    V::secret_pairing(&ciphertext.u, signature, &mut gt);
 
     // Recover sigma = V XOR H2(e(U, signature))
-    let h2_value = hash::h2(&gt);
-    let sigma = xor(&ciphertext.v, &h2_value);
+    let mut h2_value = hash::h2(&gt);
+    let h2_value = WipeOnDrop::new(&mut h2_value);
+    let mut sigma = xor(&ciphertext.v, &h2_value);
+    let sigma = WipeOnDrop::new(&mut sigma);
 
     // Recover M = W XOR H4(sigma)
-    let h4_value = hash::h4(&sigma);
-    let message = xor(&ciphertext.w, &h4_value);
+    let mut h4_value = hash::h4(&sigma);
+    let h4_value = WipeOnDrop::new(&mut h4_value);
+    let mut message = xor(&ciphertext.w, &h4_value);
+    let message = WipeOnDrop::new(&mut message);
 
     // Recompute r and verify U = r * Public::generator()
+    //
+    // If the ciphertext is invalid, the point depends on the recovered message and is not public.
     let r = hash::h3(&sigma, &message);
-    let mut expected_u = V::Public::generator();
-    expected_u *= &r;
-    if ciphertext.u != expected_u {
+    let mut expected_u = Secret::new(V::Public::generator());
+    expected_u.expose_mut(|u| *u *= &r);
+    if expected_u.expose(|u| ciphertext.u != *u) {
         return None;
     }
 
-    Some(message)
+    Some(message.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bls12381::primitives::{
-        ops,
-        variant::{MinPk, MinSig},
+    use crate::{
+        Hasher as _, Sha256,
+        bls12381::primitives::{
+            group::{G1, G2},
+            ops,
+            variant::{MinPk, MinSig},
+        },
     };
     use commonware_math::algebra::Random as _;
     use commonware_utils::test_rng;
@@ -344,6 +366,18 @@ mod tests {
         };
 
         assert!(decrypt::<V>(&V::Signature::zero(), &ciphertext).is_none());
+    }
+
+    /// The masks are plain SHA-256 digests of a prefix and the secret.
+    #[test]
+    fn masks_match_sha256() {
+        let gt = MinSig::pairing(&G2::generator(), &G1::generator());
+        assert_eq!(hash::h2(&gt), Sha256::hash(&[b"h2", &gt.as_slice()]).into());
+        let sigma = Block::new([7; BLOCK_SIZE]);
+        assert_eq!(
+            hash::h4(&sigma),
+            Sha256::hash(&[b"h4", sigma.as_ref()]).into()
+        );
     }
 
     #[test]

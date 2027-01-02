@@ -1,8 +1,8 @@
 //! Single-state SHA-3 and SHAKE operations.
 
-use super::permutation::{WORDS, permute, permute_many};
+use super::permutation::{WORDS, permute};
 use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, optimization_barrier};
 
 /// SHAKE128 rate in bytes.
 pub const SHAKE128: usize = 168;
@@ -19,35 +19,12 @@ pub(super) const SHA3_SUFFIX: u8 = 0x06;
 /// Use [dispatch] at an entry point without a backend.
 pub struct Permute<'a>(pub &'a mut [u64; WORDS]);
 
-impl Permute<'_> {
-    /// Fills every lane of vector `i` with word `i` of the state, permutes the vectors, and reads
-    /// each word back from lane 0.
-    #[inline(always)]
-    fn vectors<S: Simd>(self, simd: S) {
-        // Replicate the state so the vector kernel can use the full instruction set.
-        let mut a = [simd.u64_splat(0); WORDS];
-        for (vector, word) in a.iter_mut().zip(self.0.iter()) {
-            *vector = simd.u64_splat(*word);
-        }
-        permute_many(simd, &mut a);
-
-        // Every lane holds the same result.
-        for (word, vector) in self.0.iter_mut().zip(a) {
-            *word = simd.u64_extract::<0>(vector);
-        }
-    }
-}
-
 impl<S: Simd> Operation<S> for Permute<'_> {
     type Output = ();
 
     #[inline(always)]
-    fn portable(self, simd: S) {
-        if S::U64_LANES == 1 {
-            self.vectors(simd);
-        } else {
-            permute(self.0);
-        }
+    fn portable(self, _: S) {
+        permute(self.0);
     }
 
     // AVX-512 can use ternary logic and single-instruction rotates even for one state.
@@ -110,9 +87,11 @@ pub(super) fn copy_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) 
     copy_few_bytes(state, offset + 8 * words.len(), tail);
 }
 
-/// Absorbs a message at rate [SHAKE128] or [SHAKE256] and clears the state on drop.
+/// A Keccak state that absorbs a message.
+///
+/// Public hashing uses this type, so it has no destructor. The owner of a secret message wipes it.
 #[derive(Clone)]
-pub struct Shake<const RATE: usize> {
+pub(super) struct Sponge<const RATE: usize> {
     /// Keccak state after XORing the buffered input into the rate portion.
     pub(super) state: [u64; WORDS],
 
@@ -120,22 +99,15 @@ pub struct Shake<const RATE: usize> {
     absorbed: usize,
 }
 
-impl<const RATE: usize> Drop for Shake<RATE> {
-    fn drop(&mut self) {
-        self.state.as_mut_slice().zeroize();
+impl<const RATE: usize> Zeroize for Sponge<RATE> {
+    fn zeroize(&mut self) {
+        *self = Self::new();
+        optimization_barrier(self);
     }
 }
 
-impl<const RATE: usize> ZeroizeOnDrop for Shake<RATE> {}
-
-impl<const RATE: usize> Shake<RATE> {
-    /// Starts a computation with no input. Only the two FIPS 202 rates are supported.
-    pub const fn new() -> Self {
-        const { assert!(RATE == SHAKE128 || RATE == SHAKE256) };
-        Self::empty()
-    }
-
-    const fn empty() -> Self {
+impl<const RATE: usize> Sponge<RATE> {
+    pub(super) const fn new() -> Self {
         Self {
             state: [0; WORDS],
             absorbed: 0,
@@ -143,19 +115,25 @@ impl<const RATE: usize> Shake<RATE> {
     }
 
     /// Absorbs another part of the input.
-    pub fn update(&mut self, input: &[u8]) {
+    pub(super) fn update(&mut self, input: &[u8]) {
         if input.len() < RATE - self.absorbed {
             add_bytes(&mut self.state, self.absorbed, input);
             self.absorbed += input.len();
             return;
         }
-        dispatch(Absorb { shake: self, input });
+        dispatch(Absorb {
+            sponge: self,
+            input,
+        });
     }
 
     /// Absorbs another part of the input on the caller's SIMD backend.
     #[inline]
-    pub fn absorb<S: Simd>(&mut self, simd: S, input: &[u8]) {
-        simd.execute(Absorb { shake: self, input });
+    pub(super) fn absorb<S: Simd>(&mut self, simd: S, input: &[u8]) {
+        simd.execute(Absorb {
+            sponge: self,
+            input,
+        });
     }
 
     /// Absorbs through the next block boundary for batching with other states.
@@ -163,7 +141,7 @@ impl<const RATE: usize> Shake<RATE> {
     /// Advances `input` past the absorbed bytes. If a block fills, the caller must
     /// permute the returned state exactly once before absorbing more or finishing.
     #[inline]
-    pub fn absorb_block(&mut self, input: &mut &[u8]) -> Option<&mut [u64; WORDS]> {
+    pub(super) fn absorb_block(&mut self, input: &mut &[u8]) -> Option<&mut [u64; WORDS]> {
         let (block, rest) = input.split_at(input.len().min(RATE - self.absorbed));
         add_bytes(&mut self.state, self.absorbed, block);
         self.absorbed += block.len();
@@ -174,28 +152,17 @@ impl<const RATE: usize> Shake<RATE> {
         })
     }
 
-    /// Ends the input and returns the state that squeezes the output.
-    #[inline]
-    pub fn finish(mut self) -> Squeeze<RATE> {
-        // Defer the permutation until the first read.
-        self.pad_block(0x1f);
-        Squeeze {
-            state: self.state,
-            squeezed: RATE,
-        }
-    }
-
     /// The final padding bit can share a byte with the suffix.
     pub(super) fn pad_block(&mut self, suffix: u8) {
         add_few_bytes(&mut self.state, self.absorbed, &[suffix]);
         add_few_bytes(&mut self.state, RATE - 1, &[0x80]);
     }
 
+    /// Pads the state in place and writes the digest from the first output block.
     /// SHA-3 reserves twice the digest length as capacity (FIPS 202, Section 6.1).
-    /// The digest fits in the first output block.
     #[inline(always)]
     pub(super) fn digest<const N: usize>(
-        mut self,
+        &mut self,
         suffix: u8,
         out: &mut [u8; N],
         permute: impl FnOnce(&mut [u64; WORDS]),
@@ -204,6 +171,64 @@ impl<const RATE: usize> Shake<RATE> {
         self.pad_block(suffix);
         permute(&mut self.state);
         copy_bytes(&self.state, 0, out);
+    }
+}
+
+/// Absorbs a message at rate [SHAKE128] or [SHAKE256] and clears the state on drop.
+#[derive(Clone)]
+pub struct Shake<const RATE: usize>(Sponge<RATE>);
+
+impl<const RATE: usize> Drop for Shake<RATE> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl<const RATE: usize> ZeroizeOnDrop for Shake<RATE> {}
+
+impl<const RATE: usize> Shake<RATE> {
+    /// Starts a computation with no input. Only the two FIPS 202 rates are supported.
+    pub const fn new() -> Self {
+        const { assert!(RATE == SHAKE128 || RATE == SHAKE256) };
+        Self(Sponge::new())
+    }
+
+    /// Absorbs another part of the input.
+    #[inline]
+    pub fn update(&mut self, input: &[u8]) {
+        self.0.update(input);
+    }
+
+    /// Absorbs another part of the input on the caller's SIMD backend.
+    #[inline]
+    pub fn absorb<S: Simd>(&mut self, simd: S, input: &[u8]) {
+        self.0.absorb(simd, input);
+    }
+
+    /// Absorbs through the next block boundary for batching with other states.
+    ///
+    /// Advances `input` past the absorbed bytes. If a block fills, the caller must
+    /// permute the returned state exactly once before absorbing more or finishing.
+    #[inline]
+    pub fn absorb_block(&mut self, input: &mut &[u8]) -> Option<&mut [u64; WORDS]> {
+        self.0.absorb_block(input)
+    }
+
+    /// Ends the input and returns the state that squeezes the output.
+    #[inline]
+    pub fn finish(mut self) -> Squeeze<RATE> {
+        let mut squeeze = Squeeze::empty();
+        self.finish_in(&mut squeeze);
+        squeeze
+    }
+
+    /// Works like [Self::finish] and writes the state to the place where its owner keeps it.
+    #[inline]
+    pub(super) fn finish_in(&mut self, squeeze: &mut Squeeze<RATE>) {
+        // Defer the permutation until the first read.
+        self.0.pad_block(0x1f);
+        squeeze.state = self.0.state;
+        squeeze.squeezed = RATE;
     }
 }
 
@@ -225,14 +250,15 @@ pub struct Squeeze<const RATE: usize> {
 
 impl<const RATE: usize> Drop for Squeeze<RATE> {
     fn drop(&mut self) {
-        self.state.as_mut_slice().zeroize();
+        self.state = [0; WORDS];
+        optimization_barrier(&self.state);
     }
 }
 
 impl<const RATE: usize> ZeroizeOnDrop for Squeeze<RATE> {}
 
 struct Absorb<'a, const RATE: usize> {
-    shake: &'a mut Shake<RATE>,
+    sponge: &'a mut Sponge<RATE>,
     input: &'a [u8],
 }
 
@@ -241,11 +267,11 @@ impl<S: Simd, const RATE: usize> Operation<S> for Absorb<'_, RATE> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        let Self { shake, mut input } = self;
+        let Self { sponge, mut input } = self;
 
         // Complete any block left by the preceding input.
-        if shake.absorbed != 0 {
-            let Some(state) = shake.absorb_block(&mut input) else {
+        if sponge.absorbed != 0 {
+            let Some(state) = sponge.absorb_block(&mut input) else {
                 return;
             };
             simd.execute(Permute(state));
@@ -255,14 +281,14 @@ impl<S: Simd, const RATE: usize> Operation<S> for Absorb<'_, RATE> {
         let (blocks, rest) = input.as_chunks::<RATE>();
         if !blocks.is_empty() {
             simd.execute(AbsorbBlocks {
-                state: &mut shake.state,
+                state: &mut sponge.state,
                 blocks,
             });
         }
 
         // A partial block stays open for more input or padding.
-        add_bytes(&mut shake.state, 0, rest);
-        shake.absorbed = rest.len();
+        add_bytes(&mut sponge.state, 0, rest);
+        sponge.absorbed = rest.len();
     }
 }
 
@@ -308,6 +334,14 @@ impl<S: Simd, const RATE: usize> Operation<S> for Read<'_, RATE> {
 }
 
 impl<const RATE: usize> Squeeze<RATE> {
+    /// Returns a state that [Shake::finish_in] fills.
+    pub(super) const fn empty() -> Self {
+        Self {
+            state: [0; WORDS],
+            squeezed: RATE,
+        }
+    }
+
     /// Fills `output` from the current position in the SHAKE stream.
     pub fn read(&mut self, output: &mut [u8]) {
         if output.len() <= RATE - self.squeezed {
@@ -351,11 +385,34 @@ pub fn shake256(parts: &[&[u8]], output: &mut [u8]) {
     for part in parts {
         shake.update(part);
     }
-    shake.finish().read(output);
+    let mut squeeze = Squeeze::empty();
+    shake.finish_in(&mut squeeze);
+    squeeze.read(output);
+}
+
+/// Hashes `parts` in a state that the caller owns.
+#[inline(always)]
+fn hash_in<S: Simd, const RATE: usize, const N: usize>(
+    simd: S,
+    sponge: &mut Sponge<RATE>,
+    parts: &[&[u8]],
+    output: &mut [u8; N],
+) {
+    for part in parts {
+        sponge.absorb(simd, part);
+    }
+    sponge.digest(
+        SHA3_SUFFIX,
+        output,
+        #[inline(always)]
+        |a| simd.execute(Permute(a)),
+    );
 }
 
 /// Computes SHA3-256 or SHA3-512 over the concatenation of `parts` on the
 /// caller's SIMD backend. The output length selects the function.
+///
+/// This clears the state on return and on unwind, so the message can be secret.
 pub struct Sha3<'a, const N: usize> {
     /// Input slices in message order.
     pub parts: &'a [&'a [u8]],
@@ -366,16 +423,8 @@ pub struct Sha3<'a, const N: usize> {
 impl<const N: usize> Sha3<'_, N> {
     #[inline(always)]
     fn hash<S: Simd, const RATE: usize>(self, simd: S) {
-        let mut state = Shake::<RATE>::empty();
-        for part in self.parts {
-            state.absorb(simd, part);
-        }
-        state.digest(
-            SHA3_SUFFIX,
-            self.output,
-            #[inline(always)]
-            |a| simd.execute(Permute(a)),
-        );
+        let mut shake = Shake::<RATE>(Sponge::new());
+        hash_in(simd, &mut shake.0, self.parts, self.output);
     }
 }
 
@@ -397,10 +446,31 @@ impl<S: Simd> Operation<S> for Sha3<'_, 64> {
     }
 }
 
-/// Computes SHA3-256 over the concatenation of `parts`.
+/// Computes SHA3-256 over public parts. Use [Sha3] for a secret message.
+struct Public<'a> {
+    parts: &'a [&'a [u8]],
+    output: &'a mut [u8; 32],
+}
+
+impl<S: Simd> Operation<S> for Public<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        hash_in(
+            simd,
+            &mut Sponge::<SHAKE256>::new(),
+            self.parts,
+            self.output,
+        );
+    }
+}
+
+/// Computes SHA3-256 over the concatenation of `parts`, which are public. Use [Sha3] for a secret
+/// message.
 pub fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
     let mut output = [0; 32];
-    dispatch(Sha3 {
+    dispatch(Public {
         parts,
         output: &mut output,
     });
@@ -411,8 +481,45 @@ pub fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
 mod tests {
     use super::*;
     use commonware_simd::{check_consistent, emulated::EmulatedNeon};
-    use core::array;
+    use core::{array, mem::MaybeUninit};
     use sha3::digest::{Digest as _, ExtendableOutput as _, Update as _, XofReader as _};
+
+    /// Drops a value and returns the state that it leaves in its place.
+    ///
+    /// # Safety
+    ///
+    /// `state` must return the address of a field of the value that it gets a pointer to. The field
+    /// must stay initialized when the value is dropped.
+    unsafe fn dropped<T>(
+        value: T,
+        state: impl FnOnce(*const T) -> *const [u64; WORDS],
+    ) -> [u64; WORDS] {
+        let mut slot = MaybeUninit::new(value);
+        // SAFETY: The slot holds an initialized value. This is its only drop.
+        unsafe { slot.assume_init_drop() };
+        // SAFETY: The slot still owns the storage. The caller returns a field of it that is
+        // initialized.
+        unsafe { state(slot.as_ptr()).read() }
+    }
+
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn drop_clears_the_state() {
+        let mut shake = Shake::<SHAKE256>::new();
+        shake.update(b"secret");
+        assert_ne!(shake.0.state, [0; WORDS]);
+        let mut squeeze = shake.clone().finish();
+        squeeze.read(&mut [0; 7]);
+        assert_ne!(squeeze.state, [0; WORDS]);
+
+        // SAFETY: The closure returns the address of the state. The destructor writes zeros to it and
+        // the array has no destructor of its own, so it stays initialized.
+        let shake = unsafe { dropped(shake, |shake| &raw const (*shake).0.state) };
+        assert_eq!(shake, [0; WORDS]);
+        // SAFETY: As above.
+        let squeeze = unsafe { dropped(squeeze, |squeeze| &raw const (*squeeze).state) };
+        assert_eq!(squeeze, [0; WORDS]);
+    }
 
     #[test]
     fn domain_padding_and_stream_boundaries() {
@@ -433,6 +540,12 @@ mod tests {
             for message in [&[bytes][..], parts] {
                 let mut digest = [0; 32];
                 EmulatedNeon.execute(Sha3 {
+                    parts: message,
+                    output: &mut digest,
+                });
+                assert_eq!(digest, expected);
+                let mut digest = [0; 32];
+                EmulatedNeon.execute(Public {
                     parts: message,
                     output: &mut digest,
                 });

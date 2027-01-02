@@ -425,12 +425,10 @@ fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
 /// Runs all 24 rounds in pairs when the state needs no entry or exit rotations.
 #[inline(always)]
 fn round_pairs<W: Words>(words: W, state: &mut [W::Word; WORDS]) {
-    let mut a = *state;
     for &[first, second] in ROUND_CONSTANTS.as_chunks::<2>().0 {
-        round(words, &mut a, first);
-        round(words, &mut a, second);
+        round(words, state, first);
+        round(words, state, second);
     }
-    *state = a;
 }
 
 /// Applies all 24 rounds in order.
