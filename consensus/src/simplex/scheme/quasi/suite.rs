@@ -423,7 +423,7 @@ macro_rules! impl_engine {
             seed: [u8; SEED_LEN],
             label: Label,
         ) -> (Self::NotarizeTree, Self::NotarizeRoots) {
-            let tree = <Self::NotarizeTree>::build(seed, label);
+            let tree = <Self::NotarizeTree>::build(&seed, label);
             let roots = tree.roots();
             (tree, roots)
         }

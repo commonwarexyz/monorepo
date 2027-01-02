@@ -51,7 +51,7 @@ impl<V: Variant, E: EpochConfig> Committee<V, E> {
         let mut trees = Vec::with_capacity(entries.len());
         for (i, (pk, sk, seed, label)) in entries.into_iter().enumerate() {
             let tree =
-                (i < Widen::widen(registered)).then(|| EpochTree::<V, E>::build(seed, label));
+                (i < Widen::widen(registered)).then(|| EpochTree::<V, E>::build(&seed, label));
             let epoch_roots = tree.as_ref().map(EpochTree::roots);
             identities.push(sk);
             roots.push((pk, epoch_roots));

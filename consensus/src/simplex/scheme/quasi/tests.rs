@@ -1418,13 +1418,13 @@ fn construction_rejects_unsound_committees_duplicates_and_bad_keys() {
 
     // Prefix trees with fewer slots than the full layout are rejected.
     let short_n = WotsEpochTree::<WotsCBlake3W16, NotarizeLayout>::build_prefix(
-        [0x11; 32],
+        &[0x11; 32],
         [0x21; 16],
         NZUsize!(2),
         &Sequential,
     );
     let short_q = QuasiEpochTree::<QuasiBlake3Q16, DecisionLayout>::build_prefix(
-        [0x12; 32],
+        &[0x12; 32],
         [0x22; 16],
         NZUsize!(4),
         &Sequential,

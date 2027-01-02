@@ -54,7 +54,7 @@ pub struct ChainJob {
 
 impl ChainJob {
     /// A job without steps.
-    pub(crate) const ZERO: Self = Self {
+    pub const ZERO: Self = Self {
         key: [0; 32],
         val: [0; MAX_N],
         start_pos: 0,
@@ -3693,7 +3693,9 @@ mod tests {
     use commonware_invariants::minifuzz;
     use commonware_simd::{
         check_dispatch,
-        emulated::{EmulatedArmV9, EmulatedNeon, EmulatedX86V4C},
+        emulated::{
+            EmulatedArmV9, EmulatedNeon, EmulatedWasmSimd128, EmulatedX86V3, EmulatedX86V4C,
+        },
     };
     use commonware_utils::TestRng;
     use rand_core::Rng as _;
@@ -3925,9 +3927,38 @@ mod tests {
         GEARS.take()
     }
 
-    /// Every gear of a batch gets the flag that the caller gives.
-    ///
-    /// The chains keep each width busy until only the next one is worth it:
+    /// Runs each hash family on a backend, and returns the widths of the gears in the order in which they
+    /// ran. Each gear must get the flag that the caller gives.
+    fn widths<S: Simd>(simd: S, jobs: &[ChainJob], n: usize) -> [Vec<usize>; 3] {
+        let run = |run: fn(S, &mut Queue<'_>, usize)| {
+            let [public, secret] = [Visibility::Public, Visibility::Secret].map(|visibility| {
+                let gears = gears(|| {
+                    with_lpt_schedule(&mut jobs.to_vec(), visibility, |queue| run(simd, queue, n));
+                });
+                gears
+                    .into_iter()
+                    .map(|(lanes, flag)| {
+                        assert_eq!(flag, visibility);
+                        lanes
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(public, secret);
+            public
+        };
+        [
+            run(|simd, queue, n| simd.execute(Blake3GearOp { queue, n })),
+            run(|simd, queue, n| {
+                simd.execute(Sha256WideGearOp { queue, n });
+                if queue.n_active > 0 {
+                    simd.execute(Sha256NarrowGearOp { queue, n });
+                }
+            }),
+            run(|simd, queue, n| simd.execute(Sha3GearOp { queue, n })),
+        ]
+    }
+
+    /// The chains keep each width busy until only the next one is worth it. This is SHA-256 on AVX-512:
     ///
     /// ```text
     ///     lanes    chains at the start    steps left at the start
@@ -3938,32 +3969,37 @@ mod tests {
     /// ```
     #[test]
     fn gears_get_the_flag_of_the_batch() {
-        let simd = EmulatedX86V4C;
         let steps = [160, 144].into_iter();
         let steps = steps.chain(iter::repeat_n(136, 14)).chain([117; 16]);
-        let mut init = make_jobs(32, 32, false);
-        for (job, steps) in init.iter_mut().zip(steps) {
+        let mut jobs = make_jobs(32, 32, false);
+        for (job, steps) in jobs.iter_mut().zip(steps) {
             job.steps = steps;
         }
-        for visibility in [Visibility::Public, Visibility::Secret] {
-            let blake3 = gears(|| {
-                with_lpt_schedule(&mut init.clone(), visibility, |queue| {
-                    simd.execute(Blake3GearOp { queue, n: 16 });
-                });
-            });
-            assert_eq!(blake3, [32, 16].map(|lanes| (lanes, visibility)));
-            let sha256 = gears(|| {
-                with_lpt_schedule(&mut init.clone(), visibility, |queue| {
-                    simd.execute(Sha256WideGearOp { queue, n: 32 });
-                    simd.execute(Sha256NarrowGearOp { queue, n: 32 });
-                });
-            });
-            assert_eq!(sha256, [32, 16, 2, 1].map(|lanes| (lanes, visibility)));
 
-            // The backend of this machine, for each family and size of a node.
+        // BLAKE3, SHA-256 and SHA3-256. Only nodes of 16 bytes use the wide gear of BLAKE3, and the
+        // scalar gear of SHA3-256 on Wasm.
+        let check = |found: [Vec<usize>; 3], expected: [&[usize]; 3]| assert_eq!(found, expected);
+        check(widths(EmulatedScalar, &jobs, 16), [&[2], &[2], &[1]]);
+        check(widths(EmulatedX86V3, &jobs, 16), [&[8], &[8], &[4]]);
+        check(
+            widths(EmulatedX86V4C, &jobs, 16),
+            [&[32, 16], &[32, 16, 2, 1], &[8]],
+        );
+        check(widths(EmulatedNeon, &jobs, 16), [&[8, 4], &[4, 2, 1], &[2]]);
+        check(
+            widths(EmulatedArmV9, &jobs, 16),
+            [&[8, 4], &[4, 2, 1], &[3]],
+        );
+        check(
+            widths(EmulatedWasmSimd128, &jobs, 16),
+            [&[8, 4], &[4], &[2, 1]],
+        );
+
+        // The entries of each family, on the backend of this machine.
+        for visibility in [Visibility::Public, Visibility::Secret] {
             for run in [blake3_run_chains, sha256_run_chains, sha3_run_chains] {
                 for n in [16, 24, 32] {
-                    let gears = gears(|| run(&mut init.clone(), n, visibility));
+                    let gears = gears(|| run(&mut jobs.to_vec(), n, visibility));
                     assert!(!gears.is_empty());
                     assert!(gears.iter().all(|(_, flag)| *flag == visibility));
                 }

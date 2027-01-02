@@ -690,13 +690,13 @@ fn optional_registrations_zero_partial_and_lost_state(#[case] policy: Policy) {
     ];
     let tree_full = |count| {
         EpochTree::<WotsCBlake3W16, Layout>::build_prefix(
-            [0; 32],
+            &[0; 32],
             [1; 16],
             NZUsize!(count),
             &Sequential,
         )
     };
-    let other = EpochTree::<WotsCBlake3W16, Layout>::build([2; 32], [3; 16]);
+    let other = EpochTree::<WotsCBlake3W16, Layout>::build(&[2; 32], [3; 16]);
     let regs = |w0: Option<_>, w1: Option<_>| {
         Map::try_from([
             (
@@ -1177,7 +1177,7 @@ fn standalone_prover_and_batched_light_verification() {
     for i in 0u64..4 {
         let id = ed25519::PrivateKey::from_seed(100 + i).public_key();
         let fb = ed25519::PrivateKey::from_seed(200 + i);
-        let tree = EpochTree::<WotsCBlake3W16, Layout>::build([i as u8; 32], [i as u8; 16]);
+        let tree = EpochTree::<WotsCBlake3W16, Layout>::build(&[i as u8; 32], [i as u8; 16]);
         let roots = tree.roots();
         participants.push((
             id,

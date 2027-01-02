@@ -15171,7 +15171,7 @@ mod tests {
                     let mut label = [0u8; LABEL_LEN];
                     rng.fill_bytes(&mut seed);
                     rng.fill_bytes(&mut label);
-                    let tree = EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::build(seed, label);
+                    let tree = EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::build(&seed, label);
                     (sk.public_key(), sk, tree)
                 })
                 .collect();

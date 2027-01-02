@@ -121,7 +121,6 @@ use commonware_cryptography::{
         AssemblyError, Attestation, Attester, Namespace, Signers, StatefulSigner, Subject,
         Verification,
     },
-    secret::WipeOnDrop,
 };
 use commonware_parallel::{Sequential, Strategy};
 #[cfg(all(test, feature = "std"))]
@@ -561,22 +560,14 @@ pub struct EpochTree<V: Variant, E: EpochConfig> {
 
 impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     /// Builds all subtrees sequentially.
-    pub fn build(mut seed: [u8; SEED_LEN], label: Label) -> Self {
-        let seed = WipeOnDrop::new(&mut seed);
-        Self {
-            core: EpochTreeCore::build_parallel(&seed, label, &Sequential),
-        }
+    pub fn build(seed: &[u8; SEED_LEN], label: Label) -> Self {
+        Self::build_parallel(seed, label, &Sequential)
     }
 
     /// Builds all subtrees, scheduling independent root computations through `strategy`.
-    pub fn build_parallel(
-        mut seed: [u8; SEED_LEN],
-        label: Label,
-        strategy: &impl Strategy,
-    ) -> Self {
-        let seed = WipeOnDrop::new(&mut seed);
+    pub fn build_parallel(seed: &[u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
         Self {
-            core: EpochTreeCore::build_parallel(&seed, label, strategy),
+            core: EpochTreeCore::build_parallel(seed, label, strategy),
         }
     }
 
@@ -587,14 +578,13 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     ///
     /// Panics if `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn build_prefix(
-        mut seed: [u8; SEED_LEN],
+        seed: &[u8; SEED_LEN],
         label: Label,
         active_roots: NonZeroUsize,
         strategy: &impl Strategy,
     ) -> Self {
-        let seed = WipeOnDrop::new(&mut seed);
         Self {
-            core: EpochTreeCore::build_prefix(&seed, label, active_roots, strategy),
+            core: EpochTreeCore::build_prefix(seed, label, active_roots, strategy),
         }
     }
 
@@ -603,10 +593,9 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     /// Returns `None` if any root is an empty commitment or the first subtree does not match its
     /// registered root. Signers check each later subtree when they use it, and a mismatch disables
     /// the signer.
-    pub fn from_roots(mut seed: [u8; SEED_LEN], roots: EpochRoots<V, E>) -> Option<Self> {
-        let seed = WipeOnDrop::new(&mut seed);
+    pub fn from_roots(seed: &[u8; SEED_LEN], roots: EpochRoots<V, E>) -> Option<Self> {
         Some(Self {
-            core: EpochTreeCore::from_roots(&seed, roots.label, roots.roots)?,
+            core: EpochTreeCore::from_roots(seed, roots.label, roots.roots)?,
         })
     }
 
@@ -619,13 +608,12 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     ///
     /// Panics if `active_roots` exceeds `E::NUM_ROOTS`.
     pub fn from_roots_prefix(
-        mut seed: [u8; SEED_LEN],
+        seed: &[u8; SEED_LEN],
         roots: EpochRoots<V, E>,
         active_roots: NonZeroUsize,
     ) -> Option<Self> {
-        let seed = WipeOnDrop::new(&mut seed);
         Some(Self {
-            core: EpochTreeCore::from_roots_prefix(&seed, roots.label, roots.roots, active_roots)?,
+            core: EpochTreeCore::from_roots_prefix(seed, roots.label, roots.roots, active_roots)?,
         })
     }
 
@@ -3444,7 +3432,7 @@ mod tests {
             let mut label = [0u8; LABEL_LEN];
             rng.fill_bytes(&mut seed);
             rng.fill_bytes(&mut label);
-            let tree = EpochTree::<V, E>::build(seed, label);
+            let tree = EpochTree::<V, E>::build(&seed, label);
             seeds_roots.push((seed, tree.roots()));
             pks.push((pk, Some(tree.roots())));
             trees.push(tree);
@@ -3635,7 +3623,7 @@ mod tests {
             ..
         } = setup::<WotsCBlake3W16, TreeLayout<4, 4>>(1);
         let (seed, roots) = seeds_roots.pop().unwrap();
-        let tree = EpochTree::from_roots(seed, roots).unwrap();
+        let tree = EpochTree::from_roots(&seed, roots).unwrap();
         let mut signer =
             SlotSigner::<_, _, _, TestNs>::new(b"test-wots-c-consensus", &participants, tree)
                 .unwrap();
@@ -3706,7 +3694,7 @@ mod tests {
         // Restore the tree from its seed and roots, then recover the last spent slot.
         let (seed0, roots0) = &seeds_roots[0];
         let tree_restarted =
-            EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::from_roots(*seed0, roots0.clone())
+            EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::from_roots(seed0, roots0.clone())
                 .expect("the seed must match the registered first root");
         let restarted = Scheme::signer(ns, participants, tree_restarted).unwrap();
         assert_eq!(restarted.apply_signature(&att20.signature), Some(21));
@@ -3737,7 +3725,7 @@ mod tests {
 
         // Two active roots provide 32 of the 64 slots in the full tree.
         let tree = EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::build_prefix(
-            seed,
+            &seed,
             label,
             NZUsize!(2),
             &Sequential,
@@ -3750,7 +3738,7 @@ mod tests {
         let mut bad_seed = seed;
         bad_seed[0] ^= 1;
         assert!(
-            EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::from_roots(bad_seed, roots.clone())
+            EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::from_roots(&bad_seed, roots.clone())
                 .is_none()
         );
 
@@ -3758,7 +3746,7 @@ mod tests {
         let sk = ed25519::PrivateKey::random(&mut rng);
         let participants = Map::try_from(vec![(sk.public_key(), Some(roots.clone()))]).unwrap();
         let rebuilt = EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::from_roots_prefix(
-            seed,
+            &seed,
             roots,
             NZUsize!(2),
         )
@@ -3828,7 +3816,7 @@ mod tests {
         let mut rng = TestRng::new(55);
         let id_sk = SlhKey::<SlhDsaBlake3_128f>::random(&mut rng);
         let id_pk = id_sk.public_key();
-        let tree = EpochTree::<WotsCBlake3W512, TreeLayout<2, 3>>::build([3u8; 32], [4u8; 16]);
+        let tree = EpochTree::<WotsCBlake3W512, TreeLayout<2, 3>>::build(&[3u8; 32], [4u8; 16]);
         let reg = Registration::<WotsCBlake3W512>::sign(&id_sk, b"reg-blake3", 7, tree.roots());
 
         // The fixed-size encoding must preserve the signed epoch and roots.
@@ -3999,7 +3987,7 @@ mod tests {
             let mut label = [0u8; LABEL_LEN];
             rng.fill_bytes(&mut seed);
             rng.fill_bytes(&mut label);
-            let tree = EpochTree::<WotsCBlake3W512, TreeLayout<2, 3>>::build(seed, label);
+            let tree = EpochTree::<WotsCBlake3W512, TreeLayout<2, 3>>::build(&seed, label);
             roots_list.push(tree.roots());
             trees.push(tree);
         }
@@ -4156,7 +4144,7 @@ mod tests {
         let mut label_b = label_a;
         label_b[0] ^= 1;
 
-        let roots = EpochTree::<WotsCBlake3W16, TreeLayout<4, 2>>::build(seed, label_a).roots();
+        let roots = EpochTree::<WotsCBlake3W16, TreeLayout<4, 2>>::build(&seed, label_a).roots();
 
         // Validator-major addressing separates index, label, height, position, and order.
         let tree_p0 = build_roots_tree::<WotsCBlake3W16>(0, &label_a, roots.roots());
@@ -4236,9 +4224,9 @@ mod tests {
             rng.fill_bytes(&mut seed);
             rng.fill_bytes(&mut label);
             let tree = if partial_prefix {
-                EpochTree::<V, E>::build_prefix(seed, label, NZUsize!(2), &Sequential)
+                EpochTree::<V, E>::build_prefix(&seed, label, NZUsize!(2), &Sequential)
             } else {
-                EpochTree::<V, E>::build(seed, label)
+                EpochTree::<V, E>::build(&seed, label)
             };
             entries.push((id, Some(tree.roots())));
             trees.push(tree);
@@ -4893,7 +4881,7 @@ mod tests {
             let mut label = [0u8; LABEL_LEN];
             rng.fill_bytes(&mut seed);
             rng.fill_bytes(&mut label);
-            let tree = EpochTree::<V, E>::build_prefix(seed, label, NZUsize!(1), &Sequential);
+            let tree = EpochTree::<V, E>::build_prefix(&seed, label, NZUsize!(1), &Sequential);
             entries.push((id, Some(tree.roots())));
             trees.push(tree);
         }
@@ -5100,26 +5088,26 @@ mod tests {
 
         // Restoring an empty suffix as active must fail, while keeping it inactive succeeds.
         let prefix_tree = EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::build_prefix(
-            seed,
+            &seed,
             label,
             NZUsize!(1),
             &Sequential,
         );
         let prefix_roots = prefix_tree.roots();
         assert!(
-            EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::from_roots(seed, prefix_roots.clone())
+            EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::from_roots(&seed, prefix_roots.clone())
                 .is_none()
         );
         assert!(
             EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::from_roots_prefix(
-                seed,
+                &seed,
                 prefix_roots,
                 NZUsize!(1),
             )
             .is_some()
         );
 
-        let full = EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::build(seed, label);
+        let full = EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::build(&seed, label);
         let mut corrupted_roots = full.roots();
         let mut bad_root_bytes = corrupted_roots.roots[1].as_ref().to_vec();
         bad_root_bytes[0] ^= 0xFF;
@@ -5127,7 +5115,7 @@ mod tests {
             .expect("changing one byte must preserve the key width");
 
         let corrupted_tree =
-            EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::from_roots(seed, corrupted_roots)
+            EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::from_roots(&seed, corrupted_roots)
                 .expect("the first subtree must still match");
         let signer = CounterSigner::new(Participant::new(0), corrupted_tree.core);
         let digest = [0x11u8; 32].into();
@@ -5146,14 +5134,14 @@ mod tests {
 
         // With height-zero subtrees, a mismatch at restored slot 1 must disable the signer
         // permanently so the otherwise valid slot 2 is also refused.
-        let full_h0 = EpochTree::<WotsCBlake3W16, TreeLayout<4, 0>>::build(seed, label);
+        let full_h0 = EpochTree::<WotsCBlake3W16, TreeLayout<4, 0>>::build(&seed, label);
         let mut bad_h0_roots = full_h0.roots();
         let mut bad_h0_bytes = bad_h0_roots.roots[1].as_ref().to_vec();
         bad_h0_bytes[0] ^= 0xFF;
         bad_h0_roots.roots[1] = PublicKey::decode(Copying(bad_h0_bytes.as_slice()))
             .expect("changing one byte must preserve the key width");
         let corrupted_h0 =
-            EpochTree::<WotsCBlake3W16, TreeLayout<4, 0>>::from_roots(seed, bad_h0_roots)
+            EpochTree::<WotsCBlake3W16, TreeLayout<4, 0>>::from_roots(&seed, bad_h0_roots)
                 .expect("slot 0 must still match");
         let signer_h0 = CounterSigner::new(Participant::new(0), corrupted_h0.core);
         assert!(signer_h0.sign(&digest).is_some());
@@ -5181,7 +5169,7 @@ mod tests {
             .collect();
         ids.sort();
         let make_tree =
-            |i: u8| EpochTree::<WotsCBlake3W16, Layout>::build([i + 1; SEED_LEN], [i + 11; 16]);
+            |i: u8| EpochTree::<WotsCBlake3W16, Layout>::build(&[i + 1; SEED_LEN], [i + 11; 16]);
         let roots: Vec<EpochRoots<WotsCBlake3W16, Layout>> =
             (0..4u8).map(|i| make_tree(i).roots()).collect();
 
@@ -5416,7 +5404,7 @@ mod tests {
         );
 
         // Assembly must reject an in-memory vote with an out-of-range slot.
-        let tree = EpochTree::<V, TreeLayout<2, 0>>::build([7u8; SEED_LEN], label0);
+        let tree = EpochTree::<V, TreeLayout<2, 0>>::build(&[7u8; SEED_LEN], label0);
         let participants = Map::try_from([(id0, Some(tree.roots()))]).unwrap();
         let scheme = Scheme::<ed25519::PublicKey, V, TreeLayout<2, 0>>::signer(
             b"slot-bound",

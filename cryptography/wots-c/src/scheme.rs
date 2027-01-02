@@ -17,7 +17,7 @@ use core::{
     fmt::{Debug, Display},
     hash::Hash,
     marker::PhantomData,
-    ops::Deref,
+    ops::{Deref, DerefMut},
 };
 use private::HashSuite as _;
 #[cfg(feature = "std")]
@@ -669,12 +669,12 @@ impl Zeroize for Chains {
     }
 }
 
-/// A vector of values that hold secret nodes. It is wiped on drop, and it must not grow.
-struct Nodes<T: Copy + Default>(Vec<T>);
+/// A vector of values that hold secret nodes. It has its final size from the start and is wiped on drop.
+pub struct Nodes<T: Copy + Default>(Vec<T>);
 
 impl<T: Copy + Default> Nodes<T> {
     /// Returns `len` zeros.
-    fn zero(len: usize) -> Self {
+    pub fn zero(len: usize) -> Self {
         Self(vec![T::default(); len])
     }
 
@@ -689,6 +689,20 @@ impl<T: Copy + Default> Nodes<T> {
 impl<T: Copy + Default> Default for Nodes<T> {
     fn default() -> Self {
         Self(Vec::new())
+    }
+}
+
+impl<T: Copy + Default> Deref for Nodes<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T: Copy + Default> DerefMut for Nodes<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.0
     }
 }
 
@@ -1573,7 +1587,7 @@ fn chained_digest_parts<V: Variant>(
     ])
 }
 
-/// Copies a seed to a block that wipes itself. The caller guards `seed`.
+/// Copies a seed to a block that wipes itself.
 pub(crate) fn keep_seed(seed: &[u8; SEED_LEN]) -> Secret<[u8; SEED_LEN]> {
     let mut kept = Secret::new([0; SEED_LEN]);
     kept.expose_mut(|kept| kept.copy_from_slice(seed));
@@ -1604,18 +1618,16 @@ impl<V: Variant> ZeroizeOnDrop for ChainSigner<V> {}
 
 impl<V: Variant> ChainSigner<V> {
     /// Prepares keys 0 and 1. Use a fresh secret seed for each chain, including after a restart.
-    pub fn new(mut seed: [u8; SEED_LEN], label: Label) -> Self {
-        let seed = WipeOnDrop::new(&mut seed);
-
+    pub fn new(seed: &[u8; SEED_LEN], label: Label) -> Self {
         // The first signature needs both the current key and the next public key.
         let [current, next] = if V::N == 16 && V::L == 16 {
             let tables = [Table::default(), Table::default()];
-            PreparedKey::generate_pair_with_tables(&seed, label, [0, 1], tables)
+            PreparedKey::generate_pair_with_tables(seed, label, [0, 1], tables)
         } else {
-            [0, 1].map(|counter| PreparedKey::generate(&seed, label, counter))
+            [0, 1].map(|counter| PreparedKey::generate(seed, label, counter))
         };
         Self {
-            seed: keep_seed(&seed),
+            seed: keep_seed(seed),
             current,
             next: Some(next),
             next2: None,
@@ -2065,7 +2077,7 @@ mod tests {
     #[case::sha3_256(PhantomData::<WotsCSha3_256>)]
     fn chained_signer_verifier_roundtrip<V: Variant>(#[case] _v: PhantomData<V>) {
         // Anchor the verifier at the first public key before the signer advances.
-        let mut signer = ChainSigner::<V>::new(SEED, LABEL);
+        let mut signer = ChainSigner::<V>::new(&SEED, LABEL);
         let mut verifier = ChainVerifier::<V>::new(LABEL, signer.public_key());
 
         for i in 0..5u64 {
@@ -2222,7 +2234,7 @@ mod tests {
 
         // A chain with 16 nodes of 16 bytes fills two tables together. This hashes the tips of both
         // keys and derives both salt keys.
-        let mut signer = ChainSigner::<WotsC<Recorded, W256>>::new(SEED, LABEL);
+        let mut signer = ChainSigner::<WotsC<Recorded, W256>>::new(&SEED, LABEL);
         assert_eq!(OPERATIONS.take(), [true; 4]);
         let mut verifier = ChainVerifier::new(LABEL, signer.public_key());
 

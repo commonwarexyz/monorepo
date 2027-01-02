@@ -91,7 +91,8 @@
 //! - the chaining values of BLAKE3 when it hashes the chain tips of a [W256_256] key, which cross a
 //!   chunk boundary together with the prefix of 58 bytes, and the last block of the first chunk,
 //!   which holds 64 bytes of the tips
-//! - the caller's copy of a seed that it passes by value
+//!
+//! Every function borrows the seed. The caller wipes its own copy.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
@@ -118,15 +119,19 @@ commonware_macros::stability_scope!(ALPHA {
     use commonware_utils::MAX_ALLOCATION_BYTES;
 
     /// Low-level hashing for one-time key chains.
+    ///
+    /// The functions wipe the buffers that they keep secret nodes in, on return and on unwind. The
+    /// input and the output of a single step stay on the stack. The caller owns and wipes the jobs, the
+    /// table and the expanded starts, for example in [chains::Nodes].
     #[doc(hidden)]
     pub mod chains {
         use crate::scheme::{HashFamily, private::HashSuite as _};
         pub use crate::{
-            scheme::chain_tweak as tweak,
+            scheme::{Nodes, chain_tweak as tweak},
             simd::{ChainJob as Job, MAX_N, Visibility},
         };
 
-        /// Expands framed key material into concatenated starting chain nodes.
+        /// Expands framed secret key material into concatenated starting chain nodes.
         #[inline]
         pub fn expand_starts<H: HashFamily>(parts: &[&[u8]], out: &mut [u8]) {
             H::Suite::expand_chain_starts(parts, out);
@@ -135,7 +140,7 @@ commonware_macros::stability_scope!(ALPHA {
         /// Advances independent chains in place with the hash family `H`.
         ///
         /// Returns immediately when `jobs` is empty. For nonempty jobs, pass a node width `n` of
-        /// `16`, `24`, or `32` bytes. The buffers of secret nodes are wiped. The caller owns `jobs`.
+        /// `16`, `24`, or `32` bytes. [Visibility::Public] wipes nothing.
         #[inline]
         pub fn run<H: HashFamily>(jobs: &mut [Job], n: usize, visibility: Visibility) {
             H::Suite::run_chains(jobs, n, visibility);
