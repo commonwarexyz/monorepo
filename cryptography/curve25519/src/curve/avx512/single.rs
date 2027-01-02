@@ -632,7 +632,13 @@ impl crate::curve::Backend for Backend {
     }
 
     #[inline(always)]
-    fn add_selected(self, point: PackedPoint, row: &[Niels; 8], digit: i8) -> CompletedPoint {
+    fn add_selected(
+        self,
+        point: PackedPoint,
+        row: &[Niels; 8],
+        digit: i8,
+        _: &mut Niels,
+    ) -> CompletedPoint {
         self.add_operands(&point.0, &self.select(row, digit))
     }
 }

@@ -6,6 +6,12 @@
 //! for Ed25519 signature validation. You can read more about the rationale for
 //! this [here](https://hdevalence.ca/blog/2020-10-04-its-25519am).
 //!
+//! # Zeroization
+//!
+//! A [PrivateKey] and the working values of key generation, import and signing are wiped. Not wiped
+//! are the memory that `curve25519-dalek` and `sha2` use inside of their functions, copies that the
+//! compiler makes on the stack, and registers.
+//!
 //! # Example
 //! ```rust
 //! use commonware_cryptography::{ed25519, PrivateKey, PublicKey, Signature, Verifier as _, Signer as _};

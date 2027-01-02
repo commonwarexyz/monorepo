@@ -10,10 +10,12 @@
 //!
 //! # Zeroization
 //!
-//! Secret key types zeroize themselves when dropped, and the signing and key-exchange code keeps
-//! the secrets it names, such as seeds, nonces, and products with the private scalar, in buffers
-//! that are zeroized as well. Intermediate values inside the field and scalar arithmetic and
-//! temporaries that the compiler spills on the stack are not cleared.
+//! Secret keys and shared secrets live in heap blocks that are wiped before they are freed, and
+//! moving one copies a pointer. Signing and key expansion wipe the working values they name, such as
+//! nonces, hash states and products with the private scalar, on return and on unwind. A scalar
+//! multiplication wipes its state on return. Not cleared are the intermediate values inside the
+//! field and point arithmetic, which verification shares, copies that the compiler makes on the
+//! stack, and registers.
 
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 // Every public item here is currently ALPHA, so the `commonware_stability_BETA`+ builds (which

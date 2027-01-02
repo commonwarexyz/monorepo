@@ -52,12 +52,22 @@ pub fn hash<V: Variant>(dst: DST, message: &[u8]) -> V::Signature {
 /// Hashes the provided message with the domain separation tag (DST) and namespace to
 /// the curve.
 pub fn hash_with_namespace<V: Variant>(dst: DST, namespace: &[u8], message: &[u8]) -> V::Signature {
-    V::Signature::hash_to_group(dst, &union_unique(namespace, message))
+    // The framed namespace of [union_unique] goes in as a prefix, so no copy of the message is made.
+    V::hash_with_prefix(dst, &union_unique(namespace, &[]), message)
+}
+
+/// Replaces the hash of a message with its signature.
+///
+/// The message can be secret, so the hash is not copied.
+fn sign_hash<V: Variant>(private: &Private, hm: &mut V::Signature) {
+    private.expose(|scalar| *hm *= scalar);
 }
 
 /// Signs the provided message with the private key.
 pub fn sign<V: Variant>(private: &Private, dst: DST, message: &[u8]) -> V::Signature {
-    private.expose(|scalar| hash::<V>(dst, message) * scalar)
+    let mut hm = hash::<V>(dst, message);
+    sign_hash::<V>(private, &mut hm);
+    hm
 }
 
 /// Verifies the signature with the provided public key.
@@ -82,7 +92,9 @@ pub fn sign_message<V: Variant>(
     namespace: &[u8],
     message: &[u8],
 ) -> V::Signature {
-    sign::<V>(private, V::MESSAGE, &union_unique(namespace, message))
+    let mut hm = hash_with_namespace::<V>(V::MESSAGE, namespace, message);
+    sign_hash::<V>(private, &mut hm);
+    hm
 }
 
 /// Verifies the signature with the provided public key.
@@ -97,21 +109,17 @@ pub fn verify_message<V: Variant>(
     message: &[u8],
     signature: &V::Signature,
 ) -> Result<(), Error> {
-    verify::<V>(
-        public,
-        V::MESSAGE,
-        &union_unique(namespace, message),
-        signature,
-    )
+    let hm = hash_with_namespace::<V>(V::MESSAGE, namespace, message);
+    V::verify(public, &hm, signature)
 }
 
 /// Generates a proof of possession for the private key.
 pub fn sign_proof_of_possession<V: Variant>(private: &Private, namespace: &[u8]) -> V::Signature {
     // Get public key
     let public = compute_public::<V>(private);
-    let hm = hash_with_namespace::<V>(V::PROOF_OF_POSSESSION, namespace, &public.encode());
-
-    private.expose(|scalar| hm * scalar)
+    let mut hm = hash_with_namespace::<V>(V::PROOF_OF_POSSESSION, namespace, &public.encode());
+    sign_hash::<V>(private, &mut hm);
+    hm
 }
 
 /// Verifies a proof of possession for the provided public key.
@@ -246,6 +254,38 @@ mod tests {
             }
             _ => panic!("Unsupported Variant"),
         }
+    }
+
+    /// The prefix and the message hash like one buffer that holds both.
+    fn namespace_matches_frame<V: Variant>() {
+        for namespace in [&b""[..], b"test", &[7; 200]] {
+            for message in [&b""[..], b"message", &[9; 200]] {
+                assert_eq!(
+                    hash_with_namespace::<V>(V::MESSAGE, namespace, message),
+                    hash::<V>(V::MESSAGE, &union_unique(namespace, message))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_namespace_matches_frame() {
+        namespace_matches_frame::<MinPk>();
+        namespace_matches_frame::<MinSig>();
+    }
+
+    /// The product takes the place of the hash.
+    fn signing_replaces_the_hash<V: Variant>() {
+        let (private, _) = keypair::<_, V>(&mut test_rng());
+        let mut hm = hash_with_namespace::<V>(V::MESSAGE, b"test", b"message");
+        sign_hash::<V>(&private, &mut hm);
+        assert_eq!(hm, sign_message::<V>(&private, b"test", b"message"));
+    }
+
+    #[test]
+    fn test_signing_replaces_the_hash() {
+        signing_replaces_the_hash::<MinPk>();
+        signing_replaces_the_hash::<MinSig>();
     }
 
     fn bad_namespace<V: Variant>() {

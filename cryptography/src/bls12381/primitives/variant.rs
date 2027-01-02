@@ -51,6 +51,9 @@ pub trait Variant: Clone + Send + Sync + Hash + Eq + Debug + 'static {
     /// The domain separator tag (DST) for a message.
     const MESSAGE: DST;
 
+    /// Hash the concatenation of `prefix` and `message` to the curve without joining them in memory.
+    fn hash_with_prefix(dst: DST, prefix: &[u8], message: &[u8]) -> Self::Signature;
+
     /// Verify the signature from the provided public key and pre-hashed message.
     /// Identity signatures are invalid.
     fn verify(
@@ -124,6 +127,10 @@ impl Variant for MinPk {
 
     const PROOF_OF_POSSESSION: DST = G2_PROOF_OF_POSSESSION;
     const MESSAGE: DST = G2_MESSAGE;
+
+    fn hash_with_prefix(dst: DST, prefix: &[u8], message: &[u8]) -> Self::Signature {
+        G2::hash_with_prefix(dst, prefix, message)
+    }
 
     /// Verifies that `e(hm,pk)` is equal to `e(sig,G1::one())` using a single product check with
     /// a negated G1 generator (`e(hm,pk) * e(sig,-G1::one()) == 1`).
@@ -227,6 +234,10 @@ impl Variant for MinSig {
 
     const PROOF_OF_POSSESSION: DST = G1_PROOF_OF_POSSESSION;
     const MESSAGE: DST = G1_MESSAGE;
+
+    fn hash_with_prefix(dst: DST, prefix: &[u8], message: &[u8]) -> Self::Signature {
+        G1::hash_with_prefix(dst, prefix, message)
+    }
 
     /// Verifies that `e(pk,hm)` is equal to `e(G2::one(),sig)` using a single product check with
     /// a negated G2 generator (`e(pk,hm) * e(-G2::one(),sig) == 1`).

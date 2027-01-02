@@ -1,4 +1,6 @@
-use crate::Secret;
+use crate::{Secret, secret::WipeOnDrop};
+#[cfg(not(feature = "std"))]
+use alloc::string::ToString as _;
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
 use commonware_formatting::Hex;
@@ -15,7 +17,6 @@ use p256::{
     elliptic_curve::Generate,
 };
 use rand_core::CryptoRng;
-use zeroize::Zeroizing;
 
 pub const CURVE_NAME: &str = "secp256r1";
 pub const PRIVATE_KEY_LENGTH: usize = 32;
@@ -38,11 +39,13 @@ impl Eq for PrivateKeyInner {}
 
 impl PrivateKeyInner {
     pub fn new(key: SigningKey) -> Self {
-        let raw = Zeroizing::new(key.to_bytes().into());
-        Self {
-            raw: Secret::new(*raw),
-            key: Secret::new(key),
-        }
+        // p256 returns a key by value, so it moves to its block before anything else happens.
+        let key = Secret::new(key);
+        let mut encoded = key.expose(|key| key.to_bytes());
+        let encoded = WipeOnDrop::new(encoded.as_mut_slice());
+        let mut raw = Secret::new([0; PRIVATE_KEY_LENGTH]);
+        raw.expose_mut(|raw| raw.copy_from_slice(&encoded));
+        Self { raw, key }
     }
 
     /// Returns the `VerifyingKey` corresponding to this private key.
@@ -67,14 +70,15 @@ impl Read for PrivateKeyInner {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let raw = Zeroizing::new(<[u8; PRIVATE_KEY_LENGTH]>::read(buf)?);
-        let key = SigningKey::from_slice(raw.as_ref());
-        #[cfg(feature = "std")]
-        let key = key.map_err(|e| CodecError::Wrapped(CURVE_NAME, e.into()))?;
-        #[cfg(not(feature = "std"))]
-        let key =
-            key.map_err(|e| CodecError::Wrapped(CURVE_NAME, alloc::format!("{:?}", e).into()))?;
-        Ok(Self::new(key))
+        let mut raw = Secret::new([0; PRIVATE_KEY_LENGTH]);
+        raw.expose_mut(|raw| buf.try_copy_to_slice(raw))
+            .map_err(|_| CodecError::EndOfBuffer)?;
+        let key = raw
+            .expose(|raw| SigningKey::from_slice(raw))
+            .map(Secret::new);
+        // The error of p256 has uninitialized bytes, which can hold part of the key. Box its text.
+        let key = key.map_err(|e| CodecError::Wrapped(CURVE_NAME, e.to_string().into()))?;
+        Ok(Self { raw, key })
     }
 }
 

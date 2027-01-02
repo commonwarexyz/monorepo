@@ -14,17 +14,18 @@
 //! let (alice_public, bob_public) = (alice.public_key(), bob.public_key());
 //! let alice_shared = alice.exchange(&bob_public).expect("honest key is contributory");
 //! let bob_shared = bob.exchange(&alice_public).expect("honest key is contributory");
-//! assert_eq!(alice_shared.as_bytes(), bob_shared.as_bytes());
+//! alice_shared.expose(|alice| bob_shared.expose(|bob| assert_eq!(alice, bob)));
 //! ```
 
 use crate::curve::{F, montgomery};
 use bytes::BufMut;
 use commonware_codec::{Buf, FixedSize, Read, Write};
+use commonware_cryptography::Secret;
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use core::fmt::{self, Debug, Display};
 use subtle::ConstantTimeEq;
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::ZeroizeOnDrop;
 
 /// The u-coordinate of the X25519 base point.
 const BASEPOINT_U: [u8; 32] = {
@@ -37,18 +38,19 @@ const BASEPOINT_U: [u8; 32] = {
 ///
 /// Keys can only be generated freshly at random, and [`Self::exchange`] consumes the key, so a
 /// key cannot be used across sessions. There is deliberately no way to serialize one: forward
-/// secrecy relies on secret keys not outliving their exchange. Secret material is zeroized when
+/// secrecy relies on secret keys not outliving their exchange. Secret material is wiped when
 /// the key is dropped.
-#[derive(ZeroizeOnDrop)]
 pub struct SecretKey {
-    bytes: [u8; 32],
+    bytes: Secret<[u8; 32]>,
 }
+
+impl ZeroizeOnDrop for SecretKey {}
 
 impl Random for SecretKey {
     fn random(mut rng: impl rand_core::CryptoRng) -> Self {
-        let mut bytes = Zeroizing::new([0u8; 32]);
-        rng.fill_bytes(&mut bytes[..]);
-        Self { bytes: *bytes }
+        let mut bytes = Secret::new([0u8; 32]);
+        bytes.expose_mut(|bytes| rng.fill_bytes(bytes));
+        Self { bytes }
     }
 }
 
@@ -56,14 +58,17 @@ impl Random for SecretKey {
 impl SecretKey {
     /// Constructs a secret key from raw scalar bytes for test-vector checks.
     #[cfg(test)]
-    pub(crate) const fn from_raw(bytes: [u8; 32]) -> Self {
-        Self { bytes }
+    pub(crate) fn from_raw(bytes: [u8; 32]) -> Self {
+        Self {
+            bytes: Secret::new(bytes),
+        }
     }
 
     /// The public key to send to the other party.
     pub fn public_key(&self) -> PublicKey {
         let mut public = PublicKey { bytes: [0; 32] };
-        montgomery::x25519(&self.bytes, &BASEPOINT_U, &mut public.bytes);
+        self.bytes
+            .expose(|bytes| montgomery::x25519(bytes, &BASEPOINT_U, &mut public.bytes));
         public
     }
 
@@ -73,12 +78,17 @@ impl SecretKey {
     /// the result to a value everybody can compute. Keys produced by [`Self::public_key`] never
     /// cause this failure.
     pub fn exchange(self, other: &PublicKey) -> Option<SharedSecret> {
-        let mut shared = SharedSecret { bytes: [0; 32] };
-        montgomery::x25519(&self.bytes, &other.bytes, &mut shared.bytes);
+        let mut shared = Secret::new([0; 32]);
+        let contributory = self.bytes.expose(|bytes| {
+            shared.expose_mut(|shared| {
+                montgomery::x25519(bytes, &other.bytes, shared);
 
-        // X25519 exposes only whether the result is all zero. Compare every byte before branching
-        // on that public classification.
-        bool::from(!shared.bytes.ct_eq(&[0; 32])).then_some(shared)
+                // X25519 exposes only whether the result is all zero. Compare every byte before
+                // branching on that public classification.
+                bool::from(!shared.ct_eq(&[0; 32]))
+            })
+        });
+        contributory.then_some(SharedSecret { bytes: shared })
     }
 }
 
@@ -158,16 +168,19 @@ impl arbitrary::Arbitrary<'_> for PublicKey {
 ///
 /// The bytes are a curve point coordinate, not a uniformly random string: feed them into a
 /// key-derivation function bound to the protocol context rather than using them directly as
-/// a cipher key. The bytes are zeroized when the shared secret is dropped.
-#[derive(ZeroizeOnDrop)]
+/// a cipher key. The bytes are wiped when the shared secret is dropped.
 pub struct SharedSecret {
-    bytes: [u8; 32],
+    bytes: Secret<[u8; 32]>,
 }
 
+impl ZeroizeOnDrop for SharedSecret {}
+
 impl SharedSecret {
-    /// The raw bytes of the shared secret.
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.bytes
+    /// Lends the raw bytes of the shared secret to a closure.
+    ///
+    /// The caller owns what the closure copies out of them.
+    pub fn expose<R>(&self, f: impl for<'a> FnOnce(&'a [u8; 32]) -> R) -> R {
+        self.bytes.expose(f)
     }
 }
 
@@ -213,11 +226,12 @@ mod tests {
             assert_eq!(canonical, alias);
             assert_ne!(canonical.as_ref(), alias.as_ref());
 
-            let canonical_shared = SecretKey { bytes: [42; 32] }.exchange(&canonical);
-            let alias_shared = SecretKey { bytes: [42; 32] }.exchange(&alias);
+            let canonical_shared = SecretKey::from_raw([42; 32]).exchange(&canonical);
+            let alias_shared = SecretKey::from_raw([42; 32]).exchange(&alias);
             match (canonical_shared, alias_shared) {
                 (Some(canonical), Some(alias)) => {
-                    assert_eq!(canonical.as_bytes(), alias.as_bytes());
+                    canonical
+                        .expose(|canonical| alias.expose(|alias| assert_eq!(canonical, alias)));
                 }
                 (None, None) => {}
                 _ => panic!("equivalent coordinates must produce equivalent exchanges"),

@@ -4,6 +4,13 @@
 //! deterministic signatures as specified in [RFC 6979](https://datatracker.ietf.org/doc/html/rfc6979), and enforces
 //! signatures are normalized according to [BIP 62](https://github.com/bitcoin/bips/blob/master/bip-0062.mediawiki#low-s-values-in-signatures).
 //!
+//! # Zeroization
+//!
+//! A private key and the buffers that this module fills with one are wiped. Not wiped are the place
+//! on the stack where `p256` returns a new key, the memory that `p256` and its dependencies use
+//! inside of their functions, which includes the generator of the RFC 6979 nonce, copies that the
+//! compiler makes on the stack, and registers.
+//!
 //! # Example
 //! ```rust
 //! use commonware_cryptography::{secp256r1, PrivateKey, PublicKey, Signature, Recoverable, Verifier as _, Signer as _};

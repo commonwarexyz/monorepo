@@ -194,7 +194,7 @@ impl VerificationKey {
         &self.A_bytes.0
     }
 
-    /// Verify a purported `signature` on the given `msg`.
+    /// Verify a purported `signature` on the concatenation of `parts`.
     ///
     /// ## Consensus properties
     ///
@@ -215,14 +215,14 @@ impl VerificationKey {
     ///
     /// [ps]: https://zips.z.cash/protocol/protocol.pdf#concreteed25519
     /// [ZIP215]: https://github.com/zcash/zips/blob/master/zip-0215.rst
-    pub fn verify(&self, signature: &Signature, msg: &[u8]) -> Result<(), Error> {
-        let k = Scalar::from_hash(
-            Sha512::default()
-                .chain(&signature.R_bytes[..])
-                .chain(&self.A_bytes.0[..])
-                .chain(msg),
-        );
-        self.verify_prehashed(signature, k)
+    pub fn verify(&self, signature: &Signature, parts: &[&[u8]]) -> Result<(), Error> {
+        let mut hash = Sha512::default()
+            .chain(&signature.R_bytes[..])
+            .chain(&self.A_bytes.0[..]);
+        for part in parts {
+            hash.update(part);
+        }
+        self.verify_prehashed(signature, Scalar::from_hash(hash))
     }
 
     /// Verify a signature with a prehashed `k` value. Note that this is not the

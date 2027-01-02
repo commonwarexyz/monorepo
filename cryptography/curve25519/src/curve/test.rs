@@ -980,10 +980,11 @@ impl WithBackend for PointMatches {
                 "add Niels",
             );
         }
+        let mut entry = Niels::IDENTITY;
         for digit in -8..=8 {
             check(
-                backend.add_selected(p, &self.row, digit),
-                portable.add_selected(self.p, &self.row, digit),
+                backend.add_selected(p, &self.row, digit, &mut entry),
+                portable.add_selected(self.p, &self.row, digit, &mut entry),
                 &format!("add selected, digit {digit}"),
             );
         }
@@ -1030,8 +1031,8 @@ impl WithBackend for PointMatches {
                 Step::AddSelected { digit } => {
                     let (actual, expected) = link.extended(backend, &property);
                     Link::Completed(
-                        backend.add_selected(actual, &self.row, digit),
-                        portable.add_selected(expected, &self.row, digit),
+                        backend.add_selected(actual, &self.row, digit, &mut entry),
+                        portable.add_selected(expected, &self.row, digit, &mut entry),
                     )
                 }
             };

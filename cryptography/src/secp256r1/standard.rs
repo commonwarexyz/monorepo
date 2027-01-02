@@ -1,28 +1,25 @@
-cfg_if::cfg_if! {
-    if #[cfg(feature = "std")] {
-        use std::borrow::Cow;
-    } else {
-        use alloc::borrow::Cow;
-    }
-}
 use super::common::{
     CURVE_NAME, PRIVATE_KEY_LENGTH, PUBLIC_KEY_LENGTH, PrivateKeyInner, PublicKeyInner,
     impl_private_key_wrapper, impl_public_key_wrapper,
 };
+use crate::parts::with_parts;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
+use aws_lc_rs::{
+    digest,
+    signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey},
+};
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
 use commonware_formatting::Hex;
-use commonware_utils::{Array, Span, union_unique};
+use commonware_utils::{Array, Span};
 use core::{
     fmt::{Debug, Display},
     hash::{Hash, Hasher},
     ops::Deref,
 };
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-use p256::ecdsa::signature::Verifier;
-use p256::{ecdsa::signature::Signer, elliptic_curve::scalar::IsHigh};
+use p256::ecdsa::signature::MultipartVerifier;
+use p256::{ecdsa::signature::MultipartSigner, elliptic_curve::scalar::IsHigh};
 
 const SIGNATURE_LENGTH: usize = 64; // R || S
 
@@ -48,10 +45,9 @@ impl crate::Signer for PrivateKey {
 impl PrivateKey {
     #[inline(always)]
     fn sign_inner(&self, namespace: Option<&[u8]>, msg: &[u8]) -> Signature {
-        let payload = namespace.map_or(Cow::Borrowed(msg), |namespace| {
-            Cow::Owned(union_unique(namespace, msg))
+        let signature: p256::ecdsa::Signature = with_parts(namespace, msg, |parts| {
+            self.0.key.expose(|key| key.multipart_sign(parts))
         });
-        let signature: p256::ecdsa::Signature = self.0.key.expose(|key| key.sign(&payload));
         let signature = signature.normalize_s();
         Signature::try_from(signature).expect("freshly signed signature is valid")
     }
@@ -82,21 +78,24 @@ impl PublicKey {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[inline(always)]
     fn verify_inner(&self, namespace: Option<&[u8]>, msg: &[u8], sig: &Signature) -> bool {
-        let payload = namespace.map_or(Cow::Borrowed(msg), |namespace| {
-            Cow::Owned(union_unique(namespace, msg))
-        });
-        self.0.key.verify(&payload, &sig.signature).is_ok()
+        with_parts(namespace, msg, |parts| {
+            self.0.key.multipart_verify(parts, &sig.signature).is_ok()
+        })
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     fn verify_inner(&self, namespace: Option<&[u8]>, msg: &[u8], sig: &Signature) -> bool {
-        let payload = namespace.map_or(Cow::Borrowed(msg), |namespace| {
-            Cow::Owned(union_unique(namespace, msg))
+        let digest = with_parts(namespace, msg, |parts| {
+            let mut context = digest::Context::new(&digest::SHA256);
+            for part in parts {
+                context.update(part);
+            }
+            context.finish()
         });
         let uncompressed = self.0.to_uncompressed();
         let public_key = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &uncompressed);
-        public_key.verify(&payload, &sig.raw).is_ok()
+        public_key.verify_digest(&digest, &sig.raw).is_ok()
     }
 }
 

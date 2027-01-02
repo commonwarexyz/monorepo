@@ -94,6 +94,7 @@ commonware_macros::stability_scope!(BETA {
 
     pub mod secret;
     pub use crate::secret::Secret;
+    mod parts;
 
     pub mod transcript;
 
