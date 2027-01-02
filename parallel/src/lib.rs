@@ -452,9 +452,25 @@ commonware_macros::stability_scope!(BETA {
 
     /// One worker's packed range of units, alone on its cache line so that neighboring workers'
     /// claims do not contend.
+    ///
+    /// The rest of the line is a field, because padding could copy what an earlier function left on
+    /// the stack to the heap, and that can be a secret.
     #[cfg(any(feature = "std", test))]
     #[repr(align(128))]
-    struct Pending(AtomicUsize);
+    struct Pending {
+        range: AtomicUsize,
+        _line: [u8; 128 - size_of::<AtomicUsize>()],
+    }
+
+    #[cfg(any(feature = "std", test))]
+    impl Pending {
+        const fn new(range: usize) -> Self {
+            Self {
+                range: AtomicUsize::new(range),
+                _line: [0; 128 - size_of::<AtomicUsize>()],
+            }
+        }
+    }
 
     #[cfg(any(feature = "std", test))]
     impl Shares {
@@ -481,14 +497,14 @@ commonware_macros::stability_scope!(BETA {
             // `extra` take the larger size.
             let workers = workers.min(units / claim);
             let pending = if whole {
-                vec![Pending(AtomicUsize::new(pack(0, units)))]
+                vec![Pending::new(pack(0, units))]
             } else {
                 let (per_share, extra) = (units / workers, units % workers);
                 (0..workers)
                     .map(|worker| {
                         let start = worker * per_share + worker.min(extra);
                         let end = start + per_share + usize::from(worker < extra);
-                        Pending(AtomicUsize::new(pack(start, end)))
+                        Pending::new(pack(start, end))
                     })
                     .collect()
             };
@@ -505,7 +521,7 @@ commonware_macros::stability_scope!(BETA {
                 && shares
                     .pending
                     .iter()
-                    .any(|pending| shares.split(pending.0.load(AtomicOrdering::Relaxed)).is_some());
+                    .any(|pending| shares.split(pending.range.load(AtomicOrdering::Relaxed)).is_some());
             shares
         }
 
@@ -528,7 +544,7 @@ commonware_macros::stability_scope!(BETA {
         /// Returns the next cells for `worker`, or `None` once no share is worth splitting.
         fn claim(&self, worker: usize) -> Option<Range<usize>> {
             // Whole rows queue in the one share.
-            let pending = &self.pending[worker.min(self.pending.len() - 1)].0;
+            let pending = &self.pending[worker.min(self.pending.len() - 1)].range;
             let mut word = pending.load(AtomicOrdering::Relaxed);
             loop {
                 let (start, end) = unpack(word);
@@ -571,7 +587,7 @@ commonware_macros::stability_scope!(BETA {
                 let (victim, word, middle, _) = (0..self.pending.len())
                     .filter(|&worker| worker != thief)
                     .filter_map(|worker| {
-                        let word = self.pending[worker].0.load(AtomicOrdering::Relaxed);
+                        let word = self.pending[worker].range.load(AtomicOrdering::Relaxed);
                         self.split(word)
                             .map(|(middle, cells)| (worker, word, middle, cells))
                     })
@@ -581,7 +597,7 @@ commonware_macros::stability_scope!(BETA {
                 // A claim or another steal in between sends the thief back to scanning.
                 let (start, end) = unpack(word);
                 if self.pending[victim]
-                    .0
+                    .range
                     .compare_exchange(
                         word,
                         pack(start, middle),

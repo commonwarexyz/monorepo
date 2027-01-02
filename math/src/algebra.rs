@@ -243,6 +243,22 @@ pub trait Space<R>:
     }
 }
 
+/// A [`Space`] that can sum products with secret scalars.
+#[commonware_macros::stability(ALPHA)]
+pub trait SecretSpace<R>: Space<R> {
+    /// Calculate the same sum as [`Space::msm`], and free no block whose bytes
+    /// depend on the scalars.
+    ///
+    /// The caller owns the result, and wipes it if it is secret.
+    ///
+    /// This is not constant time.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the slices do not have the same length.
+    fn msm_secret(points: &[Self], scalars: &[R], strategy: &impl Strategy) -> Self;
+}
+
 /// A naive implementation of [`Space::msm`].
 ///
 /// This is what the trait does by default.

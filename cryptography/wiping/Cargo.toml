@@ -22,6 +22,7 @@ commonware-cryptography-ml-kem = { workspace = true, features = ["std"] }
 commonware-cryptography-sha2 = { workspace = true, features = ["std"] }
 commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
 commonware-math.workspace = true
+commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-utils = { workspace = true, features = ["std"] }
 rand_core.workspace = true
 zeroize.workspace = true
