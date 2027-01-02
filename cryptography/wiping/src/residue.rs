@@ -85,18 +85,23 @@ pub enum Inconclusive {
     Contents { block: usize, size: usize },
 }
 
+/// Takes one block that holds exactly the value out of `blocks`.
+fn take_out(blocks: &mut Vec<Vec<u8>>, value: &[u8]) {
+    let block = blocks.iter().position(|block| *block == value);
+    blocks.remove(block.expect("the case must free every published value"));
+}
+
 /// Runs the case once for each secret, in an order that depends on `number`, and takes out the
-/// blocks that the case may free.
-fn pass(number: usize, published: Public, run: &(impl Fn(Seed) + Sync)) -> Blocks {
+/// blocks that hold the `published` values of that secret.
+fn pass(number: usize, published: &Blocks, run: &(impl Fn(Seed) + Sync)) -> Blocks {
     let mut rng = TestRng::new(number as u64);
     let mut order: [usize; SECRETS] = array::from_fn(|index| index);
     order.sort_by_cached_key(|_| rng.next_u64());
     let mut runs = [const { Vec::new() }; SECRETS];
     for index in order {
         let mut blocks = freed(|| run(TestRng::new(index as u64)));
-        for value in published(TestRng::new(index as u64)) {
-            let block = blocks.iter().position(|block| *block == value);
-            blocks.remove(block.expect("the case must free every published value"));
+        for value in &published[index] {
+            take_out(&mut blocks, value);
         }
         runs[index] = blocks;
     }
@@ -128,9 +133,11 @@ fn passes(
     published: Public,
     run: &(impl Fn(Seed) + Sync),
 ) -> Result<[Blocks; PASSES], Inconclusive> {
+    let published = array::from_fn(|index| published(TestRng::new(index as u64)));
+
     // The first runs can initialize state that later ones only read.
-    pass(0, published, run);
-    let passes: [Blocks; PASSES] = array::from_fn(|number| pass(number, published, run));
+    pass(0, &published, run);
+    let passes: [Blocks; PASSES] = array::from_fn(|number| pass(number, &published, run));
     let shifted = (0..count(&passes)).find(|&block| {
         let mut passes = passes.iter();
         let first = sizes(passes.next().unwrap(), block);
@@ -231,6 +238,41 @@ pub fn residue_beside(
         }
     }
     Ok(found)
+}
+
+/// Works like [residue] for an operation that takes too long for many runs. It runs once for each
+/// of two secrets, and a byte counts if it differs between them.
+///
+/// `run` returns the value that it publishes, and one block that holds exactly that value does not
+/// count. Nothing else is excused, because two secrets do not tell a public value from a secret
+/// one. A byte that changes for another reason counts too. A byte that is the same for both secrets
+/// does not, so this finds whole values and can miss a flag.
+///
+/// # Panics
+///
+/// Panics if no block holds the published value.
+pub fn residue_of_two(run: impl Fn(Seed) -> Vec<u8> + Sync) -> Result<Vec<Residue>, Inconclusive> {
+    let [first, second] = [0, 1].map(|index| {
+        let mut value = Vec::new();
+        let mut blocks = freed(|| value = run(TestRng::new(index)));
+        take_out(&mut blocks, &value);
+        blocks
+    });
+    let count = first.len().max(second.len());
+    let shifted =
+        (0..count).find(|&at| first.get(at).map(Vec::len) != second.get(at).map(Vec::len));
+    if let Some(block) = shifted {
+        return Err(Inconclusive::Sizes { block });
+    }
+    Ok(first
+        .iter()
+        .zip(&second)
+        .map(|(first, second)| Residue {
+            size: first.len(),
+            bytes: first.iter().zip(second).filter(|(a, b)| a != b).count(),
+        })
+        .filter(|residue| residue.bytes > 0)
+        .collect())
 }
 
 /// Returns the part of a block or value that starts at a position.
@@ -470,6 +512,42 @@ pub fn bytes(mut seed: Seed) -> Zeroizing<[u8; 64]> {
     let mut bytes = Zeroizing::new([0; 64]);
     seed.fill_bytes(&mut bytes[..]);
     bytes
+}
+
+/// Two secrets show a freed copy and a size that depends on the secret. Of two blocks that hold the
+/// published value, one counts.
+#[test]
+fn two_secrets_find_a_freed_copy() {
+    fn found(run: impl Fn(Zeroizing<[u8; 64]>) + Sync) -> Result<Vec<Residue>, Inconclusive> {
+        residue_of_two(|seed| {
+            let secret = bytes(seed);
+            let public: Vec<u8> = secret.iter().map(|byte| !byte).collect();
+            drop(black_box(public.clone()));
+            run(secret);
+            public
+        })
+    }
+    // Some bytes of two secrets are equal.
+    let copy = |size| {
+        let [first, second] = [0, 1].map(|index| bytes(TestRng::new(index)));
+        let bytes = first
+            .iter()
+            .zip(&second[..])
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(bytes > 60);
+        Ok(vec![Residue { size, bytes }])
+    };
+    assert_eq!(found(drop), Ok(vec![]));
+    assert_eq!(found(|secret| drop(black_box(secret.to_vec()))), copy(64));
+    assert_eq!(
+        found(|secret| drop(black_box(secret.map(|byte| !byte).to_vec()))),
+        copy(64)
+    );
+    assert_eq!(
+        found(|secret| drop(black_box(vec![0u8; 1 + usize::from(secret[0])]))),
+        Err(Inconclusive::Sizes { block: 0 })
+    );
 }
 
 /// Checks what [residue] says about a case, and that [residue_in_noise] says the same.
