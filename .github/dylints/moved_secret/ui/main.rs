@@ -768,6 +768,12 @@ fn missed(seed: &Zeroizing<[u8; 32]>, key: &[u8], plain: [u8; 32]) {
     let mut guard = Zeroizing::new([0; 32]);
     *guard = derive(key);
     *guard = plain;
+    let mut raw = [0; 32];
+    let wrapped = Some(&mut raw);
+    if let Some(output) = wrapped {
+        *output = **seed;
+    }
+    take(raw);
     take(*seed.deref());
     let pair = (&**seed, 0);
     take(*pair.0);

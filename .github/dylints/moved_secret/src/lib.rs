@@ -65,7 +65,8 @@ dylint_linting::impl_late_lint! {
     /// - a copy that a method returns (`guard.clone()`, `guard.to_bytes()`), or that a function
     ///   makes behind a reference
     /// - a reference that comes from a method or an iterator (`*guard.deref()`), a reference that
-    ///   a tuple or struct local keeps, or a closure that is not written in the call
+    ///   a local `Option`, tuple or struct keeps (a write through it counts as one to an output of
+    ///   a caller), or a closure that is not written in the call
     /// - a copy out of a type that wipes itself but is not one of the three guards
     /// - words (integers and enums without fields), and what a `Vec`, `Box` or other pointer
     ///   type holds, however it was built
